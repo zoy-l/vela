@@ -1,0 +1,67 @@
+class Counter {
+  signal value: int = 0;
+  computed doubled = this.value * 2;
+}
+
+async func main(): Future<void> {
+  signal width = 10;
+  signal height = 20;
+  let computations = 0;
+  let reads = 0;
+  let callbacks = 0;
+  // Ordinary counters make lazy evaluation and notification batching visible.
+  computed area: int {
+    computations++;
+    return width * height;
+  }
+
+  const subscription: WatchSubscription = Reactive.watch(
+    () => {
+      reads++;
+      return area;
+    },
+    (current, previous) => {
+      callbacks++;
+      print('area: ${previous} -> ${current}');
+    },
+  );
+  // Registration reads once to establish a baseline without calling the effect.
+  print('initial: computations=${computations}, reads=${reads}, callbacks=${callbacks}');
+  // initial: computations=1, reads=1, callbacks=0
+
+  Reactive.update(() => {
+    width = 30;
+    height = 40;
+  });
+  print('before checkpoint: callbacks=${callbacks}'); // before checkpoint: callbacks=0
+  // Yield so the scheduler delivers this batch before the following statements.
+  await sleep(1); // area: 200 -> 1200
+  print('after batch: computations=${computations}, reads=${reads}, callbacks=${callbacks}');
+  // after batch: computations=2, reads=2, callbacks=1
+
+  Reactive.update(
+    () => {
+      width = 31;
+      // Nested updates share the outer batch; the final area is still 1200.
+      Reactive.update(() => {
+        width = 30;
+      });
+    },
+  );
+  await sleep(1);
+  print('same result: callbacks=${callbacks}'); // same result: callbacks=1
+
+  subscription.dispose();
+  Reactive.update(() => {
+    width = 50;
+  });
+  await sleep(1);
+  print('disposed: callbacks=${callbacks}'); // disposed: callbacks=1
+  // Instance fields use the same declaration, read and write rules.
+  const counter = Counter(value: 21);
+  print('field: ${counter.doubled}'); // field: 42
+  Reactive.update(() => {
+    counter.value++;
+  });
+  print('field: ${counter.doubled}'); // field: 44
+}

@@ -62,6 +62,7 @@ class Lowerer final {
     RegisterId reg = 0;
     frontend::TypeDescriptor type;
     bool cell = false;
+    frontend::Reactivity reactivity = frontend::Reactivity::None;
   };
 
   struct LoweredValue final {
@@ -126,6 +127,9 @@ class Lowerer final {
                         const frontend::TypeDescriptor& type,
                         frontend::SourceLocation location);
   void LowerFieldDefaultInitializers(const frontend::Class& owner);
+  void LowerComputedFieldInitializer(const frontend::Class& owner, const frontend::Field& field);
+  LoweredValue LowerComputedCell(const frontend::Expression& initializer);
+  [[nodiscard]] static frontend::TypeDescriptor ComputedStorageType();
   [[nodiscard]] Function PrepareFunction(const frontend::Function& source,
                                          const frontend::FunctionDescriptor& function_info,
                                          const frontend::Class* owner,
@@ -188,6 +192,9 @@ class Lowerer final {
   [[nodiscard]] static ConstructorFieldMask ConstructorMask(FieldId field);
   void LowerBaseConstructor(const frontend::ClassDescriptor& owner);
   void LowerConstructorInitializers(const frontend::ClassDescriptor& owner);
+  void LowerDefaultFieldInitializer(const frontend::ClassDescriptor& owner,
+                                    const frontend::Field& field,
+                                    const frontend::ClassDescriptor::Field& descriptor);
   [[nodiscard]] Construction DescribeConstruction(const frontend::ClassDescriptor& owner,
                                                   std::span<const std::uint32_t> supplied) const;
   void LowerConstructorField(const frontend::ClassDescriptor& owner,
@@ -290,6 +297,8 @@ class Lowerer final {
   [[nodiscard]] LoweredValue LowerDynamicMember(const frontend::Expression& expression,
                                                 Builtin operation = Builtin::DynamicMemberGet);
   [[nodiscard]] LoweredValue LowerDynamicAssignment(const frontend::Expression& expression);
+  [[nodiscard]] RegisterId LowerDynamicPlace(const frontend::Expression& expression);
+  [[nodiscard]] bool HasDynamicPlace(const frontend::Expression& expression) const;
   [[nodiscard]] LoweredValue LowerDynamicCompoundAssignment(const frontend::Expression& expression,
                                                             Opcode operation);
   [[nodiscard]] std::pair<RegisterId, RegisterId> LowerDynamicArguments(
@@ -348,7 +357,16 @@ class Lowerer final {
   [[nodiscard]] static bool IsInteger(const frontend::TypeDescriptor& type);
   [[nodiscard]] bool IsDynamicExpression(const frontend::Expression& expression) const;
   [[nodiscard]] bool IsDynamicMember(const frontend::Expression& expression) const;
-  void Emit(Instruction instruction);
+  enum class FieldWrite : std::uint8_t { Mutation, Initialization };
+  void Emit(Instruction instruction, FieldWrite write = FieldWrite::Mutation);
+  enum class Emission : std::uint8_t { Pending, Emitted };
+  Emission LowerReactiveListAccess(Instruction& instruction);
+  struct ReactiveField final {
+    DeclarationId declaration;
+    frontend::Reactivity kind = frontend::Reactivity::None;
+  };
+  [[nodiscard]] std::optional<ReactiveField> ReactiveFieldFor(const Instruction& instruction) const;
+  void EmitReactiveField(const Instruction& instruction, ReactiveField field, FieldWrite write);
   [[nodiscard]] std::optional<DeclarationId> ReceiverDeclaration(
       const frontend::TypeDescriptor& type) const;
   [[nodiscard]] std::optional<DeclarationId> FieldDeclaration(const frontend::TypeDescriptor& type,
@@ -360,6 +378,7 @@ class Lowerer final {
                        ValueTypeRecording recording = ValueTypeRecording::Infer);
   static constexpr auto kConstructorMaskBits = std::numeric_limits<std::uint64_t>::digits;
   void RecordInstructionValueType(const Instruction& instruction);
+  void RecordBuiltinValueType(const Instruction& instruction);
   void ResolveCallValueTypes();
   void PushScope();
   void PopScope();
@@ -524,7 +543,7 @@ class Lowerer final {
   LoweredValue LowerUnary(const frontend::Expression& expression);
   LoweredValue LowerIncrement(const frontend::Expression& expression);
   struct MutationTarget final {
-    enum class Kind : std::uint8_t { Local, Global, Setter, Field, Member, Index };
+    enum class Kind : std::uint8_t { Local, Global, Setter, Field, Index, DynamicPlace };
     Kind kind = Kind::Local;
     LoweredValue value;
     LoweredValue receiver;

@@ -15,6 +15,25 @@ StatusDescription DescribeStatus(ExecutionStatus status) noexcept {
   switch (status) {
     case ExecutionStatus::Returned:
       return {.code = "Returned", .message = "returned"};
+    case ExecutionStatus::ReactiveWriteOutsideUpdate:
+      return {
+          .code = "ReactiveWriteOutsideUpdate",
+          .message =
+              "reactive mutation requires Reactive.update; initialized fields use the same "
+              "boundary",
+      };
+    case ExecutionStatus::ReactiveReadOnly:
+      return {
+          .code = "ReactiveReadOnly",
+          .message =
+              "reactive mutation is forbidden during dependency collection or binding commit",
+      };
+    case ExecutionStatus::ReactiveCycle:
+      return {.code = "ReactiveCycle", .message = "cyclic computed dependency"};
+    case ExecutionStatus::ReactiveBorrowConflict:
+      return {.code = "ReactiveBorrowConflict", .message = "reactive list is borrowed readonly"};
+    case ExecutionStatus::ReactiveVersionGap:
+      return {.code = "ReactiveVersionGap", .message = "reactive list consumer version gap"};
     case ExecutionStatus::ExecutionStopped:
       return {.code = "ExecutionStopped", .message = "script execution stopped"};
     case ExecutionStatus::TargetDeleted:

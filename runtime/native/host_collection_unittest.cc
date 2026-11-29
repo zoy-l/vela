@@ -13,6 +13,132 @@
 namespace vela {
 namespace {
 
+TEST(HostCollectionTest, ReactiveListHandlesStayDistinctAndUseControlledMutationsAndBorrows) {
+  static_assert(!internal::ArrayType<ReactiveList<std::int64_t>>::kIsArray);
+  runtime::Isolate isolate(1);
+  runtime::Isolate other;
+  HandleScope scope(isolate);
+  HandleScope foreign(other);
+  const auto list = CreateReactiveList<std::int64_t>(scope);
+  const auto array = CreateArray<std::int64_t>(scope);
+  const auto list_type = Type<ReactiveList<std::int64_t>>::Bind(isolate);
+  const auto array_type = Type<Array<std::int64_t>>::Bind(isolate);
+  ASSERT_TRUE(list);
+  ASSERT_TRUE(array);
+  ASSERT_TRUE(list_type);
+  ASSERT_TRUE(array_type);
+  EXPECT_EQ(list_type->Cast(scope, array->ToValue()).error().status, ExecutionStatus::InvalidCast);
+  EXPECT_EQ(array_type->Cast(scope, list->ToValue()).error().status, ExecutionStatus::InvalidCast);
+  EXPECT_EQ(list->Get(foreign, 0).error().status, ExecutionStatus::InvalidIsolate);
+  EXPECT_EQ(list->Push(scope, 1).error().status, ExecutionStatus::ReactiveWriteOutsideUpdate);
+  EXPECT_EQ(list->Clear(scope).error().status, ExecutionStatus::ReactiveWriteOutsideUpdate);
+  {
+    const auto update = ReactiveUpdateScope::Enter(scope);
+    ASSERT_TRUE(update);
+    ASSERT_TRUE(list->Reserve(scope, 200));
+    ASSERT_TRUE(list->Push(scope, 42));
+    ASSERT_TRUE(array->Push(scope, 1));
+    ASSERT_TRUE(list->PushMany(scope, *array));
+    ASSERT_TRUE(list->Unshift(scope, *array));
+    ASSERT_TRUE(list->Fill(scope, 2, 2, 3));
+    const auto removed = list->Splice(scope, 0, 1, *array);
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(removed->Size(), 1);
+    ASSERT_TRUE(list->Reverse(scope));
+    const auto popped = list->Pop(scope);
+    const auto shifted = list->Shift(scope);
+    ASSERT_TRUE(popped);
+    ASSERT_TRUE(*popped);
+    ASSERT_TRUE(shifted);
+    ASSERT_TRUE(*shifted);
+    EXPECT_EQ(**popped, 1);
+    EXPECT_EQ(**shifted, 2);
+  }
+  EXPECT_EQ(*list->Length(scope), 1);
+  EXPECT_EQ(*list->Get(scope, 0), 42);
+  EXPECT_GE(list->Capacity(), 200);
+  const auto copy = list->ToArray(scope);
+  const auto clone = list->Clone(scope);
+  ASSERT_TRUE(copy);
+  ASSERT_TRUE(clone);
+  ASSERT_TRUE(copy->Set(scope, 0, 7));
+  {
+    const auto view = BorrowReactiveList(scope, *list);
+    ASSERT_TRUE(view);
+    EXPECT_EQ(view->values()[0], 42);
+    const auto update = ReactiveUpdateScope::Enter(scope);
+    ASSERT_TRUE(update);
+    EXPECT_EQ(list->Set(scope, 0, 42).error().status, ExecutionStatus::ReactiveBorrowConflict);
+    EXPECT_EQ(list->Reserve(scope, 400).error().status, ExecutionStatus::ReactiveBorrowConflict);
+    isolate.heap().Collect();
+    EXPECT_EQ(view->values()[0], 42);
+  }
+  {
+    const auto update = ReactiveUpdateScope::Enter(scope);
+    ASSERT_TRUE(update);
+    ASSERT_TRUE(list->ReplaceAll(scope, *copy));
+  }
+  EXPECT_EQ(*list->Get(scope, 0), 7);
+  EXPECT_EQ(*clone->Get(scope, 0), 42);
+}
+
+TEST(HostCollectionTest, ReactiveListDoubleBorrowsAndNestedLogicalTypesKeepTheirKinds) {
+  runtime::Isolate isolate(1);
+  HandleScope scope(isolate);
+  const auto list = CreateReactiveList<double>(scope);
+  const auto nested = CreateReactiveList<ReactiveList<double>>(scope);
+  const auto arrays = CreateArray<ReactiveList<double>>(scope);
+  ASSERT_TRUE(list);
+  ASSERT_TRUE(nested);
+  ASSERT_TRUE(arrays);
+  {
+    const auto update = ReactiveUpdateScope::Enter(scope);
+    ASSERT_TRUE(update);
+    ASSERT_TRUE(list->Push(scope, 42.0));
+    ASSERT_TRUE(nested->Push(scope, *list));
+    ASSERT_TRUE(arrays->Push(scope, *list));
+  }
+  const auto view = BorrowReactiveList(scope, *list);
+  ASSERT_TRUE(view);
+  EXPECT_EQ(view->values()[0], 42.0);
+  EXPECT_EQ(*(*nested->Get(scope, 0)).Get(scope, 0), 42.0);
+  EXPECT_EQ(*(*arrays->Get(scope, 0)).Get(scope, 0), 42.0);
+}
+
+TEST(HostCollectionTest, ReactiveListSubscriptionsExposeTypedPayloadsAndExplicitCursors) {
+  runtime::Isolate isolate(1);
+  HandleScope scope(isolate);
+  const auto list = CreateReactiveList<std::int64_t>(scope);
+  ASSERT_TRUE(list);
+  auto subscription = ReactiveListSubscription<std::int64_t>::Subscribe(scope, *list);
+  ASSERT_TRUE(subscription);
+  const auto initial = subscription->Next();
+  ASSERT_TRUE(initial);
+  ASSERT_TRUE(*initial);
+  EXPECT_TRUE((**initial).IsInitial());
+  EXPECT_EQ((**initial).Operation(0)->length(), 0U);
+  ASSERT_TRUE(subscription->Acknowledge(0));
+  {
+    const auto update = ReactiveUpdateScope::Enter(scope);
+    ASSERT_TRUE(update);
+    ASSERT_TRUE(list->Push(scope, 40));
+    ASSERT_TRUE(list->Push(scope, 2));
+  }
+  isolate.heap().Collect();
+  const auto delivery = subscription->Next();
+  ASSERT_TRUE(delivery);
+  ASSERT_TRUE(*delivery);
+  EXPECT_EQ((**delivery).operation_count(), 1U);
+  const auto operation = (**delivery).Operation(0);
+  ASSERT_TRUE(operation);
+  EXPECT_EQ(operation->kind(), ReactiveListOperationKind::Splice);
+  EXPECT_EQ(*operation->Get(scope, 0) + *operation->Get(scope, 1), 42);
+  ASSERT_TRUE(subscription->Acknowledge((**delivery).end_version()));
+  EXPECT_FALSE(*subscription->Next());
+  subscription->Dispose();
+  subscription->Dispose();
+}
+
 TEST(HostCollectionTest, RemovedChildIsRootedInTheDestinationScopeBeforeItsOwnerDisappears) {
   runtime::Isolate isolate(1);
   {

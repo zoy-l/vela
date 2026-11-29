@@ -1,5 +1,6 @@
 #include "runtime/dynamic/dynamic_value.h"
 
+#include <array>
 #include <expected>
 #include <optional>
 #include <span>
@@ -10,7 +11,10 @@
 #include "runtime/collections/byte_operations.h"
 #include "runtime/dynamic/numeric_operations_internal.h"
 #include "runtime/heap/heap.h"
+#include "runtime/isolate/isolate.h"
 #include "runtime/library/builtins.h"
+#include "runtime/reactivity/list.h"
+#include "runtime/reactivity/native_list.h"
 #include "runtime/regexp/regexp.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -32,8 +36,8 @@ Result Equality(Opcode operation, internal::NumericOperands operands) {
       return Heap::KindOf(object) != ObjectKind::MutableString &&
              (layout == nullptr || layout->callable() == nullptr);
     };
-    if (left.IsObject() &&
-        (!has_identity_comparison(*left.AsObject()) || !has_identity_comparison(*right.AsObject()))) {
+    if (left.IsObject() && (!has_identity_comparison(*left.AsObject()) ||
+                            !has_identity_comparison(*right.AsObject()))) {
       return std::unexpected(ExecutionStatus::TypeError);
     }
   }
@@ -147,7 +151,29 @@ Result Index(Builtin builtin, std::span<const Value> arguments, Heap& heap) {
 
 std::expected<Value, ExecutionStatus> ExecuteDynamicValue(Builtin builtin,
                                                           std::span<const Value> arguments,
-                                                          Heap& heap) {
+                                                          Isolate& isolate) {
+  auto& heap = isolate.heap();
+  const RootRange roots(heap, arguments.data(), arguments.size(), std::nullopt);
+  const auto receiver = arguments.front();
+  if ((builtin == Builtin::DynamicIndexRead || builtin == Builtin::DynamicIndexWrite) &&
+      receiver.IsObject() && Heap::KindOf(*receiver.AsObject()) == ObjectKind::ReactiveList) {
+    const auto& layout = *Heap::TypeOf(receiver).array;
+    if (builtin == Builtin::DynamicIndexRead) {
+      const auto result = ExecuteReactiveListBuiltin(isolate, Builtin::ReactiveListGet, arguments);
+      return result ? BoxDynamicValue(heap, *result, layout.element) : result;
+    }
+    const auto permission = ReactiveList::CheckWrite(isolate, *receiver.AsObject());
+    if (!permission) {
+      return std::unexpected(permission.error());
+    }
+    const auto original = arguments[2];
+    if (!Heap::IsValueOfType(original, layout.value_type())) {
+      return std::unexpected(ExecutionStatus::TypeError);
+    }
+    const std::array stored{receiver, arguments[1], UnboxDynamicValue(original, layout.element)};
+    const auto result = ExecuteReactiveListBuiltin(isolate, Builtin::ReactiveListSet, stored);
+    return result ? Result(original) : result;
+  }
   if (builtin == Builtin::DynamicBinary) {
     return Binary(arguments, heap);
   }

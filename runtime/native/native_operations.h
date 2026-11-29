@@ -5,10 +5,12 @@
 #include "runtime/heap/heap.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/value/object.h"
+#include "runtime/value/value.h"
 
 namespace vela::runtime {
 
 class StringObject;
+struct NativeProgramState;
 
 // 全部指针与编号来自已实例化的映像；借用参数在整个 helper 调用期间由调用帧保根。
 extern "C" std::uint8_t vela_native_v1_type_test(NativeExecution* execution,
@@ -32,6 +34,9 @@ extern "C" std::uint8_t vela_native_v10_new_callable(NativeExecution* execution,
 extern "C" HeapObject* vela_native_v10_new_array(NativeExecution* execution,
                                                  NativeArrayLayoutIndex index,
                                                  std::uint64_t length) noexcept;
+extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* execution,
+                                                        NativeArrayLayoutIndex index,
+                                                        std::uint64_t length) noexcept;
 extern "C" std::uint8_t vela_native_v1_push_record(NativeExecution* execution,
                                                    HeapObject* array,
                                                    HeapObject* value,
@@ -72,14 +77,37 @@ extern "C" std::uint64_t vela_native_v1_integer_text_length(std::int64_t value);
 extern "C" std::uint64_t vela_native_v1_double_text_length(double value);
 extern "C" StringObject* vela_native_v10_scalar_to_string(NativeExecution* execution,
                                                           const NativeValue* value) noexcept;
-// 类型检查与绑定保证 Map 及键/值的固定布局；动态调用继续在通用 builtin 边界校验。
+// 类型检查与绑定保证 Map/Set 及键/值的固定布局；动态调用在通用 builtin 边界校验。
 extern "C" void vela_native_v11_map_get(HeapObject* map,
                                         const NativeValue* key,
                                         NativeValue* result) noexcept;
+extern "C" void vela_native_v1_integer_map_get(HeapObject* map,
+                                               std::int64_t key,
+                                               NativeValue* result) noexcept;
+extern "C" void vela_native_v1_string_map_get(HeapObject* map,
+                                              StringObject* key,
+                                              NativeValue* result) noexcept;
+// fields 是生成代码按 Value 布局写入的扁平记录；nullptr 表示缺失的可空结构体。
+// program 保留当前代码版本的布局；字段仅在同步查询期间借用，查询不触发 GC。
+extern "C" void vela_native_v1_struct_map_get(const NativeProgramState* program,
+                                              HeapObject* map,
+                                              std::uint32_t type,
+                                              const Value* fields,
+                                              NativeValue* result) noexcept;
 extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
                                                 HeapObject* map,
                                                 const NativeValue* key,
                                                 const NativeValue* value) noexcept;
+extern "C" std::uint8_t vela_native_v1_collection_has(const HeapObject* collection,
+                                                      const NativeValue* key) noexcept;
+extern "C" std::uint8_t vela_native_v1_integer_collection_has(const HeapObject* collection,
+                                                              std::int64_t key) noexcept;
+extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* collection,
+                                                             StringObject* key) noexcept;
+extern "C" std::uint8_t vela_native_v1_struct_collection_has(const NativeProgramState* program,
+                                                             const HeapObject* collection,
+                                                             std::uint32_t type,
+                                                             const Value* fields) noexcept;
 extern "C" std::uint8_t vela_native_v1_string_int_map_get(HeapObject* map,
                                                           StringObject* key,
                                                           std::int64_t* result,

@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/callable.h"
@@ -14,6 +15,7 @@
 #include "base/member.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "base/reactivity.h"
 #include "base/reflection.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
@@ -22,6 +24,20 @@
 namespace vela::ir {
 
 inline constexpr const char* kCaptureCellName = "$Cell";
+inline constexpr const char* kSignalCellName = "$SignalCell";
+inline constexpr const char* kComputedCellName = "$ComputedCell";
+
+[[nodiscard]] constexpr const char* CaptureCellName(frontend::Reactivity reactivity) noexcept {
+  switch (reactivity) {
+    case frontend::Reactivity::None:
+      return kCaptureCellName;
+    case frontend::Reactivity::Signal:
+      return kSignalCellName;
+    case frontend::Reactivity::Computed:
+      return kComputedCellName;
+  }
+  std::unreachable();
+}
 
 using RegisterId = std::uint32_t;
 using ClassId = std::uint32_t;
@@ -43,6 +59,7 @@ struct StructReceiver final {
   RegisterId index = 0;
   std::uint32_t slot = 0;
   std::optional<DeclarationId> declaration;
+  Reactivity reactivity = Reactivity::None;
   frontend::TypeDescriptor type;
   std::vector<std::uint32_t> fields;
 };
@@ -67,6 +84,8 @@ struct Instruction final {
   bool no_normal_return = false;
   // NewInstance/GetField/SetField 对 struct 寄存器操作内联值，不访问堆对象身份。
   bool inline_value = false;
+  // 内部布局实参的整数载荷属于类索引空间；裁剪必须保留目标并重映射此常量。
+  bool class_index_constant = false;
   // 稀少的借用调用独立持有不可变位置描述，普通指令不承担其完整存储成本。
   std::shared_ptr<const StructReceiver> struct_receiver = nullptr;
 };
@@ -77,7 +96,9 @@ struct Class final {
     std::uint32_t type = 0;
     frontend::Visibility visibility = frontend::Visibility::Public;
     frontend::BindingKind binding = frontend::BindingKind::Mutable;
+    frontend::Reactivity reactivity = frontend::Reactivity::None;
     std::uint32_t initializer = kInvalidFunctionTarget;
+    std::optional<frontend::SourceLocation> default_location = std::nullopt;
   };
   enum class Kind : std::uint8_t {
     Instance,

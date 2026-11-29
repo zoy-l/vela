@@ -38,6 +38,7 @@ enum class HostPresence : std::uint8_t { Missing, Present };
                                      runtime::Value payload,
                                      runtime::FutureDiagnostic diagnostic);
 [[nodiscard]] Error CaptureHostError(runtime::NativeExecution& execution, ExecutionStatus status);
+[[nodiscard]] ExecutionStatus RestoreHostError(runtime::NativeExecution& execution, Error error);
 
 void StoreHostResult(runtime::Heap& heap, runtime::Value& output, runtime::Value value) noexcept;
 

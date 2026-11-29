@@ -14,8 +14,10 @@ import subprocess
 import sys
 import tempfile
 
-from tools.benchmark_report import MICROSECONDS, checked_result, iteration_rows, validate_counters
-from tools.config import ROOT, toolchain_tools
+from tools.benchmark_report import MICROSECONDS, benchmark_option, checked_result, iteration_rows, validate_counters
+from tools.config import ROOT, executable_name, toolchain_tools
+from tools.production_catalog import inventory, render_inventory, collect_existing, render_existing
+from tools.production_soak import collect as collect_soak, render as render_soak
 
 
 PATTERN = re.compile(r'^production/(cpp|aot)/(.+)/(?:iterations:\d+/)?(?:real_time|manual_time)$')
@@ -25,18 +27,6 @@ ALLOCATION_FIELDS = ('allocations_per_invocation', 'allocation_bytes_per_invocat
 LATENCY_FIELDS = ('p50_ns', 'p95_ns', 'p99_ns', 'maximum_ns', 'latency_samples',
                   'resident_baseline_bytes', 'process_resident_bytes',
                   'process_peak_resident_bytes', 'process_peak_growth_bytes')
-
-
-def read_option(arguments: list[str], name: str, default: str) -> str:
-    result = default
-    for index, argument in enumerate(arguments):
-        if argument.startswith('--' + name + '='):
-            result = argument.partition('=')[2]
-        elif argument == '--' + name:
-            if index + 1 == len(arguments):
-                raise ValueError(f'--{name} requires a value')
-            result = arguments[index + 1]
-    return result
 
 
 def profile_names(case: str, profile: str, samples: int) -> str:
@@ -87,9 +77,15 @@ def summarize(throughput: dict, selected: list[str], profiles: dict, repetitions
                         raise ValueError(f'{name}: retained asynchronous state')
                     if workload.startswith('longrun/'):
                         validate_counters(name, entry, ('steady_live_bytes',))
+                if workload.startswith('async/timers/deadline/'):
+                    validate_counters(name, entry, ('timer_callbacks', 'timer_lateness_mean_ns', 'timer_lateness_max_ns'))
+                    if entry['timer_callbacks'] != int(workload.rsplit('/', 1)[1]) * bundle['samples']:
+                        raise ValueError(f'{name}: incomplete timer callback observations')
             counters = set(fields)
             if profile == 'allocations' and workload.startswith('longrun/'):
                 counters.add('steady_live_bytes')
+            if workload.startswith('async/timers/deadline/'):
+                counters.update(('timer_callbacks', 'timer_lateness_mean_ns', 'timer_lateness_max_ns'))
             record[profile] = {field: median(entry[field] for entry in profiled) for field in sorted(counters)}
             record[profile]['invocations_per_repetition'] = bundle['samples']
             record[profile]['total_invocations'] = bundle['samples'] * repetitions
@@ -134,21 +130,27 @@ def render(summary: dict) -> str:
              'the whole process; peak growth is lifetime high-water minus post-warm-up RSS, '
              'not a resettable allocator peak. Profile timings are never used for throughput ratios.', '',
              'Latency values are medians of per-process nearest-rank quantiles, including clock '
-             'cost. Long-run cases retain 64 records, replace one per call, validate the entire '
-             'graph and check the live-memory plateau and cleanup. Duration and invocation counts '
+             'cost. Long-run cases exercise bounded retained graphs, collection turnover, suspended '
+             'tasks and repeated JSON decoding, checking the live-memory plateau and cleanup. Duration and invocation counts '
              'are retained in JSON.', '',
              '| Workload | C++ ns | AOT ns | AOT/C++ | CV C++ / AOT |',
              '| --- | ---: | ---: | ---: | ---: |']
     for pair in summary['workload_pairs']:
         workload = pair['workload']
         cpp, aot = (summary['cases'][pair['backends'][key]['case']] for key in ('cpp', 'aot'))
+        if cpp['suite'] != 'production_compare':
+            continue
         lines.append(f"| {workload} | {cpp['median_ns']:.1f} | {aot['median_ns']:.1f} | "
                      f"{pair['ratios_to_cpp']['aot']:.2f} | {cpp['wall_cv']:.1%} / {aot['wall_cv']:.1%} |")
     lines += ['', '| Workload | Backend | p50 ns | p95 ns | p99 ns | Max ns | Peak RSS MiB | RSS growth MiB | Allocations/call | Bytes/call | Peak live growth B | Steady live B | Retained B |',
               '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
     for name, record in sorted(summary['cases'].items()):
+        if record['suite'] != 'production_compare':
+            continue
         backend, workload = PATTERN.fullmatch(name).groups()
         latency, allocations = record['latency'], record['allocations']
+        steady = allocations.get('steady_live_bytes')
+        steady_cell = '—' if steady is None else f'{steady:.0f}'
         lines.append(f"| {workload} | {backend} | {latency['p50_ns']:.0f} | "
                      f"{latency['p95_ns']:.0f} | {latency['p99_ns']:.0f} | {latency['maximum_ns']:.0f} | "
                      f"{latency['process_peak_resident_bytes'] / 2**20:.2f} | "
@@ -156,8 +158,40 @@ def render(summary: dict) -> str:
                      f"{allocations['allocations_per_invocation']:.2f} | "
                      f"{allocations['allocation_bytes_per_invocation']:.1f} | "
                      f"{allocations['peak_live_growth_bytes']:.0f} | "
-                     f"{allocations.get('steady_live_bytes', 0):.0f} | {allocations['retained_bytes']:.0f} |")
-    return '\n'.join(lines) + '\n'
+                     f"{steady_cell} | {allocations['retained_bytes']:.0f} |")
+    text = '\n'.join(lines) + '\n'
+    if 'coverage' in summary:
+        text += '\n' + render_inventory(summary['coverage'])
+    if 'existing_suites' in summary:
+        text += '\n' + render_existing(summary['existing_suites'])
+    if 'soak' in summary:
+        text += '\n' + render_soak(summary['soak'])
+    return text
+
+
+def attach_existing(summary: dict, existing: dict) -> None:
+    summary['cases'].update(existing['cases'])
+    summary['existing_suites'] = dict(groups=existing['groups'])
+    fields = dict(aot='workload_pairs', native_free='native_call_pairs',
+                  native_class='native_class_cpp_pairs', reflection='qualified_reference_pairs',
+                  callbacks='qualified_reference_pairs')
+    for label, group in existing['groups'].items():
+        for pair in group['pairs']:
+            field = 'control_pairs' if pair['scope'] == 'shared-runtime control' else fields[label]
+            pair['cpp_reference'] = 'cpp'
+            summary.setdefault(field, []).append(pair)
+    categories = dict(complete_workloads='workload_pairs', native_free_calls='native_call_pairs',
+                      native_class_calls='native_class_cpp_pairs',
+                      qualified_references='qualified_reference_pairs', controls='control_pairs')
+    for category, field in categories.items():
+        ratios = [pair['ratios_to_cpp']['aot'] for pair in summary.get(field, [])]
+        summary['ratio_summary'][category] = dict(aot=dict(comparisons=len(ratios),
+            median=median(ratios), geometric_mean=geometric_mean(ratios), min=min(ratios), max=max(ratios))) if ratios else {}
+
+
+def case_contracts(summary: dict) -> dict:
+    return {name: {key: record.get(key) for key in ('suite', 'unit')}
+            for name, record in summary.get('cases', {}).items()}
 
 
 def promote(summary: dict, destination: Path) -> None:
@@ -166,10 +200,11 @@ def promote(summary: dict, destination: Path) -> None:
         raise ValueError('Only a complete successful suite can be retained')
     previous = retained['latest']
     encoded = json.dumps(previous, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
-    comparable = all(previous.get(key) == summary.get(key) for key in (
-        'suite', 'machine', 'toolchain', 'configuration', 'settings'))
+    comparable = (all(previous.get(key) == summary.get(key) for key in (
+        'suite', 'machine', 'toolchain', 'configuration', 'settings', 'coverage')) and
+        case_contracts(previous) == case_contracts(summary))
     summary['comparison'] = dict(comparable=comparable,
-        reason='Matching production suite settings' if comparable else 'Different suite, machine, build or measurement settings',
+        reason='Matching suite, coverage and measurement settings' if comparable else 'Different suite, coverage, machine, build or measurement settings',
         previous_summary_sha256=hashlib.sha256(encoded).hexdigest(),
         previous_summary_encoding="UTF-8 JSON; ensure_ascii=False; sort_keys=True; separators=(',', ':'); no trailing newline")
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n',
@@ -181,6 +216,13 @@ def promote(summary: dict, destination: Path) -> None:
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def publish(summary: dict, report: Path, retained: Path | None = None) -> None:
+    if retained is not None:
+        promote(summary, retained)
+    report.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
+    report.with_suffix('.md').write_text(render(summary), encoding='utf-8', newline='\n')
 
 
 def run(executable: Path, output: Path, parsed) -> None:
@@ -195,9 +237,9 @@ def run(executable: Path, output: Path, parsed) -> None:
         if not any(argument == '--' + name or argument.startswith('--' + name + '=') for argument in arguments):
             arguments.append('--' + name + '=' + value)
     selected = subprocess.run([str(executable), '--benchmark_list_tests=true',
-        '--benchmark_filter=' + read_option(arguments, 'benchmark_filter', '')],
+        '--benchmark_filter=' + benchmark_option(arguments, 'benchmark_filter', '')],
         cwd=ROOT, check=True, capture_output=True, text=True, encoding='utf-8').stdout.splitlines()
-    repetitions = int(read_option(arguments, 'benchmark_repetitions', '7'))
+    repetitions = int(benchmark_option(arguments, 'benchmark_repetitions', '7'))
     if repetitions < 1 or not selected:
         raise ValueError('Production comparison requires cases and positive repetitions')
     manifest = json.loads((output / 'gen/benchmarks/production_native/cases.json').read_text(encoding='utf-8'))
@@ -247,14 +289,27 @@ def run(executable: Path, output: Path, parsed) -> None:
             profiles[case][profile] = dict(samples=samples, report=merged)
         print(f'[{index + 1}/{len(selected)}] {case}', flush=True)
     summary = summarize(throughput, selected, profiles, repetitions)
+    if set(selected) == registry:
+        summary['coverage'] = inventory(output)
+        attach_existing(summary, collect_existing(output, raw / 'existing', repetitions,
+            benchmark_option(arguments, 'benchmark_min_time', '0.2s')))
+        summary['soak'] = collect_soak(executable, raw / 'soak.json', parsed.soak_seconds,
+            '^production/(cpp|aot)/longrun/')
+        summary['validation'].update(all_existing_aot_cpp_suites_passed=True,
+                                     all_time_based_soaks_and_timelines_passed=True)
     metrics = json.loads((output / 'gen/benchmarks/production_native/build_metrics.json').read_text(encoding='utf-8'))
     cxx_version = subprocess.run([str(toolchain_tools()['cxx']), '--version'], check=True,
         capture_output=True, text=True, encoding='utf-8').stdout.strip()
+    benchmark_sources = [path for path in (ROOT / 'benchmarks').rglob('*')
+                         if path.suffix in ('.cc', '.h', '.gn', '.json', '.vela') and
+                         'results' not in path.relative_to(ROOT / 'benchmarks').parts]
+    benchmark_tools = [path for path in (ROOT / 'tools').glob('*.py')
+                       if any(token in path.stem for token in ('bench', 'production_', 'report'))]
     source_hashes = {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-                     for path in sorted([*(ROOT / 'benchmarks/production').glob('*'),
-                                         *(ROOT / 'tools').glob('production_*.py'),
-                                         ROOT / 'tools/bench.py', ROOT / 'benchmarks/BUILD.gn'])
-                     if path.is_file()}
+                     for path in sorted(benchmark_sources + benchmark_tools) if path.is_file()}
+    binaries = [executable]
+    if 'existing_suites' in summary:
+        binaries += [output / executable_name(name) for name in ('vela_benchmarks', 'vela_aot_benchmarks')]
     git = lambda *args: subprocess.run(['git', *args], cwd=ROOT, check=True,
         capture_output=True, text=True, encoding='utf-8').stdout.strip()
     summary.update(schema_version=1, suite='production-aot-cpp/v1', run_date=datetime.now().astimezone().date().isoformat(),
@@ -267,19 +322,17 @@ def run(executable: Path, output: Path, parsed) -> None:
         configuration=dict(variant='release', optimization=metrics['optimization']),
         build=dict(variant='release', target='benchmarks',
             args_gn_sha256=hashlib.sha256((output / 'args.gn').read_bytes()).hexdigest(),
-            benchmark_binaries={executable.name: dict(path=str(executable), sha256=hashlib.sha256(executable.read_bytes()).hexdigest())}),
-        measurement=dict(minimum_time=read_option(arguments, 'benchmark_min_time', ''), repetitions=repetitions,
-            random_interleaving=read_option(arguments, 'benchmark_enable_random_interleaving', 'false') == 'true',
+            benchmark_binaries={binary.name: dict(path=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest()) for binary in binaries}),
+        measurement=dict(minimum_time=benchmark_option(arguments, 'benchmark_min_time', ''), repetitions=repetitions,
+            random_interleaving=benchmark_option(arguments, 'benchmark_enable_random_interleaving', 'false') == 'true',
             ratio='Vela AOT median wall time / matching C++ median wall time', samples_discarded=False,
             overhead_subtracted=False, profiles='one fresh process per backend/case/profile/repetition'),
         settings=dict(repetitions=repetitions, profile_samples=parsed.profile_samples,
                       allocation_samples=parsed.allocation_samples, longrun_samples=parsed.longrun_samples,
+                      soak_seconds=parsed.soak_seconds,
                       throughput_arguments=arguments),
         command=[sys.executable, '-m', 'tools.vl', 'bench', *sys.argv[1:]],
         raw_samples=str(raw), measurement_scope='complete invocation; separate uninstrumented throughput/latency and owned-allocation profiles')
-    report.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
-    report.with_suffix('.md').write_text(render(summary), encoding='utf-8', newline='\n')
-    if parsed.retain:
-        promote(summary, ROOT / 'benchmarks/results/rolling_summary.json')
+    publish(summary, report, ROOT / 'benchmarks/results/rolling_summary.json' if parsed.retain else None)
     print(render(summary))
     print(f'Aggregate report: {report}\nRaw samples: {raw}')

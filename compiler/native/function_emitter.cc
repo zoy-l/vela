@@ -957,7 +957,7 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   BorrowHostExecution();
   CacheConstants();
   CacheNativeStringViews();
-  CacheMapLookups();
+  CacheCollectionStorage();
   CacheRuntimeCalls();
   CacheFixedArrayStorage();
   CacheGlobals();

@@ -38,7 +38,8 @@ auto Fields(Record& value) {
 template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, NativeFieldDescription>
 auto Fields(Record& value) {
-  return std::tie(value.declaration, value.type, value.flags, value.initializer);
+  return std::tie(value.declaration, value.type, value.flags, value.initializer,
+                  value.default_location);
 }
 
 template <class Record>

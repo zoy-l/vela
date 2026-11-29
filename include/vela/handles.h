@@ -105,6 +105,68 @@ class Local final {
       HandleScope& scope,
       std::int64_t index) const;
   template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<HostValue<typename internal::ReactiveListType<U>::Element>> Get(
+      HandleScope& scope, std::int64_t index) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<void> Set(HandleScope& scope, std::int64_t index,
+      HostValue<typename internal::ReactiveListType<U>::Element> value) const;
+  [[nodiscard]] Result<std::int64_t> Length(HandleScope& scope) const
+    requires internal::ReactiveListType<T>::kIsList;
+  [[nodiscard]] std::int64_t Capacity() const noexcept
+    requires internal::ReactiveListType<T>::kIsList;
+  [[nodiscard]] Result<void> Reserve(HandleScope& scope, std::int64_t capacity) const
+    requires internal::ReactiveListType<T>::kIsList;
+  [[nodiscard]] Result<void> Clear(HandleScope& scope) const
+    requires internal::ReactiveListType<T>::kIsList;
+  [[nodiscard]] Result<void> Reverse(HandleScope& scope) const
+    requires internal::ReactiveListType<T>::kIsList;
+  [[nodiscard]] Result<Local<T>> Clone(HandleScope& scope) const
+    requires internal::ReactiveListType<T>::kIsList;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<std::int64_t> Push(HandleScope& scope,
+      HostValue<typename internal::ReactiveListType<U>::Element> value) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<HostValue<Nullable<typename internal::ReactiveListType<U>::Element>>> Pop(
+      HandleScope& scope) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<HostValue<Nullable<typename internal::ReactiveListType<U>::Element>>> Shift(
+      HandleScope& scope) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<Local<Array<typename internal::ReactiveListType<U>::Element>>> ToArray(
+      HandleScope& scope) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<Local<Array<typename internal::ReactiveListType<U>::Element>>> Slice(
+      HandleScope& scope, std::int64_t start, std::int64_t end) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<Local<Array<typename internal::ReactiveListType<U>::Element>>> Splice(
+      HandleScope& scope, std::int64_t start, std::int64_t count,
+      Local<Array<typename internal::ReactiveListType<U>::Element>> items) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<void> ReplaceAll(HandleScope& scope,
+      Local<Array<typename internal::ReactiveListType<U>::Element>> items) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<std::int64_t> PushMany(HandleScope& scope,
+      Local<Array<typename internal::ReactiveListType<U>::Element>> items) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<std::int64_t> Unshift(HandleScope& scope,
+      Local<Array<typename internal::ReactiveListType<U>::Element>> items) const;
+  template <class U = T>
+    requires(std::is_same_v<U, T> && internal::ReactiveListType<U>::kIsList)
+  [[nodiscard]] Result<void> Fill(HandleScope& scope,
+      HostValue<typename internal::ReactiveListType<U>::Element> value,
+      std::int64_t start, std::int64_t end) const;
+  template <class U = T>
     requires(std::is_same_v<U, T> && internal::ArrayType<U>::kIsArray)
   [[nodiscard]] Result<void> Set(HandleScope& scope,
                                  std::int64_t index,

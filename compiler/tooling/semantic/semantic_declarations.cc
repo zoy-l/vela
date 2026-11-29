@@ -274,6 +274,29 @@ void SemanticIndex::CollectConstructorParameters(const frontend::ClassDescriptor
   }
 }
 
+void SemanticIndex::CollectClassFields(const frontend::Class& declaration,
+                                       const frontend::ClassDescriptor* checked,
+                                       std::size_t class_symbol) {
+  NamedSymbols* field_parameters = nullptr;
+  for (const auto& field : declaration.fields) {
+    const auto field_symbol = DeclareMember(declaration.name, field, CompletionKind::Field,
+                                            [&] { return TypeText(field.type); });
+    auto& symbol = symbols_[field_symbol];
+    symbol.reactivity = field.reactivity;
+    if (checked != nullptr) {
+      if (const auto* member = checked->FindField(field.name)) {
+        symbol.completion.detail = DisplayType(member->type);
+      }
+    }
+    if (declaration.IsConstructorField(field)) {
+      if (field_parameters == nullptr) {
+        field_parameters = &parameters_[class_symbol];
+      }
+      field_parameters->insert_or_assign(field.name, field_symbol);
+    }
+  }
+}
+
 void SemanticIndex::CollectClass(const frontend::Class& declaration) {
   const auto kind = frontend::IsStandardTypeNamespace(program_, declaration)
                         ? CompletionKind::Type
@@ -296,17 +319,7 @@ void SemanticIndex::CollectClass(const frontend::Class& declaration) {
       symbols_[class_symbol].completion.detail = std::move(class_detail());
     }
   }
-  NamedSymbols* field_parameters = nullptr;
-  for (const auto& field : declaration.fields) {
-    const auto field_symbol = DeclareMember(declaration.name, field, CompletionKind::Field,
-                                            [&] { return TypeText(field.type); });
-    if (declaration.IsConstructorField(field)) {
-      if (field_parameters == nullptr) {
-        field_parameters = &parameters_[class_symbol];
-      }
-      field_parameters->insert_or_assign(field.name, field_symbol);
-    }
-  }
+  CollectClassFields(declaration, checked, class_symbol);
   for (const auto methods :
        {std::span(declaration.methods), std::span(declaration.method_templates)}) {
     for (const auto& method : methods) {

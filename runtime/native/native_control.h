@@ -33,6 +33,7 @@ struct NativeControlState final {
   std::uint64_t host_borrows = 0;
   NativeExecution* host_execution = nullptr;
   std::uint64_t initializations = 0;
+  std::uint64_t reactive_scopes = 0;
   std::uintptr_t callback_stack_limit = kUnknownStackLimit;
 #ifdef _WIN32
   std::uintptr_t thread_stack_size = 0;

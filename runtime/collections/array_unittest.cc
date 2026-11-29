@@ -104,6 +104,57 @@ TEST(ValueEqualityTest, SameValueZeroKeepsKindsAndChangesOnlyNaNEquality) {
   EXPECT_FALSE(IsSameValueZero(Value::Null(), zero));
 }
 
+TEST(ValueEqualityTest, StructModesPreserveNanNonreflexivityNominalIdentityAndScalarFields) {
+  constexpr std::size_t kOrdinarySlot = 5;
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  const auto create_type = [&] {
+    return isolate.CreateClassLayout(
+        2, std::array<std::uint32_t, 1>{1},
+        {
+            .callable = {},
+            .interfaces = {},
+            .nominal = isolate.CreateNominalType(
+                {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
+            .field_declarations = {},
+            .value_slots = {InlineSlotKind::Double, InlineSlotKind::String},
+        });
+  };
+  const auto* type = create_type();
+  const auto* other_type = create_type();
+  const auto* ordinary = isolate.CreateClassLayout(0, {});
+  std::array<Value, kOrdinarySlot + 1> values;
+  const RootRange roots(heap, values.data(), values.size());
+  values[0] = Value::String(heap.AllocateString("same"));
+  values[1] = Value::String(heap.AllocateString("same"));
+  values[2] = Value::Object(heap.AllocateInstance(*type));
+  values[3] = Value::Object(heap.AllocateInstance(*type));
+  values[4] = Value::Object(heap.AllocateInstance(*other_type));
+  values[kOrdinarySlot] = Value::Object(heap.AllocateInstance(*ordinary));
+  const auto nan = Value::Double(std::numeric_limits<double>::quiet_NaN());
+  for (std::size_t index = 2; index < kOrdinarySlot; ++index) {
+    ASSERT_TRUE(heap.SetField(*values[index].AsObject(), 0, nan));
+    ASSERT_TRUE(heap.SetField(*values[index].AsObject(), 1, values[index % 2]));
+  }
+  EXPECT_TRUE(IsEqualValue(values[0], values[1]));
+  EXPECT_TRUE(IsSameValueZero(values[0], values[1]));
+  EXPECT_FALSE(IsEqualValue(values[2], values[2]));
+  EXPECT_FALSE(IsEqualObject(*values[2].AsObject(), *values[2].AsObject()));
+  EXPECT_FALSE(IsEqualValue(values[2], values[3]));
+  EXPECT_TRUE(IsSameValueZero(values[2], values[2]));
+  EXPECT_TRUE(IsSameValueZero(values[2], values[3]));
+  EXPECT_FALSE(IsSameValueZero(values[2], values[4]));
+  EXPECT_FALSE(IsSameValueZero(values[2], values[kOrdinarySlot]));
+  EXPECT_TRUE(IsEqualValue(values[kOrdinarySlot], values[kOrdinarySlot]));
+  ASSERT_TRUE(heap.SetField(*values[2].AsObject(), 0, Value::Double(-0.0)));
+  ASSERT_TRUE(heap.SetField(*values[3].AsObject(), 0, Value::Double(0.0)));
+  EXPECT_TRUE(IsEqualValue(values[2], values[3]));
+  EXPECT_TRUE(IsSameValueZero(values[2], values[3]));
+  ASSERT_TRUE(heap.SetField(*values[3].AsObject(), 1, Value::Null()));
+  EXPECT_FALSE(IsEqualValue(values[2], values[3]));
+  EXPECT_FALSE(IsSameValueZero(values[2], values[3]));
+}
+
 TEST_F(ArrayIncludesTest, RejectsNonArrayReceiversAtTheBuiltinBoundary) {
   const auto* object_layout = isolate.CreateClassLayout(0, {});
   const auto receiver = Value::Object(heap.AllocateInstance(*object_layout));

@@ -41,6 +41,9 @@ inline constexpr std::string_view kJsonParseResultTypeName = "JSONParseResult";
 inline constexpr std::string_view kJsonParseErrorTypeName = "JSONParseError";
 inline constexpr std::string_view kMathTypeName = "Math";
 inline constexpr std::string_view kRandomTypeName = "Random";
+inline constexpr std::string_view kReactiveTypeName = "Reactive";
+inline constexpr auto kReactiveListTypeName = BuiltinTypeName(LanguageTypeKind::ReactiveList);
+inline constexpr std::string_view kWatchSubscriptionTypeName = "WatchSubscription";
 inline constexpr std::string_view kPerformanceTypeName = "performance";
 inline constexpr std::string_view kSleepFunctionName = "sleep";
 

@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 #include <absl/hash/hash.h>
@@ -101,6 +102,14 @@ Table View(std::span<std::byte> bytes, const BufferLayout& layout, std::size_t c
   };
 }
 
+std::size_t HashKey(std::int64_t value) noexcept {
+  return absl::HashOf(ValueKind::Integer, value);
+}
+
+std::size_t HashKey(StringObject* value) noexcept {
+  return absl::HashOf(ValueKind::String, value->value());
+}
+
 std::size_t HashKey(Value value) noexcept {
   switch (value.kind()) {
     case ValueKind::Null:
@@ -108,7 +117,7 @@ std::size_t HashKey(Value value) noexcept {
     case ValueKind::Boolean:
       return absl::HashOf(value.kind(), value.AsBoolean());
     case ValueKind::Integer:
-      return absl::HashOf(value.kind(), value.AsInteger());
+      return HashKey(value.AsInteger());
     case ValueKind::Double: {
       const auto number = value.AsDouble();
       auto canonical = number;
@@ -120,7 +129,7 @@ std::size_t HashKey(Value value) noexcept {
       return absl::HashOf(value.kind(), std::bit_cast<std::uint64_t>(canonical));
     }
     case ValueKind::String:
-      return absl::HashOf(value.kind(), value.AsString()->value());
+      return HashKey(value.AsString());
     case ValueKind::Object: {
       const auto& object = *value.AsObject();
       const auto* layout = Heap::ClassOf(object);
@@ -149,6 +158,39 @@ struct Slot final {
   bool found = false;
 };
 
+struct BorrowedStructKey final {
+  const ClassLayout* type;
+  std::span<const Value> fields;
+};
+
+std::size_t HashKey(BorrowedStructKey key) noexcept {
+  auto hash = absl::HashOf(&key.type->nominal_type());
+  for (const auto field : key.fields) {
+    hash = absl::HashOf(hash, HashKey(field));
+  }
+  return hash;
+}
+
+bool IsSameCollectionKey(const HeapObject* stored, BorrowedStructKey searched) noexcept {
+  if (stored == nullptr) {
+    return false;
+  }
+  const auto* type = Heap::ClassOf(*stored);
+  if (type == nullptr || &type->nominal_type() != &searched.type->nominal_type()) {
+    return false;
+  }
+  for (std::uint32_t field = 0; field < type->field_count(); ++field) {
+    if (!IsSameValueZero(Heap::LoadField(*stored, field), searched.fields[field])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsSameCollectionKey(Value stored, BorrowedStructKey searched) noexcept {
+  return stored.IsObject() && IsSameCollectionKey(stored.AsObject(), searched);
+}
+
 template <class Predicate>
 Slot FindSlot(const Table& table, std::size_t hash, const Predicate& same_key) noexcept {
   const auto mask = static_cast<std::uint32_t>(table.buckets.size() - 1);
@@ -171,13 +213,78 @@ Slot FindSlot(const Table& table, std::size_t hash, const Predicate& same_key) n
   }
 }
 
+template <class T>
+bool IsSameCollectionKey(T left, T right) noexcept {
+  if constexpr (std::is_same_v<T, Value>) {
+    return IsSameValueZero(left, right);
+  } else if constexpr (std::is_same_v<T, double>) {
+    return left == right || (std::isnan(left) && std::isnan(right));
+  } else if constexpr (std::is_pointer_v<T>) {
+    if (left == nullptr || right == nullptr) {
+      return left == right;
+    }
+    if constexpr (std::is_same_v<T, StringObject*>) {
+      return IsEqualString(*left, *right);
+    } else {
+      return IsSameValueZero(Value::Object(left), Value::Object(right));
+    }
+  } else {
+    return left == right;
+  }
+}
+
+bool IsSameCollectionKey(Value stored, std::int64_t searched) noexcept {
+  return stored.IsInteger() && stored.AsInteger() == searched;
+}
+
+bool IsSameCollectionKey(Value stored, StringObject* searched) noexcept {
+  return stored.IsString() && IsEqualString(*stored.AsString(), *searched);
+}
+
 Slot FindSlot(const Table& table,
               const CollectionLayout& layout,
               Value key,
               std::size_t hash) noexcept {
-  return FindSlot(table, hash, [&](std::uint32_t entry) {
-    return IsSameValueZero(LoadElementStorage(layout.keys, table.keys, entry), key);
+  const std::span<const std::byte> key_bytes = table.keys;
+  return VisitElementStorage(layout.keys, key_bytes, [&]<class T>(std::span<const T> keys) {
+    const auto target = ElementValue<T>(key);
+    return FindSlot(table, hash,
+                    [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], target); });
   });
+}
+
+Slot FindSlot(const Table& table,
+              const CollectionLayout& layout,
+              BorrowedStructKey key,
+              std::size_t hash) noexcept {
+  const std::span<const std::byte> key_bytes = table.keys;
+  if (layout.keys.HasTaggedElements()) {
+    const auto keys = ElementSlots<Value>(key_bytes);
+    return FindSlot(table, hash,
+                    [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
+  }
+  const auto keys = ElementSlots<HeapObject*>(key_bytes);
+  return FindSlot(table, hash,
+                  [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
+}
+
+template <class Key>
+Slot FindSlot(const Table& table,
+              const CollectionLayout& layout,
+              Key key,
+              std::size_t hash) noexcept {
+  static_assert(std::is_same_v<Key, std::int64_t> || std::is_same_v<Key, StringObject*>);
+  const std::span<const std::byte> key_bytes = table.keys;
+  // Typed IR 的非空整数/字符串键只可能进入对应的标量表示或 tagged 表示。
+  // 保留查询类型直到探测阶段；可空和 dynamic 集合仍检查实际存储标签。
+  if (layout.keys.HasTaggedElements()) {
+    const auto keys = ElementSlots<Value>(key_bytes);
+    return FindSlot(table, hash,
+                    [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
+  }
+  const auto keys = ElementSlots<Key>(key_bytes);
+  return FindSlot(table, hash,
+                  [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
 }
 
 Slot FindSlot(const Table& table, StringObject* key, std::size_t hash) noexcept {
@@ -192,9 +299,10 @@ struct CollectionLookup final {
   Slot slot;
 };
 
+template <class Key>
 CollectionLookup FindTypedEntry(const HeapObject& object,
                                 const CollectionLayout& layout,
-                                Value key) noexcept {
+                                Key key) noexcept {
   const auto& storage = *StorageAfter<CollectionStorage>(object);
   if (storage.size == 0) {
     return {};
@@ -222,6 +330,14 @@ Value ReadMapEntry(const CollectionLayout& layout, const CollectionLookup& entry
   }
   const auto& slot = entry.slot;
   return slot.found ? LoadElementStorage(*values, entry.table->values, slot.entry) : Value::Null();
+}
+
+template <class Key>
+Value LoadTypedMapValue(HeapObject& object, const CollectionLayout& layout, Key key) noexcept {
+  const auto entry = FindTypedEntry(object, layout, key);
+  StorageAfter<CollectionStorage>(object)->read_bucket =
+      entry.slot.found ? entry.slot.bucket : kEmpty;
+  return ReadMapEntry(layout, entry);
 }
 
 void LinkTail(CollectionStorage& storage, const Table& table, std::uint32_t entry) noexcept {
@@ -333,11 +449,22 @@ std::expected<void, ExecutionStatus> Heap::StoreMapValue(HeapObject& object,
 }
 
 Value Heap::LoadMapValue(HeapObject& object, Value key) noexcept {
-  const auto& layout = *object.collection_layout();
-  const auto entry = FindTypedEntry(object, layout, key);
-  StorageAfter<CollectionStorage>(object)->read_bucket =
-      entry.slot.found ? entry.slot.bucket : kEmpty;
-  return ReadMapEntry(layout, entry);
+  return LoadTypedMapValue(object, *object.collection_layout(), key);
+}
+
+Value Heap::LoadMapValue(HeapObject& object, std::int64_t key) noexcept {
+  return LoadTypedMapValue(object, *object.collection_layout(), key);
+}
+
+Value Heap::LoadMapValue(HeapObject& object, StringObject* key) noexcept {
+  return LoadTypedMapValue(object, *object.collection_layout(), key);
+}
+
+Value Heap::LoadMapValue(HeapObject& object,
+                         const ClassLayout& type,
+                         std::span<const Value> fields) noexcept {
+  return LoadTypedMapValue(object, *object.collection_layout(),
+                           BorrowedStructKey{.type = &type, .fields = fields});
 }
 
 Value Heap::ResolveStringMapValue(HeapObject& object,
@@ -440,6 +567,26 @@ std::expected<Insertion, ExecutionStatus> Heap::InsertCollectionLocated(HeapObje
 std::expected<bool, ExecutionStatus> Heap::HasCollectionKey(const HeapObject& object,
                                                             Value key) noexcept {
   return FindEntry(object, key).transform([](const auto& entry) { return entry.slot.found; });
+}
+
+bool Heap::HasTypedCollectionKey(const HeapObject& object, Value key) noexcept {
+  return FindTypedEntry(object, *object.collection_layout(), key).slot.found;
+}
+
+bool Heap::HasTypedCollectionKey(const HeapObject& object, std::int64_t key) noexcept {
+  return FindTypedEntry(object, *object.collection_layout(), key).slot.found;
+}
+
+bool Heap::HasTypedCollectionKey(const HeapObject& object, StringObject* key) noexcept {
+  return FindTypedEntry(object, *object.collection_layout(), key).slot.found;
+}
+
+bool Heap::HasTypedCollectionKey(const HeapObject& object,
+                                 const ClassLayout& type,
+                                 std::span<const Value> fields) noexcept {
+  return FindTypedEntry(object, *object.collection_layout(),
+                        BorrowedStructKey{.type = &type, .fields = fields})
+      .slot.found;
 }
 
 std::expected<Value, ExecutionStatus> Heap::GetCollectionValue(const HeapObject& object,

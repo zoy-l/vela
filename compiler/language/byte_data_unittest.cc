@@ -23,6 +23,116 @@ INSTANTIATE_TEST_SUITE_P(ProductionContracts,
                          ByteDataProgramTest,
                          testing::Values(
                              R"(
+func fill(bytes: ByteArray, count: int, start: int): void {
+  const data = ByteData.view(bytes);
+  for (let index = start; index < count; index++) {
+    data.setInt64(index * 8, index + 1);
+  }
+}
+func check(length: int, count: int, start: int, end: int, expected: string): bool {
+  const bytes = ByteArray(length * 8);
+  let code = '';
+  try { fill(bytes, count, start); } catch (error: Error) { code = error.code; }
+  if (code != expected) { return false; }
+  const data = ByteData.view(bytes);
+  for (let index = 0; index < length; index++) {
+    const value = index >= start && index < end ? index + 1 : 0;
+    if (data.getInt64(index * 8) != value) { return false; }
+  }
+  return true;
+}
+func main(): int {
+  if (!check(3, 5, 0, 3, 'IndexOutOfBounds') || !check(3, 3, 0, 3, '')) { return 0; }
+  if (!check(0, 0, 0, 0, '') || !check(3, 2, -1, 0, 'IndexOutOfBounds')) { return 0; }
+  if (!check(3, 5, 1, 3, 'IndexOutOfBounds')) { return 0; }
+  if (!check(3, 1152921504606846977, 1152921504606846976, 0, 'IntegerOverflow')) { return 0; }
+  return check(0, 9223372036854775807, 9223372036854775807, 0, '') ? 42 : 0;
+})",
+                             R"(
+func little(bytes: ByteArray, start: int, count: int, initial: int): int {
+  const data = ByteData.view(bytes, offset: 1);
+  let total = initial;
+  for (let index = start; index < count; index++) {
+    total += data.getInt64(index * 8, endian: Endian.little);
+  }
+  return total;
+}
+func big(bytes: ByteArray, start: int, count: int, initial: int): int {
+  const data = ByteData.view(bytes, offset: 1);
+  let total = initial;
+  for (let index = start; index < count; index++) {
+    total += data.getInt64(index * 8, endian: Endian.big);
+  }
+  return total;
+}
+func sum(bytes: ByteArray, start: int, count: int, initial: int, order: Endian): int {
+  return order == Endian.little ? little(bytes, start, count, initial) : big(bytes, start, count, initial);
+}
+func check(values: int[], start: int, count: int, initial: int, expected: int, code: string, order: Endian): bool {
+  const bytes = ByteArray(values.length * 8 + 1);
+  const data = ByteData.view(bytes, offset: 1);
+  for (let index = 0; index < values.length; index++) {
+    data.setInt64(index * 8, values[index], endian: order);
+  }
+  let caught = '';
+  let result = 0;
+  try { result = sum(bytes, start, count, initial, order); }
+  catch (error: Error) { caught = error.code; }
+  return caught == code && (code != '' || result == expected);
+}
+func main(): int {
+  for (const order in [Endian.little, Endian.big]) {
+    if (!check([7, 11, 13], 1, 3, 18, 42, '', order)) { return 0; }
+    if (!check([-5, 7], 0, 2, 40, 42, '', order)) { return 0; }
+    if (!check([2147483648, -2147483647], 0, 2, 41, 42, '', order)) { return 0; }
+    if (!check([-9223372036854775765], 0, 1, 9223372036854775807, 42, '', order)) { return 0; }
+    if (!check([9223372036854775807, 1, -1], 0, 3, 0, 0, 'IntegerOverflow', order)) { return 0; }
+    if (!check([9223372036854775807, 1], 0, 3, 0, 0, 'IntegerOverflow', order)) { return 0; }
+    if (!check([1, 2], 0, 3, 0, 0, 'IndexOutOfBounds', order)) { return 0; }
+    if (!check([1], -1, 1, 0, 0, 'IndexOutOfBounds', order)) { return 0; }
+    if (!check([], 0, 0, 42, 42, '', order)) { return 0; }
+    if (!check([], 1152921504606846976, 1152921504606846977, 0, 0, 'IntegerOverflow', order)) { return 0; }
+    const bytes = ByteArray(1025 * 8 + 1);
+    const view = ByteData.view(bytes, offset: 1);
+    for (let index = 0; index < 1025; index++) { view.setInt64(index * 8, 1, endian: order); }
+    if (sum(bytes, 0, 1025, 0, order) != 1025) { return 0; }
+    view.setInt64(512 * 8, -1024, endian: order);
+    if (sum(bytes, 0, 1025, 42, order) != 42) { return 0; }
+  }
+  return 42;
+})",
+                             R"(
+func main(): int {
+  const data = ByteData.view(ByteArray(24), offset: 1, length: 16);
+  for (let index = 0; index < 32; index++) {
+    const order = index % 2 == 0 ? Endian.big : Endian.little;
+    data.setInt64(1, -9223372036854775808 + index, endian: order);
+    const garbage = ByteArray(2048);
+    if (garbage.length != 2048 || data.getInt64(1, endian: order) != -9223372036854775808 + index) {
+      return 0;
+    }
+  }
+  const bytes = ByteArray(16);
+  const first = ByteData.view(bytes, offset: 1);
+  const second = ByteData.view(bytes, offset: 2);
+  first.setInt64(0, 0, endian: Endian.little);
+  second.setUint8(0, 42);
+  return first.getInt64(0, endian: Endian.little) == 10752 && bytes[2] == 42 ? 42 : 0;
+})",
+                             R"(
+func main(): int {
+  const data = ByteData.view(ByteArray(8));
+  data.setInt64(0, 42);
+  let errors = 0;
+  try { data.setInt16(-1, 40000); }
+  catch (error: Error) { if (error.code == 'IndexOutOfBounds') { errors++; } }
+  try { data.setInt16(7, 40000); }
+  catch (error: Error) { if (error.code == 'IndexOutOfBounds') { errors++; } }
+  try { data.setInt8(1, 128); }
+  catch (error: Error) { if (error.code == 'InvalidNumericConversion') { errors++; } }
+  return errors == 3 && data.getInt64(0) == 42 ? 42 : 0;
+})",
+                             R"(
 func main(): int {
   let bytes = ByteArray.from([40]);
   const original = bytes;

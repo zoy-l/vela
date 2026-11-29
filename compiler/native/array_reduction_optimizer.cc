@@ -12,6 +12,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -45,6 +46,7 @@
 #include "compiler/native/loop_hints.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
+#include "compiler/native/strided_bounds.h"
 #include "runtime/heap/array_storage.h"
 #include "runtime/native/native_memory_layout.h"
 
@@ -73,11 +75,14 @@ struct ArrayReduction final {
   llvm::ExtractValueInst* overflow = nullptr;
   llvm::GetElementPtrInst* address = nullptr;
   llvm::LoadInst* element = nullptr;
+  llvm::IntrinsicInst* reversed = nullptr;
+  llvm::BinaryOperator* byte_offset = nullptr;
   llvm::Value* array = nullptr;
   llvm::Value* bound = nullptr;
   llvm::LoadInst* length = nullptr;
   llvm::BasicBlock* normal_exit = nullptr;
   llvm::SmallVector<llvm::StoreInst*, 4> stores;
+  llvm::SmallVector<std::pair<llvm::CondBrInst*, StridedBounds>, 2> guards;
   std::uint64_t limit = 0;
 
   [[nodiscard]] std::array<std::pair<llvm::Value*, llvm::Value*>, 5> ExitMapping(
@@ -106,7 +111,7 @@ std::optional<ArrayReduction> MatchReductionPhis(ArrayReduction reduction) {
     auto* incoming = phi.getIncomingValueForBlock(loop.getLoopLatch());
     if (auto* increment = llvm::dyn_cast<llvm::BinaryOperator>(incoming);
         increment != nullptr && increment->getOpcode() == llvm::Instruction::Add &&
-        increment->hasNoSignedWrap() && increment->getOperand(0) == &phi) {
+        increment->getOperand(0) == &phi) {
       const auto* step = llvm::dyn_cast<llvm::ConstantInt>(increment->getOperand(1));
       if (step == nullptr || !step->isOne()) {
         return std::nullopt;
@@ -171,13 +176,26 @@ std::optional<ArrayReduction> MatchReductionExits(ArrayReduction reduction) {
     }
     reduction.overflow = extract;
   }
-  auto* checked = llvm::dyn_cast<llvm::CondBrInst>(loop.getHeader()->getTerminator());
+  auto* checked = llvm::dyn_cast<llvm::CondBrInst>(reduction.update->getParent()->getTerminator());
   if (reduction.overflow == nullptr || checked == nullptr ||
       checked->getCondition() != reduction.overflow || loop.contains(checked->getSuccessor(0)) ||
       checked->getSuccessor(1) != latch) {
     return std::nullopt;
   }
   return reduction;
+}
+
+llvm::BinaryOperator* MatchByteOffset(llvm::Value* value, const llvm::PHINode& index) {
+  auto* offset = llvm::dyn_cast<llvm::BinaryOperator>(value);
+  const auto* factor =
+      offset == nullptr ? nullptr : llvm::dyn_cast<llvm::ConstantInt>(offset->getOperand(1));
+  if (offset == nullptr || offset->getOperand(0) != &index || factor == nullptr) {
+    return nullptr;
+  }
+  const auto shifted = offset->getOpcode() == llvm::Instruction::Shl && factor->equalsInt(3);
+  const auto multiplied =
+      offset->getOpcode() == llvm::Instruction::Mul && factor->equalsInt(sizeof(std::int64_t));
+  return shifted || multiplied ? offset : nullptr;
 }
 
 std::optional<ArrayReduction> MatchNativeArrayStorage(ArrayReduction reduction,
@@ -189,32 +207,48 @@ std::optional<ArrayReduction> MatchNativeArrayStorage(ArrayReduction reduction,
   if (term == reduction.total) {
     std::swap(left, term);
   }
+  if (auto* reversed = llvm::dyn_cast<llvm::IntrinsicInst>(term);
+      reversed != nullptr && reversed->getIntrinsicID() == llvm::Intrinsic::bswap) {
+    reduction.reversed = reversed;
+    term = reversed->getArgOperand(0);
+  }
   auto* element = llvm::dyn_cast<llvm::LoadInst>(term);
   if (left != reduction.total || element == nullptr || !element->isSimple() ||
-      element->getParent() != loop.getHeader() ||
+      !element->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits) ||
+      !loop.contains(element) ||
       element->getMetadata(llvm::LLVMContext::MD_tbaa) !=
           NativeMemoryTag(element->getContext(), MemoryRegion::Elements)) {
     return std::nullopt;
   }
   auto* address = llvm::dyn_cast<llvm::GetElementPtrInst>(element->getPointerOperand());
-  if (address == nullptr || address->getNumIndices() != 1 ||
-      address->getOperand(1) != reduction.index) {
+  if (address == nullptr || address->getNumIndices() != 1) {
     return std::nullopt;
   }
   const auto& layout = element->getModule()->getDataLayout();
   const auto stride = layout.getTypeAllocSize(address->getSourceElementType());
   auto* data = llvm::dyn_cast<llvm::LoadInst>(address->getPointerOperand());
-  if (stride.isScalable() || stride.getFixedValue() != sizeof(std::int64_t) || data == nullptr ||
-      !data->isSimple() || !loop.isLoopInvariant(data)) {
+  if (stride.isScalable() || data == nullptr || !data->isSimple() || !loop.isLoopInvariant(data)) {
+    return std::nullopt;
+  }
+  if (stride.getFixedValue() == 1) {
+    reduction.byte_offset = MatchByteOffset(address->getOperand(1), *reduction.index);
+    if (reduction.byte_offset == nullptr) {
+      return std::nullopt;
+    }
+  } else if (stride.getFixedValue() != sizeof(std::int64_t) ||
+             address->getOperand(1) != reduction.index || reduction.reversed != nullptr) {
     return std::nullopt;
   }
   std::int64_t data_offset = 0;
   auto* data_owner =
       llvm::GetPointerBaseWithConstantOffset(data->getPointerOperand(), data_offset, layout);
   using runtime::NativeMemoryLayout;
-  // Elements 的未标记 int64 读取及同一数组的 data/uint32 length 共同证明完整读取范围；
-  // 不能仅凭当前单次读取的越界检查推断其余投机读取也有效。
-  if (std::cmp_not_equal(data_offset, NativeMemoryLayout::kArrayData)) {
+  // Elements 的 int64 读取和同一对象的 data/uint32 length 共同证明完整读取范围；
+  // 字节视图额外要求不可变长度，不能仅凭单次越界检查推断其余投机读取也有效。
+  const auto expected_offset = reduction.byte_offset != nullptr
+                                   ? NativeMemoryLayout::kObjectNativePayload
+                                   : NativeMemoryLayout::kArrayData;
+  if (std::cmp_not_equal(data_offset, expected_offset)) {
     return std::nullopt;
   }
   const auto found = lengths.find(data_owner);
@@ -223,6 +257,8 @@ std::optional<ArrayReduction> MatchNativeArrayStorage(ArrayReduction reduction,
   }
   for (auto* length : found->second) {
     if (loop.isLoopInvariant(length) &&
+        (reduction.byte_offset == nullptr ||
+         length->getMetadata(llvm::LLVMContext::MD_invariant_load) != nullptr) &&
         dominators.dominates(length, loop.getLoopPreheader()->getTerminator())) {
       reduction.length = length;
       break;
@@ -257,19 +293,52 @@ bool CanCommitReductionStore(const llvm::StoreInst* store, const ArrayReduction&
   return clear || field || kind || state;
 }
 
-std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction) {
+void CollectGuardInputs(llvm::Value* value,
+                        const llvm::Loop& loop,
+                        llvm::SmallPtrSetImpl<const llvm::Value*>& allowed) {
+  if (loop.isLoopInvariant(value) || !allowed.insert(value).second) {
+    return;
+  }
+  for (auto* operand : llvm::cast<llvm::Instruction>(value)->operand_values()) {
+    CollectGuardInputs(operand, loop, allowed);
+  }
+}
+
+std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction,
+                                                     llvm::AssumptionCache& assumptions,
+                                                     llvm::DominatorTree& dominators) {
   auto& loop = *reduction.loop;
   llvm::SmallPtrSet<const llvm::Value*, kInlineReductionValues> allowed{
       reduction.update,
       reduction.overflow,
       reduction.address,
-      loop.getHeader()->getTerminator(),
+      reduction.update->getParent()->getTerminator(),
       loop.getLoopLatch()->getTerminator(),
       llvm::cast<llvm::CondBrInst>(loop.getLoopLatch()->getTerminator())->getCondition(),
   };
   const auto exit_values = reduction.ExitMapping();
   for (const auto& value : exit_values) {
     allowed.insert(value.first);
+  }
+  if (reduction.reversed != nullptr) {
+    allowed.insert(reduction.reversed);
+  }
+  if (reduction.byte_offset != nullptr) {
+    allowed.insert(reduction.byte_offset);
+  }
+  for (auto* block : loop.blocks()) {
+    auto* branch = llvm::dyn_cast<llvm::CondBrInst>(block->getTerminator());
+    if (branch == nullptr || allowed.contains(branch)) {
+      continue;
+    }
+    const auto proof =
+        AnalyzeStridedBounds(*branch, *reduction.index, loop, assumptions, dominators);
+    if (!proof) {
+      return std::nullopt;
+    }
+    reduction.guards.emplace_back(branch, *proof);
+    CollectGuardInputs(branch->getCondition(), loop, allowed);
+    allowed.insert(branch);
   }
   std::uint64_t instructions = kTrialInstructions;
   for (auto* block : loop.blocks()) {
@@ -310,13 +379,14 @@ std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction) {
 
 std::optional<ArrayReduction> MatchReduction(llvm::Loop& loop,
                                              const ArrayLengths& lengths,
-                                             llvm::DominatorTree& dominators) {
-  if (loop.getBlocks().size() != 2 || !loop.getSubLoops().empty() ||
-      loop.getLoopPreheader() == nullptr || loop.getLoopLatch() == nullptr ||
+                                             llvm::DominatorTree& dominators,
+                                             llvm::AssumptionCache& assumptions) {
+  if (!loop.getSubLoops().empty() || loop.getLoopPreheader() == nullptr ||
+      loop.getLoopLatch() == nullptr ||
       llvm::findOptionMDForLoop(&loop, kNativeArrayReductionFallbackMetadata) != nullptr) {
     return std::nullopt;
   }
-  auto reduction = MatchReductionPhis({.loop = &loop, .stores = {}});
+  auto reduction = MatchReductionPhis({.loop = &loop, .stores = {}, .guards = {}});
   if (!reduction) {
     return std::nullopt;
   }
@@ -328,7 +398,7 @@ std::optional<ArrayReduction> MatchReduction(llvm::Loop& loop,
   if (!reduction) {
     return std::nullopt;
   }
-  return MatchPureReductionBody(std::move(*reduction));
+  return MatchPureReductionBody(std::move(*reduction), assumptions, dominators);
 }
 
 enum class ReductionRange : std::uint8_t { Scan, Certified };
@@ -360,11 +430,18 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
   if (bits != nullptr) {
     bits->addIncoming(initial, incoming);
   }
+  auto* offset = reduction.byte_offset != nullptr
+                     ? body.CreateMul(index, body.getInt64(sizeof(std::int64_t)))
+                     : static_cast<llvm::Value*>(index);
   auto* address = body.CreateGEP(reduction.address->getSourceElementType(),
-                                 reduction.address->getPointerOperand(), index);
-  auto* value = body.CreateAlignedLoad(body.getInt64Ty(), address, reduction.element->getAlign());
-  value->setMetadata(llvm::LLVMContext::MD_tbaa,
-                     reduction.element->getMetadata(llvm::LLVMContext::MD_tbaa));
+                                 reduction.address->getPointerOperand(), offset);
+  auto* loaded = body.CreateAlignedLoad(body.getInt64Ty(), address, reduction.element->getAlign());
+  loaded->setMetadata(llvm::LLVMContext::MD_tbaa,
+                      reduction.element->getMetadata(llvm::LLVMContext::MD_tbaa));
+  llvm::Value* value =
+      reduction.reversed == nullptr
+          ? static_cast<llvm::Value*>(loaded)
+          : body.CreateIntrinsic(llvm::Intrinsic::bswap, {body.getInt64Ty()}, {loaded});
   // 未验证时使用模加法；即使值超出窄域，丢弃的投机结果也不能产生 poison。
   auto* sum = body.CreateAdd(total, value);
   llvm::Value* combined = nullptr;
@@ -408,7 +485,8 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
   // 总项数不超过 uint32 length 加一个初值；31 位非负项的全部 int64 前缀均安全。
   // 只在全部前缀求和均安全后提交最终字段值和根清空；原错误路径保留逐项写入顺序。
   for (auto* store : reduction.stores) {
-    auto* stored = store->getValueOperand() == reduction.element ? value : store->getValueOperand();
+    auto* stored =
+        store->getValueOperand() == reduction.element ? loaded : store->getValueOperand();
     auto* copied =
         committed.CreateAlignedStore(stored, store->getPointerOperand(), store->getAlign());
     copied->setMetadata(kNativeRootClearMetadata, store->getMetadata(kNativeRootClearMetadata));
@@ -419,7 +497,7 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
       .total = total,
       .increment = next,
       .sum = sum,
-      .element = value,
+      .element = loaded,
   });
   const std::span mapped(exit_mapping);
   for (auto& phi : reduction.normal_exit->phis()) {
@@ -435,6 +513,28 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
   return trial;
 }
 
+llvm::Value* CopyGuardInput(llvm::Value* value,
+                            const llvm::Loop& loop,
+                            llvm::IRBuilder<>& builder,
+                            llvm::DenseMap<llvm::Value*, llvm::Value*>& copied) {
+  if (const auto found = copied.find(value); found != copied.end()) {
+    return found->second;
+  }
+  if (loop.isLoopInvariant(value)) {
+    return value;
+  }
+  auto* original = llvm::cast<llvm::Instruction>(value);
+  auto* clone = original->clone();
+  for (unsigned operand = 0; operand < clone->getNumOperands(); ++operand) {
+    clone->setOperand(operand,
+                      CopyGuardInput(original->getOperand(operand), loop, builder, copied));
+  }
+  clone->dropPoisonGeneratingFlags();
+  builder.Insert(clone);
+  copied.insert({value, clone});
+  return clone;
+}
+
 void EmitTrials(const ArrayReduction& reduction) {
   auto& loop = *reduction.loop;
   auto* header = loop.getHeader();
@@ -446,18 +546,38 @@ void EmitTrials(const ArrayReduction& reduction) {
   auto* start = reduction.index->getIncomingValueForBlock(preheader);
   auto* initial = reduction.total->getIncomingValueForBlock(preheader);
   // 在修改循环入口前完成两个克隆；匹配结果及原 PHI 的前驱仍然有效。
-  auto* certified = EmitTrial(reduction, dispatch, ReductionRange::Certified);
+  auto* certified = reduction.byte_offset == nullptr
+                        ? EmitTrial(reduction, dispatch, ReductionRange::Certified)
+                        : nullptr;
   auto* scanned = EmitTrial(reduction, dispatch, ReductionRange::Scan);
   llvm::IRBuilder<> guard(old_entry);
   auto* distance = guard.CreateSub(reduction.bound, start);
   auto* nonempty = guard.CreateICmpULT(start, reduction.bound);
-  auto* within_array =
-      guard.CreateICmpULE(reduction.bound, guard.CreateZExt(reduction.length, guard.getInt64Ty()));
+  auto* length = guard.CreateZExt(reduction.length, guard.getInt64Ty());
+  auto* capacity = reduction.byte_offset != nullptr
+                       ? guard.CreateUDiv(length, guard.getInt64(sizeof(std::int64_t)))
+                       : length;
+  auto* within_array = guard.CreateICmpULE(reduction.bound, capacity);
   auto* bounded = guard.CreateICmpULE(distance, guard.getInt64(reduction.limit));
-  guard.CreateCondBr(guard.CreateAnd(guard.CreateAnd(nonempty, within_array), bounded), dispatch,
-                     header);
+  auto* ready = guard.CreateAnd(guard.CreateAnd(nonempty, within_array), bounded);
+  auto* last = guard.CreateSub(reduction.bound, guard.getInt64(1));
+  llvm::DenseMap<llvm::Value*, llvm::Value*> copied{{reduction.index, last}};
+  for (const auto& [branch, proof] : reduction.guards) {
+    auto* condition = CopyGuardInput(branch->getCondition(), loop, guard, copied);
+    if (proof.ready_edge != 0) {
+      condition = guard.CreateNot(condition);
+    }
+    auto* no_wrap = guard.CreateICmpULE(
+        last, guard.getInt64(std::numeric_limits<std::uint32_t>::max() / proof.stride));
+    ready = guard.CreateAnd(ready, guard.CreateAnd(no_wrap, condition));
+  }
+  guard.CreateCondBr(ready, dispatch, header);
   old_entry->eraseFromParent();
   llvm::IRBuilder<> select(dispatch);
+  if (certified == nullptr) {
+    select.CreateBr(scanned);
+    return;
+  }
   auto* narrow = HasNonnegative31ArrayRange(select, reduction.array);
   auto* safe_initial =
       select.CreateICmpULE(initial, select.getInt64(runtime::internal::kNonnegative31Mask));
@@ -655,6 +775,7 @@ class ArrayReductionPass : public llvm::PassInfoMixin<ArrayReductionPass> {
     }
     const auto& loops = analyses.getResult<llvm::LoopAnalysis>(function);
     auto& dominators = analyses.getResult<llvm::DominatorTreeAnalysis>(function);
+    auto& assumptions = analyses.getResult<llvm::AssumptionAnalysis>(function);
     ArrayLengths lengths;
     for (auto& instruction : llvm::instructions(function)) {
       auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
@@ -672,7 +793,7 @@ class ArrayReductionPass : public llvm::PassInfoMixin<ArrayReductionPass> {
     }
     llvm::SmallVector<ArrayReduction, 4> reductions;
     for (auto* loop : loops.getLoopsInPreorder()) {
-      if (auto reduction = MatchReduction(*loop, lengths, dominators)) {
+      if (auto reduction = MatchReduction(*loop, lengths, dominators, assumptions)) {
         reductions.push_back(std::move(*reduction));
       }
     }

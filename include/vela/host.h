@@ -12,6 +12,7 @@
 #include <vela/error.h>
 #include <vela/handles.h>
 #include <vela/objects.h>
+#include <vela/reactivity.h>
 #include <vela/reflection.h>
 #include <vela/regexp.h>
 #include <vela/strings.h>

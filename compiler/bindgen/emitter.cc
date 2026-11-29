@@ -124,7 +124,12 @@ frontend::TypeName ScriptType(const layout::Program& program,
       result = ScriptNominal(program, program.interfaces.at(type->index), names);
       break;
     case Kind::Array:
-      result.kind = frontend::TypeName::Kind::Array;
+    case Kind::ReactiveList:
+      result.kind = type->kind == Kind::ReactiveList ? frontend::TypeName::Kind::ReactiveList
+                                                     : frontend::TypeName::Kind::Array;
+      if (type->kind == Kind::ReactiveList) {
+        result.name = BuiltinTypeName(type->kind);
+      }
       result.arguments.push_back(
           ScriptType(program, program.arrays.at(type->index).element, names));
       break;

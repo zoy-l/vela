@@ -120,7 +120,7 @@ class LanguageServerTest(CommandTestCase):
                 self.assertNotIn("signatureHelpProvider", capabilities)
                 self.assertEqual(capabilities['semanticTokensProvider']['legend'], {
                     'tokenTypes': ['class', 'interface', 'enum', 'type', 'typeParameter',
-                                   'enumMember', 'struct', 'variable', 'parameter'],
+                                   'enumMember', 'struct', 'variable', 'parameter', 'keyword', 'property'],
                     'tokenModifiers': ['declaration', 'defaultLibrary', 'readonly']})
                 self.assertTrue(capabilities['semanticTokensProvider']['full'])
                 self.assertIsNone(self.reply(replies, 999)["result"])

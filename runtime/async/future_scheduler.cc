@@ -18,9 +18,17 @@
 #include <absl/functional/any_invocable.h>
 
 #include "runtime/async/execution_context.h"
+#include "runtime/reactivity/context.h"
+#include "runtime/reactivity/graph.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
+namespace {
+bool CanWaitForEvents(FuturePumpMode mode, std::size_t host_sources) noexcept {
+  return mode == FuturePumpMode::WaitForCompletion ||
+         (mode == FuturePumpMode::WaitForHost && host_sources != 0);
+}
+}  // namespace
 
 void Timer::Cancel() noexcept {
   if (state_ == nullptr) {
@@ -94,6 +102,9 @@ void FutureRunScope::Close() {
 void FutureScheduler::CloseRun(FutureTaskRun& run) {
   assert(IsOwnerThread());
   run.closed = true;
+  if (reactivity_ != nullptr && reactivity_->graph() != nullptr) {
+    reactivity_->graph()->CloseRun(run);
+  }
   CloseRunEndpoints(run);
   CloseRunObservations(run);
   ReceiveMessages();
@@ -259,6 +270,10 @@ void FutureScheduler::ExecuteTask(Task task) {
   }
   const auto* task_run = task.run.get();
   auto previous = std::exchange(run_, std::move(task.run));
+  std::optional<ReactiveTaskScope> reactive_scope;
+  if (reactivity_ != nullptr) {
+    reactive_scope.emplace(*reactivity_);
+  }
   const ExecutionContextScope scope(*this, task.context);
   task.action();
   // 回调可关闭当前运行并恢复其外层；不能再把已关闭的归属写回调度器。
@@ -267,12 +282,20 @@ void FutureScheduler::ExecuteTask(Task task) {
   }
 }
 
+bool FutureScheduler::HasReactiveWork() const noexcept {
+  const auto* graph = reactivity_ == nullptr ? nullptr : reactivity_->graph();
+  return graph != nullptr && graph->HasPending();
+}
+
 void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
-  while ((!microtasks_.empty() || !checkpoints_.empty()) && (!pending || pending())) {
+  while ((!microtasks_.empty() || !checkpoints_.empty() || HasReactiveWork()) &&
+         (!pending || pending())) {
     if (!microtasks_.empty()) {
       auto task = std::move(microtasks_.front());
       microtasks_.pop_front();
       ExecuteTask(std::move(task));
+    } else if (HasReactiveWork()) {
+      reactivity_->graph()->DeliverWave();
     } else {
       auto checkpoint = std::move(checkpoints_.front());
       checkpoints_.pop_front();
@@ -284,11 +307,15 @@ void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
 FuturePumpStep FutureScheduler::PumpOne(FuturePumpMode mode, const std::function<bool()>& pending) {
   assert(IsOwnerThread());
   const ExternalResource execution(external_resources_, ExternalResourceKind::Execution);
+  auto* graph = reactivity_ == nullptr ? nullptr : reactivity_->graph();
+  if (graph != nullptr) {
+    graph->ResumePending();
+  }
   while (true) {
     if (pending && !pending()) {
       return FuturePumpStep::Idle;
     }
-    if (!microtasks_.empty() || !checkpoints_.empty()) {
+    if (!microtasks_.empty() || !checkpoints_.empty() || HasReactiveWork()) {
       DrainMicrotasks(pending);
       return FuturePumpStep::Executed;
     }
@@ -305,8 +332,7 @@ FuturePumpStep FutureScheduler::PumpOne(FuturePumpMode mode, const std::function
       Timer::Close(*event.state);
     }
     if (events_.empty()) {
-      if (mode != FuturePumpMode::WaitForCompletion &&
-          (mode != FuturePumpMode::WaitForHost || host_sources_.load() == 0)) {
+      if (!CanWaitForEvents(mode, host_sources_.load())) {
         return FuturePumpStep::Idle;
       }
       wakeup_->acquire();

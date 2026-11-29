@@ -128,8 +128,20 @@ std::optional<llvm::CmpInst::Predicate> IntegerComparison(Opcode opcode) {
 
 void AssumeNonNull(Builder& builder, llvm::Value* value, const SourceType& type) {
   if (type.value_layout == nullptr && IsReferenceKind(type.kind) && !type.nullable) {
-    // 装箱入口、运行时成功结果与已初始化全局都满足同一个类型非空契约。
-    builder.CreateAssumption(builder.CreateIsNotNull(value));
+    // 已验证入口、成功返回和已初始化全局共享非空契约。字节对象头在借用期内
+    // 固定可读；明确大小和对齐，允许将不可变长度读取移出逐元素检查分支。
+    if (type.kind == Kind::ByteArray || type.kind == Kind::ByteData) {
+      builder.CreateAssumption({
+          llvm::OperandBundleDef(
+              "dereferenceable",
+              llvm::ArrayRef<llvm::Value*>{value, builder.getInt64(sizeof(runtime::HeapObject))}),
+          llvm::OperandBundleDef(
+              "align",
+              llvm::ArrayRef<llvm::Value*>{value, builder.getInt64(alignof(runtime::HeapObject))}),
+      });
+    } else {
+      builder.CreateAssumption(builder.CreateIsNotNull(value));
+    }
   }
 }
 

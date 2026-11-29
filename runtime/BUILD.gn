@@ -52,6 +52,10 @@ source_set("runtime") {
     "//include/vela/host.h",
     "//include/vela/native_values.h",
     "//include/vela/objects.h",
+    "//include/vela/reactivity.h",
+    "//include/vela/reactive_binding.h",
+    "//include/vela/reactive_list.h",
+    "//include/vela/reactive_list_subscription.h",
     "//include/vela/reflection.h",
     "//include/vela/regexp.h",
     "//include/vela/runtime.h",
@@ -94,12 +98,12 @@ source_set("runtime") {
     "heap/block_page_memory.h",
     "heap/element_storage.cc",
     "heap/element_storage.h",
-    "heap/field_storage.cc",
     "heap/field_storage.h",
     "heap/handle_scope.cc",
     "heap/heap.cc",
     "heap/heap.h",
     "heap/heap_array.cc",
+    "heap/heap_reactive_list.cc",
     "heap/heap_bytes.cc",
     "heap/heap_collection.cc",
     "heap/heap_exception.cc",
@@ -163,6 +167,8 @@ source_set("runtime") {
     "native/host_bytes.cc",
     "native/host_callback.h",
     "native/host_collection.cc",
+    "native/dynamic_place.cc",
+    "native/dynamic_place.h",
     "native/host_collection.h",
     "native/host_entry.cc",
     "native/host_entry.h",
@@ -236,6 +242,33 @@ source_set("runtime") {
     "native/native_version.h",
     "process/process_entry.cc",
     "process/process_entry.h",
+    "reactivity/context.cc",
+    "reactivity/binding.cc",
+    "reactivity/binding.h",
+    "reactivity/binding_storage.h",
+    "reactivity/context.h",
+    "reactivity/graph.cc",
+    "reactivity/graph.h",
+    "reactivity/list.cc",
+    "reactivity/list.h",
+    "reactivity/list_batch.cc",
+    "reactivity/list_batch.h",
+    "reactivity/list_borrow.cc",
+    "reactivity/list_borrow.h",
+    "reactivity/list_storage.h",
+    "reactivity/native_computed.cc",
+    "reactivity/native_computed.h",
+    "reactivity/native_fields.cc",
+    "reactivity/native_fields.h",
+    "reactivity/native_list.cc",
+    "reactivity/native_list.h",
+    "reactivity/native_watch.cc",
+    "reactivity/native_watch.h",
+    "reactivity/sources.cc",
+    "reactivity/sources.h",
+    "reactivity/storage.h",
+    "reactivity/value_comparison.cc",
+    "reactivity/value_comparison.h",
     "reflection/host_reflection.cc",
     "reflection/reflection_access.cc",
     "reflection/reflection_access.h",
@@ -292,6 +325,59 @@ static_library("vela_runtime") {
   deps = [ ":runtime" ]
 }
 
+action("collection_query_bitcode") {
+  script = "//tools/native_query_bitcode.py"
+  deps = [ ":runtime" ]
+  _query_sources = [
+    "heap/heap_collection.cc",
+    "native/native_operations.cc",
+  ]
+
+  # GN exports the database during generation; the action tracks it in its
+  # depfile.
+  inputs = _query_sources
+  outputs = [ "$target_gen_dir/native_collection_queries.h" ]
+  depfile = "$target_gen_dir/native_collection_queries.d"
+  _tool_suffix = ""
+  if (host_os == "win") {
+    _tool_suffix = ".exe"
+  }
+  args = [
+    "--compilation-database",
+    rebase_path("$root_build_dir/compile_commands.json", root_build_dir),
+    "--compiler",
+    vela_cxx,
+    "--linker",
+    "$vela_llvm_root/bin/llvm-link$_tool_suffix",
+    "--extractor",
+    "$vela_llvm_root/bin/llvm-extract$_tool_suffix",
+    "--build-identity",
+    "$vela_build_identity/$vela_build_config",
+    "--output",
+    rebase_path(outputs[0], root_build_dir),
+    "--depfile",
+    rebase_path(depfile, root_build_dir),
+  ]
+  foreach(source, _query_sources) {
+    args += [
+      "--source",
+      rebase_path(source, root_build_dir),
+    ]
+  }
+  foreach(root,
+          [
+            "vela_native_v1_integer_collection_has",
+            "vela_native_v1_string_collection_has",
+            "vela_native_v1_integer_map_get",
+            "vela_native_v1_string_map_get",
+          ]) {
+    args += [
+      "--root",
+      root,
+    ]
+  }
+}
+
 source_set("native_test_support") {
   testonly = true
   sources = [ "native/native_image_test_support.h" ]
@@ -336,6 +422,8 @@ executable("runtime_tests") {
     "native/native_materialization_unittest.cc",
     "native/native_type_unittest.cc",
     "process/process_entry_unittest.cc",
+    "reactivity/context_unittest.cc",
+    "reactivity/list_unittest.cc",
     "regexp/regexp_unittest.cc",
     "strings/string_case_unittest.cc",
     "strings/string_unittest.cc",

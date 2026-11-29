@@ -27,17 +27,21 @@ namespace vela::runtime {
                                                                      Value original,
                                                                      const TypeConstraint& type);
 
-[[nodiscard]] std::expected<Value, ExecutionStatus> ReadNativeMember(
-    NativeExecution& execution,
-    Value receiver,
-    std::string_view name,
-    const TypeConstraint& contract);
-[[nodiscard]] std::expected<void, ExecutionStatus> WriteNativeMember(
-    NativeExecution& execution,
-    Value receiver,
-    std::string_view name,
-    Value value,
-    const TypeConstraint& contract);
+[[nodiscard]] bool IsNativeMutableField(NativeExecution& execution,
+                                        Value receiver,
+                                        std::string_view name);
+
+[[nodiscard]] std::expected<Value, ExecutionStatus> ReadNativeMember(NativeExecution& execution,
+                                                                     Value receiver,
+                                                                     std::string_view name,
+                                                                     const TypeConstraint& contract,
+                                                                     Value place = Value::Null());
+[[nodiscard]] std::expected<void, ExecutionStatus> WriteNativeMember(NativeExecution& execution,
+                                                                     Value receiver,
+                                                                     std::string_view name,
+                                                                     Value value,
+                                                                     const TypeConstraint& contract,
+                                                                     Value place = Value::Null());
 
 [[nodiscard]] std::expected<Value, ExecutionStatus> ExecuteNativeDynamicCall(
     NativeExecution& execution,

@@ -258,6 +258,7 @@ void Lowerer::LowerIntrinsicFunction(Function function,
         .dst = result,
         .immediate = class_ids_.at(frontend::kJsonParseErrorTypeName),
         .location = source.location,
+        .class_index_constant = true,
     });
     ++result;
     if (builtin == Builtin::JsonSafeParse) {
@@ -266,6 +267,7 @@ void Lowerer::LowerIntrinsicFunction(Function function,
           .dst = result,
           .immediate = class_ids_.at(function.return_type.name),
           .location = source.location,
+          .class_index_constant = true,
       });
       ++result;
     }
@@ -276,6 +278,17 @@ void Lowerer::LowerIntrinsicFunction(Function function,
         .dst = result,
         .immediate = class_ids_.at("DateParts"),
         .location = source.location,
+        .class_index_constant = true,
+    });
+    ++result;
+  }
+  if (builtin == Builtin::ReactiveWatch) {
+    Emit({
+        .opcode = Opcode::LoadInt,
+        .dst = result,
+        .immediate = class_ids_.at(frontend::kWatchSubscriptionTypeName),
+        .location = source.location,
+        .class_index_constant = true,
     });
     ++result;
   }
@@ -295,8 +308,10 @@ void Lowerer::LowerIntrinsicFunction(Function function,
 Lowerer::LoweredValue Lowerer::LowerBuiltin(const frontend::Expression& expression) {
   const auto& result_type = model_.expression_types.at(&expression);
   const auto builtin = model_.builtin_calls.at(&expression);
-  if (builtin == Builtin::ArrayUnshift || builtin == Builtin::ArraySplice ||
-      (builtin == Builtin::ArrayPush && expression.arguments.size() != 1)) {
+  if (builtin == Builtin::ArrayUnshift || builtin == Builtin::ReactiveListUnshift ||
+      builtin == Builtin::ArraySplice ||
+      ((builtin == Builtin::ArrayPush || builtin == Builtin::ReactiveListPush) &&
+       expression.arguments.size() != 1)) {
     return LowerArrayMutation(expression);
   }
   if (const auto count_builtin = SnapshotCountBuiltin(builtin)) {
@@ -320,6 +335,16 @@ Lowerer::LoweredValue Lowerer::LowerBuiltin(const frontend::Expression& expressi
     }
   }
   LowerBuiltinDefaults(builtin, base, expression.location);
+  if (builtin == Builtin::ReactiveListSplice) {
+    const auto& receiver = current_function_->value_types.at(base);
+    const auto type = frontend::MakeArrayType(model_.array_elements.at(receiver.name));
+    Emit({
+        .opcode = Opcode::NewArray,
+        .dst = base + 3,
+        .index = RegisterArrayType(type),
+        .location = expression.location,
+    });
+  }
   if (indexed) {
     const auto index = LowerExpression(*expression.index);
     Emit({
@@ -332,6 +357,15 @@ Lowerer::LoweredValue Lowerer::LowerBuiltin(const frontend::Expression& expressi
     LowerArguments(expression, static_cast<RegisterId>(base + receiver_count));
   }
   EmitRegExpLayoutArgument(builtin, base, result_type, expression.location);
+  if (builtin == Builtin::ReactiveWatch) {
+    Emit({
+        .opcode = Opcode::LoadInt,
+        .dst = base + 2,
+        .immediate = class_ids_.at(frontend::kWatchSubscriptionTypeName),
+        .location = expression.location,
+        .class_index_constant = true,
+    });
+  }
   const auto result = AllocateRegister(expression.location);
   EmitBuiltinCall(builtin, result, base, expression.location);
   FinishNullSafe(null_jump, result, expression.location);
@@ -381,9 +415,11 @@ void Lowerer::LowerBuiltinDefaults(Builtin builtin,
         .lhs = value.reg,
         .location = location,
     });
-  } else if (builtin == Builtin::ArraySlice || builtin == Builtin::ArrayFill ||
+  } else if (builtin == Builtin::ArraySlice || builtin == Builtin::ReactiveListSlice ||
+             builtin == Builtin::ArrayFill || builtin == Builtin::ReactiveListFill ||
              builtin == Builtin::ByteArraySlice) {
-    const auto start = base + (builtin == Builtin::ArrayFill ? 2 : 1);
+    const auto start =
+        base + (builtin == Builtin::ArrayFill || builtin == Builtin::ReactiveListFill ? 2 : 1);
     Emit({.opcode = Opcode::LoadInt, .dst = start, .location = location});
     Emit({
         .opcode = Opcode::LoadInt,

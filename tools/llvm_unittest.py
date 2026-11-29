@@ -40,6 +40,8 @@ class ToolchainLayoutTest(unittest.TestCase):
                                 "clangd": "clangd" + suffix, "clang_tidy": "clang-tidy" + suffix}
                     inputs = [directory / "bin" / name for name in expected.values()]
                     inputs += [directory / ("bin/llvm-config" + suffix),
+                               directory / ("bin/llvm-link" + suffix),
+                               directory / ("bin/llvm-extract" + suffix),
                                directory / "include/llvm/IR/Module.h",
                                directory / "include/clang/Tooling/Tooling.h",
                                directory / f"lib/clang/{version.split('.')[0]}/include/stddef.h"]
@@ -54,6 +56,12 @@ class ToolchainLayoutTest(unittest.TestCase):
                     self.assertEqual(llvm.sdk_directory(), directory)
                     self.assertEqual(clang_sdk.resource_directory(),
                                      directory / "lib/clang" / version.split(".")[0])
+                    for name in ("llvm-link", "llvm-extract"):
+                        binary = directory / "bin" / (name + suffix)
+                        binary.unlink()
+                        with self.assertRaisesRegex(RuntimeError, name):
+                            llvm.validate_sdk(directory, version)
+                        binary.touch()
                     tools["clang_tidy"].unlink()
                     with self.assertRaisesRegex(RuntimeError, "clang-tidy"):
                         llvm.validate_sdk(directory, version)

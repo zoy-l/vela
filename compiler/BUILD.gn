@@ -405,6 +405,7 @@ source_set("native") {
     "native/async_emitter.cc",
     "native/borrow_analysis.cc",
     "native/borrow_analysis.h",
+    "native/byte_emitter.cc",
     "native/call_emitter.cc",
     "native/call_loop_optimizer.cc",
     "native/call_loop_optimizer.h",
@@ -412,6 +413,7 @@ source_set("native") {
     "native/call_targets.h",
     "native/code_generator.cc",
     "native/code_generator.h",
+    "native/collection_emitter.cc",
     "native/debug_emitter.cc",
     "native/deoptimization_emitter.cc",
     "native/escape_analysis.cc",
@@ -467,7 +469,11 @@ source_set("native") {
     "native/repeated_field_optimizer.h",
     "native/root_store_optimizer.cc",
     "native/root_store_optimizer.h",
+    "native/runtime_query_inliner.cc",
+    "native/runtime_query_inliner.h",
     "native/scalar_emitter.cc",
+    "native/strided_bounds.cc",
+    "native/strided_bounds.h",
     "native/struct_place.cc",
     "native/struct_values.cc",
     "native/struct_values.h",
@@ -484,6 +490,7 @@ source_set("native") {
   include_dirs = [ root_gen_dir ]
   deps = [
     ":host_type_contract",
+    "//runtime:collection_query_bitcode",
     "//runtime:native_build_identity",
   ]
 }
@@ -737,6 +744,7 @@ executable("vela_jit_tests") {
     "jit/native_storage_unittest.cc",
     "jit/recursion_unittest.cc",
     "jit/reflection_reload_unittest.cc",
+    "jit/reactivity_reload_unittest.cc",
     "jit/runtime_reflection_unittest.cc",
     "jit/source_cache_unittest.cc",
     "jit/state_evolution_unittest.cc",
@@ -835,6 +843,7 @@ executable("vela_aot_tests") {
     "native/reflection_unittest.cc",
     "native/repeated_field_optimizer_unittest.cc",
     "native/root_store_optimizer_unittest.cc",
+    "native/strided_bounds_unittest.cc",
   ]
   deps = [
     ":aot",
@@ -999,6 +1008,10 @@ executable("vela_compiler_tests") {
     "language/native_scale_unittest.cc",
     "language/numeric_conversion_unittest.cc",
     "language/optimized_execution_unittest.cc",
+    "language/reactivity_unittest.cc",
+    "language/reactivity_binding_unittest.cc",
+    "language/reactivity_list_unittest.cc",
+    "language/reactivity_watch_unittest.cc",
     "language/recursion_unittest.cc",
     "language/regexp_unittest.cc",
     "language/remainder_unittest.cc",

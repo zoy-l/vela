@@ -33,6 +33,10 @@ namespace vela::internal {
                                             Builtin builtin,
                                             std::span<const runtime::Value> arguments,
                                             runtime::Value& output);
+[[nodiscard]] Result<void> ExecuteHostReactiveList(HandleScope& scope,
+                                                    Builtin builtin,
+                                                    std::span<const runtime::Value> arguments,
+                                                    runtime::Value& output);
 [[nodiscard]] Result<HostPresence> TakeHostArray(HandleScope& scope,
                                                  Builtin builtin,
                                                  runtime::Value array,
@@ -62,6 +66,8 @@ Result<HostValue<R>> CallHostContainer(HandleScope& scope,
   return ReceiveHostValue<R>(scope, [&](runtime::Value& output) {
     if constexpr (ArrayType<Receiver>::kIsArray) {
       return ExecuteHostArray(scope, builtin, *values, output);
+    } else if constexpr (ReactiveListType<Receiver>::kIsList) {
+      return ExecuteHostReactiveList(scope, builtin, *values, output);
     } else {
       return ExecuteHostCollection(scope, builtin, *values, output);
     }

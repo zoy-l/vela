@@ -39,6 +39,76 @@ TEST(SemanticCompletionTest, StructDeclarationsExposeTheirKindDefinitionsAndSema
   EXPECT_EQ(std::ranges::count(tokens, SemanticTokenKind::Struct, &SemanticToken::kind), 2);
 }
 
+TEST(SemanticCompletionTest, ReactiveDeclarationsKeepPayloadHoversReferencesAndReadonlyTokens) {
+  const std::string source = R"(class Model {
+  signal input: int = 1;
+  computed doubled = this.input * 2;
+}
+func main(): int {
+  signal value = 1;
+  computed result = value * 2;
+  const signal = 0;
+  Reactive.update(() => { value = 21; });
+  return result + signal;
+}
+)";
+  const auto index = IndexSource(source);
+  ASSERT_FALSE(frontend::HasErrors(index.diagnostics()))
+      << frontend::DiagnosticsText(index.diagnostics());
+  const auto input = index.FindHover(source.find("input:"), PositionEncoding::Utf8);
+  ASSERT_TRUE(input);
+  EXPECT_EQ(input->signature, "signal Model.input: int");
+  const auto doubled = index.FindHover(source.find("doubled"), PositionEncoding::Utf8);
+  ASSERT_TRUE(doubled);
+  EXPECT_EQ(doubled->signature, "computed Model.doubled: int");
+  const auto value = index.FindHover(source.find("value = 1"), PositionEncoding::Utf8);
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->signature, "signal value: int");
+  const auto result = index.FindHover(source.find("result +"), PositionEncoding::Utf8);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->signature, "computed result: int");
+  const auto renamed =
+      index.RenameSymbol(source.find("value = 1"), "source", PositionEncoding::Utf8);
+  ASSERT_TRUE(renamed) << renamed.error();
+  EXPECT_EQ(renamed->size(), 3U);
+  EXPECT_FALSE(index.PrepareRename(source.find("signal value"), PositionEncoding::Utf8));
+  const auto tokens = index.SemanticTokens(PositionEncoding::Utf8);
+  EXPECT_EQ(std::ranges::count(tokens, SemanticTokenKind::Keyword, &SemanticToken::kind), 4);
+  const auto text = SourceText::Create(source);
+  ASSERT_TRUE(text);
+  const auto result_position = text->PositionAt(source.find("result +"), PositionEncoding::Utf8);
+  const auto result_token = std::ranges::find(tokens, result_position, &SemanticToken::position);
+  ASSERT_NE(result_token, tokens.end());
+  EXPECT_NE(result_token->modifiers & kSemanticReadonly, 0U);
+}
+
+TEST(SemanticCompletionTest, ReactiveListsExposeTheirPayloadAndIndependentMethodSignatures) {
+  const std::string source = R"(func main(): int {
+  signal values = [1, 2];
+  Reactive.update(() => { values.replaceAll([40, 2]); });
+  return values[0] + values[1];
+}
+)";
+  const auto index = IndexSource(source);
+  ASSERT_FALSE(frontend::HasErrors(index.diagnostics()))
+      << frontend::DiagnosticsText(index.diagnostics());
+  const auto hover = index.FindHover(source.find("values ="), PositionEncoding::Utf8);
+  ASSERT_TRUE(hover);
+  EXPECT_EQ(hover->signature, "signal values: Reactive.list<int>");
+  const auto position = source.find("values.replaceAll") + std::string_view("values.").size();
+  const auto completions = index.Complete(position);
+  const auto replace = std::ranges::find(completions, "replaceAll", &Completion::label);
+  ASSERT_NE(replace, completions.end());
+  EXPECT_TRUE(replace->detail.contains("int[]"));
+  const auto clone = std::ranges::find(completions, "clone", &Completion::label);
+  ASSERT_NE(clone, completions.end());
+  EXPECT_TRUE(clone->detail.contains("Reactive.list<int>"));
+  const auto map = std::ranges::find(completions, "map", &Completion::label);
+  ASSERT_NE(map, completions.end());
+  EXPECT_TRUE(map->detail.contains("Reactive.list<int>"));
+  EXPECT_EQ(std::ranges::find(completions, "includes", &Completion::label), completions.end());
+}
+
 TEST(SemanticCompletionTest, DefaultsResolveEarlierParametersAndConstructorValuesKeepDefinitions) {
   const std::string source =
       "class Counter { value: int = 42; } "

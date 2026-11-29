@@ -8,10 +8,8 @@
 #include "benchmark/benchmark.h"
 
 #include "benchmarks/heap_metrics.h"
-#include "benchmarks/native_standard_workloads.h"
-#include "benchmarks/native_workloads.h"
+#include "benchmarks/representative_native/workloads.h"
 #include "benchmarks/source.h"
-#include "benchmarks/standard_api_native/workloads.h"
 #include "benchmarks/workload.h"
 #include "benchmarks/workload_benchmark.h"
 #include "compiler/frontend/diagnostic.h"
@@ -30,117 +28,6 @@ constexpr std::string_view kSetupEntry = "benchmarkSetup";
 constexpr std::string_view kWorkloadEntry = "benchmarkEntry";
 
 using Problem = WorkloadProblem;
-
-constexpr auto kWorkloads = std::to_array<Workload>({
-    {
-        .name = "sieve",
-        .native = Sieve,
-        .problems = {{{.size = 10000, .expected = 1229}, {.size = 100000, .expected = 9592}}},
-    },
-    {
-        .name = "mandelbrot",
-        .native = Mandelbrot,
-        .problems = {{{.size = 64, .expected = 99673}, {.size = 128, .expected = 399752}}},
-    },
-    {
-        .name = "quicksort",
-        .native = Quicksort,
-        .problems =
-            {
-                {
-                    {.size = 1024, .expected = 21409011239},
-                    {.size = 8192, .expected = 1455713821118},
-                },
-            },
-    },
-    {
-        .name = "binary_trees",
-        .native = BinaryTrees,
-        .problems = {{{.size = 6, .expected = 2159}, {.size = 9, .expected = 17391}}},
-    },
-    {
-        .name = "particles",
-        .native = Particles,
-        .problems = {{{.size = 128, .expected = 8411000}, {.size = 1024, .expected = 74921000}}},
-    },
-    {
-        .name = "word_count",
-        .native = WordCount,
-        .problems = {{{.size = 256, .expected = 1088}, {.size = 2048, .expected = 65600}}},
-    },
-    {
-        .name = "closure_pipeline",
-        .native = ClosurePipeline,
-        .problems = {{{.size = 1024, .expected = 28986399}, {.size = 8192, .expected = 264132249}}},
-    },
-    {
-        .name = "array_growth",
-        .native = ArrayGrowth,
-        .problems =
-            {
-                {
-                    {.size = 1024, .expected = 1047552},
-                    {.size = 65536, .expected = 4294901760},
-                },
-            },
-    },
-    {
-        .name = "array_growth_reserved",
-        .native = ArrayGrowthReserved,
-        .problems =
-            {
-                {
-                    {.size = 1024, .expected = 1047552},
-                    {.size = 65536, .expected = 4294901760},
-                },
-            },
-    },
-    {
-        .name = "dynamic_values",
-        .native = DynamicValues,
-        .problems = {{{.size = 256, .expected = 11390}, {.size = 2048, .expected = 702123}}},
-    },
-    {
-        .name = "dynamic_dispatch",
-        .native = DynamicDispatch,
-        .problems = {{{.size = 256, .expected = 2796160}, {.size = 2048, .expected = 1431655424}}},
-    },
-    {
-        .name = "json_roundtrip",
-        .native = JsonRoundtrip,
-        .problems = {{{.size = 64, .expected = 5911}, {.size = 1024, .expected = 587179}}},
-    },
-    {
-        .name = "byte_data_little",
-        .native = ByteDataLittle,
-        .problems = {{{.size = 128, .expected = 8255}, {.size = 2048, .expected = 2096383}}},
-    },
-    {
-        .name = "byte_data_big",
-        .native = ByteDataBig,
-        .problems = {{{.size = 128, .expected = 8128}, {.size = 2048, .expected = 2096128}}},
-    },
-    {
-        .name = "regexp_records",
-        .native = RegExpRecords,
-        .problems = {{{.size = 32, .expected = 6304}, {.size = 1024, .expected = 6296576}}},
-    },
-    {
-        .name = "numeric_parse",
-        .native = NumericParse,
-        .problems = {{{.size = 256, .expected = 65280}, {.size = 2048, .expected = 4192256}}},
-    },
-    {
-        .name = "ascii_case",
-        .native = AsciiCase,
-        .problems = {{{.size = 64, .expected = 438}, {.size = 1024, .expected = 8106}}},
-    },
-    {
-        .name = "utc_roundtrip",
-        .native = UtcRoundtrip,
-        .problems = {{{.size = 64, .expected = 2023344}, {.size = 1024, .expected = 524854188}}},
-    },
-});
 
 struct Sources final {
   std::string path;
@@ -338,8 +225,7 @@ int RegisterWorkloads() {
       }
     }
   };
-  register_workloads(kWorkloads);
-  register_workloads(kStandardApiWorkloads);
+  register_workloads(kRepresentativeWorkloads);
   return 0;
 }
 

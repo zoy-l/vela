@@ -27,6 +27,7 @@ struct NativeTypeBlueprint final {
 };
 
 [[nodiscard]] NativeTypeBlueprint DescribeNativeArray(NativeType element);
+[[nodiscard]] NativeTypeBlueprint DescribeNativeReactiveList(NativeType element);
 [[nodiscard]] NativeTypeBlueprint DescribeNativeCollection(NativeType key,
                                                            std::optional<NativeType> value);
 [[nodiscard]] NativeTypeBlueprint DescribeNativeSignature(layout::Type::Kind kind,
@@ -111,6 +112,14 @@ struct NativeLogicalType<Array<T>> final {
   [[nodiscard]] static NativeType Get() {
     static_assert(!std::is_void_v<T>, "array elements cannot be void");
     static const auto kDescription = DescribeNativeArray(NativeTypeOf<T>());
+    return kDescription.View();
+  }
+};
+
+template <class T>
+struct NativeLogicalType<::vela::ReactiveList<T>> final {
+  [[nodiscard]] static NativeType Get() {
+    static const auto kDescription = DescribeNativeReactiveList(NativeTypeOf<T>());
     return kDescription.View();
   }
 };

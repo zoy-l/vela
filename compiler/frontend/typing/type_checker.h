@@ -75,6 +75,7 @@ class TypeChecker final : private InferenceTypeRelations {
     BindingKind kind = BindingKind::Mutable;
     std::uint32_t id = 0;
     std::size_t scope = 0;
+    Reactivity reactivity = Reactivity::None;
   };
   using TypeRefinements = absl::flat_hash_map<std::uint32_t, std::optional<Type>>;
   struct ConditionRefinements final {
@@ -390,6 +391,11 @@ class TypeChecker final : private InferenceTypeRelations {
       const ClassInfo& owner,
       const ClassInfo* base);
   void ResolveField(const Field& field, ClassInfo& info);
+  Type InferReactiveField(const ClassInfo& owner, const Field& field);
+  Type CheckFieldInitializer(const ClassInfo& owner, const Field& field, const Type* expected);
+  absl::flat_hash_set<const Field*> resolving_reactive_fields_;
+  absl::flat_hash_set<const Field*> checked_reactive_fields_;
+  absl::flat_hash_set<const Expression*> reactive_list_literals_;
   void ResolveInterfaces(const Program& program);
   void CheckImplementations(const Program& program);
   [[nodiscard]] static bool MatchesImplementationSignature(const FunctionInfo& implementation,
@@ -473,6 +479,9 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckMatch(const Expression& expression,
                   const Type* expected,
                   MatchPhase phase = MatchPhase::Complete);
+  std::vector<std::size_t> MatchResultOrder(const Expression& expression,
+                                            const Type* expected,
+                                            MatchPhase phase);
   struct MatchCoverage final {
     absl::flat_hash_set<std::string> labels;
     bool null = false;
@@ -594,9 +603,12 @@ class TypeChecker final : private InferenceTypeRelations {
                              const FunctionInfo& signature);
   enum class VoidTypePolicy : std::uint8_t { Allowed, Forbidden };
   Type ResolveType(const TypeName& type_name, VoidTypePolicy void_type);
+  Type ResolveWrappedValueType(const TypeName& type_name);
   Type ResolveNamedType(const TypeName& type_name);
   Type ResolveFunctionType(const TypeName& type_name);
   Type ArrayType(const Type& element);
+  Type ReactiveListType(const Type& element);
+  void PreferReactiveListLiterals(const Expression& expression);
   Type LookupName(const Expression& expression, const Type* expected);
   [[nodiscard]] const LocalBinding* LookupLocal(std::string_view name) const;
   void BeginScope();
@@ -605,7 +617,8 @@ class TypeChecker final : private InferenceTypeRelations {
                                    const Type& type,
                                    SourceLocation location,
                                    BindingKind kind = BindingKind::Mutable,
-                                   const void* declaration = nullptr);
+                                   const void* declaration = nullptr,
+                                   Reactivity reactivity = Reactivity::None);
   [[nodiscard]] static bool IsAssignable(const Expression& expression);
   // 静态可证明的类型关系：身份、可空提升、class 继承、显式 implements、参数上界与 Future 载荷契约。
   // 不含 dynamic 边界；约束证明只使用此关系，普通赋值另外接受受检查的 dynamic 转换。
@@ -637,17 +650,23 @@ class TypeChecker final : private InferenceTypeRelations {
   void InvalidateAssignments(const Statement& statement);
   void InvalidateAssignments(const Expression& expression);
   struct AssignmentEffects final {
+    explicit AssignmentEffects(const CapturedDeclarations& source) : captures(&source) {}
+    const CapturedDeclarations* captures;
     absl::flat_hash_set<std::string_view> names;
     bool may_call = false;
+    bool may_compute = false;
+    bool changes_reactive = false;
   };
   class LoopAssignments final {
    public:
-    explicit LoopAssignments(const Statement& statement) : statement_(&statement) {}
+    LoopAssignments(const Statement& statement, const CapturedDeclarations& captures)
+        : statement_(&statement), captures_(&captures) {}
     const AssignmentEffects& Body();
     const AssignmentEffects& Whole();
 
    private:
     const Statement* statement_;
+    const CapturedDeclarations* captures_;
     std::optional<AssignmentEffects> body_;
     std::optional<AssignmentEffects> whole_;
   };
@@ -655,6 +674,8 @@ class TypeChecker final : private InferenceTypeRelations {
   static void CollectAssignments(const Expression& expression, AssignmentEffects& effects);
   void InvalidateAssignments(const AssignmentEffects& effects);
   void InvalidateCapturedRefinements();
+  [[nodiscard]] bool CanInvalidateComputed(const Expression& target) const;
+  void InvalidateReactiveWrite(const Expression& target);
   [[nodiscard]] static bool IsNumeric(const Type& type);
   [[nodiscard]] static bool IsValid(const Type& type);
   // 诊断中的类型文本；类型参数显示源码名字，不暴露规范身份。
@@ -698,6 +719,7 @@ class TypeChecker final : private InferenceTypeRelations {
 
   Type CheckIndex(const Expression& expression);
   Type CheckArrayLiteral(const Expression& expression, const Type* expected);
+  Type CheckArrayElements(const Expression& expression, Type element_type);
   Type CheckMapLiteral(const Expression& expression, const Type* expected);
 
   Type CheckUnary(const Expression& expression);
@@ -745,6 +767,8 @@ class TypeChecker final : private InferenceTypeRelations {
   std::vector<LambdaScope> lambda_scopes_;
   absl::flat_hash_set<std::uint32_t> captured_mutables_;
   absl::flat_hash_set<std::uint32_t> unstable_captures_;
+  absl::flat_hash_set<std::uint32_t> signal_bindings_;
+  absl::flat_hash_set<std::uint32_t> computed_bindings_;
   CapturedDeclarations captured_declarations_;
   struct PreparedExpression final {
     Type type;
@@ -838,6 +862,8 @@ class TypeChecker final : private InferenceTypeRelations {
     Refinements refinements_;
     decltype(TypeChecker::lambda_scopes_) lambdas_;
     decltype(TypeChecker::constant_bindings_) constants_;
+    decltype(TypeChecker::signal_bindings_) signals_;
+    decltype(TypeChecker::computed_bindings_) computations_;
     std::optional<PredicateScope> predicate_;
     const ClassInfo* owner_;
     bool constructor_;

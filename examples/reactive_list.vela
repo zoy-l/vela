@@ -1,0 +1,43 @@
+async func main(): Future<void> {
+  // A signal list literal infers Reactive.list<int>, independently of int[].
+  signal values = [1, 2, 3];
+  const original = values;
+  const snapshot: int[] = values.toArray();
+  computed contents = values.toArray().join(', ');
+  let callbacks = 0;
+  const subscription = Reactive.watch(
+    () => contents,
+    (current, previous) => {
+      callbacks++;
+      print('list: ${previous} -> ${current}');
+    },
+  );
+  print('initial list: ${contents}'); // initial list: 1, 2, 3
+
+  Reactive.update(() => {
+    values[0] = 10;
+    values.push(4);
+    values.splice(1, 1, [20, 30]);
+  });
+  await sleep(1); // list: 1, 2, 3 -> 10, 20, 30, 3, 4
+  print('array snapshot: ${snapshot.join(', ')}'); // array snapshot: 1, 2, 3
+  // replaceAll changes the contents while preserving the list's identity.
+  Reactive.update(() => {
+    values.replaceAll([40, 2]);
+  });
+  await sleep(1); // list: 10, 20, 30, 3, 4 -> 40, 2
+  print('replaceAll keeps identity: ${values == original}'); // replaceAll keeps identity: true
+  // Assignment changes the signal's list reference and recollects dependencies.
+  Reactive.update(() => {
+    values = [7, 8];
+  });
+  await sleep(1); // list: 40, 2 -> 7, 8
+  print('assignment changes identity: ${values != original}'); // assignment changes identity: true
+  // The observer now follows the new list, so this old-list update has no effect.
+  Reactive.update(() => {
+    original.push(99);
+  });
+  await sleep(1);
+  print('old list detached: callbacks=${callbacks}'); // old list detached: callbacks=3
+  subscription.dispose();
+}

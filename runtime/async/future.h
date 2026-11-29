@@ -38,6 +38,7 @@ class FutureCompletionEndpoint;
 class FutureObservation;
 struct FutureTaskRun;
 class FutureRunScope;
+class ReactiveContext;
 
 enum class FutureState : std::uint8_t { Pending, Succeeded, Failed };
 enum class FutureCompletionError : std::uint8_t {
@@ -199,6 +200,7 @@ class Future final {
 // 一次主程序的任务归属；关闭后只释放捕获资源，不恢复脚本续延。
 struct FutureTaskRun final {
  private:
+  friend class ReactiveGraph;
   friend class Future;
   friend class FutureScheduler;
   friend class FutureRunScope;
@@ -371,6 +373,9 @@ class FutureScheduler final {
   [[nodiscard]] std::weak_ptr<std::counting_semaphore<>> wakeup() const noexcept { return wakeup_; }
 
  private:
+  friend class Isolate;
+  friend struct ReactiveObserver;
+  friend class ReactiveGraph;
   friend class Future;
   friend class Timer;
   friend class HostEventSource;
@@ -383,6 +388,7 @@ class FutureScheduler final {
   void CloseRunEndpoints(const FutureTaskRun& run);
   void CloseObservations();
   absl::flat_hash_set<FutureObservation::State*> observations_;
+  ReactiveContext* reactivity_ = nullptr;
   ExternalResources external_resources_;
   std::atomic_size_t host_accesses_{0};
   void RetireCompletionEndpoint(std::uint64_t identity);
@@ -402,6 +408,7 @@ class FutureScheduler final {
     }
   };
 
+  [[nodiscard]] bool HasReactiveWork() const noexcept;
   void DrainMicrotasks(const std::function<bool()>& pending);
   [[nodiscard]] Timer ScheduleTimer(std::chrono::milliseconds delay,
                                     std::chrono::milliseconds interval,

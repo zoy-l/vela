@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/syntax/ast_clone.h"
 #include "compiler/frontend/syntax/lexer.h"
@@ -17,6 +18,71 @@
 
 namespace vela::frontend {
 namespace {
+
+TEST(ParserTest, ReactiveDeclarationsKeepTheirStorageAndDeferredBodiesWhenCloned) {
+  const auto parsed = ParseSource(R"(
+class Counter {
+  signal #count: int = 1;
+  computed twice = this.#count * 2;
+  computed label: string { return 'count'; }
+}
+func main(): void {
+  signal count = 1;
+  computed twice = count * 2;
+  computed total: int { let sum = 0; sum += count; return sum; }
+}
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty());
+  const auto copy = CloneProgram(parsed.program, SourceLocation{});
+  const auto& fields = copy.classes.front().fields;
+  ASSERT_EQ(fields.size(), 3U);
+  EXPECT_EQ(fields[0].reactivity, Reactivity::Signal);
+  EXPECT_EQ(fields[0].visibility, Visibility::Private);
+  EXPECT_EQ(fields[1].reactivity, Reactivity::Computed);
+  EXPECT_EQ(fields[1].binding, BindingKind::Constant);
+  EXPECT_FALSE(copy.classes.front().IsConstructorField(fields[1]));
+  const auto& expression = *fields[1].initializer;
+  ASSERT_EQ(expression.kind, Expression::Kind::Lambda);
+  ASSERT_NE(expression.function, nullptr);
+  EXPECT_TRUE(expression.function->parameters.empty());
+  EXPECT_FALSE(expression.function->is_async);
+  ASSERT_EQ(expression.function->body->statements.size(), 1U);
+  EXPECT_EQ(expression.function->body->statements.front()->kind, Statement::Kind::Return);
+  const auto& locals = copy.functions.front().body->statements;
+  ASSERT_EQ(locals.size(), 3U);
+  EXPECT_EQ(locals[0]->reactivity, Reactivity::Signal);
+  EXPECT_EQ(locals[1]->reactivity, Reactivity::Computed);
+  EXPECT_EQ(locals[2]->expression->function->return_type.ToString(), "int");
+  EXPECT_EQ(locals[2]->expression->function->body->statements.size(), 3U);
+}
+
+TEST(ParserTest, ReactiveKeywordsRemainOrdinaryNamesOutsideDeclarationPositions) {
+  const auto parsed = ParseSource(R"(
+class Names { signal: int; computed: int; }
+func signal(computed: int): int { return computed; }
+func main(): void { const computed = signal(1); print(computed); }
+)");
+  EXPECT_TRUE(parsed.diagnostics.empty());
+}
+
+TEST(ParserTest, ReactiveDeclarationsRejectUnsupportedScopesAndStorageCombinations) {
+  for (const auto* const source : {
+           "signal value = 1;",
+           "computed value = 1;",
+           "struct S { signal value: int = 1; }",
+           "class C { static signal value: int = 1; }",
+           "class C { signal static value: int = 1; }",
+           "class C { const signal value: int = 1; }",
+           "class C { signal const value: int = 1; }",
+           "class C { computed signal value: int = 1; }",
+           "class C { signal method(): int { return 1; } }",
+           "func main(): void { computed value { return 1; } }",
+           "class C { computed value { return 1; } }",
+       }) {
+    SCOPED_TRACE(source);
+    EXPECT_FALSE(ParseSource(source).diagnostics.empty());
+  }
+}
 
 TEST(ParserTest, StructDeclarationsAndClonesKeepValueSemanticsAndMembers) {
   const auto parsed = ParseSource(R"(

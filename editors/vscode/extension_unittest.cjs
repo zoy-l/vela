@@ -142,7 +142,10 @@ test("extension connection initializes, formats, publishes diagnostics and shuts
     append: text => logs.push(text), appendLine: text => logs.push(text)
   }, { set: (key, value) => diagnostics.set(key.toString(), value) });
   context.after(async () => { await connection.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
-  await connection.ready;
+  const capabilities = await connection.ready;
+  assert.ok(capabilities.semanticTokensProvider.legend.tokenTypes.includes("keyword"));
+  assert.ok(capabilities.semanticTokensProvider.legend.tokenTypes.includes("property"));
+  assert.ok(capabilities.semanticTokensProvider.legend.tokenModifiers.includes("readonly"));
   connection.notify("textDocument/didOpen", { textDocument: {
     uri, version: 1, languageId: "vela", text: "func main():int{return 42;}"
   }});
@@ -196,11 +199,13 @@ test("VS Code symbol providers synchronize text, map protocol results and discar
   const originalDocuments = mock.workspace.textDocuments;
   testContext.after(() => { mock.workspace.textDocuments = originalDocuments; });
   const providers = {};
+  const protocolLegend = { tokenTypes: ["property", "keyword", "variable"], tokenModifiers: ["readonly", "declaration"] };
+  const protocolTokens = [0, 0, 6, 1, 0, 0, 7, 4, 0, 1];
   mock.languages = {
     registerDocumentSemanticTokensProvider(selector, provider, legend) {
       assert.equal(selector.language, "vela");
-      assert.deepEqual(Array.from(legend.tokenTypes), ["class", "interface", "enum", "type", "typeParameter", "enumMember", "struct", "variable", "parameter"]);
-      assert.deepEqual(Array.from(legend.tokenModifiers), ["declaration", "defaultLibrary", "readonly"]);
+      assert.deepEqual(Array.from(legend.tokenTypes), protocolLegend.tokenTypes);
+      assert.deepEqual(Array.from(legend.tokenModifiers), protocolLegend.tokenModifiers);
       providers.semantic = provider;
       return { dispose() {} };
     },
@@ -259,7 +264,7 @@ test("VS Code symbol providers synchronize text, map protocol results and discar
     if (stale) staleDocument.version++;
     if (method.endsWith("semanticTokens/full")) {
       assert.equal(params.textDocument.uri, "file:///test.vela");
-      return { data: [0, 0, 4, 0, 1] };
+      return { data: protocolTokens };
     }
     if (method.endsWith("documentLink")) {
       assert.equal(params.textDocument.uri, "file:///test.vela");
@@ -288,7 +293,7 @@ test("VS Code symbol providers synchronize text, map protocol results and discar
       : { uri: "file:///library.vela", range };
   }};
   const context = { subscriptions: [] };
-  const refreshLinks = registerSymbolProviders(context, client, async () => { events.push("flush"); });
+  const refreshLinks = registerSymbolProviders(context, client, async () => { events.push("flush"); }, protocolLegend);
   assert.equal(context.subscriptions.length, 10);
   const completions = await providers.completion.provideCompletionItems(document, position, token);
   assert.equal(completions[0].label, "value:");
@@ -315,7 +320,7 @@ test("VS Code symbol providers synchronize text, map protocol results and discar
   assert.deepEqual(renamed.replacements[0].range.values, [2, 3, 2, 7]);
   assert.equal(renamed.replacements[0].newText, "Element");
   const semantic = await providers.semantic.provideDocumentSemanticTokens(document, token);
-  assert.deepEqual(Array.from(semantic.data), [0, 0, 4, 0, 1]);
+  assert.deepEqual(Array.from(semantic.data), protocolTokens);
   const links = await providers.links.provideDocumentLinks(document, token);
   assert.equal(links[0].target.toString(), "file:///library.vela");
   assert.equal(links[0].tooltip, "Open imported Vela module");

@@ -61,6 +61,8 @@ reflection::TypeKind ReflectedKind(ReflectedType type) noexcept {
   switch (constraint.object_kind) {
     case ObjectKind::Array:
       return TypeKind::Array;
+    case ObjectKind::ReactiveList:
+      return TypeKind::ReactiveList;
     case ObjectKind::Collection:
       return constraint.collection->values ? TypeKind::Map : TypeKind::Set;
     case ObjectKind::MutableString:
@@ -137,8 +139,9 @@ std::expected<ReflectedTypeDescription, ExecutionStatus> DescribeReflectedType(
       BuiltinTypeName(vela::LanguageTypeKind::RegExpMatch),
       "Struct",
       BuiltinTypeName(vela::LanguageTypeKind::Never),
+      BuiltinTypeName(vela::LanguageTypeKind::ReactiveList),
   });
-  static_assert(kNames.size() == static_cast<std::size_t>(reflection::TypeKind::Never) + 1);
+  static_assert(kNames.size() == static_cast<std::size_t>(reflection::TypeKind::ReactiveList) + 1);
   const auto& constraint = type.constraint;
   const auto is_nominal = constraint.nominal != nullptr || constraint.interface != nullptr;
   ReflectedTypeDescription result{

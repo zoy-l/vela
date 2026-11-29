@@ -1,0 +1,286 @@
+#include "compiler/native/function_emitter.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Type.h>
+#include <llvm/Support/Casting.h>
+#include <llvm/Support/ModRef.h>
+
+#include "base/builtin.h"
+#include "base/native_program_mode.h"
+#include "compiler/frontend/typing/semantic_model.h"
+#include "compiler/frontend/typing/type_names.h"
+#include "compiler/ir/analysis.h"
+#include "compiler/ir/ir.h"
+#include "compiler/native/compile_options.h"
+#include "compiler/native/map_analysis.h"
+#include "compiler/native/native_values.h"
+#include "compiler/native/struct_values.h"
+#include "runtime/native/native_abi.h"
+#include "runtime/native/native_memory_layout.h"
+#include "runtime/native/native_symbols.h"
+
+namespace vela::compiler::native {
+
+std::size_t FunctionEmitter::PlanCollectionStorage() {
+  if (program_.native_mode != NativeProgramMode::Closed || !roots_.bounded_polls) {
+    return 0;
+  }
+  map_lookup_pairs_ = FindMapLookups(source_, program_.functions);
+  std::vector<bool> allocated(source_.instructions.size());
+  std::size_t bytes = 0;
+  const auto alignment = runtime::kNativeFrameAlignment;
+  const auto lookup_bytes =
+      ((runtime::NativeMemoryLayout::kMapLookupBytes + alignment - 1) / alignment) * alignment;
+  for (std::size_t index = 0; index < map_lookup_pairs_.size(); ++index) {
+    auto& get = map_lookup_pairs_[index];
+    if (!get) {
+      continue;
+    }
+    const auto& instruction = source_.instructions[*get];
+    const auto& key = source_.value_types[instruction.lhs + 1];
+    const auto& value = source_.value_types[instruction.dst];
+    const auto& stored = source_.value_types[source_.instructions[index].lhs + 2];
+    if (key.kind != Kind::String || key.nullable || value.kind != Kind::Int || !value.nullable ||
+        stored.kind != Kind::Int || stored.nullable) {
+      get.reset();
+      continue;
+    }
+    if (!allocated[*get]) {
+      allocated[*get] = true;
+      bytes += lookup_bytes;
+    }
+  }
+  for (std::size_t index = 0; index < source_.instructions.size(); ++index) {
+    const auto& instruction = source_.instructions[index];
+    if (allocated[index] || !ir::IsBuiltinCall(instruction, Builtin::MapGet)) {
+      continue;
+    }
+    const auto& key = source_.value_types[instruction.lhs + 1];
+    if (!key.nullable && (key.kind == Kind::Int || key.kind == Kind::String)) {
+      has_collection_result_ = true;
+      bytes += sizeof(runtime::NativeValue);
+      break;
+    }
+  }
+  return bytes;
+}
+
+void FunctionEmitter::CacheCollectionStorage() {
+  if (placement_ != NativeCodePlacement::Linked ||
+      program_.native_mode != NativeProgramMode::Closed || !roots_.bounded_polls) {
+    return;
+  }
+  if (has_collection_result_) {
+    // 查询输出独占帧中的暂存地址，不向惰性初始化或失败封套暴露；内联后可提升为 SSA。
+    collection_result_ = AllocateAuxiliary(sizeof(runtime::NativeValue));
+  }
+  const auto& lookups = map_lookup_pairs_;
+  map_lookups_.resize(source_.instructions.size());
+  for (std::size_t index = 0; index < lookups.size(); ++index) {
+    const auto& source = lookups[index];
+    if (!source) {
+      continue;
+    }
+    const auto get = *source;
+    auto*& lookup = map_lookups_[get];
+    if (lookup == nullptr) {
+      lookup = AllocateAuxiliary(runtime::NativeMemoryLayout::kMapLookupBytes);
+    }
+    map_lookups_[index] = lookup;
+  }
+}
+
+void FunctionEmitter::EmitLocatedMapBuiltin(const ir::Instruction& instruction,
+                                            Builtin builtin,
+                                            llvm::Value* map) {
+  const auto& value_type =
+      source_.value_types[builtin == Builtin::MapGet ? instruction.dst : instruction.lhs + 2];
+  auto* pointer = builder_.getPtrTy();
+  auto* key = Reference(instruction.lhs + 1);
+  if (builtin == Builtin::MapGet) {
+    auto get =
+        module_.getOrInsertFunction(runtime::kNativeStringIntMapGetSymbol, builder_.getInt8Ty(),
+                                    pointer, pointer, pointer, pointer);
+    auto& function = *llvm::cast<llvm::Function>(get.getCallee());
+    function.setMemoryEffects(llvm::MemoryEffects::readOnly().getWithModRef(
+        llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
+    function.addParamAttr(1, llvm::Attribute::ReadOnly);
+    function.addParamAttr(2, llvm::Attribute::WriteOnly);
+    function.addParamAttr(2, llvm::Attribute::NoAlias);
+    function.addParamAttr(3, llvm::Attribute::WriteOnly);
+    function.addParamAttr(3, llvm::Attribute::NoAlias);
+    auto* present = builder_.CreateICmpNE(
+        builder_.CreateCall(get, {map, key, result_, map_lookups_[instruction_index_]}),
+        builder_.getInt8(0));
+    auto* value = builder_.CreateLoad(builder_.getInt64Ty(), result_);
+    Store(instruction.dst, MakeOptional(builder_, present, value, value_type), value_type);
+  } else {
+    auto* location = map_lookups_[instruction_index_];
+    auto* value_slot = builder_.CreateLoad(
+        pointer, ByteAddress(location, runtime::NativeMemoryLayout::kMapLookupIntegerValue));
+    auto& context = module_.getContext();
+    auto* update = llvm::BasicBlock::Create(context, "map.update", body_);
+    auto* insert = llvm::BasicBlock::Create(context, "map.insert", body_);
+    auto* done = llvm::BasicBlock::Create(context, "map.stored", body_);
+    builder_.CreateCondBr(builder_.CreateIsNotNull(value_slot), update, insert);
+    builder_.SetInsertPoint(update);
+    builder_.CreateStore(Payload(instruction.lhs + 2), value_slot);
+    builder_.CreateBr(done);
+    builder_.SetInsertPoint(insert);
+    PrepareInlineRuntimeCall();
+    auto set =
+        module_.getOrInsertFunction(runtime::kNativeStringIntMapSetSymbol, builder_.getInt8Ty(),
+                                    pointer, pointer, pointer, builder_.getInt64Ty(), pointer);
+    CheckStatus(builder_.CreateCall(set, {
+                                             body_->getArg(0),
+                                             map,
+                                             key,
+                                             Payload(instruction.lhs + 2),
+                                             location,
+                                         }));
+    builder_.CreateBr(done);
+    builder_.SetInsertPoint(done);
+    Store(instruction.dst, builder_.getFalse(),
+          {.kind = Kind::Null, .name = frontend::kNullTypeName});
+  }
+}
+
+llvm::Value* FunctionEmitter::BorrowStructKey(ir::RegisterId reg) {
+  const auto& type = source_.value_types.at(reg);
+  auto* value = Load(reg);
+  auto* absent = builder_.GetInsertBlock();
+  llvm::BasicBlock* done = nullptr;
+  if (type.nullable) {
+    auto& context = module_.getContext();
+    auto* present = llvm::BasicBlock::Create(context, "key.present", body_);
+    done = llvm::BasicBlock::Create(context, "key.borrowed", body_);
+    builder_.CreateCondBr(IsPresent(builder_, value, type), present, done);
+    builder_.SetInsertPoint(present);
+  }
+  // 直接按 Value-record 契约写入帧暂存区；helper 同步借用且不分配、不保留地址。
+  auto* payload = PayloadOf(builder_, value, type);
+  const auto& slots = type.value_layout->slots;
+  for (unsigned index = 0; index < slots.size(); ++index) {
+    Pack(EncodeStructSlot(builder_, builder_.CreateExtractValue(payload, index), slots[index]),
+         index);
+  }
+  if (done == nullptr) {
+    return arguments_;
+  }
+  auto* present = builder_.GetInsertBlock();
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+  auto* fields = builder_.CreatePHI(builder_.getPtrTy(), 2);
+  fields->addIncoming(llvm::ConstantPointerNull::get(builder_.getPtrTy()), absent);
+  fields->addIncoming(arguments_, present);
+  return fields;
+}
+
+void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instruction,
+                                                    Builtin builtin,
+                                                    llvm::Value* collection) {
+  const auto key_reg = instruction.lhs + 1;
+  const auto& type = source_.value_types.at(key_reg);
+  const auto owner =
+      std::ranges::find(program_.classes, frontend::NonNullableTypeName(type), &ir::Class::name);
+  auto* index = builder_.getInt32(static_cast<std::uint32_t>(owner - program_.classes.begin()));
+  auto* fields = BorrowStructKey(key_reg);
+  auto* pointer = builder_.getPtrTy();
+  if (builtin == Builtin::CollectionHas) {
+    auto has =
+        module_.getOrInsertFunction(runtime::kNativeStructCollectionHasSymbol, builder_.getInt8Ty(),
+                                    pointer, pointer, builder_.getInt32Ty(), pointer);
+    llvm::cast<llvm::Function>(has.getCallee())->setMemoryEffects(llvm::MemoryEffects::readOnly());
+    auto* found = builder_.CreateICmpNE(
+        builder_.CreateCall(has, {ProgramData(), collection, index, fields}), builder_.getInt8(0));
+    Store(instruction.dst, found, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    return;
+  }
+  auto get = module_.getOrInsertFunction(runtime::kNativeStructMapGetSymbol, builder_.getVoidTy(),
+                                         pointer, pointer, builder_.getInt32Ty(), pointer, pointer);
+  auto& function = *llvm::cast<llvm::Function>(get.getCallee());
+  function.setMemoryEffects(llvm::MemoryEffects::readOnly().getWithModRef(
+      llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
+  function.addParamAttr(0, llvm::Attribute::ReadOnly);
+  function.addParamAttr(3, llvm::Attribute::ReadOnly);
+  function.addParamAttr(4, llvm::Attribute::WriteOnly);
+  function.addParamAttr(4, llvm::Attribute::NoAlias);
+  builder_.CreateCall(get, {ProgramData(), collection, index, fields, result_});
+  Unpack(instruction.dst);
+}
+
+void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin) {
+  auto* map = Reference(instruction.lhs);
+  CheckReference(map);
+  if (ir::HasBorrowedCollectionKey(source_, instruction)) {
+    EmitBorrowedCollectionBuiltin(instruction, builtin, map);
+    return;
+  }
+  if (builtin != Builtin::CollectionHas && !map_lookups_.empty() &&
+      map_lookups_[instruction_index_] != nullptr) {
+    EmitLocatedMapBuiltin(instruction, builtin, map);
+    return;
+  }
+  auto* pointer = builder_.getPtrTy();
+  if (builtin == Builtin::MapSet) {
+    auto* key = Pack(Encode(instruction.lhs + 1), 0);
+    auto set = module_.getOrInsertFunction(runtime::kNativeMapSetSymbol, builder_.getInt8Ty(),
+                                           pointer, pointer, pointer, pointer);
+    auto* value = Pack(Encode(instruction.lhs + 2), 1);
+    CheckStatus(builder_.CreateCall(set, {body_->getArg(0), map, key, value}));
+    Store(instruction.dst, builder_.getFalse(),
+          {.kind = Kind::Null, .name = frontend::kNullTypeName});
+    return;
+  }
+  const auto membership = builtin == Builtin::CollectionHas;
+  const auto key_reg = instruction.lhs + 1;
+  const auto& type = source_.value_types[key_reg];
+  const auto scalar_key = !type.nullable && (type.kind == Kind::Int || type.kind == Kind::String);
+  auto symbol = membership ? runtime::kNativeCollectionHasSymbol : runtime::kNativeMapGetSymbol;
+  llvm::Type* key_type = pointer;
+  llvm::Value* key = nullptr;
+  if (type.kind == Kind::Int && !type.nullable) {
+    symbol = membership ? runtime::kNativeIntegerCollectionHasSymbol
+                        : runtime::kNativeIntegerMapGetSymbol;
+    key_type = builder_.getInt64Ty();
+    key = Payload(key_reg);
+  } else if (type.kind == Kind::String && !type.nullable) {
+    symbol =
+        membership ? runtime::kNativeStringCollectionHasSymbol : runtime::kNativeStringMapGetSymbol;
+    key = Reference(key_reg);
+  } else {
+    key = Pack(Encode(key_reg), 0);
+  }
+  if (membership) {
+    auto has = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, key_type);
+    auto& function = *llvm::cast<llvm::Function>(has.getCallee());
+    function.setMemoryEffects(llvm::MemoryEffects::readOnly());
+    auto* found = builder_.CreateICmpNE(builder_.CreateCall(has, {map, key}), builder_.getInt8(0));
+    Store(instruction.dst, found, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    return;
+  }
+  auto get = module_.getOrInsertFunction(symbol, builder_.getVoidTy(), pointer, key_type, pointer);
+  auto& function = *llvm::cast<llvm::Function>(get.getCallee());
+  function.setMemoryEffects(llvm::MemoryEffects::readOnly().getWithModRef(
+      llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
+  if (key_type->isPointerTy()) {
+    function.addParamAttr(1, llvm::Attribute::ReadOnly);
+  }
+  function.addParamAttr(2, llvm::Attribute::WriteOnly);
+  function.addParamAttr(2, llvm::Attribute::NoAlias);
+  auto* output = collection_result_ != nullptr && scalar_key ? collection_result_ : result_;
+  builder_.CreateCall(get, {map, key, output});
+  UnpackFrom(instruction.dst, output);
+}
+
+}  // namespace vela::compiler::native

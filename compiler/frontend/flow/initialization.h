@@ -21,6 +21,7 @@ struct ConstructorInitializationFacts final {
   const absl::flat_hash_set<const Expression*>* non_completing_expressions{};
   bool has_explicit_super_call = false;
   const ConstructorObservation* base_observation = nullptr;
+  absl::flat_hash_set<const Expression*>* initializing_signal_fields = nullptr;
 };
 
 [[nodiscard]] Diagnostics CheckConstructorInitialization(

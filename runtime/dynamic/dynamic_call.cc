@@ -1,5 +1,6 @@
 #include "runtime/dynamic/dynamic_call.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -23,12 +24,14 @@ namespace vela::runtime {
 
 std::expected<Value, ExecutionStatus> CreateDynamicCallPlan(Heap& heap,
                                                             const DynamicCallPlan& plan) {
-  const RootRange root(heap, &plan.value, 1, std::nullopt);
-  auto* storage = heap.AllocateValueSlots(2);
+  const std::array retained{plan.value, plan.place};
+  const RootRange root(heap, retained.data(), retained.size(), std::nullopt);
+  auto* storage = heap.AllocateValueSlots(3);
   if (storage == nullptr) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
   heap.SetValueSlot(*storage, 0, plan.value);
+  heap.SetValueSlot(*storage, 2, plan.place);
   if (plan.method) {
     heap.SetValueSlot(*storage, 1, Value::Integer(*plan.method));
   }
@@ -42,6 +45,7 @@ DynamicCallPlan ReadDynamicCallPlan(Value value) {
       .value = storage.front(),
       .method = method.IsNull() ? std::nullopt
                                 : std::optional(static_cast<std::uint32_t>(method.AsInteger())),
+      .place = storage[2],
   };
 }
 
@@ -102,7 +106,7 @@ std::expected<Value, ExecutionStatus> PackRest(
     if (!value) {
       return value;
     }
-    if (!Heap::IsValueOfType(*value, type.element)) {
+    if (!Heap::IsValueOfType(*value, type.value_type())) {
       return std::unexpected(ExecutionStatus::InvalidCast);
     }
     std::ignore = heap.SetElement(*array, item, UnboxDynamicValue(*value, type.element));

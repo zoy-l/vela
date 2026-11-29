@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -63,7 +64,8 @@ std::expected<Value, ExecutionStatus> InvokeBoundTarget(NativeExecution& executi
                                                         const BoundArguments& bound,
                                                         Arguments& input,
                                                         std::optional<Value> receiver,
-                                                        NativeArgumentPresence presence) {
+                                                        NativeArgumentPresence presence,
+                                                        const NativeStructPlace* place) {
   auto& heap = execution.isolate().heap();
   const auto count = bound.source_indices.size();
   const auto hidden = receiver ? 1U : 0U;
@@ -98,6 +100,12 @@ std::expected<Value, ExecutionStatus> InvokeBoundTarget(NativeExecution& executi
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
   std::ranges::transform(values, encoded.values().begin(), EncodeNativeValue);
+  if (place != nullptr) {
+    encoded.values().front() = {
+        .payload = std::bit_cast<std::uintptr_t>(place),
+        .kind = NativeValueKind::StructPlace,
+    };
+  }
   return InvokeNativeTarget(execution, function, encoded.values());
 }
 
@@ -196,7 +204,9 @@ std::expected<Value, ExecutionStatus> ConvertCallbackArgument(const NativeInstan
                                                               Value value) {
   const auto& declared = instance.layouts().types.at(parameter.type);
   const auto optional = parameter.IsOptional() && !parameter.HasDefault();
-  if (const auto* array = declared.array; array != nullptr) {
+  // 元素布局同时服务 T[] 和 Reactive.list；普通数组的参数快路径不能接收列表。
+  if (const auto* array = declared.array;
+      array != nullptr && declared.object_kind == ObjectKind::Array) {
     // 规范数组布局完整表达容器约束；无需 nominal、enum 或 callable 转换。
     if (value.IsNull() && (declared.nullable || optional)) {
       return value;
@@ -294,8 +304,8 @@ std::expected<void, ExecutionStatus> CompleteCallableArguments(
     std::span<Value> omitted_roots) {
   const auto parameters = function.parameters.values();
   for (auto index = plan.supplied; index < plan.logical; ++index) {
-    const auto omitted = MakeOmittedCallbackArgument(
-        heap, instance, parameters[index - function.hidden_parameters]);
+    const auto omitted =
+        MakeOmittedCallbackArgument(heap, instance, parameters[index - function.hidden_parameters]);
     if (!omitted) {
       return std::unexpected(omitted.error());
     }
@@ -428,9 +438,10 @@ std::expected<Value, ExecutionStatus> InvokeBoundNativeTarget(NativeExecution& e
                                                               const CallSignature& signature,
                                                               const BoundArguments& bound,
                                                               HeapObject& arguments,
-                                                              std::optional<Value> receiver) {
+                                                              std::optional<Value> receiver,
+                                                              const NativeStructPlace* place) {
   return InvokeBoundTarget(execution, function, signature, bound, arguments, receiver,
-                           NativeArgumentPresence::Absent);
+                           NativeArgumentPresence::Absent, place);
 }
 
 std::expected<Value, ExecutionStatus> InvokeBoundNativeTarget(NativeExecution& execution,
@@ -440,7 +451,8 @@ std::expected<Value, ExecutionStatus> InvokeBoundNativeTarget(NativeExecution& e
                                                               std::span<const Value> arguments,
                                                               std::optional<Value> receiver,
                                                               NativeArgumentPresence presence) {
-  return InvokeBoundTarget(execution, function, signature, bound, arguments, receiver, presence);
+  return InvokeBoundTarget(execution, function, signature, bound, arguments, receiver, presence,
+                           nullptr);
 }
 
 std::expected<HeapObject*, ExecutionStatus> AllocateNativeCallable(

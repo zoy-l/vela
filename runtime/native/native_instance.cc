@@ -1,5 +1,6 @@
 #include "runtime/native/native_instance.h"
 #include "base/inline_layout.h"
+#include "base/reactivity.h"
 #include "runtime/isolate/external_resources.h"
 
 #include <algorithm>
@@ -91,6 +92,9 @@ std::string Text(NativeText text) {
 }
 
 std::uint32_t NativeFieldSlots(const NativeImage& image, const NativeFieldDescription& field) {
+  if ((field.flags & kNativeComputedField) != 0) {
+    return 1;
+  }
   const auto& type = image.types.values()[field.type];
   if (type.kind != static_cast<std::uint32_t>(layout::Type::Kind::Class)) {
     return 1;
@@ -404,11 +408,25 @@ void BindClassValueFields(const NativeImage& image,
     const auto& type = layouts.types[field.type];
     const auto* nominal = type.nominal;
     const auto* nested =
-        nominal != nullptr && nominal->IsStruct() ? nominal->fixed_layout() : nullptr;
+        (field.flags & kNativeComputedField) == 0 && nominal != nullptr && nominal->IsStruct()
+            ? nominal->fixed_layout()
+            : nullptr;
     if (layout.storage() == ClassStorage::Reloadable) {
       offset = RequireFieldIndex(layout, field.declaration);
     }
-    const ValueField value{.offset = offset, .layout = nested, .nullable = type.nullable};
+    auto reactivity = Reactivity::None;
+    if ((field.flags & kNativeComputedField) != 0) {
+      reactivity = Reactivity::Computed;
+    } else if ((field.flags & kNativeSignalField) != 0) {
+      reactivity = Reactivity::Signal;
+    }
+    const ValueField value{
+        .offset = offset,
+        .layout = nested,
+        .nullable = type.nullable,
+        .declaration = field.declaration,
+        .reactivity = reactivity,
+    };
     if (layout.IsStruct()) {
       fields.push_back(value);
       // struct 内部只保存叶子和可空存在位；空嵌套值没有对象字段的占位槽。

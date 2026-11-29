@@ -109,6 +109,15 @@ void Lowerer::RegisterBuiltinReceiverMember(const frontend::TypeDescriptor& rece
       RegisterBuiltinMember(receiver, name, Builtin::ArrayJoin,
                             frontend::BuiltinSignature(Builtin::ArrayJoin), MemberKind::Method);
     }
+  } else if (receiver.kind == Kind::ReactiveList) {
+    if (const auto algorithm = frontend::FindArrayAlgorithm(name);
+        algorithm && (name == "map" || name == "filter" || name == "sort")) {
+      RegisterArrayAlgorithmMember(receiver, name, *algorithm);
+    } else if (const auto method = frontend::ResolveReactiveListBuiltin(
+                   receiver, name, model_.array_elements.at(receiver.name))) {
+      RegisterBuiltinMember(receiver, name, method->operation, method->signature,
+                            MemberKind::Method);
+    }
   } else if (receiver.kind == Kind::Set || receiver.kind == Kind::Map) {
     const auto method = frontend::ResolveCollectionBuiltin(
         receiver, model_.generic_arguments.at(receiver.name), name);
@@ -132,7 +141,12 @@ Function Lowerer::CreateMemberFunction(const frontend::TypeDescriptor& receiver,
   auto& call = *function.signature;
   call.hidden_parameters = 1;
   for (const auto& parameter : signature.parameters) {
-    const auto type = parameter.rest ? receiver : parameter.type;
+    auto type = parameter.type;
+    if (parameter.rest) {
+      type = receiver.kind == Kind::ReactiveList
+                 ? frontend::MakeArrayType(model_.array_elements.at(receiver.name))
+                 : receiver;
+    }
     call.parameters.push_back({
         .name = parameter.name,
         .type = RegisterRuntimeType(type),
@@ -164,6 +178,15 @@ void Lowerer::RegisterBuiltinMember(const frontend::TypeDescriptor& receiver,
   const auto base = AllocateRegisterWindow(arity, {});
   Emit({.opcode = Opcode::Move, .dst = base, .lhs = 0, .location = {}});
   LowerBuiltinDefaults(builtin, base, {});
+  if (builtin == Builtin::ReactiveListSplice) {
+    const auto type = frontend::MakeArrayType(model_.array_elements.at(receiver.name));
+    Emit({
+        .opcode = Opcode::NewArray,
+        .dst = base + 3,
+        .index = RegisterArrayType(type),
+        .location = {},
+    });
+  }
   builtin = PrepareArrayMutation(builtin, base, 0, {});
   if (builtin == Builtin::ArraySplice) {
     const auto missing_start = function.instructions.size();

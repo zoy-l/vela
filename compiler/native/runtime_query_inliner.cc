@@ -1,0 +1,122 @@
+#include "compiler/native/runtime_query_inliner.h"
+
+#include <algorithm>
+#include <expected>
+#include <string>
+#include <utility>
+
+#include <llvm/ADT/StringRef.h>
+#include <llvm/ADT/StringSet.h>
+#include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/InstrTypes.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Linker/Linker.h>
+#include <llvm/Support/Casting.h>
+#include <llvm/Support/Error.h>
+#include <llvm/Support/MemoryBufferRef.h>
+#include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/IPO/Internalize.h>
+
+#include "runtime/native_build_identity.h"
+#include "runtime/native_collection_queries.h"
+
+namespace vela::compiler::native {
+namespace {
+
+static_assert(query_resource::kBuildIdentity == runtime::kNativeBuildIdentity);
+
+bool HasPortableBody(const llvm::Function& function) {
+  return std::ranges::none_of(llvm::instructions(function), [](const auto& instruction) {
+    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    if (call == nullptr) {
+      return false;
+    }
+    const auto* target = call->getCalledFunction();
+    return call->isInlineAsm() || (target != nullptr && target->isIntrinsic() &&
+                                   llvm::Intrinsic::isTargetIntrinsic(target->getIntrinsicID()));
+  });
+}
+
+void PrepareQueries(llvm::Module& library, llvm::StringSet<>& definitions) {
+  for (const auto& value : library.global_values()) {
+    if (!value.isDeclaration()) {
+      definitions.insert(value.getName());
+    }
+  }
+  for (auto& function : library) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    // Clang 的构建 CPU 属性也覆盖纯标量函数。没有目标专用操作的 IR 可由
+    // AOT 的通用目标重新合法化；实际 ISA 操作继续保留自己的目标契约。
+    if (HasPortableBody(function)) {
+      function.removeFnAttr("target-cpu");
+      function.removeFnAttr("target-features");
+      function.removeFnAttr("tune-cpu");
+    }
+    if (!function.hasFnAttribute(llvm::Attribute::NoInline) &&
+        !function.hasFnAttribute(llvm::Attribute::OptimizeNone)) {
+      function.addFnAttr(llvm::Attribute::AlwaysInline);
+    }
+  }
+}
+
+}  // namespace
+
+std::expected<void, std::string> ImportRuntimeQueries(llvm::Module& module) {
+  const auto needed = std::ranges::any_of(query_resource::kRoots, [&](const auto name) {
+    const auto* function = module.getFunction(name);
+    return function != nullptr && function->isDeclaration() && !function->use_empty();
+  });
+  if (!needed) {
+    return {};
+  }
+  const llvm::StringRef bytes(query_resource::kBitcode.data(), query_resource::kBitcode.size());
+  auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "vela.runtime.queries"),
+                                       module.getContext());
+  if (!parsed) {
+    return std::unexpected("cannot read runtime query IR: " + llvm::toString(parsed.takeError()));
+  }
+  auto library = std::move(*parsed);
+  const auto& source_target = library->getTargetTriple();
+  const auto& target = module.getTargetTriple();
+  if (library->getDataLayout() != module.getDataLayout() ||
+      source_target.getArch() != target.getArch() || source_target.getOS() != target.getOS() ||
+      source_target.getEnvironment() != target.getEnvironment()) {
+    return std::unexpected("runtime query IR does not match the native target ABI");
+  }
+  if (library->getGlobalVariable("llvm.global_ctors") != nullptr ||
+      library->getGlobalVariable("llvm.global_dtors") != nullptr) {
+    return std::unexpected("runtime query IR must not introduce global initialization");
+  }
+  for (const auto name : query_resource::kRoots) {
+    const auto* implementation = library->getFunction(name);
+    if (implementation == nullptr || implementation->isDeclaration()) {
+      return std::unexpected("missing runtime query implementation: " + std::string(name));
+    }
+    const auto* declaration = module.getFunction(name);
+    if (declaration != nullptr &&
+        (declaration->getFunctionType() != implementation->getFunctionType() ||
+         declaration->getCallingConv() != implementation->getCallingConv())) {
+      return std::unexpected("runtime query signature mismatch: " + std::string(name));
+    }
+  }
+  library->setTargetTriple(target);
+  llvm::StringSet<> definitions;
+  PrepareQueries(*library, definitions);
+  if (llvm::Linker::linkModules(module, std::move(library), llvm::Linker::LinkOnlyNeeded)) {
+    return std::unexpected("cannot link runtime query IR");
+  }
+  // 导入的实现只服务本模块；共享种子等外部声明仍由原运行时拥有。
+  llvm::internalizeModule(module, [&](const llvm::GlobalValue& value) {
+    return !definitions.contains(value.getName());
+  });
+  return {};
+}
+
+}  // namespace vela::compiler::native

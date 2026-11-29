@@ -125,7 +125,8 @@ class NativeArrayEntry final {
     const CallSignature& signature,
     const BoundArguments& bound,
     HeapObject& arguments,
-    std::optional<Value> receiver);
+    std::optional<Value> receiver,
+    const NativeStructPlace* place = nullptr);
 [[nodiscard]] std::expected<Value, ExecutionStatus> InvokeBoundNativeTarget(
     NativeExecution& execution,
     std::uint32_t function,

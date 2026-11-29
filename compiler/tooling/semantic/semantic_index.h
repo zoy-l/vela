@@ -82,6 +82,8 @@ enum class SemanticTokenKind : std::uint8_t {
   Struct,
   Variable,
   Parameter,
+  Keyword,
+  Property,
 };
 inline constexpr auto kSemanticTokenTypes = std::to_array<std::string_view>({
     "class",
@@ -93,6 +95,8 @@ inline constexpr auto kSemanticTokenTypes = std::to_array<std::string_view>({
     "struct",
     "variable",
     "parameter",
+    "keyword",
+    "property",
 });
 inline constexpr auto kSemanticTokenModifiers =
     std::to_array<std::string_view>({"declaration", "defaultLibrary", "readonly"});
@@ -201,6 +205,7 @@ class SemanticIndex final {
     frontend::ExportKind export_kind = frontend::ExportKind::Local;
     frontend::Visibility visibility = frontend::Visibility::Public;
     frontend::MemberStorage storage = frontend::MemberStorage::Instance;
+    frontend::Reactivity reactivity = frontend::Reactivity::None;
   };
   struct Local final {
     std::size_t symbol = 0;
@@ -247,7 +252,8 @@ class SemanticIndex final {
                                                               PositionEncoding encoding) const;
   [[nodiscard]] static std::string HoverSignature(const Completion& completion,
                                                   const std::string& owner,
-                                                  Symbol::Role role);
+                                                  Symbol::Role role,
+                                                  frontend::Reactivity reactivity);
   [[nodiscard]] Key KeyAt(SourceLocation location) const;
   [[nodiscard]] Key TypeReferenceKey(const frontend::TypeName& type) const;
   [[nodiscard]] Scope Extent(const frontend::Statement& statement) const;
@@ -277,6 +283,9 @@ class SemanticIndex final {
   std::string ConstructorParameters(const frontend::Class& declaration,
                                     const frontend::ClassDescriptor* checked) const;
   void CollectClass(const frontend::Class& declaration);
+  void CollectClassFields(const frontend::Class& declaration,
+                          const frontend::ClassDescriptor* checked,
+                          std::size_t class_symbol);
   void CollectInterface(const frontend::Interface& declaration);
   void BindIntrinsicSignature(std::size_t symbol,
                               const frontend::Class& owner,
@@ -320,6 +329,9 @@ class SemanticIndex final {
                            const frontend::TypeDescriptor& type,
                            frontend::MemberStorage storage,
                            std::string_view prefix) const;
+  void AddReactiveListMethods(std::vector<Completion>& result,
+                              const frontend::TypeDescriptor& type,
+                              std::string_view prefix) const;
   void AddContainerCompletions(std::vector<Completion>& result,
                                const frontend::TypeDescriptor& type,
                                std::string_view prefix) const;

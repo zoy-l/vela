@@ -168,6 +168,7 @@ frontend::TypeIdentity DeclarationBinder::Type(const frontend::TypeName& source)
     case frontend::TypeName::Kind::Named:
       result.kind = Kind::Builtin;
       break;
+    case frontend::TypeName::Kind::ReactiveList:
     case frontend::TypeName::Kind::Generic:
       result.kind = Kind::Generic;
       break;
@@ -186,7 +187,8 @@ frontend::TypeIdentity DeclarationBinder::Type(const frontend::TypeName& source)
       std::unreachable();
   }
   if (source.kind == frontend::TypeName::Kind::Named ||
-      source.kind == frontend::TypeName::Kind::Generic) {
+      source.kind == frontend::TypeName::Kind::Generic ||
+      source.kind == frontend::TypeName::Kind::ReactiveList) {
     const auto origin = source_->origins.find(source.name);
     const auto checked = model_->types.find(source.name);
     const auto nominal = checked != model_->types.end() &&

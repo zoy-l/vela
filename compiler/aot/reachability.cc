@@ -210,6 +210,9 @@ void Reachability::VisitFunction(const ir::Function& function, TypeExposure expo
                         [&](std::uint32_t type) { Mark(NodeKind::Type, type, exposure); });
   }
   for (const auto& instruction : function.instructions) {
+    if (instruction.class_index_constant) {
+      Mark(NodeKind::Class, static_cast<std::uint32_t>(instruction.immediate));
+    }
     switch (instruction.opcode) {
       case Opcode::Call:
         Mark(NodeKind::Function, instruction.index);
@@ -228,6 +231,13 @@ void Reachability::VisitFunction(const ir::Function& function, TypeExposure expo
         switch (static_cast<Builtin>(instruction.index)) {
           case Builtin::DynamicMemberGet:
           case Builtin::DynamicMemberSet:
+          case Builtin::DynamicIndexPlace:
+          case Builtin::DynamicMemberPlace:
+          case Builtin::DynamicProjectPlace:
+          case Builtin::DynamicPlaceRead:
+          case Builtin::DynamicPlaceWrite:
+          case Builtin::DynamicPlaceMemberGet:
+          case Builtin::DynamicPlaceResolveCall:
           case Builtin::DynamicResolveCall:
           case Builtin::DynamicCall:
           case Builtin::DynamicMethodCall:
@@ -317,6 +327,7 @@ void Reachability::VisitLayout(const layout::Type& type, TypeExposure exposure) 
       Mark(NodeKind::Interface, type.index, exposure);
       break;
     case Kind::Array:
+    case Kind::ReactiveList:
       Mark(NodeKind::Array, type.index, exposure);
       break;
     case Kind::Set:
@@ -492,6 +503,9 @@ void RemapClassReferences(ir::Program& program, std::span<const std::uint32_t> m
     for (auto& instruction : function.instructions) {
       if (instruction.opcode == Opcode::NewInstance) {
         instruction.index = mapping[instruction.index];
+      }
+      if (instruction.class_index_constant) {
+        instruction.immediate = mapping[static_cast<std::uint32_t>(instruction.immediate)];
       }
     }
   }

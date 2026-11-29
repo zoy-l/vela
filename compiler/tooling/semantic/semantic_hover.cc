@@ -1,3 +1,4 @@
+#include "compiler/frontend/syntax/ast.h"
 #include "compiler/tooling/semantic/semantic_index.h"
 
 #include <cstddef>
@@ -11,8 +12,13 @@ namespace vela::tooling {
 
 std::string SemanticIndex::HoverSignature(const Completion& completion,
                                           const std::string& owner,
-                                          Symbol::Role role) {
+                                          Symbol::Role role,
+                                          frontend::Reactivity reactivity) {
   auto signature = completion.label;
+  if (reactivity != frontend::Reactivity::None) {
+    return std::string(reactivity == frontend::Reactivity::Signal ? "signal " : "computed ") +
+           (owner.empty() ? "" : owner + '.') + signature + ": " + completion.detail;
+  }
   switch (completion.kind) {
     case CompletionKind::Function:
       signature = "func " + signature + completion.detail;
@@ -65,6 +71,7 @@ std::optional<Hover> SemanticIndex::FindHover(std::size_t offset, PositionEncodi
   Completion completion;
   std::string owner;
   auto role = Symbol::Role::Ordinary;
+  auto reactivity = frontend::Reactivity::None;
   const auto symbol = references_.find(Key{0, token->offset});
   if (symbol != references_.end()) {
     const auto& reference = symbol->second;
@@ -72,6 +79,7 @@ std::optional<Hover> SemanticIndex::FindHover(std::size_t offset, PositionEncodi
     completion = declaration.completion;
     owner = declaration.owner;
     role = declaration.role;
+    reactivity = declaration.reactivity;
     const auto kind = completion.kind;
     if (kind == CompletionKind::Method && calls_.contains(Key{0, token->offset})) {
       if (const auto* const signature = FindCallParameters(token->offset)) {
@@ -102,7 +110,7 @@ std::optional<Hover> SemanticIndex::FindHover(std::size_t offset, PositionEncodi
   }
   const auto& source = sources_.front();
   return Hover{
-      .signature = HoverSignature(completion, owner, role),
+      .signature = HoverSignature(completion, owner, role, reactivity),
       .documentation = std::move(completion.documentation),
       .range = source.lines.RangeAt(source.text, token->offset, token->length, encoding),
   };

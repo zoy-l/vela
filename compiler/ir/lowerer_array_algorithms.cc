@@ -200,6 +200,7 @@ Lowerer::LoweredValue Lowerer::LowerArrayAlgorithmBody(const frontend::Expressio
   const auto algorithm = model_.array_algorithms.at(&expression);
   const auto location = expression.location;
   const auto& order = model_.argument_order.at(&expression);
+  const bool reactive = receiver.type.kind == frontend::TypeDescriptor::Kind::ReactiveList;
   const frontend::FunctionDescriptor* signature = nullptr;
   const frontend::Expression* callback_expression = nullptr;
   for (std::size_t index = 0; index < expression.arguments.size(); ++index) {
@@ -220,9 +221,12 @@ Lowerer::LoweredValue Lowerer::LowerArrayAlgorithmBody(const frontend::Expressio
     EmitBuiltinCall(Builtin::ArraySortDefault, result, base, location);
     return {.reg = result, .type = result_type};
   }
+  if (reactive && algorithm == ArrayAlgorithm::Sort) {
+    EmitBuiltinCall(Builtin::ReactiveListCheckWrite, AllocateRegister(location), base, location);
+  }
   const auto& element_type = model_.array_elements.at(receiver.type.name);
   std::optional<Builtin> integer_sort;
-  if (algorithm == ArrayAlgorithm::Sort && native_mode_ == NativeProgramMode::Closed &&
+  if (!reactive && algorithm == ArrayAlgorithm::Sort && native_mode_ == NativeProgramMode::Closed &&
       element_type.kind == frontend::TypeDescriptor::Kind::Int && !element_type.nullable) {
     integer_sort = IntegerSortBuiltin(*callback_expression, *signature);
   }
@@ -280,6 +284,8 @@ Lowerer::LoweredValue Lowerer::LowerArrayAlgorithmBody(const frontend::Expressio
 Lowerer::LoweredValue Lowerer::LowerArraySortTraversal(const ArrayAlgorithmRegisters& inputs,
                                                        const frontend::TypeDescriptor& result_type,
                                                        frontend::SourceLocation location) {
+  const bool reactive = result_type.kind == frontend::TypeDescriptor::Kind::ReactiveList;
+  const auto work_type = reactive ? frontend::MakeArrayType(inputs.element_type) : result_type;
   const auto base = inputs.array;
   const auto length = inputs.length;
   const auto arguments = AllocateRegisterWindow(3, location);
@@ -288,20 +294,26 @@ Lowerer::LoweredValue Lowerer::LowerArraySortTraversal(const ArrayAlgorithmRegis
   Emit({.opcode = Opcode::Move, .dst = arguments + 2, .lhs = length, .location = location});
   const auto work = AllocateRegister(location);
   EmitBuiltinCall(Builtin::ArraySlice, work, arguments, location);
-  RecordValueType(work, result_type);
+  RecordValueType(work, work_type);
   const auto scratch = EmitTemporary({
       .opcode = Opcode::NewDynamicArray,
       .lhs = length,
-      .index = RegisterArrayType(result_type),
+      .index = RegisterArrayType(work_type),
       .location = location,
   });
-  RecordValueType(scratch, result_type);
+  RecordValueType(scratch, work_type);
   const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
   const auto one = EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
   const auto index = EmitTemporary({.opcode = Opcode::Move, .lhs = zero, .location = location});
   auto sorting = inputs;
   sorting.array = work;
   LowerArraySort(sorting, scratch, location);
+  if (reactive) {
+    const std::array commit{base, work};
+    const auto result = AllocateRegister(location);
+    EmitBuiltinCall(Builtin::ReactiveListCommitReorder, result, commit, location);
+    return {.reg = result, .type = result_type};
+  }
   // 比较器读取快照；全部比较成功后才写回原数组。
   Emit({.opcode = Opcode::Move, .dst = index, .lhs = zero, .location = location});
   const auto write = static_cast<std::uint32_t>(current_function_->instructions.size());

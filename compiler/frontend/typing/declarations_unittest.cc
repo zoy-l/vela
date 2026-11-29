@@ -1,7 +1,9 @@
+#include <cstddef>
 #include <string_view>
 
 #include "gtest/gtest.h"
 
+#include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_checker.h"
@@ -11,6 +13,196 @@ namespace vela::frontend {
 namespace {
 
 class DeclarationErrorTest : public testing::TestWithParam<std::string_view> {};
+
+TEST(DeclarationTest, ReactiveLocalsInferThePayloadOfAnIndependentSynchronousBody) {
+  const auto checked = CheckTestSource(R"(
+func read(): int {
+  signal count = 2;
+  computed twice = count * 2;
+  computed total: int {
+    let sum = 0;
+    const read = (): int => { return count; };
+    for (let i = 0; i < twice; i += 1) { sum += read(); }
+    if (sum > 0) { return sum; }
+    return 0;
+  }
+  return total;
+}
+)");
+  EXPECT_TRUE(checked.Succeeded());
+}
+
+TEST(DeclarationTest, ReactiveFieldsInferPayloadsAndExcludeComputedFromConstruction) {
+  auto parsed = ParseTestSource(R"(
+class Counter {
+  signal count = 2;
+  computed twice = this.count * 2;
+  computed total: int { let sum = this.twice; sum += this.count; return sum; }
+}
+func read(): int { const counter = Counter(count: 3); return counter.total; }
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty());
+  const auto checked = TypeChecker().Check(parsed.program);
+  ASSERT_TRUE(checked.Succeeded());
+  const auto& counter = checked.model.classes.at("Counter");
+  ASSERT_EQ(counter.constructor.parameters.size(), 1U);
+  EXPECT_EQ(counter.constructor.parameters.front().name, "count");
+  EXPECT_EQ(counter.FindField("count")->type.kind, TypeDescriptor::Kind::Int);
+  EXPECT_EQ(counter.FindField("twice")->type.kind, TypeDescriptor::Kind::Int);
+  EXPECT_EQ(counter.FindField("total")->type.kind, TypeDescriptor::Kind::Int);
+}
+
+TEST(DeclarationTest, CapturesKeepReactiveIdentitySeparateFromPayloadConstness) {
+  auto parsed = ParseTestSource(R"(
+func make(): () => int {
+  signal count = 1;
+  computed twice = count * 2;
+  const offset = 2;
+  return () => twice + count + offset;
+}
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty());
+  const auto checked = TypeChecker().Check(parsed.program);
+  ASSERT_TRUE(checked.Succeeded());
+  bool saw_signal = false;
+  bool saw_computed = false;
+  bool saw_constant = false;
+  for (const auto& lambda : checked.model.lambdas) {
+    for (const auto& capture : lambda.captures) {
+      if (capture.name == "count") {
+        saw_signal = true;
+        EXPECT_EQ(capture.reactivity, Reactivity::Signal);
+        EXPECT_TRUE(capture.UsesCell());
+      } else if (capture.name == "twice") {
+        saw_computed = true;
+        EXPECT_EQ(capture.reactivity, Reactivity::Computed);
+        EXPECT_EQ(capture.kind, BindingKind::Constant);
+        EXPECT_TRUE(capture.UsesCell());
+      } else if (capture.name == "offset") {
+        saw_constant = true;
+        EXPECT_EQ(capture.reactivity, Reactivity::None);
+        EXPECT_FALSE(capture.UsesCell());
+      }
+    }
+  }
+  EXPECT_TRUE(saw_signal);
+  EXPECT_TRUE(saw_computed);
+  EXPECT_TRUE(saw_constant);
+}
+
+TEST(DeclarationTest, SignalInitializationFactsDistinguishFirstWritesFromLaterMutation) {
+  auto parsed = ParseTestSource(R"(
+class Counter {
+  signal first: int;
+  signal defaulted: int = 0;
+  signal nullable: int?;
+  constructor(value: int) {
+    this.first = value;
+    this.first = value + 1;
+    this.defaulted = value;
+    this.nullable = value;
+  }
+}
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty());
+  const auto checked = TypeChecker().Check(parsed.program);
+  ASSERT_TRUE(checked.Succeeded());
+  const auto& facts = checked.model.initializing_signal_fields;
+  ASSERT_EQ(facts.size(), 1U);
+  const auto& writes = parsed.program.classes.front().constructor->body->statements;
+  EXPECT_TRUE(facts.contains(writes.front()->expression->left.get()));
+  for (std::size_t index = 1; index < writes.size(); ++index) {
+    EXPECT_FALSE(facts.contains(writes[index]->expression->left.get()));
+  }
+}
+
+TEST(DeclarationTest, ReactiveBodiesKeepReturnReadonlyAndInitializationContracts) {
+  for (const auto* const source : {
+           "func read(): int { computed value: int { if (true) { return 'bad'; } return 0; } "
+           "return value; }",
+           "func read(flag: bool): int { computed value: int { if (flag) { return 1; } } return "
+           "value; }",
+           "async func read(): Future<int> { computed value: int { return await 1; } return value; "
+           "}",
+           "func read(): int { computed value = 1; value = 2; return value; }",
+           "class C { computed value = 1; constructor() { this.value = 2; } }",
+           "class C { computed value = 1; constructor(this.value); }",
+           "class C { computed value = this.value; }",
+           "class C { signal value: int; computed result: int = this.value; constructor() { const "
+           "input = this.result; this.value = input; } }",
+           "class C { signal value: int; constructor(flag: bool) { if (flag) { this.value = 1; } "
+           "this.value = 2; } }",
+           "class C { signal value: int; constructor(flag: bool) { while (flag) { this.value = 1; "
+           "} this.value = 2; } }",
+       }) {
+    SCOPED_TRACE(source);
+    EXPECT_FALSE(CheckTestSource(source).Succeeded());
+  }
+}
+
+TEST(DeclarationTest, GenericApplicationsInferComputedMembersThroughAbstractReceivers) {
+  const auto checked = CheckTestSource(R"(
+class Box<T> {
+  signal value: T;
+  computed result = this.value;
+  constructor(this.value);
+}
+class Outer<T> {
+  box: Box<T>;
+  computed result = this.box.result;
+  constructor(this.box);
+}
+func read(): int { return Outer<int>(Box<int>(42)).result; }
+)");
+  EXPECT_TRUE(checked.Succeeded()) << DiagnosticsText(checked.diagnostics);
+}
+
+TEST(DeclarationTest, ReactiveWritesAndComputedEffectsInvalidateAffectedRefinements) {
+  for (const auto* const source : {
+           "class V { n: int = 42; } func run(): void { signal input: V? = V(); computed value: V? "
+           "= input; Reactive.update(() => { if (value != null) { input = null; print(value.n); } "
+           "}); }",
+           "class V { n: int = 42; } func run(): void { signal input = 1; computed value: V? = "
+           "input == 1 ? V() : null; Reactive.update(() => { if (value != null) { input++; "
+           "print(value.n); } }); }",
+           "class V { n: int = 42; } struct S { flag: int; } func run(): void { signal input = "
+           "S(flag: 1); computed value: V? = input.flag == 1 ? V() : null; Reactive.update(() => { "
+           "if (value != null) { input.flag = 0; print(value.n); } }); }",
+           "class V { n: int = 42; } func run(): int { let victim: V? = V(); computed action: int "
+           "{ victim = null; return 0; } if (victim != null) { const result = action; return "
+           "victim.n; } return 0; }",
+           "class V { n: int = 42; } func run(): int { let victim: V? = V(); computed action: int "
+           "{ victim = null; return 0; } if (victim != null) { for (let i = 0; i < 1; i++) { const "
+           "result = action; } return victim.n; } return 0; }",
+           "class V { n: int = 42; } func run(): void { signal input: V? = V(); computed value: V? "
+           "= input; Reactive.update(() => { if (value != null) { for (let i = 0; i < 1; i++) { "
+           "input = null; } print(value.n); } }); }",
+           "func run(): int { computed value = 1; value++; return value; }",
+       }) {
+    SCOPED_TRACE(source);
+    EXPECT_FALSE(CheckTestSource(source).Succeeded());
+  }
+}
+
+TEST(DeclarationTest, RepeatedComputedReadsAndOrdinarySnapshotsKeepSoundRefinements) {
+  const auto checked = CheckTestSource(R"(
+class V { n: int = 42; }
+func read(): int {
+  signal input: V? = V();
+  computed value: V? = input;
+  if (value != null) {
+    let ordinary = 0;
+    ordinary++;
+    const result = value.n + value.n - 42;
+    const snapshot: V = value;
+    Reactive.update(() => { input = null; });
+    return result + snapshot.n - 42;
+  }
+  return 0;
+}
+)");
+  EXPECT_TRUE(checked.Succeeded()) << DiagnosticsText(checked.diagnostics);
+}
 
 TEST(DeclarationTest, StructLayoutsFlattenNestedValuesAndRetainReferenceFields) {
   auto parsed = ParseTestSource(R"(

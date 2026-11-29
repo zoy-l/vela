@@ -80,7 +80,13 @@ TypeChecker::Type TypeChecker::CheckArrayAlgorithm(const Expression& expression,
                                                    const Type* expected) {
   const auto element = array_elements_.at(receiver.name);
   auto callback = ArrayCallbackSignature(algorithm, element, element);
+  if (receiver.kind == Type::Kind::ReactiveList && algorithm != ArrayAlgorithm::Sort) {
+    callback.parameters.back().type = receiver;
+  }
   auto method = ArrayAlgorithmSignature(algorithm, callback);
+  if (receiver.kind == Type::Kind::ReactiveList && algorithm == ArrayAlgorithm::Sort) {
+    method.return_type = receiver;
+  }
   if (algorithm == ArrayAlgorithm::Find) {
     method.return_type = NullableType(element);
   }
@@ -151,10 +157,6 @@ TypeChecker::Type TypeChecker::CheckArrayAlgorithm(const Expression& expression,
         method.return_type);
     inferred->signature.parameters.front().type = actual;
   }
-  if (algorithm == ArrayAlgorithm::Sort && expression.arguments.empty() &&
-      !CanFormatString(ParameterCapability(element, expression.location))) {
-    AddDiagnostic(expression.location, "sort requires a comparator for this element type");
-  }
   inferred->signature.return_type = method.return_type;
   facts_.array_algorithms.insert_or_assign(&expression, algorithm);
   return CheckFunctionCall(inferred->signature, expression, inferred->arguments);
@@ -165,6 +167,22 @@ TypeChecker::Type TypeChecker::CheckArrayMethod(const Expression& expression,
                                                 const Type* expected) {
   const auto& name = expression.callee->text;
   const auto element = array_elements_.at(receiver.name);
+  if (name == "sort" && expression.arguments.empty() &&
+      !CanFormatString(ParameterCapability(element, expression.location))) {
+    AddDiagnostic(expression.location, "sort requires a comparator for this element type");
+  }
+  if (receiver.kind == Type::Kind::ReactiveList) {
+    if (const auto algorithm = FindArrayAlgorithm(name);
+        algorithm && (name == "map" || name == "filter" || name == "sort")) {
+      return CheckArrayAlgorithm(expression, receiver, *algorithm, expected);
+    }
+    if (const auto method = ResolveReactiveListBuiltin(receiver, name, element)) {
+      facts_.builtin_calls.emplace(&expression, method->operation);
+      return CheckFunctionCall(method->signature, expression);
+    }
+    AddDiagnostic(expression.location, "unknown Reactive.list method '" + name + "'");
+    return InvalidType();
+  }
   if (name == "join") {
     const auto formatted = ParameterCapability(element, expression.location);
     if (!CanFormatString(formatted)) {

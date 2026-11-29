@@ -23,6 +23,7 @@
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_metadata.h"
+#include "runtime/reactivity/context.h"
 #include "runtime/value/object.h"
 
 namespace vela::runtime {
@@ -98,6 +99,7 @@ class Isolate final {
   [[nodiscard]] FutureScheduler& scheduler() noexcept { return scheduler_; }
   [[nodiscard]] NativeDispatch& native_dispatch() noexcept { return native_dispatch_; }
   [[nodiscard]] NativeControl& native_control() noexcept { return native_control_; }
+  [[nodiscard]] ReactiveContext& reactivity() noexcept { return reactivity_; }
   [[nodiscard]] ExternalResources& external_resources() noexcept {
     return scheduler_.external_resources();
   }
@@ -168,6 +170,7 @@ class Isolate final {
   std::ostream* output_ = nullptr;
   friend class HostData;
   HostData* host_data_ = nullptr;
+  ReactiveContext reactivity_{*this};
   Heap heap_;
   NativeControl native_control_{scheduler_.wakeup()};
   NativeDispatch native_dispatch_;

@@ -24,6 +24,7 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/syntax/parser.h"
+#include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
 namespace {
@@ -337,6 +338,9 @@ void ModuleBinding::BindType(TypeName& type) {
     return;
   }
   type.name = Resolve(type.name, type.location);
+  if (type.name == kReactiveListTypeName) {
+    type.kind = TypeName::Kind::ReactiveList;
+  }
 }
 
 void ModuleBinding::BindExpression(Expression* expression) {

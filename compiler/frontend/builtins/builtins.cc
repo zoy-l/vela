@@ -242,6 +242,60 @@ FunctionDescriptor ArrayMethodSignature(Builtin builtin, const TypeDescriptor& e
   return signature;
 }
 
+std::span<const std::pair<std::string_view, Builtin>> ReactiveListMethods() noexcept {
+  static constexpr auto kMethods = std::to_array<std::pair<std::string_view, Builtin>>({
+      {"slice", Builtin::ReactiveListSlice},
+      {"fill", Builtin::ReactiveListFill},
+      {"reverse", Builtin::ReactiveListReverse},
+      {"push", Builtin::ReactiveListPush},
+      {"pop", Builtin::ReactiveListPop},
+      {"shift", Builtin::ReactiveListShift},
+      {"unshift", Builtin::ReactiveListUnshift},
+      {"splice", Builtin::ReactiveListSplice},
+      {"clear", Builtin::ReactiveListClear},
+      {"reserve", Builtin::ReactiveListReserve},
+      {"replaceAll", Builtin::ReactiveListReplaceAll},
+      {"clone", Builtin::ReactiveListClone},
+      {"toArray", Builtin::ReactiveListToArray},
+  });
+  return kMethods;
+}
+
+std::optional<CollectionMethod> ResolveReactiveListBuiltin(const TypeDescriptor& receiver,
+                                                           std::string_view name,
+                                                           const TypeDescriptor& element) {
+  const auto operation = FindMember(ReactiveListMethods(), name);
+  if (!operation) {
+    return std::nullopt;
+  }
+  FunctionDescriptor signature;
+  signature.return_type = {.kind = Kind::Void, .name = kVoidTypeName};
+  if (name == "clone") {
+    signature.return_type = receiver;
+  } else if (name == "toArray") {
+    signature.return_type = MakeArrayType(element);
+  } else if (name == "replaceAll") {
+    signature.AddParameter("values", MakeArrayType(element));
+  } else if (name == "splice") {
+    const TypeDescriptor integer{.kind = Kind::Int, .name = kIntTypeName};
+    signature.return_type = MakeArrayType(element);
+    signature.AddParameter("start", integer);
+    signature.AddParameter("deleteCount", integer);
+    signature.AddParameter("items", MakeArrayType(element),
+                           FunctionDescriptor::ParameterPresence::Optional);
+  } else {
+    const auto shared = FindArrayMethod(name);
+    if (!shared) {
+      std::unreachable();
+    }
+    signature = ArrayMethodSignature(*shared, element);
+    if (name == "fill" || name == "reverse") {
+      signature.return_type = receiver;
+    }
+  }
+  return CollectionMethod{.operation = *operation, .signature = std::move(signature)};
+}
+
 std::optional<ArrayAlgorithm> FindArrayAlgorithm(std::string_view name) {
   return FindMember(ArrayAlgorithms(), name);
 }
@@ -316,7 +370,8 @@ const FunctionDescriptor& BuiltinSignature(Builtin builtin) {
   if (builtin == Builtin::StringGraphemeSlice || builtin == Builtin::StringSliceBytes) {
     return kSignatures.at(Builtin::StringSlice);
   }
-  if (builtin == Builtin::ArrayCapacity || builtin == Builtin::CollectionSize) {
+  if (builtin == Builtin::ArrayCapacity || builtin == Builtin::CollectionSize ||
+      builtin == Builtin::ReactiveListLength || builtin == Builtin::ReactiveListCapacity) {
     return kSignatures.at(Builtin::ArrayLength);
   }
   if (IsRegExpBuiltin(builtin)) {
@@ -345,6 +400,10 @@ std::span<const std::pair<std::string_view, Builtin>> BuiltinProperties(Kind rec
       {"length", Builtin::ArrayLength},
       {"capacity", Builtin::ArrayCapacity},
   });
+  static constexpr auto kList = std::to_array<Member>({
+      {"length", Builtin::ReactiveListLength},
+      {"capacity", Builtin::ReactiveListCapacity},
+  });
   static constexpr auto kString = std::to_array<Member>({
       {"length", Builtin::StringLength},
       {"byteLength", Builtin::StringByteLength},
@@ -362,6 +421,9 @@ std::span<const std::pair<std::string_view, Builtin>> BuiltinProperties(Kind rec
   }
   if (receiver == Kind::Array) {
     return kArray;
+  }
+  if (receiver == Kind::ReactiveList) {
+    return kList;
   }
   if (receiver == Kind::String) {
     return kString;

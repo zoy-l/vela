@@ -11,12 +11,15 @@ from pathlib import Path
 import subprocess
 import sys
 
-from tools.benchmark_report import aot_comparison_report, comparison_report, jit_comparison_report, native_call_report
+from tools.benchmark_report import aot_comparison_report, benchmark_option, comparison_report, jit_comparison_report, native_call_report
 from tools.escape_benchmark_report import escape_comparison_report
 from tools.gc_benchmark_report import gc_report
 from tools.native_class_benchmark_report import native_class_comparison_report
 from tools.reflection_benchmark_report import reflection_comparison_report
 from tools import production_report
+from tools import production_soak
+from tools import production_catalog
+import tempfile
 from tools.build import build
 from tools.command_line import split_forwarded_arguments
 from tools.config import BUILD_VARIANTS, ROOT, executable_name
@@ -48,7 +51,7 @@ REPORT_MODES = {
         "aot_comparison.json", "^aot/", aot_comparison_report, "vela_aot_benchmarks",
         "Compare offline AOT and C++ workloads"),
     "jit_compare": ReportMode(
-        "jit_comparison.json", "^(aot/(native|cpp)/|hot/steady/)", jit_comparison_report,
+        "jit_comparison.json", "^(aot/(native|cpp)/[^/]+/[0-9]+/real_time$|hot/steady/)", jit_comparison_report,
         "vela_aot_benchmarks",
         "Compare reloadable baseline and optimized JIT with offline AOT and C++"),
     "escape_compare": ReportMode(
@@ -70,6 +73,10 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument('--production-compare', action='store_const', dest='report_mode',
                             const='production_compare', help='Compare production AOT and independent C++ with isolated memory and latency profiles')
+    comparison.add_argument('--production-soak', action='store_const', dest='report_mode',
+                            const='production_soak', help='Run isolated time-based soaks with RSS and bounded latency windows')
+    comparison.add_argument('--production-coverage', action='store_const', dest='report_mode',
+                            const='production_coverage', help='Audit the complete registered AOT/C++ coverage matrix')
     for name, mode in REPORT_MODES.items():
         comparison.add_argument("--" + name.replace("_", "-"), action="store_const",
                                 dest="report_mode", const=name, help=mode.help)
@@ -77,6 +84,7 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--profile-samples', type=int, default=2048)
     parser.add_argument('--allocation-samples', type=int, default=256)
     parser.add_argument('--longrun-samples', type=int, default=100000)
+    parser.add_argument('--soak-seconds', type=int, default=60)
     parser.add_argument('--retain', action='store_true', help='Atomically retain a complete production comparison')
     options, forwarded = split_forwarded_arguments(arguments)
     parsed = parser.parse_args(options)
@@ -84,6 +92,8 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     reporting = parsed.report_mode is not None
     if min(parsed.profile_samples, parsed.allocation_samples, parsed.longrun_samples) < 1:
         parser.error('profile sample counts must be positive')
+    if parsed.soak_seconds < 1:
+        parser.error('soak-seconds must be positive')
     if parsed.retain and parsed.report_mode != 'production_compare':
         parser.error('--retain requires --production-compare')
     if parsed.report and not reporting:
@@ -99,20 +109,20 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     return parsed
 
 
-def benchmark_option(arguments: list[str], name: str, default: str) -> str:
-    value = default
-    for index, argument in enumerate(arguments):
-        if argument == f"--{name}":
-            if index + 1 == len(arguments):
-                raise ValueError(f"--{name} requires a value")
-            value = arguments[index + 1]
-        elif argument.startswith(f"--{name}="):
-            value = argument.partition("=")[2]
-    return value
-
-
 def run(parsed: argparse.Namespace) -> None:
     output = build(parsed.variant, "benchmarks")
+    if parsed.report_mode == 'production_coverage':
+        catalog = production_catalog.inventory(output)
+        report = (parsed.report or Path(tempfile.mkdtemp(prefix='vela-coverage-')) / 'coverage.json').resolve()
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(catalog, indent=2) + '\n', encoding='utf-8', newline='\n')
+        report.with_suffix('.md').write_text(production_catalog.render_inventory(catalog), encoding='utf-8', newline='\n')
+        print(production_catalog.render_inventory(catalog))
+        print(f'Coverage matrix: {report}')
+        return
+    if parsed.report_mode == 'production_soak':
+        production_soak.run(output / executable_name('vela_production_benchmarks'), parsed)
+        return
     if parsed.report_mode == 'production_compare':
         production_report.run(output / executable_name('vela_production_benchmarks'), output, parsed)
         return

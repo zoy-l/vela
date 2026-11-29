@@ -167,13 +167,22 @@ action("reflection_native_inputs") {
   deps = [ "//compiler:vela" ]
 }
 
-source_set("standard_api_workloads") {
+source_set("representative_kernels") {
   testonly = true
   sources = [
+    "native_standard_workloads.cc",
+    "native_standard_workloads.h",
+    "native_workloads.cc",
+    "native_workloads.h",
     "standard_api_workloads.cc",
     "standard_api_workloads.h",
   ]
-  deps = [ "//base" ]
+  deps = [
+    "//base",
+    "//base:json",
+    "//third_party:abseil",
+    "//third_party:pcre2",
+  ]
 }
 
 executable("vela_benchmarks") {
@@ -195,12 +204,10 @@ executable("vela_benchmarks") {
     "liveness_benchmark.cc",
     "mock_benchmark.cc",
     "native_analysis_benchmark.cc",
-    "native_standard_workloads.cc",
-    "native_standard_workloads.h",
-    "native_workloads.cc",
-    "native_workloads.h",
     "reflection_benchmark.cc",
     "reflection_benchmark.h",
+    "reactivity_benchmark.cc",
+    "reactive_list_benchmark.cc",
     "reflection_cpp_benchmark.cc",
     "regexp_benchmark.cc",
     "repl_benchmark.cc",
@@ -224,8 +231,8 @@ executable("vela_benchmarks") {
   deps = [
     ":jit_benchmark_support",
     ":reflection_native_inputs",
-    ":standard_api_native_inputs",
-    ":standard_api_workloads",
+    ":representative_kernels",
+    ":representative_native_inputs",
     "//base:json",
     "//base:temporary_directory",
     "//compiler:development",
@@ -255,8 +262,12 @@ action("production_native_inputs") {
     "//tools/aot_benchmarks.py",
     "//tools/production_cases.py",
     "//tools/production_json_cases.py",
+    "//tools/production_json_more_cases.py",
     "//tools/production_async_cases.py",
     "//tools/production_churn_cases.py",
+    "//tools/production_collection_cases.py",
+    "//tools/production_array_cases.py",
+    "//tools/production_string_cases.py",
   ]
   outputs = [
     production_object,
@@ -281,15 +292,24 @@ source_set("production_measurement") {
   sources = [
     "production/allocation.cc",
     "production/allocation.h",
+    "production/async_failures.h",
     "production/async_runtime.h",
     "production/contract.h",
+    "production/deadline_probe.h",
     "production/measurement.cc",
     "production/measurement.h",
+    "production/ordered_collection.h",
+    "production/soak.cc",
+    "production/soak.h",
   ]
   public_deps = [
     ":process_memory",
     "//third_party:abseil",
     "//third_party:benchmark",
+  ]
+  deps = [
+    "//base",
+    "//base:json",
   ]
 }
 
@@ -298,15 +318,21 @@ executable("vela_production_benchmarks") {
   sources = [
     "production/aot.cc",
     "production/aot.h",
+    "production/arrays.cc",
+    "production/arrays.h",
     "production/async.cc",
     "production/async.h",
     "production/churn.cc",
     "production/churn.h",
+    "production/collections.cc",
+    "production/collections.h",
     "production/containers.cc",
     "production/containers.h",
     "production/json.cc",
     "production/json.h",
     "production/main.cc",
+    "production/strings.cc",
+    "production/strings.h",
     production_object,
   ]
   include_dirs = [ root_gen_dir ]
@@ -316,7 +342,9 @@ executable("vela_production_benchmarks") {
     ":production_native_inputs",
     "//base:json",
     "//runtime",
+    "//runtime:unicode_case_data",
     "//third_party:benchmark",
+    "//third_party:utf8proc",
   ]
 }
 
@@ -459,6 +487,7 @@ executable("vela_benchmark_tests") {
     "aot_benchmark_unittest.cc",
     "jit_benchmark_unittest.cc",
     "production/measurement_unittest.cc",
+    "production/ordered_collection_unittest.cc",
     aot_object,
   ]
   include_dirs = [ root_gen_dir ]
@@ -505,47 +534,52 @@ action("host_interop_inputs") {
   deps = [ "//compiler:vela" ]
 }
 
-standard_api_directory = "$target_gen_dir/standard_api_native"
-standard_api_object = "$standard_api_directory/workload.o"
+representative_directory = "$target_gen_dir/representative_native"
+representative_object = "$representative_directory/workload.o"
 if (target_os == "win") {
-  standard_api_object = "$standard_api_directory/workload.obj"
+  representative_object = "$representative_directory/workload.obj"
 }
-standard_api_manifest = read_file("standard_api_workloads.json", "json")
-standard_api_names = [ "input" ]
-foreach(workload, standard_api_manifest) {
-  standard_api_names += [ workload.name ]
-}
-action("standard_api_native_inputs") {
+representative_names =
+    [ "input" ] +
+    exec_script("//tools/representative_benchmarks.py",
+                [
+                  "sources",
+                  rebase_path("representative_workloads.json", root_build_dir),
+                ],
+                "list lines",
+                [ "representative_workloads.json" ])
+action("representative_native_inputs") {
   testonly = true
-  script = "//tools/standard_api_benchmarks.py"
+  script = "//tools/representative_benchmarks.py"
   inputs = [
     "//tools/aot_benchmarks.py",
-    "standard_api_workloads.json",
+    "representative_workloads.json",
     "workloads/entry.vela.inc",
   ]
   outputs = [
-    standard_api_object,
-    "$standard_api_object.h",
-    "$standard_api_object.aot.json",
-    "$standard_api_directory/main.vela",
-    "$standard_api_directory/entries.h",
-    "$standard_api_directory/build_metrics.json",
-    "$standard_api_directory/workloads.h",
+    representative_object,
+    "$representative_object.h",
+    "$representative_object.aot.json",
+    "$representative_directory/main.vela",
+    "$representative_directory/entries.h",
+    "$representative_directory/build_metrics.json",
+    "$representative_directory/workloads.h",
   ]
   args = [
+    "generate",
     "--compiler",
     rebase_path(aot_compiler, root_build_dir),
     "--output",
-    rebase_path(standard_api_directory, root_build_dir),
+    rebase_path(representative_directory, root_build_dir),
     "--cases",
-    rebase_path("standard_api_workloads.json", root_build_dir),
+    rebase_path("representative_workloads.json", root_build_dir),
     "--entry",
     rebase_path("workloads/entry.vela.inc", root_build_dir),
   ]
-  foreach(name, standard_api_names) {
+  foreach(name, representative_names) {
     source = "workloads/$name.vela"
     inputs += [ source ]
-    outputs += [ "$standard_api_directory/$name.vela" ]
+    outputs += [ "$representative_directory/$name.vela" ]
     args += [ rebase_path(source, root_build_dir) ]
   }
   deps = [ "//compiler:vela" ]
@@ -572,14 +606,14 @@ executable("vela_aot_benchmarks") {
     "reload_benchmark.cc",
     "reload_scaling_benchmark.cc",
     "repeated_field_benchmark.cc",
-    "standard_api_aot_benchmark.cc",
+    "representative_aot_benchmark.cc",
     algorithms_object,
     aot_object,
     host_interop_object,
     map_literal_object,
     native_call_object,
     native_class_object,
-    standard_api_object,
+    representative_object,
   ]
   include_dirs = [ root_gen_dir ]
   benchmark_source = rebase_path("aot_workloads.vela", "")
@@ -599,8 +633,8 @@ executable("vela_aot_benchmarks") {
     ":native_class_host",
     ":native_class_inputs",
     ":native_class_paths",
-    ":standard_api_native_inputs",
-    ":standard_api_workloads",
+    ":representative_kernels",
+    ":representative_native_inputs",
     "//compiler:aot",
     "//compiler:checkpoint_publication",
     "//compiler:development",

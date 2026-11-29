@@ -46,6 +46,7 @@ enum class TypeKind : std::uint8_t {
   RegExpMatch,
   Struct,
   Never,
+  ReactiveList,
 };
 
 enum class MemberKind : std::uint8_t {

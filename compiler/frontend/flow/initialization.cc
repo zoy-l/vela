@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
 #include <absl/container/inlined_vector.h>
 
 #include "compiler/frontend/diagnostic.h"
@@ -153,6 +154,8 @@ class Initialization final {
   std::vector<Control> controls_;
   std::vector<Finally> finalizers_;
   std::vector<PossibleWrites> write_scopes_;
+  absl::flat_hash_set<const Expression*> first_signal_writes_;
+  absl::flat_hash_set<const Expression*> subsequent_signal_writes_;
 };
 
 void Initialization::Error(SourceLocation location, std::string message) {
@@ -198,6 +201,21 @@ void Initialization::WriteField(const Expression& target, Initialized& initializ
   if (field.binding == BindingKind::Constant && initialized.WasWritten(index)) {
     Error(target.location, "const field '" + target.text + "' may only be initialized once");
   }
+  if (field.declaration->reactivity == Reactivity::Signal) {
+    const bool first = !initialized.WasWritten(index);
+    if ((first && subsequent_signal_writes_.contains(&target)) ||
+        (!first && first_signal_writes_.contains(&target))) {
+      Error(target.location, "signal field '" + target.text +
+                                 "' mixes initialization and mutation; separate the writes");
+    }
+    (first ? first_signal_writes_ : subsequent_signal_writes_).insert(&target);
+    if (!initialized.Has(index) && initialized.WasWritten(index)) {
+      Error(target.location, "signal field '" + target.text +
+                                 "' mixes initialization and mutation; separate the writes");
+    } else if (first && facts_.initializing_signal_fields != nullptr) {
+      facts_.initializing_signal_fields->insert(&target);
+    }
+  }
   initialized.Insert(index);
   for (auto& scope : write_scopes_) {
     InsertFieldBit(scope.fields, index);
@@ -215,6 +233,11 @@ void Initialization::CheckRepeatedConstInitialization(const Initialized& before,
         after.WasWritten(index)) {
       Error(location,
             "const field '" + field->name + "' may be initialized repeatedly by the loop");
+    }
+    if (field->reactivity == Reactivity::Signal && !before.WasWritten(index) &&
+        after.WasWritten(index)) {
+      Error(location, "signal field '" + field->name +
+                          "' initialization may repeat; separate initialization from mutation");
     }
   }
 }
@@ -282,10 +305,10 @@ std::optional<bool> Initialization::WalkSpecial(const Expression& expression,
   if (expression.kind == Expression::Kind::Member && IsThis(*expression.object)) {
     const auto field = visible_fields_.find(expression.text);
     const bool is_field = field != visible_fields_.end();
-    if (is_field && !initialized.Has(field->second->index)) {
-      Error(expression.location, "field '" + expression.text + "' is read before initialization");
-    } else if (!is_field) {
+    if (!is_field || field->second->declaration->reactivity == Reactivity::Computed) {
       RequireComplete(initialized, expression.location);
+    } else if (is_field && !initialized.Has(field->second->index)) {
+      Error(expression.location, "field '" + expression.text + "' is read before initialization");
     }
     return true;
   }

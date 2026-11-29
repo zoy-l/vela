@@ -256,7 +256,7 @@ StatementFlow TypeChecker::CheckIf(const Statement& statement, const Type& retur
 }
 
 StatementFlow TypeChecker::CheckWhile(const Statement& statement, const Type& return_type) {
-  LoopAssignments assignments(statement);
+  LoopAssignments assignments(statement, captured_declarations_);
   if (!refinements_.IsEmpty()) {
     InvalidateAssignments(assignments.Whole());
   }
@@ -288,7 +288,7 @@ StatementFlow TypeChecker::CheckFor(const Statement& statement, const Type& retu
   if (statement.initializer) {
     can_enter_loop = CheckStatement(*statement.initializer, return_type).can_fall_through;
   }
-  LoopAssignments assignments(statement);
+  LoopAssignments assignments(statement, captured_declarations_);
   if (!refinements_.IsEmpty()) {
     InvalidateAssignments(assignments.Whole());
   }
@@ -346,7 +346,7 @@ StatementFlow TypeChecker::CheckForEach(const Statement& statement, const Type& 
   BeginScope();
   auto iterable = CheckExpression(*statement.iterable, nullptr);
   iterable = ParameterCapability(iterable, statement.iterable->location);
-  LoopAssignments assignments(statement);
+  LoopAssignments assignments(statement, captured_declarations_);
   if (!refinements_.IsEmpty()) {
     InvalidateAssignments(assignments.Body());
   }
@@ -355,7 +355,7 @@ StatementFlow TypeChecker::CheckForEach(const Statement& statement, const Type& 
   const auto collection = NonNullable(iterable);
   if (iterable.kind == Type::Kind::Never) {
     element = iterable;
-  } else if (iterable.kind == Type::Kind::Array) {
+  } else if (iterable.kind == Type::Kind::Array || iterable.kind == Type::Kind::ReactiveList) {
     element = array_elements_.at(collection.name);
   } else if (iterable.kind == Type::Kind::Set || iterable.kind == Type::Kind::Map) {
     element = generic_arguments_.at(collection.name).front();

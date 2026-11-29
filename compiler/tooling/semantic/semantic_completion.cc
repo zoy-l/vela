@@ -288,6 +288,39 @@ void SemanticIndex::AddAsyncCompletions(std::vector<Completion>& result,
   }
 }
 
+void SemanticIndex::AddReactiveListMethods(std::vector<Completion>& result,
+                                           const frontend::TypeDescriptor& type,
+                                           std::string_view prefix) const {
+  const auto& element = model_.array_elements.at(type.name);
+  for (const auto& [name, builtin] : frontend::ReactiveListMethods()) {
+    static_cast<void>(builtin);
+    if (name.starts_with(prefix)) {
+      if (const auto method = frontend::ResolveReactiveListBuiltin(type, name, element)) {
+        AddMethodCompletion(result, name, BuiltinDetail(method->signature));
+      }
+    }
+  }
+  for (const auto* const name : {"map", "filter", "sort"}) {
+    if (!std::string_view(name).starts_with(prefix)) {
+      continue;
+    }
+    const auto found = frontend::FindArrayAlgorithm(name);
+    if (!found) {
+      std::unreachable();
+    }
+    const auto algorithm = *found;
+    auto callback = frontend::ArrayCallbackSignature(algorithm, element, element);
+    if (algorithm != ArrayAlgorithm::Sort) {
+      callback.parameters.back().type = type;
+    }
+    auto signature = frontend::ArrayAlgorithmSignature(algorithm, callback);
+    if (algorithm == ArrayAlgorithm::Sort) {
+      signature.return_type = type;
+    }
+    AddMethodCompletion(result, name, BuiltinDetail(signature));
+  }
+}
+
 void SemanticIndex::AddContainerCompletions(std::vector<Completion>& result,
                                             const frontend::TypeDescriptor& type,
                                             std::string_view prefix) const {
@@ -300,6 +333,8 @@ void SemanticIndex::AddContainerCompletions(std::vector<Completion>& result,
     if (element != model_.array_elements.end()) {
       AddArrayElementMethods(result, element->second, prefix);
     }
+  } else if (kind == Kind::ReactiveList) {
+    AddReactiveListMethods(result, type, prefix);
   } else if (kind == Kind::Set || kind == Kind::Map) {
     const auto arguments = model_.generic_arguments.find(type.name);
     if (arguments == model_.generic_arguments.end()) {
@@ -414,6 +449,16 @@ std::vector<Completion> SemanticIndex::ScopeCompletions(std::size_t offset,
   }
   for (auto& [name, completion] : selected) {
     result.push_back(std::move(completion));
+  }
+  for (const std::string_view keyword : {"signal", "computed"}) {
+    if (keyword.starts_with(prefix) && !selected.contains(keyword)) {
+      result.push_back({
+          .label = std::string(keyword),
+          .detail = "contextual declaration keyword",
+          .kind = CompletionKind::Keyword,
+          .documentation = {},
+      });
+    }
   }
   return result;
 }

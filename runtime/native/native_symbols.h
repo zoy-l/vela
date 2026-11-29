@@ -8,13 +8,24 @@ namespace vela::runtime {
 inline constexpr std::string_view kNativeFieldCachesSymbol = "vela_native_v10_field_caches";
 inline constexpr std::string_view kNativeLoadGlobalSymbol = "vela_native_v33_load_global";
 inline constexpr std::string_view kNativeNewArraySymbol = "vela_native_v10_new_array";
+inline constexpr std::string_view kNativeNewReactiveListSymbol = "vela_native_v1_new_reactive_list";
 inline constexpr std::string_view kNativePushRecordSymbol = "vela_native_v1_push_record";
 inline constexpr std::string_view kNativeNewCallableSymbol = "vela_native_v10_new_callable";
 inline constexpr std::string_view kNativeNewObjectSymbol = "vela_native_v10_new_object";
 inline constexpr std::string_view kNativeScalarToStringSymbol = "vela_native_v10_scalar_to_string";
 inline constexpr std::string_view kNativeStoreGlobalSymbol = "vela_native_v10_store_global";
 inline constexpr std::string_view kNativeMapGetSymbol = "vela_native_v11_map_get";
+inline constexpr std::string_view kNativeIntegerMapGetSymbol = "vela_native_v1_integer_map_get";
+inline constexpr std::string_view kNativeStringMapGetSymbol = "vela_native_v1_string_map_get";
+inline constexpr std::string_view kNativeStructMapGetSymbol = "vela_native_v1_struct_map_get";
 inline constexpr std::string_view kNativeMapSetSymbol = "vela_native_v11_map_set";
+inline constexpr std::string_view kNativeCollectionHasSymbol = "vela_native_v1_collection_has";
+inline constexpr std::string_view kNativeIntegerCollectionHasSymbol =
+    "vela_native_v1_integer_collection_has";
+inline constexpr std::string_view kNativeStringCollectionHasSymbol =
+    "vela_native_v1_string_collection_has";
+inline constexpr std::string_view kNativeStructCollectionHasSymbol =
+    "vela_native_v1_struct_collection_has";
 inline constexpr std::string_view kNativeStringIntMapGetSymbol =
     "vela_native_v1_string_int_map_get";
 inline constexpr std::string_view kNativeStringIntMapSetSymbol =

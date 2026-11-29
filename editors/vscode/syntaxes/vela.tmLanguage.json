@@ -82,6 +82,7 @@
         { "include": "#attribute" },
         { "include": "#function-declaration" },
         { "include": "#modifiers" },
+        { "name": "storage.modifier.vela", "match": "\\b(?:signal|computed)\\b(?=\\s+#?[A-Za-z_][A-Za-z_0-9]*\\s*(?::|=|\\{))" },
         { "name": "storage.modifier.vela", "match": "\\b(?:get|set)\\b(?=\\s+#?[A-Za-z_])" },
         {
           "name": "meta.member.declaration.vela",
@@ -160,18 +161,19 @@
     },
     "binding": {
       "name": "meta.binding.vela",
-      "begin": "\\b(?:(let)\\s+([A-Za-z_][A-Za-z_0-9]*)|(const)\\s+([A-Za-z_][A-Za-z_0-9]*))\\b",
+      "begin": "\\b(?:(let|signal)\\s+([A-Za-z_][A-Za-z_0-9]*)|(const|computed)\\s+([A-Za-z_][A-Za-z_0-9]*))\\b",
       "beginCaptures": {
         "1": { "name": "storage.type.vela" },
         "2": { "name": "variable.other.readwrite.vela" },
         "3": { "name": "storage.type.vela" },
         "4": { "name": "variable.other.constant.vela" }
       },
-      "end": "(?=\\bin\\b|=>|[,;)}\\]])",
+      "end": "(?<=\\})|(?=\\bin\\b|=>|[,;)}\\]])",
       "patterns": [
         { "include": "#comments" },
         { "include": "#type-annotation" },
-        { "include": "#initializer" }
+        { "include": "#initializer" },
+        { "include": "#block" }
       ]
     },
     "initializer": {
@@ -324,7 +326,7 @@
     "builtin-types": {
       "patterns": [
         { "name": "support.type.primitive.vela", "match": "\\b(?:dynamic|int|double|bool|string|void)\\b" },
-        { "name": "support.type.vela", "match": "\\b(?:String|ByteArray|ByteData|RegExp|RegExpMatch|Endian|Set|Map|Future|Completer|Timer|CancellationToken|Math|Random|Date|DateParts|Error|TimeoutException|JSON|JSONParseResult|JSONParseError)\\b" }
+        { "name": "support.type.vela", "match": "\\b(?:String|ByteArray|ByteData|RegExp|RegExpMatch|Endian|Set|Map|Future|Completer|Timer|CancellationToken|Reactive|WatchSubscription|Math|Random|Date|DateParts|Error|TimeoutException|JSON|JSONParseResult|JSONParseError)\\b" }
       ]
     },
     "modifiers": {

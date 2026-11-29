@@ -16,6 +16,7 @@
 
 #include "base/callable.h"
 #include "base/layout_description.h"
+#include "base/member.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
 #include "compiler/frontend/modules/declaration_ids.h"
@@ -40,6 +41,36 @@ void PruneMain(ir::Program& program) {
   }
   std::optional<std::uint32_t> main;
   PruneNativeProgram(program, main);
+}
+
+TEST(ReachabilityTest, ClassIndexConstantsRetainAndRemapTheirCanonicalLayoutTargets) {
+  ir::Program program;
+  program.classes.resize(2);
+  program.layouts.classes.resize(2);
+  program.classes[0].name = "Unreachable";
+  program.classes[1].name = "Retained";
+  program.layouts.classes[0].name = "Unreachable";
+  program.layouts.classes[1].name = "Retained";
+  ir::Function main;
+  main.name = "main";
+  main.is_exported = true;
+  main.register_count = 1;
+  main.return_type = {.kind = frontend::TypeDescriptor::Kind::Int, .name = "int"};
+  main.value_types.push_back(main.return_type);
+  main.instructions = {
+      {.opcode = Opcode::LoadInt, .immediate = 1, .location = {}, .class_index_constant = true},
+      {.opcode = Opcode::Return, .location = {}},
+  };
+  program.functions.push_back(std::move(main));
+  PruneMain(program);
+  ASSERT_EQ(program.classes.size(), 1U);
+  EXPECT_EQ(program.classes[0].name, "Retained");
+  EXPECT_EQ(program.functions[0].instructions[0].immediate, 0);
+  EXPECT_TRUE(program.functions[0].instructions[0].class_index_constant);
+  PruneMain(program);
+  ASSERT_EQ(program.classes.size(), 1U);
+  EXPECT_EQ(program.classes[0].name, "Retained");
+  EXPECT_EQ(program.functions[0].instructions[0].immediate, 0);
 }
 
 TEST(ReachabilityTest, VirtualSelectorsRetainOverridesAndDevirtualizeOnlyProvenTargets) {
@@ -311,6 +342,30 @@ TEST(ReachabilityTest, HostDynamicContractsAndDynamicDispatchRetainTheirMemberCl
       return function.name == "Box.toJson";
     }));
   }
+}
+
+TEST(ReachabilityTest, DynamicStructPlaceWritesRetainTheirGetterAndSetterMetadata) {
+  auto prepared = ir::test::Prepare(R"(
+struct Point {
+  value: int;
+  get number(): int { return this.value; }
+  set number(next: int): void { this.value = next; }
+}
+class Model { signal point: Point = Point(value: 0); }
+export func main(): int {
+  const model = Model();
+  const erased: dynamic = model;
+  Reactive.update(() => { erased.point.number = 42; });
+  return model.point.value;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded());
+  PruneMain(prepared.program);
+  const auto& members = prepared.program.members;
+  const auto property = std::ranges::find(members, "number", &MemberDefinition::name);
+  ASSERT_NE(property, members.end());
+  EXPECT_TRUE(property->setter.has_value());
+  EXPECT_NE(property->target, kInvalidFunctionTarget);
 }
 
 }  // namespace

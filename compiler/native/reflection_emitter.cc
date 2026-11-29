@@ -1,3 +1,4 @@
+#include "base/reactivity.h"
 #include "compiler/native/compile_options.h"
 #include "compiler/native/function_emitter.h"
 
@@ -333,6 +334,11 @@ const reflection::Member* FunctionEmitter::BoundReflectedMember(
     return nullptr;
   }
   if (field) {
+    const auto& declaring_class =
+        program_.classes[program_.layouts.types[member.declaring_type].index];
+    if (declaring_class.fields[member.target].reactivity != Reactivity::None) {
+      return nullptr;
+    }
     const auto kind = program_.runtime_types[member.type].kind;
     // 名义对象与容器仍由通用反射检查完整类型；enum 还需执行盒装转换。
     return kind == Kind::Dynamic || kind == Kind::Null || kind == Kind::Bool || kind == Kind::Int ||

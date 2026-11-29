@@ -456,7 +456,7 @@ MappedType MapLogicalContainer(clang::QualType type,
   if (!imported) {
     return At(Unsupported(type, context, "container elements cannot be void"), path);
   }
-  if (kind == Kind::Array) {
+  if (kind == Kind::Array || kind == Kind::ReactiveList) {
     result.value = layout::Type{
         .kind = kind,
         .index = static_cast<std::uint32_t>(result.layouts.arrays.size()),
@@ -489,6 +489,7 @@ MappedType LogicalContainer(clang::QualType type,
   using Kind = layout::Type::Kind;
   constexpr auto kContainers = std::to_array<std::pair<CppType, Kind>>({
       {CppType::Array, Kind::Array},
+      {CppType::ReactiveList, Kind::ReactiveList},
       {CppType::Map, Kind::Map},
       {CppType::Set, Kind::Set},
       {CppType::Future, Kind::Future},

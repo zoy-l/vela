@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <string_view>
 
 #include "base/execution_status.h"
@@ -18,6 +19,152 @@ namespace vela::compiler {
 namespace {
 
 class CollectionLanguageTest : public testing::TestWithParam<std::string_view> {};
+
+TEST(CollectionScalarMembershipTest, PreservesNullableAndDynamicKeyKinds) {
+  test::ExpectRunAnswer(R"(
+func main(): int {
+  const integers = Set<int>(); integers.add(42);
+  const strings = Set<string>(); strings.add('same');
+  const nullable = Set<int?>(); nullable.add(null); nullable.add(42);
+  const nullableStrings = Set<string?>(); nullableStrings.add(null); nullableStrings.add('same');
+  const dynamicKeys = Set<dynamic>(); dynamicKeys.add(null); dynamicKeys.add(42); dynamicKeys.add('same');
+  const map = Map<int, string>(); map.set(42, 'same');
+  if (!integers.has(42) || integers.has(0) || !map.has(42) || map.has(0)) { return 0; }
+  if (!strings.has('same') || strings.has('missing')) { return 0; }
+  if (!nullable.has(null) || !nullable.has(42) || nullable.has(0)) { return 0; }
+  if (!nullableStrings.has(null) || !nullableStrings.has('same') || nullableStrings.has('missing')) { return 0; }
+  if (!dynamicKeys.has(null) || !dynamicKeys.has(42) || !dynamicKeys.has('same') || dynamicKeys.has(42.0)) { return 0; }
+  integers.delete(42); strings.delete('same');
+  if (integers.has(42) || strings.has('same')) { return 0; }
+  return 42;
+}
+)");
+}
+
+TEST(CollectionScalarMapReadTest, PreservesNullValuesAndCopiedStructResults) {
+  test::ExpectRunAnswer(R"(
+struct Data { number: int; label: string; }
+func main(): int {
+  const plain = Map<int, int>(); plain.set(1, 40); plain.set(2, 2);
+  if ((plain.get(1) ?? 0) + (plain.get(2) ?? 0) != 42 || plain.get(3) != null) { return 0; }
+  const nullable = Map<int?, int?>(); nullable.set(null, null); nullable.set(42, 42);
+  if (nullable.get(null) != null || !nullable.has(null) || nullable.get(42) != 42) { return 0; }
+  const text = Map<string, string?>(); text.set('null', null); text.set('same', 'value');
+  if (text.get('null') != null || !text.has('null') || text.get('same') != 'value' || text.get('missing') != null) { return 0; }
+  const dynamicKeys = Map<dynamic, int>(); dynamicKeys.set(1, 40); dynamicKeys.set('1', 2);
+  if ((dynamicKeys.get(1) ?? 0) + (dynamicKeys.get('1') ?? 0) != 42 || dynamicKeys.get(1.0) != null) { return 0; }
+  const structs = Map<int, Data>(); structs.set(1, Data(number: 42, label: 'value'.toUpperCase()));
+  const loaded = structs.get(1);
+  if (loaded == null || loaded.number != 42 || loaded.label != 'VALUE') { return 0; }
+  const erased: dynamic = loaded;
+  erased.number = 0;
+  const again = structs.get(1);
+  if (again == null || again.number != 42 || structs.get(2) != null) { return 0; }
+  plain.delete(1); plain.set(1, 42);
+  return plain.get(1) ?? 0;
+}
+)");
+}
+
+TEST(CollectionScalarMapReadTest, RetainsResultsAcrossClearingLazyInitializationAndAllocation) {
+  runtime::Isolate isolate(1);
+  test::ExpectStableAnswer(R"(
+struct Data { number: int; label: string; }
+func initialize(): string { return 'lazy'.toUpperCase(); }
+let lazyText: string = initialize();
+func main(): int {
+  const strings = Map<int, string>(); strings.set(1, 'kept'.toUpperCase());
+  const first = strings.get(1);
+  if (first == null) { return 0; }
+  strings.clear();
+  const records = Map<string, Data>();
+  records.set('record', Data(number: 42, label: 'record'.toUpperCase()));
+  const second = records.get('record');
+  if (second == null) { return 0; }
+  records.clear();
+  if (lazyText != 'LAZY') { return 0; }
+  for (let index = 0; index < 100; index++) {
+    const pressure = ['pressure' + index.toString()];
+    if (pressure[0].length < 8) { return 0; }
+  }
+  if (first != 'KEPT' || second.label != 'RECORD' || second.number != 42) { return 0; }
+  if (strings.get(1) != null || records.get('record') != null) { return 0; }
+  return second.number;
+}
+)", isolate);
+}
+
+constexpr std::string_view kBorrowedStructCollectionSource = R"(
+struct Leaf { label: string; number: double; }
+struct Key { id: int; leaf: Leaf?; }
+struct Other { id: int; leaf: Leaf?; }
+struct Empty {}
+func contains(set: Set<Key?>, key: Key?): bool { return set.has(key); }
+func read(map: Map<Key?, Key>, key: Key?): Key? { return map.get(key); }
+func emptyContains(set: Set<Empty?>, key: Empty?): bool { return set.has(key); }
+func main(): int {
+  const nan = Math.pow(-1.0, 0.5);
+  const key = Key(id: 42, leaf: Leaf(label: 'VALUE'.toLowerCase(), number: nan));
+  const same = Key(id: 42, leaf: Leaf(label: 'value', number: -nan));
+  const missing = Key(id: 43, leaf: null);
+  const set = Set<Key?>(); set.add(null); set.add(key); set.add(Key(id: 7, leaf: null));
+  if (!contains(set, null) || !contains(set, same) || contains(set, missing) ||
+      !set.has(Key(id: 7, leaf: null)) || set.has(Key(id: 7, leaf: key.leaf))) { return 0; }
+  const map = Map<Key?, Key>(); map.set(key, key); map.set(null, missing);
+  if (!map.has(same) || !map.has(null) || map.has(missing)) { return 0; }
+  const loaded = read(map, same);
+  if (loaded == null || loaded.id != 42) { return 0; }
+  const loadedLeaf = loaded.leaf;
+  if (loadedLeaf == null || loadedLeaf.label != 'value') { return 0; }
+  const erased: dynamic = loaded; erased.id = 0;
+  const again = read(map, same);
+  const absent = read(map, null);
+  if (again == null || again.id != 42 || absent == null || absent.id != 43 ||
+      read(map, missing) != null) { return 0; }
+  const dynamicKeys = Map<dynamic, int>(); dynamicKeys.set(key, 42); dynamicKeys.set(null, 7);
+  if (!dynamicKeys.has(same) || dynamicKeys.get(same) != 42 ||
+      dynamicKeys.has(Other(id: 42, leaf: key.leaf)) || dynamicKeys.get(missing) != null) { return 0; }
+  const zeros = Set<Leaf>(); zeros.add(Leaf(label: 'zero', number: -0.0));
+  if (!zeros.has(Leaf(label: 'zero', number: 0.0))) { return 0; }
+  const empty = Set<Empty?>(); empty.add(Empty());
+  if (!emptyContains(empty, Empty()) || emptyContains(empty, null)) { return 0; }
+  empty.add(null);
+  if (!emptyContains(empty, null) || empty.size != 2) { return 0; }
+  set.delete(key); map.delete(key);
+  if (set.has(same) || map.get(same) != null) { return 0; }
+  set.add(same); map.set(same, key);
+  return set.has(key) && map.has(key) ? 42 : 0;
+}
+)";
+
+TEST(CollectionBorrowedStructTest, PreservesNestedNullableAndNominalSemanticsUnderGcPressure) {
+  runtime::Isolate isolate(1);
+  test::ExpectStableAnswer(kBorrowedStructCollectionSource, isolate);
+}
+
+TEST(CollectionBorrowedStructTest, RestoresBorrowedQueriesWithoutCompilerMetadata) {
+  test::ExpectRestoredAnswer(kBorrowedStructCollectionSource);
+}
+
+TEST(CollectionBorrowedStructTest, UsesNativeFrameStorageForLargeBorrowedKeys) {
+  constexpr auto kFieldCount = 300;
+  std::string source = "struct Large {";
+  for (auto field = 0; field < kFieldCount; ++field) {
+    source += "v" + std::to_string(field) + ": int;";
+  }
+  source +=
+      "} func query(set: Set<Large>, key: Large): bool { return set.has(key); }"
+      "func main(): int { const key = Large(";
+  for (auto field = 0; field < kFieldCount; ++field) {
+    if (field != 0) {
+      source += ',';
+    }
+    source += "v" + std::to_string(field) + ": " + std::to_string(field);
+  }
+  source += "); const set = Set<Large>(); set.add(key); return query(set, key) ? 42 : 0; }";
+  runtime::Isolate isolate(1);
+  test::ExpectStableAnswer(source, isolate);
+}
 
 constexpr std::string_view kCollectionIdentitySource = R"(
 func sameMap<T>(left: Map<string, T>?, right: Map<string, T>?): bool {

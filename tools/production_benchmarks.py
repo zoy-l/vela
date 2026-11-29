@@ -9,12 +9,16 @@ from pathlib import Path
 from aot_benchmarks import compile_workloads, native_image_declaration
 from production_cases import DECLARATIONS, container_cases
 from production_json_cases import DECLARATIONS as JSON_DECLARATIONS, json_cases
+from production_json_more_cases import json_more_cases
 from production_async_cases import DECLARATIONS as ASYNC_DECLARATIONS, async_cases
-from production_churn_cases import DECLARATIONS as CHURN_DECLARATIONS, churn_cases
+from production_churn_cases import DECLARATIONS as CHURN_DECLARATIONS, CLEANUP, churn_cases
+from production_collection_cases import DECLARATIONS as COLLECTION_DECLARATIONS, collection_cases
+from production_array_cases import DECLARATIONS as ARRAY_DECLARATIONS, array_cases
+from production_string_cases import DECLARATIONS as STRING_DECLARATIONS, string_cases
 
 
 def cases() -> list[dict]:
-    return container_cases() + json_cases() + async_cases() + churn_cases()
+    return container_cases() + collection_cases() + array_cases() + string_cases() + json_cases() + json_more_cases() + async_cases() + churn_cases()
 
 
 def cpp_string(value: str) -> str:
@@ -24,11 +28,12 @@ def cpp_string(value: str) -> str:
 def generate(compiler: Path, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
     records = cases()
-    definitions = [DECLARATIONS, JSON_DECLARATIONS, ASYNC_DECLARATIONS, CHURN_DECLARATIONS,
+    definitions = [DECLARATIONS, JSON_DECLARATIONS, ASYNC_DECLARATIONS, CHURN_DECLARATIONS, COLLECTION_DECLARATIONS, ARRAY_DECLARATIONS, STRING_DECLARATIONS,
                    "let jsonSource: string = '';",
-                   'export func cleanup(): void { churnRing = []; churnSequence = 0; }']
-    exports = ['cleanup']
+                   CLEANUP]
+    exports = ['cleanupNone', 'cleanupRing', 'cleanupCollections', 'cleanupTasks']
     for index, case in enumerate(records):
+        definitions.append(case.get('declarations', ''))
         prepare = f'prepare{index}'
         entry = f'entry{index}'
         case['prepare_name'] = prepare
@@ -54,11 +59,18 @@ def generate(compiler: Path, output: Path) -> None:
                       ', .size = ' + str(case['size']) + ', .expected = ' + str(case['expected']) +
                       ', .prepare = ' + str(indices[case['prepare_name']]) +
                       ', .function = ' + str(indices[case['entry_name']]) +
-                      ', .cleanup = ' + str(indices['cleanup']) +
-                      ', .family = Family::' + {'containers': 'Containers', 'json': 'Json', 'async': 'Async', 'longrun': 'Churn'}[case['name'].split('/')[0]] +
+                      ', .cleanup = ' + str(indices[case.get('cleanup', 'cleanupNone')]) +
+                      ', .family = Family::' + (case['family'] if 'family' in case else {'containers': 'Containers', 'json': 'Json', 'async': 'Async', 'longrun': 'Churn'}[case['name'].split('/')[0]]) +
                       ', .json = {' + ', '.join('.' + key + ' = ' +
                           (str(value) if isinstance(value, int) else cpp_string(value))
-                          for key, value in case.get('json', {}).items()) + (',' if case.get('json') else '') + '},},')
+                          for key, value in case.get('json', {}).items()) + (',' if case.get('json') else '') + '},' +
+                      ''.join(' .' + key + ' = ' + enum + '::' + case[key] + ',' for key, enum in (
+                          ('collection_type', 'CollectionType'), ('key_shape', 'KeyShape'), ('operation', 'CollectionOperation'), ('array_operation', 'ArrayOperation')) if key in case) +
+                      ' .argument = ' + ('(-9223372036854775807LL - 1)' if case.get('argument') == -(2**63) else str(case.get('argument', 0))) + ',' +
+                      ('.string_operation = StringOperation::' + case['string_operation'] + ',' if 'string_operation' in case else '') +
+                      '.text = ' + cpp_string(case.get('text', '')) + ',' +
+                      '.completion = Completion::' + ('Future' if case.get('asynchronous') else 'Immediate') + ',' +
+                      '.cleanup_completion = Completion::' + ('Future' if case.get('cleanup') == 'cleanupTasks' else 'Immediate') + ',},')
     header += ['});', '}', '']
     (output / 'entries.h').write_text('\n'.join(header), encoding='utf-8', newline='\n')
     (output / 'cases.json').write_text(json.dumps(records, ensure_ascii=False, indent=2) + '\n',

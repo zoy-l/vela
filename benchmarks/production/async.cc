@@ -1,5 +1,7 @@
 #include "benchmarks/production/async.h"
+#include "benchmarks/production/async_failures.h"
 #include "benchmarks/production/async_runtime.h"
+#include "benchmarks/production/deadline_probe.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,21 +48,33 @@ static Task<Counted> WaitEvent([[maybe_unused]] Scheduler<Counted>* scheduler,
 
 template <bool Counted>
 static Task<Counted> SignalEvent(Scheduler<Counted>* scheduler, Event<Counted>* event) {
-  co_await typename Scheduler<Counted>::Delay{.scheduler = scheduler, .duration = {}};
+  co_await typename Scheduler<Counted>::Delay{
+      .scheduler = scheduler,
+      .duration = {},
+      .cancellation = {},
+  };
   event->Signal(scheduler);
   co_return 0;
 }
 
 template <bool Counted>
 static Task<Counted> TimerTask(Scheduler<Counted>* scheduler, std::int64_t* total) {
-  co_await typename Scheduler<Counted>::Delay{.scheduler = scheduler, .duration = {}};
+  co_await typename Scheduler<Counted>::Delay{
+      .scheduler = scheduler,
+      .duration = {},
+      .cancellation = {},
+  };
   ++*total;
   co_return 0;
 }
 
 template <bool Counted>
 static Task<Counted> TimerBarrier(Scheduler<Counted>* scheduler, const std::int64_t* total) {
-  co_await typename Scheduler<Counted>::Delay{.scheduler = scheduler, .duration = {}};
+  co_await typename Scheduler<Counted>::Delay{
+      .scheduler = scheduler,
+      .duration = {},
+      .cancellation = {},
+  };
   co_return *total;
 }
 
@@ -85,6 +99,24 @@ class AsyncReference final {
   explicit AsyncReference(const Case& problem) : problem_(problem) {}
   std::int64_t Run() {
     Scheduler<Counted> scheduler;
+    switch (problem_.kind) {
+      case Kind::AsyncFailure:
+      case Kind::AsyncRecover:
+      case Kind::AsyncFinally:
+        return Single(scheduler, FailureFlow(&scheduler, problem_.kind));
+      case Kind::AsyncWaitFailure:
+        return Single(scheduler, WaitFailureCleanup(&scheduler));
+      case Kind::AsyncCancelToken:
+        return Single(scheduler, CancelToken(&scheduler));
+      case Kind::AsyncTimerCancel:
+        return Single(scheduler, CancelTimers(&scheduler, problem_.size));
+      case Kind::AsyncTimeout:
+        return Single(scheduler, TimeoutReplacement(&scheduler));
+      case Kind::AsyncDeadline:
+        return Single(scheduler, DeadlineTimers(&scheduler, &probe_, problem_.size));
+      default:
+        break;
+    }
     if (problem_.kind == Kind::AsyncNoAwait) {
       return Single(scheduler, Immediate(&scheduler, kSuccess));
     }
@@ -121,6 +153,12 @@ class AsyncReference final {
     }
     return Single(scheduler, TimerBarrier(&scheduler, &total));
   }
+  void ResetMetrics() { probe_.Reset(); }
+  void ReportMetrics(benchmark::State& state) const {
+    if (problem_.kind == Kind::AsyncDeadline) {
+      probe_.Report(state);
+    }
+  }
 
  private:
   static std::int64_t Single(Scheduler<Counted>& scheduler, Task<Counted> task) {
@@ -128,6 +166,7 @@ class AsyncReference final {
     return task.IsDone() ? task.value() : -1;
   }
   Case problem_;
+  DeadlineProbe probe_;
 };
 
 void RunAsync(benchmark::State& state, const Case& problem, const Options& options) {

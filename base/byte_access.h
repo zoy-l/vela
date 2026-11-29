@@ -112,6 +112,12 @@ inline constexpr auto kByteAccesses = std::to_array<ByteAccess>({
   return &kByteAccesses[offset / 2];
 }
 
+[[nodiscard]] constexpr bool IsByteStorageAccess(Builtin builtin) noexcept {
+  return builtin == Builtin::ByteArrayLength || builtin == Builtin::ByteDataLength ||
+         builtin == Builtin::ByteArrayGetIndex || builtin == Builtin::ByteArraySetIndex ||
+         FindByteAccess(builtin) != nullptr;
+}
+
 static_assert([] {
   auto expected = static_cast<std::size_t>(Builtin::ByteDataGetInt8);
   for (const auto& access : kByteAccesses) {

@@ -107,6 +107,15 @@ struct NativeStructField final {
   std::byte* kinds = nullptr;
 };
 
+// 与生成代码的同步 struct 位置描述符共用布局。上下文只借用当前原生调用帧，
+// 回调每次重新解析存储，不把元素或字段数据地址跨安全点保存。
+struct NativeStructPlace final {
+  using Access = std::uint8_t (*)(NativeExecution*, void*, std::byte*) noexcept;
+  Access read;
+  Access write;
+  void* context;
+};
+
 struct NativeFrameSize final {
   std::size_t root_count = 0;
   std::size_t storage_bytes = 0;

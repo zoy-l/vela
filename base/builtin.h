@@ -142,6 +142,13 @@ enum class Builtin : std::uint8_t {
   DynamicMemberSet,
   DynamicResolveCall,
   DynamicMethodCall,
+  DynamicIndexPlace,
+  DynamicMemberPlace,
+  DynamicProjectPlace,
+  DynamicPlaceRead,
+  DynamicPlaceWrite,
+  DynamicPlaceMemberGet,
+  DynamicPlaceResolveCall,
   DynamicArrayPrepare,
   DynamicArrayCallback,
   DynamicArrayOutput,
@@ -162,6 +169,39 @@ enum class Builtin : std::uint8_t {
   ScalarTextLength,
   StringCodePointAt,
   MutableStringAppendCodePoint,
+  ReactiveUpdate,
+  ReactiveReadField,
+  ReactiveReadComputed,
+  ReactiveReadComputedField,
+  ReactiveReadStorageField,
+  ReactiveWriteField,
+  ReactiveInitializeField,
+  ReactiveWatch,
+  ReactiveDispose,
+  ReactiveListLength,
+  ReactiveListCapacity,
+  ReactiveListGet,
+  ReactiveListSet,
+  ReactiveListInitialize,
+  ReactiveListPush,
+  ReactiveListPushMany,
+  ReactiveListPop,
+  ReactiveListShift,
+  ReactiveListUnshift,
+  ReactiveListSplice,
+  ReactiveListReplaceAll,
+  ReactiveListSlice,
+  ReactiveListFill,
+  ReactiveListReverse,
+  ReactiveListClear,
+  ReactiveListReserve,
+  ReactiveListMutation,
+  ReactiveListCheckMutation,
+  ReactiveListClone,
+  ReactiveListToArray,
+  ReactiveListSortDefault,
+  ReactiveListCommitReorder,
+  ReactiveListCheckWrite,
   Count,
 };
 
@@ -182,12 +222,15 @@ enum class Builtin : std::uint8_t {
     case Builtin::NewMutableString:
       return 0;
     case Builtin::ScalarToString:
+    case Builtin::ReactiveUpdate:
+    case Builtin::ReactiveDispose:
     case Builtin::ScalarTextLength:
     case Builtin::DynamicArrayCallback:
     case Builtin::DynamicArrayOutput:
     case Builtin::JsonParse:
     case Builtin::JsonStringify:
     case Builtin::DynamicNegate:
+    case Builtin::DynamicPlaceRead:
     case Builtin::RegExpEscape:
     case Builtin::RegExpPattern:
     case Builtin::RegExpIsMultiLine:
@@ -228,11 +271,26 @@ enum class Builtin : std::uint8_t {
     case Builtin::ArraySortDefault:
     case Builtin::ArraySortIntAscending:
     case Builtin::ArraySortIntDescending:
+    case Builtin::ReactiveListLength:
+    case Builtin::ReactiveListCapacity:
+    case Builtin::ReactiveListPop:
+    case Builtin::ReactiveListShift:
+    case Builtin::ReactiveListReverse:
+    case Builtin::ReactiveListClear:
+    case Builtin::ReactiveListMutation:
+    case Builtin::ReactiveListClone:
+    case Builtin::ReactiveListToArray:
+    case Builtin::ReactiveListSortDefault:
+    case Builtin::ReactiveListCheckWrite:
       return 1;
     case Builtin::ReflectionTypeInfo:
     case Builtin::ArrayJoin:
     case Builtin::DynamicIndexRead:
     case Builtin::DynamicMemberGet:
+    case Builtin::DynamicIndexPlace:
+    case Builtin::DynamicMemberPlace:
+    case Builtin::DynamicProjectPlace:
+    case Builtin::DynamicPlaceWrite:
     case Builtin::DynamicArrayValidate:
     case Builtin::DynamicArrayAppend:
     case Builtin::DynamicResolveCall:
@@ -278,13 +336,28 @@ enum class Builtin : std::uint8_t {
     case Builtin::ArrayUnshift:
     case Builtin::ArrayReserve:
     case Builtin::ArrayCheckMutation:
+    case Builtin::ReactiveListGet:
+    case Builtin::ReactiveListPush:
+    case Builtin::ReactiveListPushMany:
+    case Builtin::ReactiveListUnshift:
+    case Builtin::ReactiveListReplaceAll:
+    case Builtin::ReactiveListReserve:
+    case Builtin::ReactiveListCheckMutation:
+    case Builtin::ReactiveListCommitReorder:
       return 2;
     case Builtin::StringSlice:
+    case Builtin::ReactiveReadField:
+    case Builtin::ReactiveReadComputed:
+    case Builtin::ReactiveReadComputedField:
+    case Builtin::ReactiveReadStorageField:
+    case Builtin::ReactiveWatch:
     case Builtin::StringSliceBytes:
     case Builtin::JsonTypedParse:
     case Builtin::DynamicBinary:
     case Builtin::DynamicCall:
     case Builtin::DynamicMemberSet:
+    case Builtin::DynamicPlaceMemberGet:
+    case Builtin::DynamicPlaceResolveCall:
     case Builtin::DynamicMethodCall:
     case Builtin::DynamicIndexWrite:
     case Builtin::RegExpMatchAsPrefix:
@@ -306,8 +379,13 @@ enum class Builtin : std::uint8_t {
     case Builtin::ArraySlice:
     case Builtin::ArrayIncludes:
     case Builtin::MockInspect:
+    case Builtin::ReactiveListSet:
+    case Builtin::ReactiveListInitialize:
+    case Builtin::ReactiveListSlice:
       return 3;
     case Builtin::ArrayFill:
+    case Builtin::ReactiveWriteField:
+    case Builtin::ReactiveInitializeField:
     case Builtin::StringReplaceBytes:
     case Builtin::JsonSafeParse:
     case Builtin::NewRegExp:
@@ -320,6 +398,8 @@ enum class Builtin : std::uint8_t {
     case Builtin::ByteDataSetFloat32:
     case Builtin::ByteDataSetFloat64:
     case Builtin::ArraySplice:
+    case Builtin::ReactiveListSplice:
+    case Builtin::ReactiveListFill:
       return 4;
     case Builtin::DateFromUTC:
       return kUtcComponentCount;

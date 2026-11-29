@@ -87,6 +87,10 @@ std::uint32_t FunctionFlags(const ir::Function& function) {
   if (function.return_type.kind == frontend::TypeDescriptor::Kind::Enum) {
     flags |= runtime::kNativeEnumResult;
   }
+  if (function.return_type.kind == frontend::TypeDescriptor::Kind::Class &&
+      function.return_type.name == ir::kComputedCellName) {
+    flags |= runtime::kNativeComputedStorageResult;
+  }
   return flags;
 }
 
@@ -181,8 +185,14 @@ runtime::NativeClassDescription NativeImageBuilder::Class(std::size_t index) {
         .flags =
             (field.visibility == frontend::Visibility::Private ? runtime::kNativePrivateField
                                                                : 0U) |
-            (field.binding == frontend::BindingKind::Constant ? runtime::kNativeConstantField : 0U),
+            (field.binding == frontend::BindingKind::Constant ? runtime::kNativeConstantField
+                                                              : 0U) |
+            (field.reactivity == frontend::Reactivity::Signal ? runtime::kNativeSignalField : 0U) |
+            (field.reactivity == frontend::Reactivity::Computed ? runtime::kNativeComputedField
+                                                                : 0U) |
+            (field.default_location ? runtime::kNativeFieldHasDefault : 0U),
         .initializer = field.initializer,
+        .default_location = field.default_location.value_or(SourceLocation{}),
     });
   }
   return {

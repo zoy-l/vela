@@ -41,6 +41,11 @@ enum class ExecutionStatus : std::uint8_t {
   ExecutionTimedOut,
   ReflectionUnavailable,
   ReflectionAccessDenied,
+  ReactiveWriteOutsideUpdate,
+  ReactiveReadOnly,
+  ReactiveCycle,
+  ReactiveBorrowConflict,
+  ReactiveVersionGap,
 };
 
 [[nodiscard]] std::string_view ExecutionStatusName(ExecutionStatus status) noexcept;

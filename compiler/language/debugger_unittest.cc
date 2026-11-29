@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <span>
 #include <sstream>
@@ -12,6 +13,7 @@
 
 #include "base/callable.h"
 #include "base/execution_status.h"
+#include "base/reactivity.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/test_support/execution_expectations.h"
 #include "compiler/test_support/program_test_support.h"
@@ -23,6 +25,7 @@
 #include "runtime/native/native_instance.h"
 #include "runtime/native/native_program_state.h"
 #include "runtime/strings/string.h"
+#include "runtime/value/object.h"
 
 namespace vela::compiler {
 namespace {
@@ -261,6 +264,79 @@ TEST(DebuggerTest, ValidatesEntriesBeforeCallingTheObserver) {
   EXPECT_EQ(runtime::ExecuteNativeFunction(*compiled.instance, *required).status,
             ExecutionStatus::TypeError);
   EXPECT_EQ(instructions, 0U);
+}
+
+TEST(DebuggerTest, InspectsLogicalReactiveValuesWithoutEvaluatingOrCollectingDependencies) {
+  runtime::Isolate isolate(1);
+  const auto compiled = test::CompileDebugSource(R"(
+let reads = 0;
+let lazyReads = 0;
+class Model {
+  signal tracked: int = 41;
+  signal unrelated: Reactive.list<int> = [99];
+  computed lazy: int { lazyReads++; return 8; }
+}
+let retained: Model? = null;
+let saved: (() => int)? = null;
+func main(): int {
+  const model = Model();
+  retained = model;
+  signal local = 1;
+  computed answer: int { reads++; return model.tracked + local; }
+  saved = () => answer;
+  return answer;
+}
+func verify(): int {
+  Reactive.update(() => {
+    const model = retained;
+    if (model != null) { model.unrelated.push(100); }
+  });
+  const read = saved;
+  return read != null && read() == 42 && reads == 1 && lazyReads == 0 ? 42 : -1;
+}
+)",
+                                                 isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  bool inspected = false;
+  CallbackDebugger debugger(isolate, [&](const runtime::NativeDebugContext& context) {
+    const auto& frame = context.top_frame();
+    auto& heap = isolate.heap();
+    for (std::size_t index = 0; index < frame.register_count(); ++index) {
+      const auto value = frame.ReadRegister(index);
+      const auto* object = value ? value->AsObjectOrNull() : nullptr;
+      const auto* layout = object == nullptr ? nullptr : runtime::Heap::ClassOf(*object);
+      if (layout == nullptr || layout->callable() != nullptr) {
+        continue;
+      }
+      EXPECT_NE(layout->field_count(), kComputedStorageFieldCount);
+      EXPECT_NE(layout->field_count(), 1U);
+      constexpr std::uint32_t kModelFieldCount = 3;
+      if (layout->field_count() != kModelFieldCount) {
+        continue;
+      }
+      auto& model = *value->AsObject();
+      const auto items = runtime::InspectNativeDebugField(heap, model, 1);
+      if (!items || !*items || !(**items).IsObject() ||
+          runtime::Heap::KindOf(*(**items).AsObject()) != runtime::ObjectKind::ReactiveList) {
+        continue;
+      }
+      auto& list = *(**items).AsObject();
+      const auto length = runtime::InspectNativeDebugLength(list);
+      ASSERT_TRUE(length);
+      const auto element = runtime::InspectNativeDebugElement(heap, list, 0);
+      ASSERT_TRUE(element);
+      EXPECT_EQ(element->AsInteger(), 99);
+      const auto lazy = runtime::InspectNativeDebugField(heap, model, 2);
+      ASSERT_TRUE(lazy);
+      EXPECT_FALSE(*lazy);
+      inspected = true;
+    }
+    heap.Collect();
+  });
+  test::ExpectAnswer(*compiled.instance);
+  EXPECT_TRUE(inspected);
+  constexpr std::int64_t kAnswer = 42;
+  test::ExpectInteger(*compiled.instance, kAnswer, "verify");
 }
 
 }  // namespace

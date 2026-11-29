@@ -25,6 +25,7 @@ class CaptureAnalysis final {
   struct Declaration final {
     const void* node = nullptr;
     BindingKind kind = BindingKind::Mutable;
+    Reactivity reactivity = Reactivity::None;
     std::size_t lambda_depth = 0;
   };
   enum class Access : std::uint8_t { Read, Write };
@@ -34,16 +35,26 @@ class CaptureAnalysis final {
   void Walk(const Statement* statement);
   void Walk(const Expression* expression, Access access = Access::Read);
   void WalkScoped(const Statement* statement);
-  void Declare(const std::string& name, const void* node, BindingKind kind);
+  void Declare(const std::string& name,
+               const void* node,
+               BindingKind kind,
+               Reactivity reactivity = Reactivity::None);
 
   std::vector<absl::flat_hash_map<std::string, Declaration>> scopes_;
   CapturedDeclarations* captured_;
   std::size_t lambda_depth_ = 0;
 };
 
-void CaptureAnalysis::Declare(const std::string& name, const void* node, BindingKind kind) {
-  scopes_.back().try_emplace(
-      name, Declaration{.node = node, .kind = kind, .lambda_depth = lambda_depth_});
+void CaptureAnalysis::Declare(const std::string& name,
+                              const void* node,
+                              BindingKind kind,
+                              Reactivity reactivity) {
+  scopes_.back().try_emplace(name, Declaration{
+                                       .node = node,
+                                       .kind = kind,
+                                       .reactivity = reactivity,
+                                       .lambda_depth = lambda_depth_,
+                                   });
 }
 
 void CaptureAnalysis::Walk(const Function& function) {
@@ -65,6 +76,12 @@ void CaptureAnalysis::RecordReference(const Expression& expression, Access acces
       continue;
     }
     const auto& declaration = found->second;
+    if (declaration.reactivity == Reactivity::Computed && access == Access::Read) {
+      captured_->computed_reads.insert(&expression);
+    }
+    if (declaration.reactivity == Reactivity::Signal && access == Access::Write) {
+      captured_->reactive_writes.insert(&expression);
+    }
     if (declaration.kind == BindingKind::Mutable) {
       if (declaration.lambda_depth < lambda_depth_) {
         captured_->mutables.insert(declaration.node);
@@ -161,7 +178,7 @@ void CaptureAnalysis::Walk(const Statement* statement) {
     Walk(branch.body.get());
   }
   if (statement->kind == Statement::Kind::VariableDeclaration) {
-    Declare(statement->name, statement, statement->binding);
+    Declare(statement->name, statement, statement->binding, statement->reactivity);
   }
   if (has_scope) {
     scopes_.pop_back();

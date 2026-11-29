@@ -23,6 +23,10 @@ TypeChecker::Type TypeChecker::ResolveType(const TypeName& type_name, VoidTypePo
   if (type_name.kind == TypeName::Kind::Parameter) {
     return type_parameters_.at(type_name.parameter).type;
   }
+  if (type_name.kind == TypeName::Kind::Array || type_name.kind == TypeName::Kind::Nullable ||
+      type_name.kind == TypeName::Kind::ReactiveList) {
+    return ResolveWrappedValueType(type_name);
+  }
   if (specializer_->AliasTemplate(type_name.name) != nullptr) {
     const auto expanded = specializer_->ExpandAlias(type_name);
     for (auto& diagnostic : specializer_->TakeDiagnostics()) {
@@ -41,21 +45,6 @@ TypeChecker::Type TypeChecker::ResolveType(const TypeName& type_name, VoidTypePo
   if (type_name.kind == TypeName::Kind::Generic) {
     return ResolveGenericType(type_name);
   }
-  if (type_name.kind == TypeName::Kind::Array || type_name.kind == TypeName::Kind::Nullable) {
-    auto element = ResolveType(type_name.arguments.front(), VoidTypePolicy::Forbidden);
-    if (!IsValid(element)) {
-      return InvalidType();
-    }
-    if (type_name.kind == TypeName::Kind::Array) {
-      return ArrayType(element);
-    }
-    if (element.nullable || element.kind == Type::Kind::Dynamic ||
-        element.kind == Type::Kind::Null) {
-      AddDiagnostic(type_name.location, "type is already nullable");
-      return InvalidType();
-    }
-    return NullableType(element);
-  }
   if (type_name.kind == TypeName::Kind::Function) {
     return ResolveFunctionType(type_name);
   }
@@ -65,6 +54,29 @@ TypeChecker::Type TypeChecker::ResolveType(const TypeName& type_name, VoidTypePo
     return InvalidType();
   }
   return result;
+}
+
+TypeChecker::Type TypeChecker::ResolveWrappedValueType(const TypeName& type_name) {
+  if (type_name.kind == TypeName::Kind::ReactiveList) {
+    if (type_name.arguments.size() != 1) {
+      AddDiagnostic(type_name.location, "Reactive.list requires exactly one element type");
+      return InvalidType();
+    }
+    const auto element = ResolveType(type_name.arguments.front(), VoidTypePolicy::Forbidden);
+    return IsValid(element) ? ReactiveListType(element) : InvalidType();
+  }
+  auto element = ResolveType(type_name.arguments.front(), VoidTypePolicy::Forbidden);
+  if (!IsValid(element)) {
+    return InvalidType();
+  }
+  if (type_name.kind == TypeName::Kind::Array) {
+    return ArrayType(element);
+  }
+  if (element.nullable || element.kind == Type::Kind::Dynamic || element.kind == Type::Kind::Null) {
+    AddDiagnostic(type_name.location, "type is already nullable");
+    return InvalidType();
+  }
+  return NullableType(element);
 }
 
 TypeChecker::Type TypeChecker::ResolveNamedType(const TypeName& type_name) {
@@ -95,6 +107,14 @@ TypeChecker::Type TypeChecker::ArrayType(const Type& element) {
   const auto result = MakeArrayType(element);
   array_elements_.try_emplace(result.name, element);
   types_.try_emplace(result.name, result);
+  return result;
+}
+
+TypeChecker::Type TypeChecker::ReactiveListType(const Type& element) {
+  const auto result = MakeReactiveListType(element);
+  array_elements_.try_emplace(result.name, element);
+  types_.try_emplace(result.name, result);
+  static_cast<void>(ArrayType(element));
   return result;
 }
 

@@ -184,13 +184,20 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
                                                 offsetof(NativeTypeDescription, nullable),
                                                 offsetof(NativeTypeDescription, index),
                                             });
+  location_ = RecordType<SourceLocation>("vela.location", std::array{word_, word_, word_},
+                                         std::array{
+                                             offsetof(SourceLocation, line),
+                                             offsetof(SourceLocation, column),
+                                             offsetof(SourceLocation, source_id),
+                                         });
   field_ = RecordType<NativeFieldDescription>(
-      "vela.field", std::to_array<llvm::Type*>({wide_, word_, word_, word_}),
+      "vela.field", std::to_array<llvm::Type*>({wide_, word_, word_, word_, location_}),
       std::array{
           offsetof(NativeFieldDescription, declaration),
           offsetof(NativeFieldDescription, type),
           offsetof(NativeFieldDescription, flags),
           offsetof(NativeFieldDescription, initializer),
+          offsetof(NativeFieldDescription, default_location),
       });
   class_ =
       RecordType<NativeClassDescription>("vela.class",
@@ -275,12 +282,6 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           offsetof(NativeCallParameter, type),
           offsetof(NativeCallParameter, flags),
       });
-  location_ = RecordType<SourceLocation>("vela.location", std::array{word_, word_, word_},
-                                         std::array{
-                                             offsetof(SourceLocation, line),
-                                             offsetof(SourceLocation, column),
-                                             offsetof(SourceLocation, source_id),
-                                         });
   function_identity_ =
       RecordType<FunctionIdentity>("vela.function.identity", std::array{wide_, wide_, word_},
                                    std::array{
@@ -616,6 +617,12 @@ llvm::Constant* ImageEmitter::Classes(std::span<const NativeClassDescription> cl
                                           Word(field.type),
                                           Word(field.flags),
                                           Word(field.initializer),
+                                          Record(location_,
+                                                 {
+                                                     Word(field.default_location.line),
+                                                     Word(field.default_location.column),
+                                                     Word(field.default_location.source_id),
+                                                 }),
                                       }));
     }
     constants.push_back(Record(class_, {

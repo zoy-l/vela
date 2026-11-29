@@ -13,7 +13,6 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Casting.h>
-#include <llvm/Support/ModRef.h>
 #include <bit>
 #include <climits>
 #include <cstddef>
@@ -22,8 +21,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 #include "base/builtin.h"
+#include "base/byte_access.h"
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
@@ -32,7 +31,6 @@
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/development_builtin.h"
-#include "compiler/native/map_analysis.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
 #include "runtime/native/native_abi.h"
@@ -51,59 +49,6 @@ void MarkHeapAllocation(llvm::Function& function) {
 }
 
 }  // namespace
-
-std::size_t FunctionEmitter::PlanMapLookupStorage() {
-  if (program_.native_mode != NativeProgramMode::Closed || !roots_.bounded_polls) {
-    return 0;
-  }
-  map_lookup_pairs_ = FindMapLookups(source_, program_.functions);
-  std::vector<bool> allocated(source_.instructions.size());
-  std::size_t bytes = 0;
-  const auto alignment = runtime::kNativeFrameAlignment;
-  const auto lookup_bytes =
-      ((runtime::NativeMemoryLayout::kMapLookupBytes + alignment - 1) / alignment) * alignment;
-  for (std::size_t index = 0; index < map_lookup_pairs_.size(); ++index) {
-    auto& get = map_lookup_pairs_[index];
-    if (!get) {
-      continue;
-    }
-    const auto& instruction = source_.instructions[*get];
-    const auto& key = source_.value_types[instruction.lhs + 1];
-    const auto& value = source_.value_types[instruction.dst];
-    const auto& stored = source_.value_types[source_.instructions[index].lhs + 2];
-    if (key.kind != Kind::String || key.nullable || value.kind != Kind::Int || !value.nullable ||
-        stored.kind != Kind::Int || stored.nullable) {
-      get.reset();
-      continue;
-    }
-    if (!allocated[*get]) {
-      allocated[*get] = true;
-      bytes += lookup_bytes;
-    }
-  }
-  return bytes;
-}
-
-void FunctionEmitter::CacheMapLookups() {
-  if (placement_ != NativeCodePlacement::Linked ||
-      program_.native_mode != NativeProgramMode::Closed || !roots_.bounded_polls) {
-    return;
-  }
-  const auto& lookups = map_lookup_pairs_;
-  map_lookups_.resize(source_.instructions.size());
-  for (std::size_t index = 0; index < lookups.size(); ++index) {
-    const auto& source = lookups[index];
-    if (!source) {
-      continue;
-    }
-    const auto get = *source;
-    auto*& lookup = map_lookups_[get];
-    if (lookup == nullptr) {
-      lookup = AllocateAuxiliary(runtime::NativeMemoryLayout::kMapLookupBytes);
-    }
-    map_lookups_[index] = lookup;
-  }
-}
 
 void FunctionEmitter::CacheConstants() {
   llvm::Value* storage = nullptr;
@@ -159,7 +104,11 @@ llvm::Value* FunctionEmitter::Pack(llvm::Value* encoded, std::size_t index) {
 }
 
 void FunctionEmitter::Unpack(ir::RegisterId reg) {
-  auto* record = LoadMemory(NativeRecordType(module_.getContext()), result_, MemoryRegion::Values);
+  UnpackFrom(reg, result_);
+}
+
+void FunctionEmitter::UnpackFrom(ir::RegisterId reg, llvm::Value* address) {
+  auto* record = LoadMemory(NativeRecordType(module_.getContext()), address, MemoryRegion::Values);
   const auto& type = source_.value_types.at(reg);
   auto* value = DecodeValue(builder_, record, type);
   AssumeNonNull(builder_, value, type);
@@ -346,91 +295,6 @@ void FunctionEmitter::EmitStringCodePointAt(const ir::Instruction& instruction) 
   builder_.SetInsertPoint(done);
 }
 
-void FunctionEmitter::EmitLocatedMapBuiltin(const ir::Instruction& instruction,
-                                            Builtin builtin,
-                                            llvm::Value* map) {
-  const auto& value_type =
-      source_.value_types[builtin == Builtin::MapGet ? instruction.dst : instruction.lhs + 2];
-  auto* pointer = builder_.getPtrTy();
-  auto* key = Reference(instruction.lhs + 1);
-  if (builtin == Builtin::MapGet) {
-    auto get =
-        module_.getOrInsertFunction(runtime::kNativeStringIntMapGetSymbol, builder_.getInt8Ty(),
-                                    pointer, pointer, pointer, pointer);
-    auto& function = *llvm::cast<llvm::Function>(get.getCallee());
-    function.setMemoryEffects(llvm::MemoryEffects::readOnly().getWithModRef(
-        llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
-    function.addParamAttr(1, llvm::Attribute::ReadOnly);
-    function.addParamAttr(2, llvm::Attribute::WriteOnly);
-    function.addParamAttr(2, llvm::Attribute::NoAlias);
-    function.addParamAttr(3, llvm::Attribute::WriteOnly);
-    function.addParamAttr(3, llvm::Attribute::NoAlias);
-    auto* present = builder_.CreateICmpNE(
-        builder_.CreateCall(get, {map, key, result_, map_lookups_[instruction_index_]}),
-        builder_.getInt8(0));
-    auto* value = builder_.CreateLoad(builder_.getInt64Ty(), result_);
-    Store(instruction.dst, MakeOptional(builder_, present, value, value_type), value_type);
-  } else {
-    auto* location = map_lookups_[instruction_index_];
-    auto* value_slot = builder_.CreateLoad(
-        pointer, ByteAddress(location, runtime::NativeMemoryLayout::kMapLookupIntegerValue));
-    auto& context = module_.getContext();
-    auto* update = llvm::BasicBlock::Create(context, "map.update", body_);
-    auto* insert = llvm::BasicBlock::Create(context, "map.insert", body_);
-    auto* done = llvm::BasicBlock::Create(context, "map.stored", body_);
-    builder_.CreateCondBr(builder_.CreateIsNotNull(value_slot), update, insert);
-    builder_.SetInsertPoint(update);
-    builder_.CreateStore(Payload(instruction.lhs + 2), value_slot);
-    builder_.CreateBr(done);
-    builder_.SetInsertPoint(insert);
-    PrepareInlineRuntimeCall();
-    auto set =
-        module_.getOrInsertFunction(runtime::kNativeStringIntMapSetSymbol, builder_.getInt8Ty(),
-                                    pointer, pointer, pointer, builder_.getInt64Ty(), pointer);
-    CheckStatus(builder_.CreateCall(set, {
-                                             body_->getArg(0),
-                                             map,
-                                             key,
-                                             Payload(instruction.lhs + 2),
-                                             location,
-                                         }));
-    builder_.CreateBr(done);
-    builder_.SetInsertPoint(done);
-    Store(instruction.dst, builder_.getFalse(),
-          {.kind = Kind::Null, .name = frontend::kNullTypeName});
-  }
-}
-
-void FunctionEmitter::EmitMapBuiltin(const ir::Instruction& instruction, Builtin builtin) {
-  auto* map = Reference(instruction.lhs);
-  CheckReference(map);
-  if (!map_lookups_.empty() && map_lookups_[instruction_index_] != nullptr) {
-    EmitLocatedMapBuiltin(instruction, builtin, map);
-    return;
-  }
-  auto* key = Pack(Encode(instruction.lhs + 1), 0);
-  auto* pointer = builder_.getPtrTy();
-  if (builtin == Builtin::MapGet) {
-    auto get = module_.getOrInsertFunction(runtime::kNativeMapGetSymbol, builder_.getVoidTy(),
-                                           pointer, pointer, pointer);
-    auto& function = *llvm::cast<llvm::Function>(get.getCallee());
-    function.setMemoryEffects(llvm::MemoryEffects::readOnly().getWithModRef(
-        llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
-    function.addParamAttr(1, llvm::Attribute::ReadOnly);
-    function.addParamAttr(2, llvm::Attribute::WriteOnly);
-    function.addParamAttr(2, llvm::Attribute::NoAlias);
-    builder_.CreateCall(get, {map, key, result_});
-    Unpack(instruction.dst);
-  } else {
-    auto set = module_.getOrInsertFunction(runtime::kNativeMapSetSymbol, builder_.getInt8Ty(),
-                                           pointer, pointer, pointer, pointer);
-    auto* value = Pack(Encode(instruction.lhs + 2), 1);
-    CheckStatus(builder_.CreateCall(set, {body_->getArg(0), map, key, value}));
-    Store(instruction.dst, builder_.getFalse(),
-          {.kind = Kind::Null, .name = frontend::kNullTypeName});
-  }
-}
-
 void FunctionEmitter::EmitAppendCodePoint(const ir::Instruction& instruction) {
   using runtime::NativeMemoryLayout;
   constexpr std::uint64_t kAsciiLimit = 0x80;
@@ -504,6 +368,10 @@ void FunctionEmitter::EmitScalarTextLength(const ir::Instruction& instruction) {
 
 std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruction& instruction) {
   const auto builtin = static_cast<Builtin>(instruction.index);
+  if (IsByteStorageAccess(builtin) && builtin != Builtin::ByteDataSetFloat32) {
+    EmitByteBuiltin(instruction, builtin);
+    return {};
+  }
   switch (builtin) {
     case Builtin::Reflection:
     case Builtin::ReflectionInvoke:
@@ -657,7 +525,8 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     }
     case Builtin::MapGet:
     case Builtin::MapSet:
-      EmitMapBuiltin(instruction, builtin);
+    case Builtin::CollectionHas:
+      EmitCollectionBuiltin(instruction, builtin);
       return {};
     case Builtin::ArrayReserve: {
       using runtime::NativeMemoryLayout;
@@ -749,6 +618,38 @@ llvm::Value* FunctionEmitter::EmitTypeTest(const ir::Instruction& instruction) {
   return builder_.CreateICmpNE(matches, builder_.getInt8(0));
 }
 
+void FunctionEmitter::EmitNewArray(const ir::Instruction& instruction) {
+  auto* context = body_->getArg(0);
+  auto* pointer = builder_.getPtrTy();
+  auto* word = builder_.getInt32Ty();
+  auto* index = builder_.getInt32(instruction.index);
+  auto* length = instruction.opcode == Opcode::NewArray
+                     ? builder_.getInt64(std::bit_cast<std::uint64_t>(instruction.immediate))
+                     : Payload(instruction.lhs);
+  if (instruction.opcode == Opcode::NewDynamicArray) {
+    Check(builder_.CreateICmpSGE(length, builder_.getInt64(0)), ExecutionStatus::IndexOutOfBounds);
+  }
+  const auto& type = source_.value_types.at(instruction.dst);
+  const bool reactive = type.kind == Kind::ReactiveList;
+  const auto symbol =
+      reactive ? runtime::kNativeNewReactiveListSymbol : runtime::kNativeNewArraySymbol;
+  auto helper = module_.getOrInsertFunction(symbol, pointer, pointer, word, builder_.getInt64Ty());
+  auto& allocation = *llvm::cast<llvm::Function>(helper.getCallee());
+  MarkHeapAllocation(allocation);
+  auto* array = builder_.CreateCall(helper, {context, index, length});
+  Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
+  auto* record = EncodeValue(builder_, array, {.kind = Kind::Array, .name = {}});
+  Store(instruction.dst, DecodeValue(builder_, record, type), type);
+  if (reactive) {
+    return;
+  }
+  auto* actual = LoadMemory(builder_.getInt32Ty(),
+                            ByteAddress(array, runtime::NativeMemoryLayout::kObjectLength),
+                            MemoryRegion::HeapHeader);
+  builder_.CreateAssumption(
+      builder_.CreateICmpEQ(builder_.CreateZExt(actual, builder_.getInt64Ty()), length));
+}
+
 std::expected<void, std::string> FunctionEmitter::EmitReference(
     const ir::Instruction& instruction) {
   auto* context = body_->getArg(0);
@@ -797,30 +698,9 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
       break;
     }
     case Opcode::NewArray:
-    case Opcode::NewDynamicArray: {
-      auto* length = instruction.opcode == Opcode::NewArray
-                         ? builder_.getInt64(std::bit_cast<std::uint64_t>(instruction.immediate))
-                         : Payload(instruction.lhs);
-      if (instruction.opcode == Opcode::NewDynamicArray) {
-        Check(builder_.CreateICmpSGE(length, builder_.getInt64(0)),
-              ExecutionStatus::IndexOutOfBounds);
-      }
-      auto helper = module_.getOrInsertFunction(runtime::kNativeNewArraySymbol, pointer, pointer,
-                                                word, builder_.getInt64Ty());
-      auto& allocation = *llvm::cast<llvm::Function>(helper.getCallee());
-      MarkHeapAllocation(allocation);
-      auto* array = builder_.CreateCall(helper, {context, index, length});
-      Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
-      const auto& type = source_.value_types.at(instruction.dst);
-      auto* record = EncodeValue(builder_, array, {.kind = Kind::Array, .name = {}});
-      Store(instruction.dst, DecodeValue(builder_, record, type), type);
-      auto* actual = LoadMemory(builder_.getInt32Ty(),
-                                ByteAddress(array, runtime::NativeMemoryLayout::kObjectLength),
-                                MemoryRegion::HeapHeader);
-      builder_.CreateAssumption(
-          builder_.CreateICmpEQ(builder_.CreateZExt(actual, builder_.getInt64Ty()), length));
+    case Opcode::NewDynamicArray:
+      EmitNewArray(instruction);
       return {};
-    }
     case Opcode::NewCollection: {
       auto helper = module_.getOrInsertFunction(runtime::kNativeNewCollectionSymbol, status_type,
                                                 pointer, word, pointer);

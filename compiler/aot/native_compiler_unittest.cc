@@ -1,4 +1,6 @@
 #include "compiler/aot/native_compiler.h"
+#include "base/layout_description.h"
+#include "base/reactivity.h"
 #include "compiler/native/compile_options.h"
 #include "runtime/native/native_symbols.h"
 
@@ -27,6 +29,7 @@
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/InstrTypes.h>
@@ -59,6 +62,7 @@
 #include "compiler/native/integer_loop_optimizer.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_roots.h"
+#include "compiler/native/runtime_query_inliner.h"
 #include "compiler/test_support/native_pass_test_support.h"
 #include "compiler/test_support/preparation_test_support.h"
 #include "compiler/test_support/test_sources.h"
@@ -878,6 +882,57 @@ TEST(NativeCompilerTest, EmitsConcreteGenericMethodsAndInterfaceSelectors) {
   }
 }
 
+TEST(NativeCompilerTest, ReactiveFieldsWatchFactoriesAndDefaultLocationsSurviveLinkedAotEmission) {
+  const auto prepared = Prepare(R"(
+export class Model { signal value: int = 1; computed doubled: int = this.value * 2; }
+export func main(): int {
+  const model = Model();
+  const subscription = Reactive.watch(() => model.doubled, (current, previous) => {});
+  Reactive.update(() => { model.value = 21; });
+  subscription.dispose();
+  return model.doubled;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"main"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_FALSE(result->object.empty());
+  const auto model = std::ranges::find(result->program.classes, "Model", &ir::Class::name);
+  ASSERT_NE(model, result->program.classes.end());
+  ASSERT_EQ(model->fields.size(), 2U);
+  EXPECT_EQ(model->fields[0].reactivity, Reactivity::Signal);
+  EXPECT_EQ(model->fields[1].reactivity, Reactivity::Computed);
+  const auto location = model->fields[0].default_location;
+  ASSERT_TRUE(location);
+  EXPECT_EQ(location->line, 2U);
+  EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeBuiltinSymbol));
+}
+
+TEST(NativeCompilerTest, ReactiveListsKeepTheirIndependentLayoutsAndControlledAotCalls) {
+  const auto prepared = Prepare(R"(
+struct Point { value: int; advance(): void { this.value++; } }
+export func main(): int {
+  signal points = [Point(value: 39)];
+  computed total = points[0].value;
+  const erased: dynamic = points;
+  Reactive.update(() => { erased[0].advance(); erased.push(Point(value: 2)); });
+  const values: int[] = points.map(point => point.value);
+  return total + values[1];
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"main"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_FALSE(result->object.empty());
+  EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeNewReactiveListSymbol));
+  EXPECT_TRUE(std::ranges::any_of(result->program.array_types, [](const auto& type) {
+    return type.kind == frontend::TypeDescriptor::Kind::ReactiveList;
+  }));
+  EXPECT_TRUE(std::ranges::any_of(result->program.layouts.types, [](const auto& type) {
+    return type.kind == layout::Type::Kind::ReactiveList;
+  }));
+}
+
 TEST(NativeCompilerTest, ExceptionRootCleanupGeneratesLinearCodeSize) {
   constexpr std::array<std::size_t, 2> kCallCounts{16, 64};
   std::array<std::size_t, 2> sizes{};
@@ -1688,6 +1743,215 @@ export func sum(): int {
   const auto* function = module->getFunction("vela_aot_body_" + std::to_string(entry->function));
   ASSERT_NE(function, nullptr);
   EXPECT_TRUE(HasVectorIntegerAddition(*function)) << result->llvm_ir;
+}
+
+TEST(NativeCompilerTest, VectorizesBoundedStridedByteReductions) {
+  for (const auto* order : {"little", "big"}) {
+    SCOPED_TRACE(order);
+    const auto prepared = Prepare(std::string(R"(
+export func sum(values: int[]): int {
+  const count = values.length;
+  const bytes = ByteArray(count * 8 + 1);
+  const view = ByteData.view(bytes, offset: 1);
+  for (let index = 0; index < count; index++) {
+    view.setInt64(index * 8, values[index], endian: Endian.)") +
+                                  order + R"();
+  }
+  let total = 0;
+  for (let index = 0; index < count; index++) {
+    total += view.getInt64(index * 8, endian: Endian.)" +
+                                  order + R"();
+  }
+  return total + bytes[1 + (count - 1) * 8];
+}
+)");
+    ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+    const auto result = Compile(prepared.program, {.exports = {"sum"}, .preserve_ir = true});
+    ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+    llvm::LLVMContext context;
+    const auto module = ParseModule(result->llvm_ir, context);
+    ASSERT_NE(module, nullptr);
+    const auto* function =
+        module->getFunction("vela_aot_body_" + std::to_string(result->exports.front().function));
+    ASSERT_NE(function, nullptr);
+    EXPECT_TRUE(HasVectorIntegerAddition(*function)) << result->llvm_ir;
+  }
+}
+
+TEST(NativeCompilerTest, UsesReadonlyTypedMembershipForMapsAndSets) {
+  const auto prepared = Prepare(R"(
+export func mapHas(map: Map<int, int>, key: int): bool { return map.has(key); }
+export func setHas(set: Set<int>, key: int): bool { return set.has(key); }
+export func stringHas(set: Set<string>, key: string): bool { return set.has(key); }
+export func nullableHas(set: Set<int?>, key: int?): bool { return set.has(key); }
+export func dynamicHas(set: Set<dynamic>, key: dynamic): bool { return set.has(key); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program,
+              {
+                  .optimization = NativeOptimization::None,
+                  .exports = {"mapHas", "setHas", "stringHas", "nullableHas", "dynamicHas"},
+                  .preserve_ir = true,
+              });
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  for (const auto symbol : {
+           runtime::kNativeCollectionHasSymbol,
+           runtime::kNativeIntegerCollectionHasSymbol,
+           runtime::kNativeStringCollectionHasSymbol,
+       }) {
+    const auto* helper = module->getFunction(symbol);
+    ASSERT_NE(helper, nullptr) << symbol;
+    EXPECT_FALSE(helper->use_empty()) << symbol;
+    EXPECT_TRUE(helper->onlyReadsMemory()) << symbol;
+  }
+  const auto* integers = module->getFunction(runtime::kNativeIntegerCollectionHasSymbol);
+  EXPECT_TRUE(
+      integers->getArg(1)->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits));
+  const auto* generic = module->getFunction(runtime::kNativeBuiltinSymbol);
+  EXPECT_TRUE(generic == nullptr || generic->use_empty());
+}
+
+TEST(NativeCompilerTest, BorrowsReadonlyStructKeysWithoutAllocatingBoxes) {
+  const auto prepared = Prepare(R"(
+export struct Key { id: int; label: string; }
+export struct Empty {}
+export func has(set: Set<Key>, id: int, label: string): bool {
+  return set.has(Key(id: id, label: label));
+}
+export func get(map: Map<Key, int>, id: int, label: string): int? {
+  return map.get(Key(id: id, label: label));
+}
+export func optional(set: Set<Key?>, key: Key?): bool { return set.has(key); }
+export func empty(set: Set<Empty>): bool { return set.has(Empty()); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {
+                                                    .exports = {"has", "get", "optional", "empty"},
+                                                    .preserve_ir = true,
+                                                });
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto* has = module->getFunction(runtime::kNativeStructCollectionHasSymbol);
+  ASSERT_NE(has, nullptr);
+  EXPECT_FALSE(has->use_empty());
+  EXPECT_TRUE(has->onlyReadsMemory());
+  const auto* get = module->getFunction(runtime::kNativeStructMapGetSymbol);
+  ASSERT_NE(get, nullptr);
+  EXPECT_FALSE(get->use_empty());
+  EXPECT_TRUE(get->getReturnType()->isVoidTy());
+  EXPECT_TRUE(get->hasParamAttribute(3, llvm::Attribute::ReadOnly));
+  EXPECT_TRUE(get->hasParamAttribute(4, llvm::Attribute::WriteOnly));
+  EXPECT_TRUE(get->hasParamAttribute(4, llvm::Attribute::NoAlias));
+  for (const auto& entry : result->exports) {
+    const auto* body = module->getFunction(entry.symbol);
+    ASSERT_NE(body, nullptr);
+    for (const auto& instruction : llvm::instructions(body)) {
+      const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      const auto* target = call == nullptr ? nullptr : call->getCalledFunction();
+      if (target != nullptr) {
+        const auto name = target->getName();
+        EXPECT_FALSE(name.starts_with("vela.struct.box.")) << name.str();
+        EXPECT_NE(name.str(), runtime::kNativeNewObjectSymbol);
+      }
+    }
+  }
+}
+
+TEST(NativeCompilerTest, UsesScalarMapKeysWithoutChangingTheResultAbi) {
+  const auto prepared = Prepare(R"(
+export func integerGet(map: Map<int, int>, key: int): int? { return map.get(key); }
+export func stringGet(map: Map<string, string>, key: string): string? { return map.get(key); }
+export func dynamicGet(map: Map<dynamic, int>, key: dynamic): int? { return map.get(key); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program, {
+                                    .optimization = NativeOptimization::None,
+                                    .exports = {"integerGet", "stringGet", "dynamicGet"},
+                                    .preserve_ir = true,
+                                });
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  for (const auto symbol : {
+           runtime::kNativeMapGetSymbol,
+           runtime::kNativeIntegerMapGetSymbol,
+           runtime::kNativeStringMapGetSymbol,
+       }) {
+    const auto* helper = module->getFunction(symbol);
+    ASSERT_NE(helper, nullptr) << symbol;
+    EXPECT_FALSE(helper->use_empty()) << symbol;
+    EXPECT_TRUE(helper->getReturnType()->isVoidTy());
+    EXPECT_TRUE(helper->hasParamAttribute(2, llvm::Attribute::NoAlias));
+    EXPECT_TRUE(helper->hasParamAttribute(2, llvm::Attribute::WriteOnly));
+  }
+  const auto* integers = module->getFunction(runtime::kNativeIntegerMapGetSymbol);
+  EXPECT_TRUE(
+      integers->getArg(1)->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits));
+  EXPECT_FALSE(integers->hasParamAttribute(1, llvm::Attribute::ReadOnly));
+}
+
+TEST(NativeCompilerTest, ImportsRuntimeQueriesOnlyIntoLinkedReleaseCode) {
+  const auto prepared = Prepare(R"(
+export func hasInt(set: Set<int>, key: int): bool { return set.has(key); }
+export func hasString(set: Set<string>, key: string): bool { return set.has(key); }
+export func getInt(map: Map<int, int>, key: int): int? { return map.get(key); }
+export func getString(map: Map<string, string>, key: string): string? { return map.get(key); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
+    const auto result =
+        Compile(prepared.program, {
+                                      .exports = {"hasInt", "hasString", "getInt", "getString"},
+                                      .preserve_ir = true,
+                                      .placement = placement,
+                                  });
+    ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+    llvm::LLVMContext context;
+    const auto module = ParseModule(result->llvm_ir, context);
+    ASSERT_NE(module, nullptr);
+    for (const auto name : {
+             runtime::kNativeIntegerCollectionHasSymbol,
+             runtime::kNativeStringCollectionHasSymbol,
+             runtime::kNativeIntegerMapGetSymbol,
+             runtime::kNativeStringMapGetSymbol,
+         }) {
+      const auto* helper = module->getFunction(name);
+      if (placement == NativeCodePlacement::Linked) {
+        EXPECT_TRUE(helper == nullptr || helper->hasLocalLinkage()) << name;
+      } else {
+        ASSERT_NE(helper, nullptr) << name;
+        EXPECT_TRUE(helper->isDeclaration()) << name;
+        EXPECT_FALSE(helper->use_empty()) << name;
+      }
+    }
+  }
+}
+
+TEST(NativeCompilerTest, RejectsIncompatibleRuntimeQuerySignatures) {
+  const auto layout = native::TargetDataLayout();
+  ASSERT_TRUE(layout) << layout.error();
+  llvm::LLVMContext context;
+  llvm::Module module("invalid_query", context);
+  module.setDataLayout(*layout);
+  module.setTargetTriple(llvm::Triple(std::string(runtime::NativeTargetIdentity())));
+  auto* pointer = llvm::PointerType::getUnqual(context);
+  auto* signature = llvm::FunctionType::get(llvm::Type::getVoidTy(context),
+                                            {pointer, llvm::Type::getInt64Ty(context)}, false);
+  auto* query = llvm::Function::Create(signature, llvm::GlobalValue::ExternalLinkage,
+                                       runtime::kNativeIntegerCollectionHasSymbol, module);
+  new llvm::GlobalVariable(module, pointer, true, llvm::GlobalValue::PrivateLinkage, query,
+                           "query_reference");
+  const auto imported = native::ImportRuntimeQueries(module);
+  ASSERT_FALSE(imported);
+  EXPECT_NE(imported.error().find("signature mismatch"), std::string::npos);
 }
 
 TEST(NativeCompilerTest, UsesContiguousLoadsForClosedGlobalSumOfSquares) {

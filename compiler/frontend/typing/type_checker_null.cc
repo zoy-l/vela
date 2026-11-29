@@ -168,9 +168,14 @@ void TypeChecker::RefineTypeTest(const Expression& condition, ConditionTruth out
 }
 
 void TypeChecker::CollectAssignments(const Expression& expression, AssignmentEffects& effects) {
-  if (expression.kind == Expression::Kind::Call || expression.kind == Expression::Kind::Await) {
+  if (expression.kind == Expression::Kind::Call || expression.kind == Expression::Kind::Await ||
+      expression.kind == Expression::Kind::Member) {
     effects.may_call = true;
   }
+  effects.may_compute =
+      effects.may_compute || effects.captures->computed_reads.contains(&expression);
+  effects.changes_reactive =
+      effects.changes_reactive || effects.captures->reactive_writes.contains(&expression);
   if (expression.kind == Expression::Kind::Binary && expression.operation == TokenKind::Equal &&
       expression.left->kind == Expression::Kind::Name) {
     effects.names.insert(expression.left->text);
@@ -233,7 +238,7 @@ void TypeChecker::CollectAssignments(const Statement& statement, AssignmentEffec
 
 void TypeChecker::InvalidateAssignments(const Expression& expression) {
   if (!refinements_.IsEmpty()) {
-    AssignmentEffects effects;
+    AssignmentEffects effects(captured_declarations_);
     CollectAssignments(expression, effects);
     InvalidateAssignments(effects);
   }
@@ -241,7 +246,7 @@ void TypeChecker::InvalidateAssignments(const Expression& expression) {
 
 void TypeChecker::InvalidateAssignments(const Statement& statement) {
   if (!refinements_.IsEmpty()) {
-    AssignmentEffects effects;
+    AssignmentEffects effects(captured_declarations_);
     CollectAssignments(statement, effects);
     InvalidateAssignments(effects);
   }
@@ -250,6 +255,13 @@ void TypeChecker::InvalidateAssignments(const Statement& statement) {
 void TypeChecker::InvalidateAssignments(const AssignmentEffects& effects) {
   if (effects.may_call) {
     InvalidateCapturedRefinements();
+  } else {
+    if (effects.may_compute) {
+      refinements_.Erase(unstable_captures_);
+    }
+    if (effects.changes_reactive) {
+      refinements_.Erase(computed_bindings_);
+    }
   }
   for (const auto name : effects.names) {
     if (const auto* binding = LookupLocal(name)) {
@@ -260,11 +272,46 @@ void TypeChecker::InvalidateAssignments(const AssignmentEffects& effects) {
 
 void TypeChecker::InvalidateCapturedRefinements() {
   refinements_.Erase(unstable_captures_);
+  refinements_.Erase(signal_bindings_);
+  refinements_.Erase(computed_bindings_);
+}
+
+bool TypeChecker::CanInvalidateComputed(const Expression& target) const {
+  if (target.kind == Expression::Kind::Name) {
+    const auto* local = LookupLocal(target.text);
+    return local != nullptr && local->reactivity == Reactivity::Signal;
+  }
+  if (target.kind != Expression::Kind::Member && target.kind != Expression::Kind::Index) {
+    return false;
+  }
+  const auto type = facts_.expression_types.find(target.object.get());
+  if (type == facts_.expression_types.end()) {
+    return false;
+  }
+  if (type->second.kind == Type::Kind::Dynamic || type->second.kind == Type::Kind::Interface) {
+    return true;
+  }
+  if (target.kind == Expression::Kind::Index) {
+    return false;
+  }
+  const auto member = FindStructMemberField(target);
+  if (!member) {
+    return true;
+  }
+  return member->field->declaration->reactivity == Reactivity::Signal ||
+         (member->receiver != nullptr && member->receiver->value_layout != nullptr &&
+          CanInvalidateComputed(*target.object));
+}
+
+void TypeChecker::InvalidateReactiveWrite(const Expression& target) {
+  if (CanInvalidateComputed(target)) {
+    refinements_.Erase(computed_bindings_);
+  }
 }
 
 const TypeChecker::AssignmentEffects& TypeChecker::LoopAssignments::Body() {
   if (!body_) {
-    body_.emplace();
+    body_.emplace(*captures_);
     CollectAssignments(*statement_->then_branch, *body_);
   }
   return *body_;

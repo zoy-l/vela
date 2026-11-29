@@ -68,6 +68,7 @@ Isolate::Isolate(std::size_t gc_threshold, GcScheduling scheduling) noexcept
       })),
       heap_(*this, gc_threshold, scheduling),
       native_dispatch_(*this) {
+  scheduler_.reactivity_ = &reactivity_;
   constexpr auto references = std::to_array({kErrorMessageField, kErrorCodeField});
   error_layout_ = CreateClassLayout(kErrorFieldCount, references);
   date_parts_layout_ = CreateClassLayout(kDatePartsFieldCount, {});
@@ -88,6 +89,7 @@ Isolate::Isolate(NativeBindings bindings,
 }
 
 Isolate::~Isolate() {
+  reactivity_.Shutdown();
   // 先释放排队回调的根，再销毁堆；堆中挂起帧的析构仍可访问调度器。
   scheduler_.Shutdown();
   native_dispatch_.Close();
@@ -106,6 +108,7 @@ std::expected<void, std::vector<ExternalResourceInfo>> Isolate::TryStop() {
     return std::unexpected(std::move(blockers));
   }
   native_control_.RequestStop();
+  reactivity_.Shutdown();
   native_dispatch_.Close();
   scheduler_.Shutdown();
   heap_.Collect();
@@ -181,9 +184,6 @@ NominalType* Isolate::CreateNominalType(NominalTypeOptions options) {
 }
 
 const ArrayLayout* Isolate::CreateArrayLayout(ArrayLayout layout) {
-  if (layout.element.array != nullptr) {
-    layout.element.object_kind = ObjectKind::Array;
-  }
   const auto* result = InternLayout(layout, array_layout_index_, array_layouts_);
   if (native_layout_transactions_ == 0) {
     native_metadata_.arrays.erase(result);

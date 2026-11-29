@@ -3,6 +3,7 @@
 #include "base/layout_description.h"
 #include "base/native_binding.h"
 #include "base/native_program_mode.h"
+#include "base/reactivity.h"
 #include "compiler/ir/declaration_bindings.h"
 #include "compiler/ir/lowerer.h"
 
@@ -96,12 +97,66 @@ void Lowerer::LowerFieldDefaultInitializers(const frontend::Class& owner) {
                          QualifiedMemberKey({.owner = owner.name, .name = field.name})),
           *field.initializer, info.static_fields.at(field.name).type, field.location);
     } else if (native_mode_ == NativeProgramMode::Reloadable && field.initializer != nullptr) {
-      LowerInitializer(
-          InitializerKey(InitializerKind::InstanceField,
-                         QualifiedMemberKey({.owner = owner.name, .name = field.name})),
-          *field.initializer, info.fields.at(info.FieldKey(field.name)).type, field.location);
+      if (field.reactivity == frontend::Reactivity::Computed) {
+        LowerComputedFieldInitializer(owner, field);
+      } else {
+        LowerInitializer(
+            InitializerKey(InitializerKind::InstanceField,
+                           QualifiedMemberKey({.owner = owner.name, .name = field.name})),
+            *field.initializer, info.fields.at(info.FieldKey(field.name)).type, field.location);
+      }
     }
   }
+}
+
+frontend::TypeDescriptor Lowerer::ComputedStorageType() {
+  return {.kind = frontend::TypeDescriptor::Kind::Class, .name = kComputedCellName};
+}
+
+Lowerer::LoweredValue Lowerer::LowerComputedCell(const frontend::Expression& initializer) {
+  const auto function = LowerExpression(initializer);
+  const auto cell = AllocateRegister(initializer.location);
+  Emit({
+      .opcode = Opcode::NewInstance,
+      .dst = cell,
+      .index = class_ids_.at(kComputedCellName),
+      .location = initializer.location,
+  });
+  Emit(
+      {
+          .opcode = Opcode::SetField,
+          .dst = cell,
+          .lhs = function.reg,
+          .index = static_cast<std::uint32_t>(ComputedStorageField::Function),
+          .location = initializer.location,
+      },
+      FieldWrite::Initialization);
+  return {.reg = cell, .type = ComputedStorageType()};
+}
+
+void Lowerer::LowerComputedFieldInitializer(const frontend::Class& owner,
+                                            const frontend::Field& field) {
+  const auto& info = model_.classes.at(owner.name);
+  Function function;
+  function.name = InitializerKey(InitializerKind::InstanceField,
+                                 QualifiedMemberKey({.owner = owner.name, .name = field.name}));
+  function.location = field.location;
+  function.return_type = ComputedStorageType();
+  function.parameter_count = 1;
+  auto& signature = function.signature.emplace();
+  signature.hidden_parameters = 1;
+  signature.receiver = RegisterRuntimeType(info.type);
+  signature.result = RegisterRuntimeType(function.return_type);
+  BeginFunctionBody(function, &owner);
+  PushScope();
+  const auto receiver = AllocateRegister(field.location);
+  DeclareLocal(frontend::kReceiverName, receiver, info.type, field.location);
+  const auto value = LowerComputedCell(*field.initializer);
+  Emit({.opcode = Opcode::Return, .dst = value.reg, .location = field.location});
+  PopScope();
+  function.register_count = next_register_;
+  StoreFunction(std::move(function));
+  current_function_ = nullptr;
 }
 
 bool Lowerer::HasInstanceInitialization(const frontend::ClassDescriptor& owner) {
@@ -190,56 +245,75 @@ void Lowerer::LowerConstructorInitializers(const frontend::ClassDescriptor& owne
       LowerConstructorField(owner, field, descriptor, *bound_parameter);
       continue;
     }
-    if (!field.initializer ||
-        (field_arguments && source.IsConstructorField(field) && HasNullDefault(field))) {
-      continue;
-    }
-    if (IsReloadableClass(owner) && field_arguments) {
-      // 显式实参已按稳定字段身份写入对象；读取只为尚未提供的槽运行当前初始化器。
-      const auto value = EmitTemporary({
-          .opcode = Opcode::GetField,
-          .lhs = 0,
+    LowerDefaultFieldInitializer(owner, field, descriptor);
+  }
+  LowerBaseConstructor(owner);
+}
+
+void Lowerer::LowerDefaultFieldInitializer(const frontend::ClassDescriptor& owner,
+                                           const frontend::Field& field,
+                                           const frontend::ClassDescriptor::Field& descriptor) {
+  const auto& source = *owner.declaration;
+  const auto field_arguments = owner.UsesFieldConstructor();
+  const auto index = descriptor.index;
+  if (!field.initializer ||
+      (field_arguments && source.IsConstructorField(field) && HasNullDefault(field))) {
+    return;
+  }
+  if (IsReloadableClass(owner) && field_arguments) {
+    // 显式实参已按稳定字段身份写入对象；读取只为尚未提供的槽运行当前初始化器。
+    const auto value = AllocateRegister(field.location);
+    Emit(
+        {
+            .opcode = Opcode::GetField,
+            .dst = value,
+            .lhs = 0,
+            .index = index,
+            .location = field.location,
+            .field_declaration = FieldDeclaration(owner.type, index),
+        },
+        FieldWrite::Initialization);
+    RecordValueType(value, field.reactivity == frontend::Reactivity::Computed
+                               ? ComputedStorageType()
+                               : descriptor.type);
+    return;
+  }
+  std::optional<std::size_t> provided;
+  if (source.IsConstructorField(field)) {
+    const auto field_mask = ConstructorMask(index);
+    const auto mask = EmitTemporary({
+        .opcode = Opcode::LoadInt,
+        .immediate = std::bit_cast<std::int64_t>(field_mask.bit),
+        .location = field.location,
+    });
+    const auto bits = EmitTemporary({
+        .opcode = Opcode::BitAndInt,
+        .lhs = 1 + field_mask.index,
+        .rhs = mask,
+        .location = field.location,
+    });
+    const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = field.location});
+    const auto missing = EmitTemporary(
+        {.opcode = Opcode::EqualInt, .lhs = bits, .rhs = zero, .location = field.location});
+    provided = current_function_->instructions.size();
+    Emit({.opcode = Opcode::JumpIfFalse, .lhs = missing, .location = field.location});
+  }
+  const auto value = field.reactivity == frontend::Reactivity::Computed
+                         ? LowerComputedCell(*field.initializer)
+                         : LowerExpression(*field.initializer);
+  Emit(
+      {
+          .opcode = Opcode::SetField,
+          .dst = 0,
+          .lhs = value.reg,
           .index = index,
           .location = field.location,
           .field_declaration = FieldDeclaration(owner.type, index),
-      });
-      RecordValueType(value, descriptor.type);
-      continue;
-    }
-    std::optional<std::size_t> provided;
-    if (source.IsConstructorField(field)) {
-      const auto field_mask = ConstructorMask(index);
-      const auto mask = EmitTemporary({
-          .opcode = Opcode::LoadInt,
-          .immediate = std::bit_cast<std::int64_t>(field_mask.bit),
-          .location = field.location,
-      });
-      const auto bits = EmitTemporary({
-          .opcode = Opcode::BitAndInt,
-          .lhs = 1 + field_mask.index,
-          .rhs = mask,
-          .location = field.location,
-      });
-      const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = field.location});
-      const auto missing = EmitTemporary(
-          {.opcode = Opcode::EqualInt, .lhs = bits, .rhs = zero, .location = field.location});
-      provided = current_function_->instructions.size();
-      Emit({.opcode = Opcode::JumpIfFalse, .lhs = missing, .location = field.location});
-    }
-    const auto value = LowerExpression(*field.initializer);
-    Emit({
-        .opcode = Opcode::SetField,
-        .dst = 0,
-        .lhs = value.reg,
-        .index = index,
-        .location = field.location,
-        .field_declaration = FieldDeclaration(owner.type, index),
-    });
-    if (provided) {
-      BindJump(*provided);
-    }
+      },
+      FieldWrite::Initialization);
+  if (provided) {
+    BindJump(*provided);
   }
-  LowerBaseConstructor(owner);
 }
 
 void Lowerer::LowerConstructorField(const frontend::ClassDescriptor& owner,
@@ -256,14 +330,16 @@ void Lowerer::LowerConstructorField(const frontend::ClassDescriptor& owner,
                          ? LowerDefaultValue(*field.initializer, argument, 1 + count + parameter,
                                              descriptor.type, field.location)
                          : LowerConversion(argument, descriptor.type, field.location).reg;
-  Emit({
-      .opcode = Opcode::SetField,
-      .dst = 0,
-      .lhs = value,
-      .index = index,
-      .location = field.location,
-      .field_declaration = FieldDeclaration(owner.type, index),
-  });
+  Emit(
+      {
+          .opcode = Opcode::SetField,
+          .dst = 0,
+          .lhs = value,
+          .index = index,
+          .location = field.location,
+          .field_declaration = FieldDeclaration(owner.type, index),
+      },
+      FieldWrite::Initialization);
 }
 
 void Lowerer::LowerBaseConstructor(const frontend::ClassDescriptor& owner) {
@@ -334,7 +410,8 @@ std::uint32_t Lowerer::RegisterRuntimeType(const frontend::TypeDescriptor& type)
     if (type.kind == frontend::TypeDescriptor::Kind::Enum) {
       static_cast<void>(RegisterEnumType(type));
     }
-    if (type.kind == frontend::TypeDescriptor::Kind::Array) {
+    if (type.kind == frontend::TypeDescriptor::Kind::Array ||
+        type.kind == frontend::TypeDescriptor::Kind::ReactiveList) {
       static_cast<void>(RegisterArrayType(type));
     }
     if (type.kind == frontend::TypeDescriptor::Kind::Set ||
@@ -496,14 +573,16 @@ Lowerer::LoweredValue Lowerer::LowerConstructorCall(
     const auto value = evaluated.empty() ? LowerExpression(*argument.value) : evaluated[index];
     if (generated) {
       const auto field = info.constructor_bindings[parameter].field->index;
-      Emit({
-          .opcode = Opcode::SetField,
-          .dst = object,
-          .lhs = value.reg,
-          .index = field,
-          .location = argument.location,
-          .field_declaration = FieldDeclaration(info.type, field),
-      });
+      Emit(
+          {
+              .opcode = Opcode::SetField,
+              .dst = object,
+              .lhs = value.reg,
+              .index = field,
+              .location = argument.location,
+              .field_declaration = FieldDeclaration(info.type, field),
+          },
+          FieldWrite::Initialization);
       if (masks != 0) {
         const auto field_mask = ConstructorMask(field);
         provided.at(field_mask.index) |= field_mask.bit;
@@ -521,14 +600,16 @@ Lowerer::LoweredValue Lowerer::LowerConstructorCall(
         continue;
       }
       const auto value = EmitTemporary({.opcode = Opcode::LoadNull, .location = location});
-      Emit({
-          .opcode = Opcode::SetField,
-          .dst = object,
-          .lhs = value,
-          .index = field.index,
-          .location = location,
-          .field_declaration = FieldDeclaration(info.type, field.index),
-      });
+      Emit(
+          {
+              .opcode = Opcode::SetField,
+              .dst = object,
+              .lhs = value,
+              .index = field.index,
+              .location = location,
+              .field_declaration = FieldDeclaration(info.type, field.index),
+          },
+          FieldWrite::Initialization);
       supplied[parameter] = true;
     }
   }
@@ -611,14 +692,16 @@ std::vector<RegisterId> Lowerer::LowerFieldConstructorArguments(
     const auto value =
         LowerConversion({.reg = input, .type = current_function_->value_types.at(input)},
                         owner.constructor.parameters[index].type, location);
-    Emit({
-        .opcode = Opcode::SetField,
-        .dst = object,
-        .lhs = value.reg,
-        .index = field.index,
-        .location = location,
-        .field_declaration = FieldDeclaration(owner.type, field.index),
-    });
+    Emit(
+        {
+            .opcode = Opcode::SetField,
+            .dst = object,
+            .lhs = value.reg,
+            .index = field.index,
+            .location = location,
+            .field_declaration = FieldDeclaration(owner.type, field.index),
+        },
+        FieldWrite::Initialization);
     if (masks != 0 && parameter.supplied) {
       const auto field_mask = ConstructorMask(field.index);
       const auto bit = EmitTemporary({

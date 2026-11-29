@@ -35,8 +35,14 @@ inline constexpr std::uint32_t kNativePrivateFunction = 32;
 inline constexpr std::uint32_t kNativeReflectionReceiverLayout = 64;
 inline constexpr std::uint32_t kNativeInlineScalarCallback = 1U << 7U;
 inline constexpr std::uint32_t kNativeScalarCallbackReadsCell = 1U << 8U;
+// computed 字段初始化器返回当前运行时固定形状的私有单元；载荷类型由字段契约独立校验。
+inline constexpr std::uint32_t kNativeComputedStorageResult = 1U << 9U;
 inline constexpr std::uint32_t kNativePrivateField = 1;
 inline constexpr std::uint32_t kNativeConstantField = 2;
+inline constexpr std::uint32_t kNativeSignalField = 4;
+inline constexpr std::uint32_t kNativeComputedField = 8;
+inline constexpr std::uint32_t kNativeFieldHasDefault = 16;
+inline constexpr std::uint32_t kNativeReactiveFieldMask = kNativeSignalField | kNativeComputedField;
 
 // 这些记录是生成代码可见的内部 ABI：仅包含固定宽度字段、重定位指针和长度。
 // 描述表及所有借用字节均不可变，必须覆盖引用它们的程序状态、闭包与续延的生命周期。
@@ -64,6 +70,7 @@ struct NativeFieldDescription final {
   std::uint32_t type = 0;
   std::uint32_t flags = 0;
   std::uint32_t initializer = kNoNativeIndex;
+  SourceLocation default_location;
 };
 
 struct NativeClassDescription final {

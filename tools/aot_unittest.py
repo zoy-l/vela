@@ -39,6 +39,7 @@ from tools.aot_global_fixture import (HOST_TESTS as GLOBAL_STORAGE_TESTS,
 from tools.aot_c_fixture import host_source as c_host_source
 from tools.aot_calculation_fixture import HOST_TESTS as COLLECTED_CALCULATION_TESTS
 from tools.aot_record_array_fixture import SOURCE as RECORD_ARRAY_SOURCE, HOST_TESTS as RECORD_ARRAY_TESTS
+from tools.aot_reactivity_fixture import SOURCE as REACTIVITY_SOURCE, HOST_TESTS as REACTIVITY_TESTS
 
 
 HOST_TESTS = r'''
@@ -861,6 +862,7 @@ class NativeObjectTest(CommandTestCase):
             "field_loop_entry": ["floatPrepare", "floatUpdate", "floatRootUpdate",
                                  "guardedPrefix", "guardedStatus"],
             "host_entry": HOST_ENTRY_EXTRA_EXPORTS,
+            "reactivity": ["verify", "makeRead", "change", "replace", "list", "argument"],
         }.get(name, [])]
         self.command([self.executable, "build", entry, "--emit=obj",
                       *["--export=" + value for value in exports], "-o", object_file])
@@ -1086,6 +1088,11 @@ export func calculate(): int {
     def test_private_record_arrays_execute_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("record_arrays", RECORD_ARRAY_SOURCE)
         self.check_object_host(object_file, RECORD_ARRAY_TESTS.replace("RECORD_IMAGE", manifest["image"]))
+
+    def test_reactivity_and_host_list_bindings_execute_without_compiler_state(self) -> None:
+        object_file, manifest = self.emit("reactivity", REACTIVITY_SOURCE)
+        host = REACTIVITY_TESTS.replace("REACTIVITY_IMAGE", manifest["image"])
+        self.check_object_host(object_file, host, "[  PASSED  ] 2 tests.")
 
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """

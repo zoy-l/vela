@@ -30,6 +30,23 @@ export struct Position<T> { x: T; y: T; length(): T { return this.x; } }
   EXPECT_FALSE(result.markdown.contains("class Position"));
 }
 
+TEST_F(DocumentationTest, ReactiveFieldsExposeLogicalPayloadsAndLazyReadonlyQualification) {
+  const auto result = Generate(R"(
+export class Model {
+  signal value: int = 21;
+  computed doubled = this.value * 2;
+  computed failure: int { throw Error(message: 'do not evaluate'); }
+}
+)");
+  ASSERT_TRUE(result.Succeeded()) << frontend::DiagnosticsText(result.diagnostics);
+  EXPECT_TRUE(result.markdown.contains("signal value: int = …;"));
+  EXPECT_TRUE(result.markdown.contains("computed doubled: int = …;"));
+  EXPECT_TRUE(result.markdown.contains("computed failure: int = …;"));
+  EXPECT_TRUE(result.markdown.contains("readonly computed value; evaluated lazily"));
+  EXPECT_FALSE(result.markdown.contains("const doubled"));
+  EXPECT_FALSE(result.markdown.contains("doubled: ()"));
+}
+
 TEST_F(DocumentationTest, PreservesMapKeyValueSourceWithoutEvaluatingInitializers) {
   const auto result = Generate(R"(
 func value(): int { throw Error(message: 'documentation must not execute'); }

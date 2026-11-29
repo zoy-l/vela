@@ -1,4 +1,4 @@
-"""Compile the representative standard API scripts through the production AOT CLI."""
+"""Compile the shared representative workload registry through the production AOT CLI."""
 
 from __future__ import annotations
 
@@ -16,8 +16,10 @@ def generate(compiler: Path, output: Path, sources: list[Path], cases_path: Path
     table = ["#pragma once", "#include <array>",
              '#include "benchmarks/workload.h"',
              '#include "benchmarks/standard_api_workloads.h"',
+              '#include "benchmarks/native_workloads.h"',
+              '#include "benchmarks/native_standard_workloads.h"',
              "namespace vela::benchmarks {",
-             "inline constexpr auto kStandardApiWorkloads = std::to_array<Workload>({"]
+              "inline constexpr auto kRepresentativeWorkloads = std::to_array<Workload>({"]
     for case in cases:
         problems = ", ".join("{.size = " + str(size) + ", .expected = " + str(expected) + "}"
                              for size, expected in case["problems"])
@@ -47,7 +49,7 @@ def generate(compiler: Path, output: Path, sources: list[Path], cases_path: Path
     header = ["#pragma once", "#include <array>", "#include <cstdint>", "#include <string_view>",
               '#include "runtime/native/native_image.h"',
               native_image_declaration(manifest),
-              "namespace vela::benchmarks::standard_api {",
+              "namespace vela::benchmarks::representative {",
               "inline const auto* const kImage = " + manifest["image"] + "();",
               "struct Entry final { std::string_view name; std::uint32_t function; "
               "std::size_t shadow_slots; std::size_t frame_bytes; std::size_t root_stores; };",
@@ -62,12 +64,19 @@ def generate(compiler: Path, output: Path, sources: list[Path], cases_path: Path
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--cases", type=Path, required=True)
-    parser.add_argument("--entry", type=Path, required=True)
-    parser.add_argument("sources", nargs="+", type=Path)
+    commands = parser.add_subparsers(dest='command', required=True)
+    listing = commands.add_parser('sources')
+    listing.add_argument('manifest', type=Path)
+    building = commands.add_parser('generate')
+    building.add_argument("--compiler", type=Path, required=True)
+    building.add_argument("--output", type=Path, required=True)
+    building.add_argument("--cases", type=Path, required=True)
+    building.add_argument("--entry", type=Path, required=True)
+    building.add_argument("sources", nargs="+", type=Path)
     arguments = parser.parse_args()
-    generate(arguments.compiler.resolve(), arguments.output.resolve(),
-             [source.resolve() for source in arguments.sources], arguments.cases.resolve(),
-             arguments.entry.resolve())
+    if arguments.command == 'sources':
+        print('\n'.join(case['name'] for case in json.loads(arguments.manifest.read_text(encoding='utf-8'))))
+    else:
+        generate(arguments.compiler.resolve(), arguments.output.resolve(),
+                 [source.resolve() for source in arguments.sources], arguments.cases.resolve(),
+                 arguments.entry.resolve())

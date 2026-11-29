@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -12,6 +13,7 @@
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -296,6 +298,107 @@ done:
     EXPECT_EQ(loops.getLoopsInPreorder().size(), before);
   });
 }
+
+enum class ByteReductionShape : std::uint8_t {
+  NativeOrder,
+  SwappedOrder,
+  WrongOwner,
+  MutableLength,
+  WrongStride,
+  WritesElements,
+};
+
+class ByteReductionOptimizerTest : public testing::TestWithParam<ByteReductionShape> {};
+
+TEST_P(ByteReductionOptimizerTest, RequiresFixedStorageAndPreservesTheCheckedPath) {
+  llvm::LLVMContext context;
+  const auto module = test::ParseModule(R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+define i64 @sum(ptr %view, ptr %other, i64 %start, i64 %bound) {
+entry:
+  %length.address = getelementptr i8, ptr %view, i64 0
+  %length = load i32, ptr %length.address, align 4, !invariant.load !0
+  %data.address = getelementptr i8, ptr %view, i64 0
+  %data = load ptr, ptr %data.address, align 8
+  br label %header
+header:
+  %index = phi i64 [ %start, %entry ], [ %next, %latch ]
+  %total = phi i64 [ 0, %entry ], [ %sum, %latch ]
+  %offset = shl i64 %index, 3
+  %address = getelementptr i8, ptr %data, i64 %offset
+  %element = load i64, ptr %address, align 1
+  %update = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %total, i64 %element)
+  %sum = extractvalue { i64, i1 } %update, 0
+  %overflow = extractvalue { i64, i1 } %update, 1
+  br i1 %overflow, label %failed, label %latch
+latch:
+  %next = add i64 %index, 1
+  %more = icmp ne i64 %next, %bound
+  br i1 %more, label %header, label %done
+failed:
+  ret i64 -1
+done:
+  ret i64 %sum
+}
+!0 = !{}
+)",
+                                        context);
+  ASSERT_NE(module, nullptr);
+  auto& function = *module->getFunction("sum");
+  function.addFnAttr(kNativeArrayReductionCandidateAttribute);
+  const auto& symbols = *function.getValueSymbolTable();
+  auto* length_address = llvm::cast<llvm::GetElementPtrInst>(symbols.lookup("length.address"));
+  auto* data_address = llvm::cast<llvm::GetElementPtrInst>(symbols.lookup("data.address"));
+  llvm::IRBuilder<> setup(function.getEntryBlock().getTerminator());
+  length_address->setOperand(1, setup.getInt64(runtime::NativeMemoryLayout::kObjectLength));
+  data_address->setOperand(1, setup.getInt64(runtime::NativeMemoryLayout::kObjectNativePayload));
+  const auto shape = GetParam();
+  if (shape == ByteReductionShape::WrongOwner) {
+    length_address->setOperand(0, function.getArg(1));
+  }
+  auto* length = llvm::cast<llvm::LoadInst>(symbols.lookup("length"));
+  length->setMetadata(llvm::LLVMContext::MD_tbaa,
+                      NativeMemoryTag(context, MemoryRegion::HeapHeader));
+  if (shape == ByteReductionShape::MutableLength) {
+    length->setMetadata(llvm::LLVMContext::MD_invariant_load, nullptr);
+  }
+  auto* element = llvm::cast<llvm::LoadInst>(symbols.lookup("element"));
+  element->setMetadata(llvm::LLVMContext::MD_tbaa,
+                       NativeMemoryTag(context, MemoryRegion::Elements));
+  auto* update = llvm::cast<llvm::IntrinsicInst>(symbols.lookup("update"));
+  llvm::IRBuilder<> modify(update);
+  if (shape == ByteReductionShape::SwappedOrder) {
+    update->setArgOperand(
+        1, modify.CreateIntrinsic(llvm::Intrinsic::bswap, {modify.getInt64Ty()}, {element}));
+  } else if (shape == ByteReductionShape::WrongStride) {
+    llvm::cast<llvm::Instruction>(symbols.lookup("offset"))->setOperand(1, modify.getInt64(2));
+  } else if (shape == ByteReductionShape::WritesElements) {
+    modify.CreateStore(modify.getInt64(0), element->getPointerOperand());
+  }
+  test::RunFunctionPasses(function, AddArrayReductionPasses);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  std::size_t fallbacks = 0;
+  test::WithFunctionLoops(*module, [&](auto&, const auto& loops) {
+    for (const auto* loop : loops.getLoopsInPreorder()) {
+      fallbacks +=
+          llvm::findOptionMDForLoop(loop, kNativeArrayReductionFallbackMetadata) != nullptr ? 1 : 0;
+    }
+  });
+  EXPECT_EQ(fallbacks,
+            shape == ByteReductionShape::NativeOrder || shape == ByteReductionShape::SwappedOrder
+                ? 1U
+                : 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(StorageContracts,
+                         ByteReductionOptimizerTest,
+                         testing::Values(ByteReductionShape::NativeOrder,
+                                         ByteReductionShape::SwappedOrder,
+                                         ByteReductionShape::WrongOwner,
+                                         ByteReductionShape::MutableLength,
+                                         ByteReductionShape::WrongStride,
+                                         ByteReductionShape::WritesElements));
 
 INSTANTIATE_TEST_SUITE_P(SliceOwners, ArrayReductionOptimizerTest, testing::Bool());
 

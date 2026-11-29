@@ -356,13 +356,20 @@ class FunctionEmitter final {
                      llvm::Type* storage);
   void EmitRecordField(const ir::Instruction& instruction);
   void EmitArrayBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  void EmitByteBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  llvm::Value* ByteOrderSwap(ir::RegisterId order);
   void EmitStringCodePointAt(const ir::Instruction& instruction);
   void EmitStringBoundary(const ir::Instruction& instruction);
   void EmitAppendCodePoint(const ir::Instruction& instruction);
-  void EmitMapBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  void EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  llvm::Value* BorrowStructKey(ir::RegisterId reg);
+  void EmitBorrowedCollectionBuiltin(const ir::Instruction& instruction,
+                                     Builtin builtin,
+                                     llvm::Value* collection);
   void EmitLocatedMapBuiltin(const ir::Instruction& instruction, Builtin builtin, llvm::Value* map);
   std::expected<void, std::string> EmitBuiltin(const ir::Instruction& instruction);
   std::expected<void, std::string> EmitReference(const ir::Instruction& instruction);
+  void EmitNewArray(const ir::Instruction& instruction);
   llvm::Value* Encode(ir::RegisterId reg);
   llvm::Value* EncodeChecked(llvm::Value* value, const SourceType& type);
   llvm::Value* ConvertValue(llvm::Value* value, const SourceType& source, const SourceType& target);
@@ -372,6 +379,7 @@ class FunctionEmitter final {
                      std::size_t count,
                      ArgumentPrefix prefix = ArgumentPrefix::None);
   void Unpack(ir::RegisterId reg);
+  void UnpackFrom(ir::RegisterId reg, llvm::Value* address);
   void CompleteCall(llvm::Value* status, ir::RegisterId result);
   void EmitRuntimeBuiltin(const ir::Instruction& instruction);
   llvm::Value* EmitTypeTest(const ir::Instruction& instruction);
@@ -440,9 +448,9 @@ class FunctionEmitter final {
   void BorrowHostExecution();
   void CacheConstants();
   void CacheNativeStringViews();
-  void CacheMapLookups();
+  void CacheCollectionStorage();
   std::size_t PlanStringViewStorage();
-  std::size_t PlanMapLookupStorage();
+  std::size_t PlanCollectionStorage();
   llvm::Value* AllocateAuxiliary(std::size_t bytes);
   void CacheFields();
   void EmitImport();
@@ -546,6 +554,8 @@ class FunctionEmitter final {
   std::vector<std::uint32_t> native_view_constants_;
   absl::flat_hash_map<std::uint32_t, llvm::Value*> constant_string_views_;
   std::vector<llvm::Value*> map_lookups_;
+  llvm::Value* collection_result_ = nullptr;
+  bool has_collection_result_ = false;
   std::vector<llvm::Value*> fixed_arrays_;
   llvm::StructType* fixed_array_cache_type_ = nullptr;
   std::size_t fixed_array_cache_bytes_ = 0;

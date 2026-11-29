@@ -1,0 +1,380 @@
+[
+  {
+    "name": "sieve",
+    "native": "Sieve",
+    "problems": [
+      [
+        10000,
+        1229
+      ],
+      [
+        100000,
+        9592
+      ]
+    ]
+  },
+  {
+    "name": "mandelbrot",
+    "native": "Mandelbrot",
+    "problems": [
+      [
+        64,
+        99673
+      ],
+      [
+        128,
+        399752
+      ]
+    ]
+  },
+  {
+    "name": "quicksort",
+    "native": "Quicksort",
+    "problems": [
+      [
+        1024,
+        21409011239
+      ],
+      [
+        8192,
+        1455713821118
+      ]
+    ]
+  },
+  {
+    "name": "binary_trees",
+    "native": "BinaryTrees",
+    "problems": [
+      [
+        6,
+        2159
+      ],
+      [
+        9,
+        17391
+      ]
+    ]
+  },
+  {
+    "name": "particles",
+    "native": "Particles",
+    "problems": [
+      [
+        128,
+        8411000
+      ],
+      [
+        1024,
+        74921000
+      ]
+    ]
+  },
+  {
+    "name": "word_count",
+    "native": "WordCount",
+    "problems": [
+      [
+        256,
+        1088
+      ],
+      [
+        2048,
+        65600
+      ]
+    ]
+  },
+  {
+    "name": "closure_pipeline",
+    "native": "ClosurePipeline",
+    "problems": [
+      [
+        1024,
+        28986399
+      ],
+      [
+        8192,
+        264132249
+      ]
+    ]
+  },
+  {
+    "name": "array_growth",
+    "native": "ArrayGrowth",
+    "problems": [
+      [
+        1024,
+        1047552
+      ],
+      [
+        65536,
+        4294901760
+      ]
+    ]
+  },
+  {
+    "name": "array_growth_reserved",
+    "native": "ArrayGrowthReserved",
+    "problems": [
+      [
+        1024,
+        1047552
+      ],
+      [
+        65536,
+        4294901760
+      ]
+    ]
+  },
+  {
+    "name": "dynamic_values",
+    "native": "DynamicValues",
+    "problems": [
+      [
+        256,
+        11390
+      ],
+      [
+        2048,
+        702123
+      ]
+    ]
+  },
+  {
+    "name": "dynamic_dispatch",
+    "native": "DynamicDispatch",
+    "problems": [
+      [
+        256,
+        2796160
+      ],
+      [
+        2048,
+        1431655424
+      ]
+    ]
+  },
+  {
+    "name": "json_roundtrip",
+    "native": "JsonRoundtrip",
+    "problems": [
+      [
+        64,
+        5911
+      ],
+      [
+        1024,
+        587179
+      ]
+    ]
+  },
+  {
+    "name": "byte_data_little",
+    "native": "ByteDataLittle",
+    "problems": [
+      [
+        128,
+        8255
+      ],
+      [
+        2048,
+        2096383
+      ]
+    ]
+  },
+  {
+    "name": "byte_data_big",
+    "native": "ByteDataBig",
+    "problems": [
+      [
+        128,
+        8128
+      ],
+      [
+        2048,
+        2096128
+      ]
+    ]
+  },
+  {
+    "name": "regexp_records",
+    "native": "RegExpRecords",
+    "problems": [
+      [
+        32,
+        6304
+      ],
+      [
+        1024,
+        6296576
+      ]
+    ]
+  },
+  {
+    "name": "numeric_parse",
+    "native": "NumericParse",
+    "problems": [
+      [
+        256,
+        65280
+      ],
+      [
+        2048,
+        4192256
+      ]
+    ]
+  },
+  {
+    "name": "ascii_case",
+    "native": "AsciiCase",
+    "problems": [
+      [
+        64,
+        438
+      ],
+      [
+        1024,
+        8106
+      ]
+    ]
+  },
+  {
+    "name": "utc_roundtrip",
+    "native": "UtcRoundtrip",
+    "problems": [
+      [
+        64,
+        2023344
+      ],
+      [
+        1024,
+        524854188
+      ]
+    ]
+  },
+  {
+    "name": "math_atan2",
+    "native": "MathAtan2",
+    "problems": [
+      [
+        256,
+        388447
+      ],
+      [
+        2048,
+        3229401
+      ]
+    ]
+  },
+  {
+    "name": "math_cbrt",
+    "native": "MathCbrt",
+    "problems": [
+      [
+        256,
+        -5040
+      ],
+      [
+        2048,
+        -39946
+      ]
+    ]
+  },
+  {
+    "name": "math_hypot",
+    "native": "MathHypot",
+    "problems": [
+      [
+        256,
+        15512871
+      ],
+      [
+        2048,
+        128374666
+      ]
+    ]
+  },
+  {
+    "name": "math_remainder",
+    "native": "MathRemainder",
+    "problems": [
+      [
+        256,
+        -105000
+      ],
+      [
+        2048,
+        -105000
+      ]
+    ]
+  },
+  {
+    "name": "string_boundary",
+    "native": "StringBoundary",
+    "problems": [
+      [
+        256,
+        136
+      ],
+      [
+        2048,
+        1091
+      ]
+    ]
+  },
+  {
+    "name": "string_slice_bytes",
+    "native": "StringSliceBytes",
+    "problems": [
+      [
+        256,
+        10240
+      ],
+      [
+        2048,
+        81920
+      ]
+    ]
+  },
+  {
+    "name": "string_replace_bytes",
+    "native": "StringReplaceBytes",
+    "problems": [
+      [
+        256,
+        20608
+      ],
+      [
+        2048,
+        164864
+      ]
+    ]
+  },
+  {
+    "name": "string_byte_offset",
+    "native": "StringByteOffset",
+    "problems": [
+      [
+        256,
+        6422
+      ],
+      [
+        2048,
+        52880
+      ]
+    ]
+  },
+  {
+    "name": "string_trim",
+    "native": "StringTrim",
+    "problems": [
+      [
+        256,
+        13680
+      ],
+      [
+        2048,
+        109280
+      ]
+    ]
+  }
+]

@@ -110,7 +110,7 @@ TypeConstraint Heap::TypeOf(Value value) noexcept {
     }
     const auto* layout = ClassOf(object);
     type.nominal = layout == nullptr ? nullptr : &layout->nominal_type();
-    type.array = ArrayTypeOf(object);
+    type.array = object.kind == ObjectKind::ReactiveList ? object.array_layout() : ArrayTypeOf(object);
     type.collection = CollectionTypeOf(object);
     if (layout != nullptr && (layout->callable() != nullptr)) {
       type.callable = true;

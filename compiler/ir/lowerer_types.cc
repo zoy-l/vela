@@ -1,3 +1,4 @@
+#include "base/reactivity.h"
 #include "compiler/ir/lowerer.h"
 
 #include <cstddef>
@@ -18,6 +19,75 @@ void Lowerer::ResolveCallValueTypes() {
     RecordValueType(call.result, program_.functions.at(call.target).return_type);
   }
   current_function_ = nullptr;
+}
+
+void Lowerer::RecordBuiltinValueType(const Instruction& instruction) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto builtin = static_cast<Builtin>(instruction.index);
+  if (IsReactiveListBuiltin(builtin)) {
+    const auto receiver = current_function_->value_types.at(instruction.lhs);
+    const auto& element = model_.array_elements.at(frontend::NonNullableTypeName(receiver));
+    switch (builtin) {
+      case Builtin::ReactiveListLength:
+      case Builtin::ReactiveListCapacity:
+      case Builtin::ReactiveListPush:
+      case Builtin::ReactiveListPushMany:
+      case Builtin::ReactiveListUnshift:
+      case Builtin::ReactiveListMutation:
+        RecordValueType(instruction.dst, {.kind = Kind::Int, .name = frontend::kIntTypeName});
+        break;
+      case Builtin::ReactiveListGet:
+        RecordValueType(instruction.dst, element);
+        break;
+      case Builtin::ReactiveListPop:
+      case Builtin::ReactiveListShift:
+        RecordValueType(instruction.dst, frontend::MakeNullableType(element));
+        break;
+      case Builtin::ReactiveListSlice:
+      case Builtin::ReactiveListSplice:
+      case Builtin::ReactiveListToArray:
+        RecordValueType(instruction.dst, frontend::MakeArrayType(element));
+        break;
+      case Builtin::ReactiveListFill:
+      case Builtin::ReactiveListReverse:
+      case Builtin::ReactiveListClone:
+      case Builtin::ReactiveListSortDefault:
+      case Builtin::ReactiveListCommitReorder:
+        RecordValueType(instruction.dst, receiver);
+        break;
+      default:
+        RecordValueType(instruction.dst, {.kind = Kind::Void, .name = frontend::kVoidTypeName});
+        break;
+    }
+    return;
+  }
+  if (builtin <= Builtin::CollectionSize || builtin == Builtin::ArrayCapacity ||
+      builtin == Builtin::StringToLowerCase || builtin == Builtin::StringToUpperCase ||
+      IsByteBuiltin(builtin) || IsRegExpBuiltin(builtin)) {
+    RecordValueType(instruction.dst, frontend::BuiltinSignature(builtin).return_type);
+  } else if (builtin == Builtin::ArrayMutation || builtin == Builtin::ArrayPush ||
+             builtin == Builtin::ArrayPushMany || builtin == Builtin::ArrayUnshift) {
+    RecordValueType(instruction.dst, {.kind = Kind::Int, .name = frontend::kIntTypeName});
+  } else if (builtin == Builtin::ArrayCheckMutation || builtin == Builtin::ArrayReserve ||
+             builtin == Builtin::ArrayClear || builtin == Builtin::ReactiveWriteField ||
+             builtin == Builtin::ReactiveInitializeField || builtin == Builtin::ReactiveDispose) {
+    RecordValueType(instruction.dst, {.kind = Kind::Void, .name = frontend::kVoidTypeName});
+  } else if (builtin == Builtin::ArrayIncludes) {
+    RecordValueType(instruction.dst, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+  } else if (builtin == Builtin::CollectionKeys || builtin == Builtin::CollectionValues) {
+    // 投影填充调用窗口中的目标数组，并返回同一个数组。
+    const auto type = current_function_->value_types.at(instruction.lhs + 1);
+    RecordValueType(instruction.dst, type);
+
+  } else if (builtin == Builtin::ReactiveWatch) {
+    RecordValueType(instruction.dst,
+                    {.kind = Kind::Class, .name = frontend::kWatchSubscriptionTypeName});
+  } else if (builtin != Builtin::ReactiveReadField && builtin != Builtin::ReactiveReadComputed &&
+             builtin != Builtin::ReactiveReadComputedField &&
+             builtin != Builtin::ReactiveReadStorageField && builtin >= Builtin::DynamicBinary &&
+             builtin < Builtin::Count) {
+    RecordValueType(instruction.dst, {.kind = Kind::Dynamic, .name = frontend::kDynamicTypeName});
+  }
 }
 
 void Lowerer::RecordInstructionValueType(const Instruction& instruction) {
@@ -121,31 +191,9 @@ void Lowerer::RecordInstructionValueType(const Instruction& instruction) {
     case Opcode::ExceptionValue:
       RecordValueType(instruction.dst, {.kind = Kind::Dynamic, .name = frontend::kDynamicTypeName});
       break;
-    case Opcode::BuiltinCall: {
-      const auto builtin = static_cast<Builtin>(instruction.index);
-      if (builtin < Builtin::CollectionSize || builtin == Builtin::CollectionSize ||
-          builtin == Builtin::ArrayCapacity || builtin == Builtin::StringToLowerCase ||
-          builtin == Builtin::StringToUpperCase || IsByteBuiltin(builtin) ||
-          IsRegExpBuiltin(builtin)) {
-        RecordValueType(instruction.dst, frontend::BuiltinSignature(builtin).return_type);
-      } else if (builtin == Builtin::ArrayMutation || builtin == Builtin::ArrayPush ||
-                 builtin == Builtin::ArrayPushMany || builtin == Builtin::ArrayUnshift) {
-        RecordValueType(instruction.dst, {.kind = Kind::Int, .name = frontend::kIntTypeName});
-      } else if (builtin == Builtin::ArrayCheckMutation || builtin == Builtin::ArrayReserve ||
-                 builtin == Builtin::ArrayClear) {
-        RecordValueType(instruction.dst, {.kind = Kind::Void, .name = frontend::kVoidTypeName});
-      } else if (builtin == Builtin::ArrayIncludes) {
-        RecordValueType(instruction.dst, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
-      } else if (builtin == Builtin::CollectionKeys || builtin == Builtin::CollectionValues) {
-        // 投影填充调用窗口中的目标数组，并返回同一个数组。
-        const auto type = current_function_->value_types.at(instruction.lhs + 1);
-        RecordValueType(instruction.dst, type);
-      } else if (builtin >= Builtin::DynamicBinary && builtin < Builtin::Count) {
-        RecordValueType(instruction.dst,
-                        {.kind = Kind::Dynamic, .name = frontend::kDynamicTypeName});
-      }
+    case Opcode::BuiltinCall:
+      RecordBuiltinValueType(instruction);
       break;
-    }
     case Opcode::Move: {
       const auto& types = current_function_->value_types;
       if (instruction.lhs < types.size()) {

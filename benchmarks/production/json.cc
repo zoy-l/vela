@@ -1,10 +1,15 @@
 #include "benchmarks/production/json.h"
 
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -12,6 +17,7 @@
 #include <yyjson.h>
 
 #include "base/json.h"
+#include "base/utf8.h"
 #include "benchmarks/production/allocation.h"
 #include "benchmarks/production/contract.h"
 #include "benchmarks/production/measurement.h"
@@ -33,15 +39,36 @@ class JsonReference final {
           .ctx = ActiveAllocationLedger(),
       };
     }
-    auto document = JsonDocument::Parse(problem_.json.input, YYJSON_READ_NOFLAG,
-                                        Counted ? &allocator : nullptr);
+    const auto flags =
+        problem_.kind == Kind::JsonNumberError ? YYJSON_READ_NUMBER_AS_RAW : YYJSON_READ_NOFLAG;
+    auto document = JsonDocument::Parse(problem_.json.input, flags, Counted ? &allocator : nullptr);
     if (!document) {
-      return 0;
+      return problem_.kind == Kind::JsonSyntax &&
+                     std::cmp_equal(document.error().offset, problem_.json.offset)
+                 ? kSuccess
+                 : 0;
     }
     auto* root = document->root();
+    if (problem_.kind == Kind::JsonNumberError) {
+      return IsNumberRangeFailure(root) ? kSuccess : 0;
+    }
+    if (problem_.kind == Kind::JsonIntBoundary) {
+      return yyjson_is_int(root) && yyjson_get_sint(root) == problem_.argument ? kSuccess : 0;
+    }
+    if (problem_.kind == Kind::JsonWide) {
+      constexpr std::size_t kSmallSchemaWidth = 8;
+      constexpr std::size_t kLargeSchemaWidth = 32;
+      return std::cmp_equal(problem_.argument, kSmallSchemaWidth) ? Wide<kSmallSchemaWidth>(root)
+                                                                  : Wide<kLargeSchemaWidth>(root);
+    }
     if (problem_.kind == Kind::JsonScalar) {
       return yyjson_is_sint(root) || yyjson_is_uint(root) ? yyjson_get_sint(root) : 0;
     }
+    return DecodeItems(root, *document);
+  }
+
+ private:
+  std::int64_t DecodeItems(yyjson_val* root, JsonDocument& document) const {
     String path = "$";
     if (problem_.kind == Kind::JsonNested) {
       root = GetMutableRoot(root, path);
@@ -55,7 +82,7 @@ class JsonReference final {
     }
     const auto error = ValidateBatch(root, path);
     if (error) {
-      return IsExpectedError(*error, *document) ? kSuccess : 0;
+      return IsExpectedError(*error, document) ? kSuccess : 0;
     }
     if (!problem_.json.code.empty()) {
       return 0;
@@ -63,7 +90,6 @@ class JsonReference final {
     return Materialize(root);
   }
 
- private:
   std::int64_t Materialize(yyjson_val* root) const {
     const bool object = problem_.kind == Kind::JsonObject;
     std::vector<Item, Allocator<Item, Counted>> items;
@@ -74,7 +100,7 @@ class JsonReference final {
       const auto text = GetJsonString(item, "text");
       if (problem_.kind == Kind::JsonConstruct) {
         ++calls;
-        value += static_cast<std::int64_t>(text.size());
+        value += static_cast<std::int64_t>(Utf8Length(text));
       }
       items.push_back({value, String(text)});
     };
@@ -92,10 +118,10 @@ class JsonReference final {
     std::int64_t total = 0;
     std::int64_t rank = 0;
     for (const auto& item : items) {
-      if (item.text != "Vela") {
+      if (item.text != problem_.json.expected_text) {
         return 0;
       }
-      total += ++rank * (item.value + static_cast<std::int64_t>(item.text.size()));
+      total += ++rank * (item.value + static_cast<std::int64_t>(Utf8Length(item.text)));
     }
     return total;
   }
@@ -112,8 +138,9 @@ class JsonReference final {
     std::string_view actual;
     const yyjson_val* node{};
   };
-  static yyjson_val* GetMutableRoot(yyjson_val* root, String& path) {
-    for (int depth = 0; depth < 2; ++depth) {
+  yyjson_val* GetMutableRoot(yyjson_val* root, String& path) const {
+    const auto count = problem_.argument == 0 ? 2 : problem_.argument;
+    for (std::int64_t depth = 0; depth < count; ++depth) {
       if (!yyjson_is_obj(root) || yyjson_obj_size(root) != 1) {
         return nullptr;
       }
@@ -238,6 +265,100 @@ class JsonReference final {
     }
     std::unreachable();
   }
+  static bool IsNumberRangeFailure(const yyjson_val* root) {
+    if (!yyjson_is_raw(root)) {
+      return false;
+    }
+    const std::string_view token(yyjson_get_raw(root), yyjson_get_len(root));
+    if (token.find_first_of(".eE") == std::string_view::npos) {
+      std::int64_t value = 0;
+      return std::from_chars(std::to_address(token.begin()), std::to_address(token.end()), value)
+                 .ec == std::errc::result_out_of_range;
+    }
+    double value = 0;
+    return std::from_chars(std::to_address(token.begin()), std::to_address(token.end()), value)
+               .ec == std::errc::result_out_of_range;
+  }
+  template <std::size_t Width>
+  static std::size_t WideFieldIndex(std::string_view key) {
+    if (!key.starts_with('f')) {
+      return Width;
+    }
+    const auto suffix = key.substr(1);
+    std::size_t index = 0;
+    const auto* end = std::to_address(suffix.end());
+    const auto parsed = std::from_chars(std::to_address(suffix.begin()), end, index);
+    return parsed.ec == std::errc{} && parsed.ptr == end && index < Width ? index : Width;
+  }
+  template <std::size_t Width>
+  static bool IsWideItem(yyjson_val* item) {
+    if (!yyjson_is_obj(item)) {
+      return false;
+    }
+    std::uint64_t fields = 0;
+    bool has_text = false;
+    auto iterator = yyjson_obj_iter_with(item);
+    while (auto* key = yyjson_obj_iter_next(&iterator)) {
+      const auto name = GetJsonString(key);
+      const auto* value = yyjson_obj_iter_get_val(key);
+      if (name == "text") {
+        if (!yyjson_is_str(value)) {
+          return false;
+        }
+        has_text = true;
+      } else {
+        const auto index = WideFieldIndex<Width>(name);
+        if (index == Width || !yyjson_is_int(value)) {
+          return false;
+        }
+        fields |= std::uint64_t{1} << index;
+      }
+    }
+    return has_text && fields == (std::uint64_t{1} << Width) - 1;
+  }
+  template <std::size_t Width>
+  std::int64_t Wide(yyjson_val* root) const {
+    if (!yyjson_is_arr(root)) {
+      return 0;
+    }
+    auto validation = yyjson_arr_iter_with(root);
+    while (auto* item = yyjson_arr_iter_next(&validation)) {
+      if (!IsWideItem<Width>(item)) {
+        return 0;
+      }
+    }
+    struct Model final {
+      std::array<std::int64_t, Width> fields{};
+      String text;
+    };
+    std::vector<Model, Allocator<Model, Counted>> models;
+    models.reserve(yyjson_arr_size(root));
+    auto iterator = yyjson_arr_iter_with(root);
+    while (auto* item = yyjson_arr_iter_next(&iterator)) {
+      Model model;
+      auto fields = yyjson_obj_iter_with(item);
+      while (auto* key = yyjson_obj_iter_next(&fields)) {
+        const auto name = GetJsonString(key);
+        const auto* value = yyjson_obj_iter_get_val(key);
+        if (name == "text") {
+          model.text = String(GetJsonString(value));
+        } else {
+          model.fields[WideFieldIndex<Width>(name)] = yyjson_get_sint(value);
+        }
+      }
+      models.push_back(std::move(model));
+    }
+    std::int64_t total = 0;
+    std::int64_t rank = 0;
+    for (const auto& model : models) {
+      if (model.text != problem_.json.expected_text) {
+        return 0;
+      }
+      const auto sum = std::accumulate(model.fields.begin(), model.fields.end(), std::int64_t{0});
+      total += ++rank * (sum + static_cast<std::int64_t>(Utf8Length(model.text)));
+    }
+    return total;
+  }
   Case problem_;
 };
 
@@ -251,6 +372,8 @@ void RunJson(benchmark::State& state, const Case& problem, const Options& option
     JsonReference<false> reference(problem);
     if (options.measurement == Measurement::Latency) {
       RunReference<Measurement::Latency>(state, problem, reference, options);
+    } else if (options.measurement == Measurement::Soak) {
+      RunReference<Measurement::Soak>(state, problem, reference, options);
     } else {
       RunReference<Measurement::Throughput>(state, problem, reference, options);
     }

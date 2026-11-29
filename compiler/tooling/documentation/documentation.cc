@@ -132,7 +132,9 @@ class Documentation final {
   void Class(const frontend::Class& declaration);
   void ClassDeclaration(const frontend::Class& declaration);
   void Constructor(const frontend::Class& declaration);
-  void FieldDeclaration(const frontend::Field& field);
+  [[nodiscard]] std::string FieldType(const frontend::Class& owner,
+                                      const frontend::Field& field) const;
+  void FieldDeclaration(const frontend::Class& owner, const frontend::Field& field);
   void Initializer(const frontend::Expression& expression);
   [[nodiscard]] std::string_view SourceText(const frontend::Token& first,
                                             const frontend::Token& last) const;
@@ -208,7 +210,7 @@ void Documentation::ClassDeclaration(const frontend::Class& declaration) {
     if (field.visibility == frontend::Visibility::Private) {
       continue;
     }
-    FieldDeclaration(field);
+    FieldDeclaration(declaration, field);
   }
   if (constructor != nullptr) {
     Attributes(constructor->attributes, "  ");
@@ -237,11 +239,16 @@ void Documentation::Class(const frontend::Class& declaration) {
     }
     output_ << "### `" << field.name << "`\n\n";
     Comment(DocumentationLocation(field));
-    output_ << "Type: `" << field.type.ToString() << "`";
+    output_ << "Type: `" << FieldType(declaration, field) << "`";
     if (public_constructor && declaration.IsConstructorField(field)) {
       output_ << "; named constructor parameter";
     }
-    if (field.initializer) {
+    if (field.reactivity == frontend::Reactivity::Signal) {
+      output_ << "; writable signal";
+    } else if (field.reactivity == frontend::Reactivity::Computed) {
+      output_ << "; readonly computed value; evaluated lazily";
+    }
+    if (field.initializer && field.reactivity != frontend::Reactivity::Computed) {
       output_ << "; has a default initializer";
     }
     output_ << ".\n\n";
@@ -253,16 +260,28 @@ void Documentation::Class(const frontend::Class& declaration) {
   }
 }
 
-void Documentation::FieldDeclaration(const frontend::Field& field) {
+std::string Documentation::FieldType(const frontend::Class& owner,
+                                     const frontend::Field& field) const {
+  if (const auto* descriptor = model_->FindClassDescriptor(owner)) {
+    if (const auto* member = descriptor->FindField(field.name)) {
+      return DisplayType(*model_, member->type);
+    }
+  }
+  return field.type.ToString();
+}
+
+void Documentation::FieldDeclaration(const frontend::Class& owner, const frontend::Field& field) {
   Attributes(field.attributes, "  ");
   output_ << "  ";
   if (field.storage == frontend::MemberStorage::Static) {
     output_ << "static ";
   }
-  if (field.binding == frontend::BindingKind::Constant) {
+  if (field.reactivity != frontend::Reactivity::None) {
+    output_ << (field.reactivity == frontend::Reactivity::Signal ? "signal " : "computed ");
+  } else if (field.binding == frontend::BindingKind::Constant) {
     output_ << "const ";
   }
-  output_ << field.name << ": " << field.type.ToString();
+  output_ << field.name << ": " << FieldType(owner, field);
   if (field.initializer) {
     Initializer(*field.initializer);
   }

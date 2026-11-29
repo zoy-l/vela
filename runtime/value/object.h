@@ -15,11 +15,14 @@
 #include "base/callable.h"
 #include "base/declaration.h"
 #include "base/inline_layout.h"
+#include "base/reactivity.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
 
 class Isolate;
+class ReactiveList;
+class ReactiveListJournal;
 class Future;
 struct TypeSignature;
 struct HeapObject;
@@ -37,6 +40,8 @@ struct ValueField final {
   std::uint32_t offset{};
   const ClassLayout* layout = nullptr;
   bool nullable = false;
+  DeclarationId declaration;
+  Reactivity reactivity = Reactivity::None;
 };
 
 enum class NominalKind : std::uint8_t { Class, Enum, Callable, Struct };
@@ -180,6 +185,7 @@ enum class ObjectKind : std::uint8_t {
   ValueSlots,
   NativeProgram,
   Reflection,
+  ReactiveList,
 };
 
 struct CollectionLayout;
@@ -316,6 +322,8 @@ struct CollectionLayout final {
 struct HeapObject final {
  private:
   friend class Heap;
+  friend class ReactiveList;
+  friend class ReactiveListJournal;
   friend class StringObject;
   friend struct NativeMemoryLayout;
   friend class InstanceMigration;
@@ -361,7 +369,8 @@ struct HeapObject final {
   }
   // native_payload：reloadable Instance 持有 InstanceStorage；native callable 借用
   // NativeProgram 对象；Timer、CancellationToken 分别拥有对应句柄；
-  // ValueSlots 拥有 Value 数组；NativeProgram 拥有 NativeProgramState。其他 kind 不使用。
+  // ValueSlots 拥有 Value 数组；NativeProgram 拥有 NativeProgramState；ByteData 借用
+  // 其保根 ByteArray 中的固定字节地址。其他 kind 不使用。
   // Future/Completer 的内部句柄位于对象头之后；实例字段块与 callable 环境互斥。
   // Heap 按 kind 追踪引用并销毁其拥有的存储。
   void SetNativePayload(void* payload) noexcept { SetTypeMetadata(payload); }
@@ -377,9 +386,6 @@ static_assert(alignof(HeapObject) >= alignof(Value));
   return object.native_payload();
 }
 
-// 固定布局字段紧接对象头；可重载实例借用独立字段块，地址不得跨安全点保存。
 static_assert(sizeof(HeapObject) % alignof(Value) == 0);
-[[nodiscard]] std::span<std::byte> ObjectFieldStorage(HeapObject& object) noexcept;
-[[nodiscard]] std::span<const std::byte> ObjectFieldStorage(const HeapObject& object) noexcept;
 
 }  // namespace vela::runtime

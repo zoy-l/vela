@@ -14,11 +14,14 @@
 #include <benchmark/benchmark.h>
 
 #include "benchmarks/production/aot.h"
+#include "benchmarks/production/arrays.h"
 #include "benchmarks/production/async.h"
 #include "benchmarks/production/churn.h"
+#include "benchmarks/production/collections.h"
 #include "benchmarks/production/containers.h"
 #include "benchmarks/production/contract.h"
 #include "benchmarks/production/json.h"
+#include "benchmarks/production/strings.h"
 #include "benchmarks/production_native/entries.h"
 
 namespace vela::benchmarks::production {
@@ -34,8 +37,20 @@ static std::expected<Options, std::string> ReadOptions(int& argc, char** argv) {
       options.measurement = Measurement::Latency;
     } else if (argument == "--profile=allocations") {
       options.measurement = Measurement::Allocations;
+    } else if (argument == "--profile=soak") {
+      options.measurement = Measurement::Soak;
+    } else if (argument.starts_with("--timeline-dir=")) {
+      options.timeline_directory = argument.substr(std::string_view("--timeline-dir=").size());
+    } else if (argument.starts_with("--soak-seconds=")) {
+      const auto value = argument.substr(std::string_view("--soak-seconds=").size());
+      const auto* end = std::to_address(value.end());
+      const auto parsed =
+          std::from_chars(std::to_address(value.begin()), end, options.soak_seconds);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || options.soak_seconds == 0) {
+        return std::unexpected("soak-seconds must be a positive integer");
+      }
     } else if (argument.starts_with("--profile=")) {
-      return std::unexpected("profile must be latency or allocations");
+      return std::unexpected("profile must be latency, allocations or soak");
     } else if (argument.starts_with(kSamples)) {
       const auto value = argument.substr(kSamples.size());
       const auto* end = std::to_address(value.end());
@@ -51,6 +66,9 @@ static std::expected<Options, std::string> ReadOptions(int& argc, char** argv) {
   }
   argc = retained;
   arguments[static_cast<std::size_t>(retained)] = nullptr;
+  if (options.measurement == Measurement::Soak && options.timeline_directory.empty()) {
+    return std::unexpected("soak profile requires --timeline-dir");
+  }
   return options;
 }
 
@@ -60,6 +78,12 @@ static Runner CppRunner(Family family) {
   switch (family) {
     case Family::Containers:
       return RunContainers;
+    case Family::Collections:
+      return RunCollections;
+    case Family::Arrays:
+      return RunArrays;
+    case Family::Strings:
+      return RunStrings;
     case Family::Json:
       return RunJson;
     case Family::Async:
@@ -78,17 +102,24 @@ static std::string_view ModeName(Measurement mode) {
       return "latency";
     case Measurement::Allocations:
       return "allocations";
+    case Measurement::Soak:
+      return "soak";
   }
   std::unreachable();
 }
 
 static void RegisterCases(const Options& options) {
   for (const auto& problem : kCases) {
+    if (options.measurement == Measurement::Soak && problem.family != Family::Churn) {
+      continue;
+    }
     for (const auto backend : {std::string_view("cpp"), std::string_view("aot")}) {
       auto* registration = benchmark::RegisterBenchmark(
           "production/" + std::string(backend) + "/" + std::string(problem.name),
           backend == "aot" ? RunAot : CppRunner(problem.family), problem, options);
-      if (options.measurement == Measurement::Latency) {
+      if (options.measurement == Measurement::Soak) {
+        registration->MinTime(static_cast<double>(options.soak_seconds))->UseManualTime();
+      } else if (options.measurement == Measurement::Latency) {
         registration->Iterations(static_cast<benchmark::IterationCount>(options.samples))
             ->UseManualTime();
       } else {

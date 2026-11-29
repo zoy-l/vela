@@ -38,6 +38,7 @@ source_set("base") {
     "path.cc",
     "path.h",
     "process_exit.h",
+    "reactivity.h",
     "reflection.h",
     "reflection_operation.h",
     "regexp.h",

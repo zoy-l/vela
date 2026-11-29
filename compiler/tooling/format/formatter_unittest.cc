@@ -30,6 +30,21 @@ TEST(FormatterTest, NullableDefaultsRemainImplicitAndFormattingIsIdempotent) {
   ExpectIdempotent(*formatted);
 }
 
+TEST(FormatterTest, PreservesReactiveDeclarationsAndContextualIdentifierNames) {
+  const auto formatted = FormatSource(
+      "class Model{signal input:int=1;computed doubled=this.input*2;"
+      "computed total:int{let sum=0;for(let i=0;i<2;i++){sum+=this.input;}return sum;}}"
+      "func main():int{signal input=1;computed total:int{return input*2;}"
+      "const signal=40;const computed=2;return signal+computed;}");
+  ASSERT_TRUE(formatted) << frontend::DiagnosticsText(formatted.error());
+  EXPECT_TRUE(formatted->contains("signal input: int = 1;"));
+  EXPECT_TRUE(formatted->contains("computed doubled = this.input * 2;"));
+  EXPECT_TRUE(formatted->contains("computed total: int {\n"));
+  EXPECT_TRUE(formatted->contains("const signal = 40;"));
+  EXPECT_TRUE(formatted->contains("const computed = 2;"));
+  ExpectIdempotent(*formatted);
+}
+
 TEST(FormatterTest, FormatsMapEntriesAndPreservesLambdaParenthesesIdempotently) {
   const auto formatted = FormatSource(
       "func main():void{const empty:Map<string,int>={};"

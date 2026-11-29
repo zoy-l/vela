@@ -9,9 +9,9 @@
 
 namespace vela::runtime {
 
-class Heap;
+class Isolate;
 
 [[nodiscard]] std::expected<Value, ExecutionStatus>
-ExecuteDynamicValue(Builtin builtin, std::span<const Value> arguments, Heap& heap);
+ExecuteDynamicValue(Builtin builtin, std::span<const Value> arguments, Isolate& isolate);
 
 }  // namespace vela::runtime

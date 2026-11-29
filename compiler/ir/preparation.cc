@@ -57,6 +57,7 @@ void BindTypeDependencies(Program& program,
         break;
       }
       case Kind::Array:
+      case Kind::ReactiveList:
         append(model.array_elements.at(key));
         break;
       case Kind::Function: {

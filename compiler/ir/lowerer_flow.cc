@@ -151,7 +151,8 @@ void Lowerer::LowerForEach(const frontend::Statement& statement) {
     return;
   }
   const auto kind = iterable.type.kind;
-  const bool is_array = kind == frontend::TypeDescriptor::Kind::Array;
+  const bool is_list = kind == frontend::TypeDescriptor::Kind::ReactiveList;
+  const bool is_array = kind == frontend::TypeDescriptor::Kind::Array || is_list;
   RegisterId values_array = iterable.reg;
   frontend::TypeDescriptor element_type;
   if (is_array) {
@@ -173,7 +174,17 @@ void Lowerer::LowerForEach(const frontend::Statement& statement) {
   Emit({.opcode = Opcode::LoadInt, .dst = index, .immediate = 0, .location = statement.location});
   const auto length = AllocateRegister(statement.location);
   EmitBuiltinCall(Builtin::ArrayLength, length, values_array, statement.location);
+  std::optional<RegisterId> guard;
+  if (is_list) {
+    guard = AllocateRegisterWindow(2, statement.location);
+    Emit({.opcode = Opcode::Move, .dst = *guard, .lhs = values_array, .location = statement.location});
+    EmitBuiltinCall(Builtin::ReactiveListMutation, *guard + 1, values_array, statement.location);
+  }
   const auto loop_start = current_function_->instructions.size();
+  if (guard) {
+    EmitBuiltinCall(Builtin::ReactiveListCheckMutation, AllocateRegister(statement.location), *guard,
+                    statement.location);
+  }
   const auto condition = EmitTemporary({
       .opcode = Opcode::LessInt,
       .lhs = index,

@@ -48,11 +48,12 @@ TypeName TypeChecker::DescribeType(const Type& type) const {
   if (const auto* parameter = FindTypeParameter(type)) {
     return ParameterTypeName(*parameter->declaration, parameter->declaration->location);
   }
-  if (type.kind == Type::Kind::Array) {
+  if (type.kind == Type::Kind::Array || type.kind == Type::Kind::ReactiveList) {
     return {
-        .name = {},
+        .name = type.kind == Type::Kind::ReactiveList ? std::string(kReactiveListTypeName) : "",
         .location = {},
-        .kind = TypeName::Kind::Array,
+        .kind = type.kind == Type::Kind::ReactiveList ? TypeName::Kind::ReactiveList
+                                                     : TypeName::Kind::Array,
         .arguments = {DescribeType(array_elements_.at(type.name))},
         .parameter = {},
     };
@@ -177,14 +178,14 @@ bool TypeChecker::CanInferInvocation(const Expression& expression, const Type* e
 bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* expected) {
   switch (expression.kind) {
     case Expression::Kind::Conditional:
-      return CanCheckExpression(*expression.left, expected) &&
+      return CanCheckExpression(*expression.left, expected) ||
              CanCheckExpression(*expression.right, expected);
     case Expression::Kind::Binary:
       return expression.operation != TokenKind::QuestionQuestion ||
              (CanCheckExpression(*expression.left, expected) &&
               CanCheckExpression(*expression.right, expected));
     case Expression::Kind::Match:
-      return std::ranges::all_of(expression.arms, [&](const auto& arm) {
+      return std::ranges::any_of(expression.arms, [&](const auto& arm) {
         return CanCheckExpression(*arm.value, expected);
       });
     case Expression::Kind::Await: {

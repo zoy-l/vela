@@ -55,6 +55,10 @@ struct InstructionEffects final {
          instruction.index == static_cast<std::uint32_t>(builtin);
 }
 
+// 只读集合查询同步借用结构体字段，不经过擦除值的装箱边界。
+[[nodiscard]] bool HasBorrowedCollectionKey(const Function& function,
+                                            const Instruction& instruction);
+
 enum class ClassFunctionKind : std::uint8_t { Constructor, Entry, VirtualEntry, FieldInitializer };
 
 // 只枚举实际函数编号；虚方法 callable 的 function 字段是 selector，不是函数目标。

@@ -78,6 +78,7 @@ class Parser final {
     Visibility visibility = Visibility::Public;
     MemberStorage storage = MemberStorage::Instance;
     BindingKind binding = BindingKind::Mutable;
+    Reactivity reactivity = Reactivity::None;
     bool is_override = false;
     bool is_getter = false;
     bool is_setter = false;
@@ -88,11 +89,18 @@ class Parser final {
   std::optional<Function> ParseClassMethod(const Token& name, MemberModifiers modifiers);
   enum class MemberParseResult : std::uint8_t { Parsed, Failed };
   MemberParseResult ParseClassMember(Class& declaration);
+  MemberParseResult ParseCallableMember(Class& declaration,
+                                        const Token& member,
+                                        MemberModifiers modifiers,
+                                        std::vector<Attribute> attributes);
   MemberParseResult ParseNativeClassMember(Class& declaration, std::vector<Attribute> attributes);
   MemberParseResult ParseNativeConstructor(Class& declaration, std::vector<Attribute> attributes);
   std::unique_ptr<Function> ParseConstructor(Class& declaration, MemberModifiers modifiers);
   static std::unique_ptr<Function> CreateConstructor(SourceLocation location);
   std::optional<Field> ParseField(const Token& name, MemberModifiers modifiers);
+  [[nodiscard]] Reactivity ReactiveDeclaration() const;
+  std::unique_ptr<Expression> ParseComputedInitializer(const TypeName& type,
+                                                       SourceLocation location);
 
   std::optional<Enum> ParseEnum();
   std::optional<Program::Import> ParseImport();

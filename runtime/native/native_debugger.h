@@ -2,12 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
 
 #include "base/declaration.h"
+#include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/source_location.h"
 #include "runtime/value/value.h"
@@ -16,8 +18,19 @@ namespace vela::runtime {
 
 class NativeControl;
 class NativeExecution;
+class Heap;
+struct HeapObject;
 struct NativeTraceFrame;
 struct NativeFunctionDescription;
+
+// 诊断读取不运行 getter/computed，也不向当前收集作用域登记信号或列表依赖。
+[[nodiscard]] std::expected<std::optional<Value>, ExecutionStatus>
+InspectNativeDebugField(Heap& heap, HeapObject& object, std::uint32_t index);
+[[nodiscard]] std::expected<Value, ExecutionStatus> InspectNativeDebugElement(Heap& heap,
+                                                                              HeapObject& object,
+                                                                              std::uint32_t index);
+[[nodiscard]] std::optional<std::uint32_t> InspectNativeDebugLength(
+    const HeapObject& object) noexcept;
 
 // 只在调试安全点回调中借用；源码来自真实帧的不可变版本，不重新读取磁盘或当前快照。
 class NativeDebugFrame final {

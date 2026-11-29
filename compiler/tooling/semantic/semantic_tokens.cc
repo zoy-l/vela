@@ -1,3 +1,4 @@
+#include "compiler/frontend/syntax/ast.h"
 #include "compiler/tooling/semantic/semantic_index.h"
 
 #include <cstdint>
@@ -29,6 +30,8 @@ std::optional<SemanticTokenKind> TokenKindFor(CompletionKind kind) {
     case CompletionKind::Variable:
     case CompletionKind::Constant:
       return SemanticTokenKind::Variable;
+    case CompletionKind::Field:
+      return SemanticTokenKind::Property;
     default:
       return std::nullopt;
   }
@@ -46,7 +49,9 @@ std::optional<SemanticToken> SemanticIndex::SemanticTokenFor(const frontend::Tok
   const bool is_declaration = declarations_.contains(key);
   auto modifiers = is_declaration ? kSemanticDeclaration : std::uint32_t{0};
   std::optional<SemanticTokenKind> kind;
-  if (const auto found = references_.find(key); found != references_.end()) {
+  if (token.role == frontend::TokenRole::ReactiveDeclaration) {
+    kind = SemanticTokenKind::Keyword;
+  } else if (const auto found = references_.find(key); found != references_.end()) {
     const auto& reference = found->second;
     const auto& symbol = symbols_[reference.symbol];
     if (symbol.role == Symbol::Role::TypeParameter) {
@@ -59,7 +64,8 @@ std::optional<SemanticToken> SemanticIndex::SemanticTokenFor(const frontend::Tok
     } else {
       kind = TokenKindFor(symbol.completion.kind);
     }
-    if (symbol.completion.kind == CompletionKind::Constant) {
+    if (symbol.completion.kind == CompletionKind::Constant ||
+        symbol.reactivity == frontend::Reactivity::Computed) {
       modifiers |= kSemanticReadonly;
     }
     if (sources_[symbol.key.first].path.starts_with(frontend::kStandardSourcePrefix)) {

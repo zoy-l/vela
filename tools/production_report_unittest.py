@@ -10,7 +10,7 @@ from tools.bench import parse_arguments
 from tools.production_cases import container_cases
 from tools.production_json_cases import json_cases
 from tools.production_report import (ALLOCATION_FIELDS, LATENCY_FIELDS, profile_names,
-                                      promote, render, summarize)
+                                      attach_existing, promote, publish, render, summarize)
 
 
 def fixture():
@@ -42,6 +42,21 @@ class ProductionReportTest(unittest.TestCase):
         self.assertEqual(result['cases'][selected[0]]['median_ns'], 100)
         self.assertEqual(result['cases'][selected[0]]['latency']['p99_ns'], 300)
         self.assertIn('AOT/C++', render(result))
+        self.assertIn(' | — | ', render(result))
+
+    def test_published_json_includes_the_same_comparison_metadata_as_retention(self):
+        selected, throughput, profiles = fixture()
+        summary = summarize(throughput, selected, profiles, 1)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            retained = directory / 'rolling.json'
+            retained.write_text(json.dumps(dict(previous={}, latest=dict(suite='old'))), encoding='utf-8')
+            report = directory / 'report.json'
+            publish(summary, report, retained)
+            saved = json.loads(retained.read_text(encoding='utf-8'))
+            self.assertEqual(json.loads(report.read_text(encoding='utf-8')), saved['latest'])
+            self.assertIn('comparison', saved['latest'])
+            self.assertEqual(saved['previous'], dict(suite='old'))
 
     def test_rejects_missing_pair_partial_samples_wrong_checksum_and_retention(self):
         selected, throughput, profiles = fixture()
@@ -80,6 +95,38 @@ class ProductionReportTest(unittest.TestCase):
             parse_arguments(['--production-compare', '--variant=debug'])
         with self.assertRaises(SystemExit):
             parse_arguments(['--production-compare', '--profile-samples=0'])
+
+    def test_changed_case_set_or_units_are_not_comparable(self):
+        baseline = dict(suite='production', cases={'case': dict(suite='production', unit='ns per call')},
+                        all_expected_cases_passed=True)
+        for change in ('none', 'case', 'unit'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / 'rolling.json'
+                path.write_text(json.dumps(dict(previous={}, latest=baseline)), encoding='utf-8')
+                summary = copy.deepcopy(baseline)
+                if change == 'case':
+                    summary['cases']['extra'] = summary['cases']['case'].copy()
+                elif change == 'unit':
+                    summary['cases']['case']['unit'] = 'ns per complete workload'
+                promote(summary, path)
+                retained = json.loads(path.read_text(encoding='utf-8'))
+                self.assertEqual(retained['latest']['comparison']['comparable'], change == 'none')
+
+    def test_existing_metrics_keep_distinct_ratio_groups_and_optional_profiles(self):
+        selected, throughput, profiles = fixture()
+        summary = summarize(throughput, selected, profiles, 1)
+        pair = dict(workload='native/example', unit='ns per call', scope='native ABI direct-reference',
+                    backends={'cpp': dict(case='cpp', median_ns=10, wall_cv=0),
+                              'aot': dict(case='aot', median_ns=20, wall_cv=0)}, ratios_to_cpp=dict(aot=2))
+        existing = dict(cases={'cpp': dict(suite='native_free', unit='ns per call'),
+                               'aot': dict(suite='native_free', unit='ns per call')},
+                        groups={'native_free': dict(pairs=[pair], unpaired_controls=[])})
+        attach_existing(summary, existing)
+        self.assertEqual(summary['native_call_pairs'], [pair])
+        self.assertEqual(summary['ratio_summary']['native_free_calls']['aot']['median'], 2)
+        self.assertEqual(summary['ratio_summary']['complete_workloads']['aot']['comparisons'], 1)
+        self.assertNotIn('latency', summary['cases']['cpp'])
+        self.assertIn('native/example', render(summary))
 
     def test_registry_semantics_and_utf8_byte_offset(self):
         containers = {case['name']: case for case in container_cases()}

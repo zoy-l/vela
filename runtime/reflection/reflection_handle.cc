@@ -11,6 +11,7 @@
 #include <absl/hash/hash.h>
 
 #include "base/execution_status.h"
+#include "base/reactivity.h"
 #include "base/reflection.h"
 #include "runtime/heap/field_storage.h"
 #include "runtime/heap/heap.h"
@@ -64,10 +65,17 @@ void ReflectionHandle::CacheField(const NativeInstance& instance,
     return;
   }
   const auto& layout = *Heap::ClassOf(*receiver.AsObject());
+  const auto fields = layout.value_fields();
+  const auto slot = layout.storage() == ClassStorage::Reloadable
+                        ? layout.FieldIndex(resolved.declaration)
+                        : std::optional(resolved.target);
+  if (slot && !fields.empty() && fields[*slot].reactivity != Reactivity::None) {
+    // 观察读取及受控写入都必须经过共享字段入口，不能发布裸存储快缓存。
+    return;
+  }
   auto& cache = field_cache;
   cache.reloadable = layout.storage() == ClassStorage::Reloadable;
   if (cache.reloadable) {
-    const auto slot = layout.FieldIndex(resolved.declaration);
     if (!slot) {
       std::unreachable();
     }

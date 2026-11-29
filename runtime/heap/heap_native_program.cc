@@ -144,6 +144,7 @@ void Heap::TraceNativeMetadata(NativeMetadataTracer& tracer) const {
         tracer.Mark(object->layout);
         break;
       case ObjectKind::Array:
+      case ObjectKind::ReactiveList:
         tracer.Mark(object->array_layout());
         break;
       case ObjectKind::Collection:

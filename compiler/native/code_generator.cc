@@ -78,6 +78,7 @@
 #include "compiler/native/recursive_inliner.h"
 #include "compiler/native/repeated_field_optimizer.h"
 #include "compiler/native/root_store_optimizer.h"
+#include "compiler/native/runtime_query_inliner.h"
 #include "compiler/native/target_version_emitter.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_image.h"
@@ -1459,6 +1460,11 @@ std::expected<void, std::string> Finalize(NativeModule& generated) {
     generated.recursive_functions.clear();
     EmitTargetVersions(module, generated.target_functions, generated.function_symbols);
     generated.target_functions.clear();
+    if (generated.placement == NativeCodePlacement::Linked) {
+      if (auto imported = ImportRuntimeQueries(module); !imported) {
+        return std::unexpected(std::move(imported.error()));
+      }
+    }
     Optimize(module, *generated.machine, generated.mode, generated.placement);
   } else if (generated.optimization == NativeOptimization::Baseline) {
     // 基线只整理本函数的 SSA 和控制流，不做模块内联、向量化或推测性特化。

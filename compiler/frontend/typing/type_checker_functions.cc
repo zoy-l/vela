@@ -22,6 +22,8 @@ TypeChecker::FunctionContext::FunctionContext(TypeChecker& checker)
       refinements_(std::exchange(checker.refinements_, {})),
       lambdas_(std::exchange(checker.lambda_scopes_, {})),
       constants_(std::exchange(checker.constant_bindings_, {})),
+      signals_(std::exchange(checker.signal_bindings_, {})),
+      computations_(std::exchange(checker.computed_bindings_, {})),
       predicate_(std::exchange(checker.predicate_scope_, std::nullopt)),
       owner_(std::exchange(checker.owner_, nullptr)),
       constructor_(std::exchange(checker.in_constructor_, false)),
@@ -35,6 +37,8 @@ TypeChecker::FunctionContext::~FunctionContext() {
   checker.refinements_ = std::move(refinements_);
   checker.lambda_scopes_ = std::move(lambdas_);
   checker.constant_bindings_ = std::move(constants_);
+  checker.signal_bindings_ = std::move(signals_);
+  checker.computed_bindings_ = std::move(computations_);
   checker.predicate_scope_ = predicate_;
   checker.owner_ = owner_;
   checker.in_constructor_ = constructor_;
@@ -236,6 +240,7 @@ void TypeChecker::CaptureLocal(const Expression& expression, const LocalBinding&
           .type = binding.type,
           .binding = binding.id,
           .kind = binding.kind,
+          .reactivity = binding.reactivity,
       });
     }
   }

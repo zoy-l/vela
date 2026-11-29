@@ -22,7 +22,13 @@
 #include "runtime/value/value.h"
 namespace vela::compiler::native {
 namespace {
-std::size_t TemporaryArgumentCount(const ir::Instruction& instruction) {
+std::size_t TemporaryArgumentCount(const ir::Function& source, const ir::Instruction& instruction) {
+  if (ir::HasBorrowedCollectionKey(source, instruction)) {
+    const auto& type = source.value_types.at(instruction.lhs + 1);
+    // 空结构体仍需要非空的 present 地址；与缺失的可空键区分。
+    return std::max(static_cast<std::size_t>(ir::CallArgumentCount(instruction)),
+                    type.value_layout->slots.size());
+  }
   switch (instruction.opcode) {
     case Opcode::CallIndirect:
       return static_cast<std::size_t>(ir::CallArgumentCount(instruction)) + 2;
@@ -77,7 +83,7 @@ std::size_t PlanTemporaryCount(const ir::Function& source,
                                         return type.value_layout != nullptr;
                                       });
   for (const auto& instruction : source.instructions) {
-    scratch_count = std::max(scratch_count, TemporaryArgumentCount(instruction));
+    scratch_count = std::max(scratch_count, TemporaryArgumentCount(source, instruction));
     if (instruction.opcode == Opcode::Call && needs_erased_arguments) {
       scratch_count = std::max(
           scratch_count,

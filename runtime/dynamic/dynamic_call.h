@@ -25,6 +25,7 @@ struct DynamicCallPlan final {
   Value value;
   // method 存在时 value 是接收者；否则 value 是待调用的函数值。
   std::optional<std::uint32_t> method = std::nullopt;
+  Value place;
 };
 
 [[nodiscard]] std::expected<Value, ExecutionStatus> CreateDynamicCallPlan(

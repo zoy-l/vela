@@ -518,9 +518,12 @@ void SemanticIndex::VisitStatement(const Statement* statement, Scope scope) {
     const auto detail = type == types.end() ? DisplaySymbolName(statement->type.ToString())
                                             : DisplayType(type->second);
     if (const auto symbol =
-            DeclareLocal(statement, statement->location, detail, scope, Extent(*statement).end);
-        symbol && statement->binding == frontend::BindingKind::Constant) {
-      symbols_[*symbol].completion.kind = CompletionKind::Constant;
+            DeclareLocal(statement, statement->location, detail, scope, Extent(*statement).end)) {
+      auto& declared = symbols_[*symbol];
+      declared.reactivity = statement->reactivity;
+      if (statement->binding == frontend::BindingKind::Constant) {
+        declared.completion.kind = CompletionKind::Constant;
+      }
     }
   }
   VisitExpression(statement->condition.get(), scope);

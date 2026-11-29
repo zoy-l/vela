@@ -54,6 +54,8 @@ std::string_view TypeName(const layout::Program& program, const layout::Type& ty
       return "interface";
     case Kind::Array:
       return "array";
+    case Kind::ReactiveList:
+      return "reactive_list";
     case Kind::Set:
       return "set";
     case Kind::Map:
@@ -130,6 +132,7 @@ llvm::json::Object SerializeShape(const layout::Program& program,
       break;
     }
     case Kind::Array:
+    case Kind::ReactiveList:
       result["element"] = SerializeShape(program, program.arrays[type->index].element);
       break;
     case Kind::Set:

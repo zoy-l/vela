@@ -26,6 +26,7 @@
 #include "runtime/heap/intrusive_link_internal.h"
 #include "runtime/isolate/external_resources.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/reactivity/list_storage.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -332,6 +333,9 @@ void Heap::Step(std::size_t work_budget) noexcept {
       if (gray_ != nullptr) {
         continue;
       }
+      if (isolate_ != nullptr) {
+        isolate_->reactivity().BeforeSweep();
+      }
       barrier_state_.phase = GcPhase::Sweep;
       sweep_link_ = &objects_;
       continue;
@@ -501,6 +505,9 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
       return;
     case ObjectKind::Array:
       MarkArray(object);
+      return;
+    case ObjectKind::ReactiveList:
+      MarkObject(*reactive_internal::List(object).backing);
       return;
     default:
       return;
@@ -686,6 +693,9 @@ void Heap::ReleasePooledBlock(void* memory, std::size_t class_index) noexcept {
 }
 
 void Heap::ReleaseRaw(HeapObject& object) noexcept {
+  if (isolate_ != nullptr) {
+    isolate_->reactivity().ForgetSources(object);
+  }
   const auto block_size = object.allocation_size;
   const auto class_index = object.size_class;
   allocated_bytes_ -= block_size;

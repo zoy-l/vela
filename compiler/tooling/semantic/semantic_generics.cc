@@ -91,7 +91,8 @@ std::string DisplayType(const frontend::SemanticModel& model, frontend::TypeDesc
   }
   if (const auto element = model.array_elements.find(type.name);
       element != model.array_elements.end()) {
-    return DisplayType(model, element->second) + "[]";
+    const auto payload = DisplayType(model, element->second);
+    return type.kind == Kind::ReactiveList ? "Reactive.list<" + payload + '>' : payload + "[]";
   }
   if (const auto function = model.function_types.find(type.name);
       function != model.function_types.end()) {

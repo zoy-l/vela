@@ -255,6 +255,100 @@ async function runEditorTests() {
       "Future annotations and factory receivers must keep built-in type coloring");
     console.log("PASS: async, await, Future and override have syntax colors and preserve semantic type coloring");
 
+    const reactiveUri = vscode.Uri.file(path.join(directory, "reactive-highlighting.vela"));
+    const reactiveText = [
+      "class Model {",
+      "  signal input: int = 1;",
+      "  computed doubled = this.input * 2;",
+      "  computed total: int {",
+      "    const computed = this.doubled;",
+      "    return computed + this.input;",
+      "  }",
+      "  signal: int = 3;",
+      "  computed: int = 4;",
+      "}",
+      "func main(): int {",
+      "  // signal computed",
+      "  const label = 'signal computed';",
+      "  signal value = 1;",
+      "  signal values: Reactive.list<int> = [1, 2];",
+      "  computed result = value * 2;",
+      "  computed sum: int {",
+      "    const signal = result;",
+      "    return signal + values[0];",
+      "  }",
+      "  const signal = Model();",
+      "  const computed = signal.total;",
+      "  const subscription: WatchSubscription = Reactive.watch(() => sum,",
+      "    (current, previous) => print(current + previous));",
+      "  subscription.dispose();",
+      "  Reactive.update(() => { value = 21; values.push(value); });",
+      "  return sum + computed + signal.signal + signal.computed;",
+      "}",
+      ""
+    ].join("\n");
+    const reactiveDocument = await openTemporary(reactiveUri, reactiveText);
+    const reactiveSyntax = await vscode.commands.executeCommand("_workbench.captureSyntaxTokens", reactiveUri);
+    const reactiveDeclarations = reactiveSyntax.filter(token => ["signal", "computed"].includes(token.c)
+      && token.t.split(" ").some(scope => ["storage.type.vela", "storage.modifier.vela"].includes(scope)));
+    assert.deepEqual(reactiveDeclarations.map(token => token.c),
+      ["signal", "computed", "computed", "signal", "signal", "computed", "computed"],
+      "only declaration keywords may receive storage colors, excluding identifiers, comments and strings");
+    const reactiveBuiltins = reactiveSyntax.filter(token => ["Reactive", "WatchSubscription"].includes(token.c)
+      && token.t.split(" ").includes("support.type.vela"));
+    assert.deepEqual(reactiveBuiltins.map(token => token.c), ["WatchSubscription", "Reactive", "Reactive"]);
+    for (const token of [...reactiveDeclarations, ...reactiveBuiltins]) {
+      for (const theme of ["dark_modern", "light_modern", "dark_plus", "light_plus"]) {
+        assert.ok(token.r[theme] && !token.r[theme].startsWith("default:"),
+          `${token.c} must have a syntax color in ${theme}`);
+      }
+    }
+    assert.equal(reactiveSyntax.filter(token => token.c === "return"
+      && token.t.split(" ").includes("keyword.control.vela")).length, 3,
+      "computed blocks and subsequent statements must retain expression scopes");
+    const reactiveTokens = await readSemanticTokens(reactiveDocument);
+    assert.ok(reactiveTokens.every(token => token.kind), "every server token must have a negotiated legend entry");
+    assert.deepEqual(reactiveTokens.filter(token => token.kind === "keyword").map(token => token.spelling),
+      reactiveDeclarations.map(token => token.c));
+    for (const [needle, shift, spelling, kind, modifiers] of [
+      ["input: int", 0, "input", "property", ["declaration"]],
+      ["doubled =", 0, "doubled", "property", ["declaration", "readonly"]],
+      ["this.doubled", 5, "doubled", "property", ["readonly"]],
+      ["total: int", 0, "total", "property", ["declaration", "readonly"]],
+      ["signal.total", 7, "total", "property", ["readonly"]],
+      ["signal: int", 0, "signal", "property", ["declaration"]],
+      ["computed: int", 0, "computed", "property", ["declaration"]],
+      ["value = 1", 0, "value", "variable", ["declaration"]],
+      ["result =", 0, "result", "variable", ["declaration", "readonly"]],
+      ["return sum", 7, "sum", "variable", ["readonly"]],
+      ["const signal = Model", 6, "signal", "variable", ["declaration", "readonly"]],
+      ["const computed = signal.total", 6, "computed", "variable", ["declaration", "readonly"]],
+      ["signal.signal", 7, "signal", "property", []],
+      ["signal.computed", 7, "computed", "property", []]
+    ]) {
+      const offset = reactiveText.indexOf(needle) + shift;
+      assert.ok(offset >= shift, needle);
+      const token = reactiveTokens.find(token => token.offset === offset);
+      assert.deepEqual(token && [token.spelling, token.kind, token.modifiers], [spelling, kind, modifiers], needle);
+    }
+    assert.deepEqual(vscode.languages.getDiagnostics(reactiveUri), []);
+    const reactiveHover = await vscode.commands.executeCommand("vscode.executeHoverProvider", reactiveUri,
+      reactiveDocument.positionAt(reactiveText.indexOf("this.doubled") + 5));
+    assert.ok(reactiveHover[0].contents.some(content => content.value.includes("computed Model.doubled: int")));
+    const reactiveMembers = await vscode.commands.executeCommand("vscode.executeCompletionItemProvider", reactiveUri,
+      reactiveDocument.positionAt(reactiveText.indexOf("values.push") + "values.".length));
+    assert.ok(reactiveMembers.items.some(item => item.label === "push"));
+    assert.ok(reactiveMembers.items.some(item => item.label === "clone"));
+    assert.ok(!reactiveMembers.items.some(item => item.label === "includes"));
+    const reactiveEdit = new vscode.WorkspaceEdit();
+    const computedStart = reactiveDocument.positionAt(reactiveText.indexOf("computed result"));
+    reactiveEdit.replace(reactiveUri, new vscode.Range(computedStart, computedStart.translate(0, 8)), "signal");
+    assert.equal(await vscode.workspace.applyEdit(reactiveEdit), true);
+    assert.deepEqual((await readSemanticTokens(reactiveDocument)).filter(token => token.spelling === "result")
+      .map(token => token.modifiers), [["declaration"], []],
+      "unsaved declaration changes must remove computed readonly coloring");
+    console.log("PASS: reactive declarations, computed blocks, readonly fields and contextual identifiers use correct colors");
+
     const parameterUri = vscode.Uri.file(path.join(directory, "parameter-highlighting.vela"));
     const parameterDocument = await openTemporary(parameterUri, [
       "class Sample {",

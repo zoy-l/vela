@@ -1,5 +1,6 @@
 #include "compiler/frontend/typing/type_checker.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -108,9 +109,37 @@ TypeChecker::Type TypeChecker::EnterMatchArm(const Expression& selector_expressi
   return narrowed;
 }
 
+std::vector<std::size_t> TypeChecker::MatchResultOrder(const Expression& expression,
+                                                       const Type* expected,
+                                                       MatchPhase phase) {
+  const bool inferred = phase == MatchPhase::Complete && expected == nullptr;
+  if (inferred && !prepared_matches_.contains(&expression) &&
+      std::ranges::any_of(expression.arms, [&](const auto& arm) {
+        return !CanCheckExpression(*arm.value, nullptr);
+      })) {
+    static_cast<void>(CheckMatch(expression, nullptr, MatchPhase::Prepare));
+  }
+  const auto prepared = prepared_matches_.find(&expression);
+  std::vector<std::size_t> order;
+  std::vector<std::size_t> deferred;
+  for (std::size_t index = 0; index < expression.arms.size(); ++index) {
+    bool ready = true;
+    if (inferred && prepared != prepared_matches_.end()) {
+      BeginScope();
+      scopes_.back() = prepared->second.at(index).scope;
+      ready = CanCheckExpression(*expression.arms[index].value, nullptr);
+      EndScope();
+    }
+    (ready ? order : deferred).push_back(index);
+  }
+  order.insert(order.end(), deferred.begin(), deferred.end());
+  return order;
+}
+
 TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
                                           const Type* expected,
                                           MatchPhase phase) {
+  const auto order = MatchResultOrder(expression, expected, phase);
   std::vector<PreparedMatchArm> prepared;
   const auto found = prepared_matches_.find(&expression);
   const bool resumed = found != prepared_matches_.end();
@@ -125,7 +154,7 @@ TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
   bool has_normal_exit = false;
   MatchCoverage coverage;
   Type result = expected == nullptr ? InvalidType() : *expected;
-  for (std::size_t index = 0; index < expression.arms.size(); ++index) {
+  for (const auto index : order) {
     const auto& arm = expression.arms.at(index);
     const auto branch = refinements_.BeginBranch();
     BeginScope();

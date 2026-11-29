@@ -1,3 +1,4 @@
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -24,6 +25,9 @@ Builtin Lowerer::PrepareArrayMutation(Builtin builtin,
         .location = location,
     });
   }
+  if (builtin == Builtin::ReactiveListPush) {
+    return Builtin::ReactiveListPushMany;
+  }
   return builtin == Builtin::ArrayPush ? Builtin::ArrayPushMany : builtin;
 }
 
@@ -34,8 +38,12 @@ Lowerer::LoweredValue Lowerer::LowerArrayMutation(const frontend::Expression& ex
   const bool splice = builtin == Builtin::ArraySplice;
   const auto base = AllocateRegisterWindow(BuiltinArity(builtin), location);
   const auto receiver = LowerExpression(*expression.callee->object);
+  const bool reactive = receiver.type.kind == frontend::TypeDescriptor::Kind::ReactiveList;
   Emit({.opcode = Opcode::Move, .dst = base, .lhs = receiver.reg, .location = location});
   if (!splice && expression.arguments.empty()) {
+    if (reactive) {
+      EmitBuiltinCall(Builtin::ReactiveListCheckWrite, AllocateRegister(location), base, location);
+    }
     const auto result = AllocateRegister(location);
     EmitBuiltinCall(Builtin::ArrayLength, result, base, location);
     return {.reg = result, .type = result_type};
@@ -64,7 +72,9 @@ Lowerer::LoweredValue Lowerer::LowerArrayMutation(const frontend::Expression& ex
       .opcode = Opcode::NewArray,
       .dst = packed,
       .immediate = static_cast<std::int64_t>(items.size()),
-      .index = RegisterArrayType(receiver.type),
+      .index = RegisterArrayType(reactive
+                                    ? frontend::MakeArrayType(model_.array_elements.at(receiver.type.name))
+                                    : receiver.type),
       .location = location,
   });
   for (std::size_t index = 0; index < items.size(); ++index) {
@@ -102,7 +112,8 @@ std::uint32_t Lowerer::RegisterArrayType(const frontend::TypeDescriptor& type) {
       element.kind == frontend::TypeDescriptor::Kind::Map) {
     static_cast<void>(RegisterCollectionType(element));
   }
-  if (element.kind == frontend::TypeDescriptor::Kind::Array) {
+  if (element.kind == frontend::TypeDescriptor::Kind::Array ||
+      element.kind == frontend::TypeDescriptor::Kind::ReactiveList) {
     static_cast<void>(RegisterArrayType(element));
   }
   const auto index = static_cast<std::uint32_t>(program_.array_types.size());
@@ -130,6 +141,12 @@ Lowerer::LoweredValue Lowerer::LowerArrayLiteral(const frontend::Expression& exp
         .immediate = static_cast<std::int64_t>(index),
         .location = expression.location,
     });
+    if (type.kind == frontend::TypeDescriptor::Kind::ReactiveList) {
+      const std::array arguments{array, index_reg, element.reg};
+      EmitBuiltinCall(Builtin::ReactiveListInitialize, AllocateRegister(expression.location),
+                      arguments, expression.location);
+      continue;
+    }
     Emit({
         .opcode = Opcode::SetIndex,
         .dst = array,

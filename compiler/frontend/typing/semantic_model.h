@@ -54,6 +54,7 @@ struct StructLayout final {
 };
 
 [[nodiscard]] TypeDescriptor MakeArrayType(const TypeDescriptor& element);
+[[nodiscard]] TypeDescriptor MakeReactiveListType(const TypeDescriptor& element);
 [[nodiscard]] bool IsSameType(const TypeDescriptor& left, const TypeDescriptor& right) noexcept;
 [[nodiscard]] TypeDescriptor MakeNullableType(TypeDescriptor type);
 [[nodiscard]] std::string_view NonNullableTypeName(const TypeDescriptor& type) noexcept;
@@ -191,6 +192,11 @@ struct Capture final {
   TypeDescriptor type;
   std::uint32_t binding = 0;
   BindingKind kind = BindingKind::Constant;
+  Reactivity reactivity = Reactivity::None;
+
+  [[nodiscard]] bool UsesCell() const noexcept {
+    return kind == BindingKind::Mutable || reactivity != Reactivity::None;
+  }
 };
 
 struct LambdaDescriptor final {
@@ -243,6 +249,9 @@ struct AttributeBinding final {
 
 // 以 AST 节点为键的检查事实。泛型模板按抽象参数检查时写入独立的一组，执行降级只读取具体声明的事实。
 struct NodeFacts {
+  // 确定初始化分析证明的 signal 首次赋值；后端不得按构造调用深度扩大豁免。
+  absl::flat_hash_set<const Expression*> initializing_signal_fields;
+  absl::flat_hash_map<std::uint32_t, Reactivity> reactive_bindings;
   absl::flat_hash_map<const Attribute*, TypeDescriptor> attribute_types;
   absl::node_hash_map<const Expression*, CallDescriptor> call_targets;
   std::vector<LambdaDescriptor> lambdas;

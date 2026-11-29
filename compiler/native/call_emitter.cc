@@ -15,6 +15,7 @@
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "base/reactivity.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
@@ -50,6 +51,10 @@ llvm::Value* FunctionEmitter::StructReceiverPlace(const ir::StructReceiver& plac
       return LocalStructPlace(builder_, slots_.at(place.receiver), address, place.type);
     }
     case ir::StructReceiver::Kind::Index:
+      if (source_.value_types.at(place.receiver).kind == Kind::ReactiveList) {
+        return ReactiveListStructPlace(builder_, program_, Reference(place.receiver),
+                                       Payload(place.index), place.type);
+      }
       return ArrayStructPlace(builder_, Reference(place.receiver), Payload(place.index),
                               place.type);
     case ir::StructReceiver::Kind::Global:
@@ -60,6 +65,10 @@ llvm::Value* FunctionEmitter::StructReceiverPlace(const ir::StructReceiver& plac
       const auto& receiver_type = source_.value_types.at(place.receiver);
       const auto* owner = field_targets_.FindClass(receiver_type);
       const auto slot = owner == nullptr ? place.slot : ir::PhysicalFieldOffset(*owner, place.slot);
+      if (place.reactivity == Reactivity::Signal) {
+        return ReactiveStructPlace(builder_, program_, Reference(place.receiver), place.type, slot,
+                                   place.declaration.value_or(DeclarationId{}));
+      }
       return owner != nullptr && owner->kind == ir::Class::Kind::CaptureCell
                  ? CapturedStructPlace(builder_, Reference(place.receiver), place.type)
                  : ObjectFieldStructPlace(builder_, Reference(place.receiver), place.type, slot,
@@ -281,7 +290,9 @@ void FunctionEmitter::StoreCallResult(ir::RegisterId reg,
   if (type.kind == Kind::Void) {
     Store(reg, builder_.getFalse(), type);
   } else {
-    Store(reg, builder_.CreateLoad(ValueType(module_.getContext(), type), address), type);
+    auto* value = builder_.CreateLoad(ValueType(module_.getContext(), type), address);
+    AssumeNonNull(builder_, value, type);
+    Store(reg, value, type);
   }
 }
 
@@ -447,12 +458,13 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   const auto call_entry = selection.entry;
   const auto leaf_call = call_entry == CallEntry::Leaf;
   const auto* place = instruction.struct_receiver.get();
-  const auto* array_receiver = leaf_call && target.leaf_guard == nullptr &&
-                                       callee.struct_receiver && place != nullptr &&
-                                       place->kind == ir::StructReceiver::Kind::Index &&
-                                       place->fields.empty() && !place->type.nullable
-                                   ? place
-                                   : nullptr;
+  const auto* array_receiver =
+      leaf_call && target.leaf_guard == nullptr && callee.struct_receiver && place != nullptr &&
+              place->kind == ir::StructReceiver::Kind::Index &&
+              source_.value_types.at(place->receiver).kind == Kind::Array &&
+              place->fields.empty() && !place->type.nullable
+          ? place
+          : nullptr;
   auto arguments = CallArguments(instruction, selected, selection.borrowed, array_receiver);
   auto* result = leaf_call || call_entry == CallEntry::ScalarField ? leaf_result_ : result_;
   arguments.back() = result;

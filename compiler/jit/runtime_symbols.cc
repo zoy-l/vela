@@ -94,7 +94,14 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeDoubleTextLengthSymbol, &runtime::vela_native_v1_double_text_length);
   bind(runtime::kNativeScalarToStringSymbol, &runtime::vela_native_v10_scalar_to_string);
   bind(runtime::kNativeMapGetSymbol, &runtime::vela_native_v11_map_get);
+  bind(runtime::kNativeIntegerMapGetSymbol, &runtime::vela_native_v1_integer_map_get);
+  bind(runtime::kNativeStringMapGetSymbol, &runtime::vela_native_v1_string_map_get);
+  bind(runtime::kNativeStructMapGetSymbol, &runtime::vela_native_v1_struct_map_get);
   bind(runtime::kNativeMapSetSymbol, &runtime::vela_native_v11_map_set);
+  bind(runtime::kNativeCollectionHasSymbol, &runtime::vela_native_v1_collection_has);
+  bind(runtime::kNativeIntegerCollectionHasSymbol, &runtime::vela_native_v1_integer_collection_has);
+  bind(runtime::kNativeStringCollectionHasSymbol, &runtime::vela_native_v1_string_collection_has);
+  bind(runtime::kNativeStructCollectionHasSymbol, &runtime::vela_native_v1_struct_collection_has);
   bind(runtime::kNativeStoreFieldSymbol, &runtime::vela_native_v3_store_field);
   bind(runtime::kNativeStoreMaterializedFieldSymbol,
        &runtime::vela_native_v7_store_materialized_field);
@@ -103,6 +110,7 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewObjectSymbol, &runtime::vela_native_v10_new_object);
   bind(runtime::kNativeNewCallableSymbol, &runtime::vela_native_v10_new_callable);
   bind(runtime::kNativeNewArraySymbol, &runtime::vela_native_v10_new_array);
+  bind(runtime::kNativeNewReactiveListSymbol, &runtime::vela_native_v1_new_reactive_list);
   bind(runtime::kNativePushRecordSymbol, &runtime::vela_native_v1_push_record);
   bind(runtime::kNativeNewCollectionSymbol, &runtime::vela_native_v1_new_collection);
   bind(runtime::kNativeWriteBarrierSymbol, &runtime::vela_native_v1_write_barrier);

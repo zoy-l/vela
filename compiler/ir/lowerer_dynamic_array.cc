@@ -29,7 +29,14 @@ void Lowerer::RegisterArrayAlgorithmMember(const frontend::TypeDescriptor& recei
   const frontend::TypeDescriptor dynamic{.kind = Kind::Dynamic, .name = frontend::kDynamicTypeName};
   const auto& element = model_.array_elements.at(receiver.name);
   auto callback_signature = frontend::ArrayCallbackSignature(algorithm, element, dynamic);
+  const bool reactive = receiver.kind == Kind::ReactiveList;
+  if (reactive && algorithm != ArrayAlgorithm::Sort) {
+    callback_signature.parameters.back().type = receiver;
+  }
   auto signature = frontend::ArrayAlgorithmSignature(algorithm, callback_signature);
+  if (reactive && algorithm == ArrayAlgorithm::Sort) {
+    signature.return_type = receiver;
+  }
   callback_signature.return_type = dynamic;
   auto callback =
       CreateMemberFunction(receiver, std::string(name) + ".callback", callback_signature);
@@ -65,6 +72,9 @@ void Lowerer::RegisterArrayAlgorithmMember(const frontend::TypeDescriptor& recei
   BeginGeneratedBody(function);
   std::optional<std::size_t> default_sort;
   if (algorithm == ArrayAlgorithm::Sort) {
+    if (reactive) {
+      EmitBuiltinCall(Builtin::ReactiveListCheckWrite, AllocateRegister({}), 0, {});
+    }
     default_sort = function.instructions.size();
     Emit({.opcode = Opcode::JumpIfNull, .lhs = 1, .location = {}});
   }
@@ -77,7 +87,7 @@ void Lowerer::RegisterArrayAlgorithmMember(const frontend::TypeDescriptor& recei
       .location = {},
   });
   const auto wrapper =
-      EmitTemporary({.opcode = Opcode::LoadInt, .immediate = closure, .location = {}});
+      EmitTemporary({.opcode = Opcode::LoadInt, .immediate = closure, .location = {}, .class_index_constant = true});
   const auto plan = AllocateRegister({});
   const std::array prepare{RegisterId{0}, RegisterId{1}, initial, selector, wrapper};
   EmitBuiltinCall(Builtin::DynamicArrayPrepare, plan, prepare, {});

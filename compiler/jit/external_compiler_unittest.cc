@@ -1,3 +1,5 @@
+#include "base/native_program_mode.h"
+#include "base/reactivity.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/jit/code_reuse.h"
 #include "compiler/jit/compiler.h"
@@ -34,7 +36,10 @@
 #include "compiler/jit/test_support.h"
 #include "compiler/native/compile_options.h"
 #include "compiler/test_support/development_test_support.h"
+#include "runtime/async/future.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_abi.h"
+#include "runtime/native/native_call.h"
 #include "runtime/native/native_dispatch.h"
 
 namespace vela::compiler::jit {
@@ -149,6 +154,87 @@ export func main(): int { let value = Counter(value: 41); value.advance(); retur
   const auto main = isolate.native_dispatch().FindEntry("main.vela", "main");
   ASSERT_TRUE(main);
   EXPECT_TRUE(test::ReturnsInteger(*main, 42));
+}
+
+TEST_F(ExternalCompilerTest, ReactiveFieldsAndBorrowedRootsSurviveTheCompilerProtocol) {
+  SourceSession source("main.vela");
+  const auto prepared = test::PrepareText(source, R"(
+struct Counter { value: int; advance(): void { this.value++; } }
+export class Model {
+  signal value: Counter = Counter(value: 40);
+  computed result: int = this.value.value;
+}
+let subscription: WatchSubscription? = null;
+let notified = 0;
+export func main(): int {
+  const model = Model();
+  signal local = Counter(value: 0);
+  signal offsets = [Counter(value: 0)];
+  const erased: dynamic = offsets;
+  computed answer: int = model.result + local.value + offsets[0].value;
+  if (answer != 40) { return -1; }
+  subscription = Reactive.watch(() => answer, (current, previous) => { notified = current; });
+  Reactive.update(() => {
+    model.value.advance(); local.advance(); erased[0].advance(); erased[0].value = 0;
+  });
+  return answer;
+}
+export func verify(): int { return notified; }
+)");
+  ASSERT_TRUE(prepared);
+  const auto& original = *prepared->snapshot().program;
+  const auto encoded = EncodeProgram(original);
+  const auto decoded = DecodeProgram(encoded);
+  ASSERT_TRUE(decoded) << decoded.error();
+  EXPECT_EQ(encoded, EncodeProgram(*decoded));
+  const auto model = std::ranges::find(decoded->classes, "Model", &ir::Class::name);
+  ASSERT_NE(model, decoded->classes.end());
+  ASSERT_EQ(model->fields.size(), 2U);
+  EXPECT_EQ(model->fields[0].reactivity, Reactivity::Signal);
+  EXPECT_EQ(model->fields[1].reactivity, Reactivity::Computed);
+  std::size_t reactive_receivers = 0;
+  for (const auto& function : decoded->functions) {
+    for (const auto& instruction : function.instructions) {
+      if (instruction.struct_receiver &&
+          instruction.struct_receiver->reactivity == Reactivity::Signal) {
+        ++reactive_receivers;
+      }
+    }
+  }
+  EXPECT_EQ(reactive_receivers, 2U);
+  auto compiler = Compiler::CreateExternal({.executable = Executable(), .cache = directory()});
+  ASSERT_TRUE(compiler) << frontend::DiagnosticsText(compiler.error());
+  auto local = Compiler::Create();
+  ASSERT_TRUE(local) << frontend::DiagnosticsText(local.error());
+  for (const auto tier : {NativeCodeTier::Baseline, NativeCodeTier::Optimized}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    auto& selected = tier == NativeCodeTier::Baseline ? **compiler : **local;
+    auto code =
+        selected.Compile(*decoded, {.optimization = NativeOptimization::Release, .tier = tier});
+    ASSERT_TRUE(code) << frontend::DiagnosticsText(code.error());
+    runtime::Isolate isolate;
+    ASSERT_TRUE(test::PublishImage(isolate, code->image));
+    const auto main = isolate.native_dispatch().FindEntry("main.vela", "main");
+    ASSERT_TRUE(main);
+    {
+      const auto target = main->Resolve();
+      ASSERT_TRUE(target);
+      auto instance = runtime::NativeInstance::Borrow(*target->state);
+      runtime::NativeExecution execution(instance);
+      const auto result = runtime::InvokeNativeEntry(execution, target->function, {});
+      if (!result) {
+        const auto diagnostic = execution.FailureDiagnostic(result.error());
+        for (const auto& frame : diagnostic.stack_trace) {
+          ADD_FAILURE() << frame.function << ':' << frame.line << ':' << frame.column;
+        }
+      }
+      EXPECT_TRUE(test::ReturnsInteger(result, 42));
+    }
+    EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+    const auto verify = isolate.native_dispatch().FindEntry("main.vela", "verify");
+    ASSERT_TRUE(verify);
+    EXPECT_TRUE(test::ReturnsInteger(*verify, 42));
+  }
 }
 
 TEST_F(ExternalCompilerTest, RejectsCyclicAndForwardStructLayoutReferences) {

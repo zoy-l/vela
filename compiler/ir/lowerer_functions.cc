@@ -107,9 +107,9 @@ ClassId Lowerer::CallableClass(std::uint32_t function_id,
   }
   for (const auto& capture : captures) {
     layout.field_types.push_back(
-        capture.kind == frontend::BindingKind::Mutable
+        capture.UsesCell()
             ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Class,
-                                       .name = kCaptureCellName,}
+                                       .name = CaptureCellName(capture.reactivity),}
             : capture.type);
     if ((mode == CallableMode::BoundMethod || mode == CallableMode::VirtualMethod) &&
         capture.type.value_layout != nullptr) {
@@ -222,7 +222,12 @@ Lowerer::LoweredValue Lowerer::LowerFunctionValue(const frontend::Expression& ex
   const auto& capture_class = program_.classes[layout];
   std::uint32_t offset = 0;
   for (std::size_t index = 0; index < captures.size(); ++index) {
-    auto reg = receiver ? receiver->reg : binding_registers_.at(captures[index].binding);
+    const auto& capture = captures[index];
+    auto reg = receiver ? receiver->reg : 0;
+    if (!receiver) {
+      reg = capture.name == frontend::kReceiverName ? FindLocal(frontend::kReceiverName)->reg
+                                                    : binding_registers_.at(capture.binding);
+    }
     if (receiver && receiver->type.value_layout != nullptr) {
       reg = LowerConversion(*receiver,
                             {

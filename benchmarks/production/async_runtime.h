@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -7,6 +8,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <queue>
 #include <thread>
 #include <utility>
@@ -32,9 +34,15 @@ class Scheduler final {
   struct Delay final {
     Scheduler* scheduler = nullptr;
     Clock::duration duration{};
+    std::shared_ptr<std::atomic_bool> cancellation;
     [[nodiscard]] bool await_ready() const noexcept { return false; }
     void await_suspend(Handle handle) const {
-      scheduler->timers_.push({Clock::now() + duration, scheduler->sequence_++, handle});
+      scheduler->timers_.push({
+          .deadline = Clock::now() + duration,
+          .sequence = scheduler->sequence_++,
+          .handle = handle,
+          .cancellation = cancellation,
+      });
     }
     void await_resume() const noexcept {}
   };
@@ -47,6 +55,9 @@ class Scheduler final {
       } else {
         const auto timer = timers_.top();
         timers_.pop();
+        if (timer.cancellation && timer.cancellation->load()) {
+          continue;
+        }
         if (timer.deadline > Clock::now()) {
           std::this_thread::sleep_until(timer.deadline);
         }
@@ -54,12 +65,19 @@ class Scheduler final {
       }
     }
   }
+  void ReleaseIdleStorage() {
+    decltype(ready_) ready;
+    ready_.swap(ready);
+    decltype(timers_) timers;
+    timers_.swap(timers);
+  }
 
  private:
   struct Timer final {
     Clock::time_point deadline;
     std::uint64_t sequence{};
     Handle handle;
+    std::shared_ptr<std::atomic_bool> cancellation;
     bool operator>(const Timer& other) const noexcept {
       return deadline > other.deadline || (deadline == other.deadline && sequence > other.sequence);
     }
@@ -69,7 +87,7 @@ class Scheduler final {
   std::uint64_t sequence_ = 0;
 };
 
-template <bool Counted>
+template <bool Counted, class Result = std::int64_t>
 class Task final {
  public:
   struct promise_type;
@@ -105,11 +123,11 @@ class Task final {
       void await_resume() const noexcept {}
     };
     [[nodiscard]] Final final_suspend() const noexcept { return {}; }
-    void return_value(std::int64_t result) noexcept { value = result; }
+    void return_value(Result result) noexcept { value = std::move(result); }
     void unhandled_exception() const noexcept { std::terminate(); }
     Scheduler<Counted>* scheduler;
     std::coroutine_handle<> continuation;
-    std::int64_t value = 0;
+    Result value{};
   };
   explicit Task(Handle handle) noexcept : handle_(handle) {}
   ~Task() {
@@ -118,16 +136,24 @@ class Task final {
     }
   }
   Task(Task&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
-  Task& operator=(Task&&) = delete;
+  Task& operator=(Task&& other) noexcept {
+    if (this != &other) {
+      if (handle_) {
+        handle_.destroy();
+      }
+      handle_ = std::exchange(other.handle_, {});
+    }
+    return *this;
+  }
   Task(const Task&) = delete;
   Task& operator=(const Task&) = delete;
   [[nodiscard]] bool await_ready() const noexcept { return handle_.done(); }
   void await_suspend(std::coroutine_handle<> continuation) noexcept {
     handle_.promise().continuation = continuation;
   }
-  [[nodiscard]] std::int64_t await_resume() const noexcept { return handle_.promise().value; }
+  [[nodiscard]] Result await_resume() const noexcept { return handle_.promise().value; }
   [[nodiscard]] bool IsDone() const noexcept { return handle_.done(); }
-  [[nodiscard]] std::int64_t value() const noexcept { return handle_.promise().value; }
+  [[nodiscard]] Result value() const noexcept { return handle_.promise().value; }
 
  private:
   Handle handle_;

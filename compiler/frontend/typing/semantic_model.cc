@@ -96,6 +96,15 @@ TypeDescriptor MakeNullableType(TypeDescriptor type) {
   return type;
 }
 
+TypeDescriptor MakeReactiveListType(const TypeDescriptor& element) {
+  const auto name = std::string(kReactiveListTypeName) + '<' + std::string(element.name) + '>';
+  return {
+      .kind = TypeDescriptor::Kind::ReactiveList,
+      .name = InternTypeName(name),
+      .is_abstract = element.is_abstract,
+  };
+}
+
 std::string_view NonNullableTypeName(const TypeDescriptor& type) noexcept {
   if (!type.nullable) {
     return type.name;

@@ -2,20 +2,79 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <string_view>
 
 #include "base/declaration.h"
+#include "base/execution_status.h"
 #include "base/native_program_mode.h"
+#include "base/reactivity.h"
+#include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_deoptimization.h"
 #include "runtime/native/native_image.h"
+#include "runtime/reactivity/list_storage.h"
+#include "runtime/value/object.h"
 #include "runtime/value/value.h"
+#include "runtime/value/value_operations.h"
 
 namespace vela::runtime {
+
+std::expected<std::optional<Value>, ExecutionStatus> InspectNativeDebugField(Heap& heap,
+                                                                             HeapObject& object,
+                                                                             std::uint32_t index) {
+  const auto* layout = Heap::ClassOf(object);
+  if (layout == nullptr || !Heap::GetField(object, index)) {
+    return std::unexpected(ExecutionStatus::InvalidField);
+  }
+  const auto fields = layout->value_fields();
+  if (!fields.empty() && index >= fields.size()) {
+    return std::unexpected(ExecutionStatus::InvalidField);
+  }
+  const auto value = heap.ReadValueField(object, index);
+  if (!value) {
+    return std::unexpected(value.error());
+  }
+  if (!fields.empty() && fields[index].reactivity == Reactivity::Computed) {
+    if (value->IsNull()) {
+      return std::nullopt;
+    }
+    const auto& cell = *value->AsObject();
+    const auto status =
+        Heap::LoadField(cell, static_cast<std::uint32_t>(ComputedStorageField::Status));
+    if (!status.IsInteger() ||
+        status.AsInteger() != static_cast<std::int64_t>(ExecutionStatus::Returned)) {
+      return std::nullopt;
+    }
+    return Heap::LoadField(cell, static_cast<std::uint32_t>(ComputedStorageField::Value));
+  }
+  return *value;
+}
+
+std::optional<std::uint32_t> InspectNativeDebugLength(const HeapObject& object) noexcept {
+  const auto& storage = Heap::KindOf(object) == ObjectKind::ReactiveList
+                            ? *reactive_internal::List(object).backing
+                            : object;
+  const auto length = Heap::ArrayLength(storage);
+  return length ? std::optional(*length) : std::nullopt;
+}
+
+std::expected<Value, ExecutionStatus> InspectNativeDebugElement(Heap& heap,
+                                                                HeapObject& object,
+                                                                std::uint32_t index) {
+  const auto owner = Value::Object(&object);
+  const RootRange root(heap, &owner, 1, std::nullopt);
+  auto& storage = Heap::KindOf(object) == ObjectKind::ReactiveList
+                      ? *reactive_internal::List(object).backing
+                      : object;
+  const auto value = heap.GetElement(storage, index);
+  return value ? BoxDynamicValue(heap, *value, Heap::ArrayTypeOf(storage)->element)
+               : std::unexpected(ArrayExecutionStatus(value.error()));
+}
 
 NativeDebugFrame::NativeDebugFrame(const NativeTraceFrame& frame) noexcept
     : function_(&frame.image->function(frame.position.function)),

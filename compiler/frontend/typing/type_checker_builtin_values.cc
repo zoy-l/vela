@@ -44,6 +44,10 @@ std::optional<TypeChecker::FunctionInfo> TypeChecker::InferBuiltinMethod(const T
   if (const auto builtin = FindBuiltin(receiver.kind, name)) {
     return BuiltinSignature(*builtin);
   }
+  if (receiver.kind == Type::Kind::ReactiveList) {
+    const auto method = ResolveReactiveListBuiltin(receiver, name, array_elements_.at(receiver.name));
+    return method ? std::optional(method->signature) : std::nullopt;
+  }
   if (receiver.kind == Type::Kind::Array) {
     if (name == "join") {
       return BuiltinSignature(Builtin::ArrayJoin);
@@ -86,7 +90,8 @@ TypeChecker::Type TypeChecker::CheckBuiltinMethodValue(const Expression& express
         signature && std::ranges::any_of(signature->parameters,
                                          [](const auto& parameter) { return parameter.rest; });
     const bool algorithm =
-        receiver.kind == Type::Kind::Array && FindArrayAlgorithm(expression.text).has_value();
+        (receiver.kind == Type::Kind::Array || receiver.kind == Type::Kind::ReactiveList) &&
+        FindArrayAlgorithm(expression.text).has_value();
     if (rest || algorithm) {
       AddDiagnostic(expression.location,
                     "this builtin method value requires a function type context");

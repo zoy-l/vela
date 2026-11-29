@@ -162,8 +162,9 @@ void WriteDebugValue(std::ostream& output, runtime::Value value) {
     if (const auto* layout = runtime::Heap::ClassOf(object)) {
       output << ((layout->callable() != nullptr) ? "function" : "object")
              << "(fields=" << layout->field_count() << ')';
-    } else if (const auto length = runtime::Heap::ArrayLength(object)) {
-      output << "array(length=" << *length << ')';
+    } else if (const auto length = runtime::InspectNativeDebugLength(object)) {
+      output << (runtime::Heap::KindOf(object) == runtime::ObjectKind::ReactiveList
+                     ? "Reactive.list" : "array") << "(length=" << *length << ')';
     } else if (const auto collection_size = runtime::Heap::CollectionLength(object)) {
       output << "collection(size=" << *collection_size << ')';
     } else if (runtime::Heap::IsMutableString(object)) {
@@ -581,16 +582,20 @@ void ConsoleDebugger::Inspect(Command command,
   }
   auto& object = *value->AsObject();
   if (command == Command::Field) {
-    const auto field = runtime::Heap::GetField(object, *element);
+    const auto field = runtime::InspectNativeDebugField(*heap_, object, *element);
     if (!field) {
       *output_ << "object field is out of range or unavailable\n";
       return;
     }
-    WriteDebugValue(*output_, *field);
+    if (*field) {
+      WriteDebugValue(*output_, **field);
+    } else {
+      *output_ << "<unavailable>";
+    }
   } else {
-    const auto item = heap_->GetElement(object, *element);
+    const auto item = runtime::InspectNativeDebugElement(*heap_, object, *element);
     if (!item) {
-      *output_ << "object is not an array or its index is out of range\n";
+      *output_ << "object is not an array or Reactive.list, or its index is out of range\n";
       return;
     }
     WriteDebugValue(*output_, *item);

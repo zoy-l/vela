@@ -128,6 +128,12 @@ std::expected<void, NativeContractViolation> CheckFieldContracts(
       continue;
     }
     const auto& next = *matching->second;
+    if ((field.flags & kNativeReactiveFieldMask) != (next.flags & kNativeReactiveFieldMask)) {
+      return std::unexpected(NativeContractViolation{
+          .declaration = field.declaration,
+          .message = "field reactivity changed; Reload is required",
+      });
+    }
     if ((field.flags & kNativeConstantField) != (next.flags & kNativeConstantField)) {
       return std::unexpected(NativeContractViolation{
           .declaration = field.declaration,
@@ -214,6 +220,7 @@ bool IsSameNativeType(const NativeImage& left_image,
       return left_image.interface_declarations.values().subspan(left.index).front() ==
              right_image.interface_declarations.values().subspan(right.index).front();
     case Kind::Array:
+    case Kind::ReactiveList:
       return IsSameNativeType(
           left_image, left_image.arrays.values().subspan(left.index).front().element, right_image,
           right_image.arrays.values().subspan(right.index).front().element);
@@ -256,7 +263,8 @@ std::expected<void, NativeContractViolation> CheckNativeCallContract(
   if (generated) {
     return {};
   }
-  constexpr auto kSignatureFlags = kNativeAsyncFunction | kNativeTypedFunction | kNativeEnumResult;
+  constexpr auto kSignatureFlags = kNativeAsyncFunction | kNativeTypedFunction | kNativeEnumResult |
+                                   kNativeComputedStorageResult;
   if ((previous.flags & kSignatureFlags) != (candidate.flags & kSignatureFlags) ||
       previous.parameter_count != candidate.parameter_count ||
       previous.hidden_parameters != candidate.hidden_parameters ||
@@ -268,7 +276,8 @@ std::expected<void, NativeContractViolation> CheckNativeCallContract(
   const auto candidate_types = candidate_image.types.values();
   const auto first_result = previous.result_type;
   const auto second_result = candidate.result_type;
-  if (!IsSameOptionalType(previous_image, first_result, candidate_image, second_result)) {
+  if ((candidate.flags & kNativeComputedStorageResult) == 0 &&
+      !IsSameOptionalType(previous_image, first_result, candidate_image, second_result)) {
     return violation("function return type changed; Reload is required");
   }
   if (!IsSameOptionalType(previous_image, previous.receiver_type, candidate_image,

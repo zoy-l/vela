@@ -40,4 +40,24 @@ struct InstanceStorage final {
   }
 };
 
+// 固定布局字段紧接对象头；可重载实例借用独立字段块，地址不得跨安全点保存。
+[[nodiscard]] inline std::span<std::byte> ObjectFieldStorage(HeapObject& object) noexcept {
+  if (object.layout->storage() == ClassStorage::Reloadable) {
+    return static_cast<InstanceStorage*>(object.native_payload())->fields();
+  }
+  const auto header = std::as_writable_bytes(std::span(&object, 1));
+  return {header.subspan(object.inline_field_offset).data(),
+          FieldStorage::Size(object.auxiliary_length)};
+}
+
+[[nodiscard]] inline std::span<const std::byte> ObjectFieldStorage(
+    const HeapObject& object) noexcept {
+  if (object.layout->storage() == ClassStorage::Reloadable) {
+    return static_cast<const InstanceStorage*>(object.native_payload())->fields();
+  }
+  const auto header = std::as_bytes(std::span(&object, 1));
+  return {header.subspan(object.inline_field_offset).data(),
+          FieldStorage::Size(object.auxiliary_length)};
+}
+
 }  // namespace vela::runtime

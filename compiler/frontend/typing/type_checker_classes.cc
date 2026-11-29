@@ -387,6 +387,9 @@ TypeChecker::ResolveConstructorBinding(const Parameter& parameter,
       AddDiagnostic(parameter.location,
                     "this parameter requires an own instance field '" + parameter.name + "'");
     } else {
+      if (field->declaration->reactivity == Reactivity::Computed) {
+        AddDiagnostic(parameter.location, "computed fields cannot be constructor parameters");
+      }
       descriptor.type = field->type;
       descriptor.has_default = field->declaration->initializer != nullptr;
       binding.field = field;
@@ -435,7 +438,9 @@ TypeChecker::FunctionInfo TypeChecker::ResolveExplicitConstructor(const Class& d
 }
 
 void TypeChecker::ResolveField(const Field& field, ClassInfo& info) {
-  const Type type = ResolveType(field.type, VoidTypePolicy::Forbidden);
+  const Type type = field.type.kind == TypeName::Kind::Inferred
+                        ? InvalidType()
+                        : ResolveType(field.type, VoidTypePolicy::Forbidden);
   const ClassDescriptor::Field descriptor{
       .type = type,
       .index = static_cast<std::uint32_t>(info.field_order.size()),
@@ -462,10 +467,67 @@ void TypeChecker::ResolveField(const Field& field, ClassInfo& info) {
   }
 }
 
+TypeChecker::Type TypeChecker::CheckFieldInitializer(const ClassInfo& owner,
+                                                     const Field& field,
+                                                     const Type* expected) {
+  if (field.reactivity == Reactivity::Signal) {
+    PreferReactiveListLiterals(*field.initializer);
+  }
+  if (const auto found = facts_.expression_types.find(field.initializer.get());
+      found != facts_.expression_types.end()) {
+    return field.reactivity == Reactivity::Computed && found->second.kind == Type::Kind::Function
+               ? function_types_.at(found->second.name).return_type
+               : found->second;
+  }
+  const FunctionContext context(*this);
+  owner_ = &owner;
+  BeginScope();
+  const bool computed = field.reactivity == Reactivity::Computed;
+  if (computed) {
+    scopes_.back().try_emplace(kReceiverName, LocalBinding{
+                                                  .type = owner.type,
+                                                  .kind = BindingKind::Constant,
+                                                  .id = next_binding_id_++,
+                                                  .scope = scopes_.size() - 1,
+                                              });
+  }
+  const auto actual = CheckExpression(*field.initializer, computed ? nullptr : expected);
+  EndScope();
+  return computed && actual.kind == Type::Kind::Function
+             ? function_types_.at(actual.name).return_type
+             : actual;
+}
+
+TypeChecker::Type TypeChecker::InferReactiveField(const ClassInfo& owner, const Field& field) {
+  auto& descriptor = classes_.at(owner.type.name).fields.at(owner.FieldKey(field.name));
+  if (checked_reactive_fields_.contains(&field)) {
+    return descriptor.type;
+  }
+  if (!resolving_reactive_fields_.insert(&field).second) {
+    AddDiagnostic(field.location, "cyclic field type inference requires an explicit result type");
+    return InvalidType();
+  }
+  auto type = InvalidType();
+  if (field.initializer) {
+    type = CheckFieldInitializer(owner, field, nullptr);
+    if (type.kind == Type::Kind::Void) {
+      AddDiagnostic(field.location, "void is not a value type");
+      type = InvalidType();
+    }
+  } else {
+    AddDiagnostic(field.location, "inferred reactive fields require an initializer");
+  }
+  descriptor.type = type;
+  resolving_reactive_fields_.erase(&field);
+  checked_reactive_fields_.insert(&field);
+  return type;
+}
+
 TypeChecker::Type TypeChecker::CheckClassConstruction(
     const ClassInfo& class_info,
     const Expression& expression,
     std::span<const std::optional<Type>> checked_arguments) {
+  MergeBaseClass(class_info.type.name);
   if (class_info.constructor_kind == ConstructorKind::Unavailable) {
     AddDiagnostic(expression.location, "class has no public constructor");
     return InvalidType();
@@ -646,7 +708,16 @@ TypeChecker::Type TypeChecker::CheckClassMember(const Expression& expression,
     return InvalidType();
   }
   CheckAccess(field->visibility, field->owner, expression.location);
-  return field->type;
+  const auto& declaration = *field->declaration;
+  auto type = field->type;
+  if (declaration.type.kind == TypeName::Kind::Inferred &&
+      declaration.reactivity != Reactivity::None) {
+    type = InferReactiveField(classes_.at(field->owner), declaration);
+  }
+  if (declaration.reactivity == Reactivity::Computed) {
+    refinements_.Erase(unstable_captures_);
+  }
+  return type;
 }
 
 void TypeChecker::CheckAccess(Visibility visibility,
@@ -699,11 +770,10 @@ void TypeChecker::CheckFieldInitializers(const Class& owner, const ClassInfo& in
       const auto& expected = field.storage == MemberStorage::Static
                                  ? info.static_fields.at(field.name).type
                                  : info.FindField(field.name)->type;
-      const auto checked = facts_.expression_types.find(field.initializer.get());
-      const auto actual = checked == facts_.expression_types.end()
-                              ? CheckExpression(*field.initializer, &expected)
-                              : checked->second;
-      RecordConversion(*field.initializer, expected, actual);
+      const auto actual = CheckFieldInitializer(info, field, &expected);
+      if (field.reactivity != Reactivity::Computed) {
+        RecordConversion(*field.initializer, expected, actual);
+      }
       if (IsValid(actual) && !CanAssign(expected, actual)) {
         AddDiagnostic(field.location, "field initializer does not match its declared type");
       }
@@ -793,6 +863,7 @@ Diagnostics TypeChecker::ConstructorDiagnostics(const ClassInfo& receiver,
                   .non_completing_expressions = &facts.non_completing_expressions,
                   .has_explicit_super_call = source.HasExplicitSuperCall(),
                   .base_observation = &observation,
+                  .initializing_signal_fields = &facts_.initializing_signal_fields,
               });
 }
 

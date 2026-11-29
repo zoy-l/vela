@@ -105,6 +105,7 @@ void LayoutDescription::Canonicalize(layout::Type type) {
       break;
     }
     case Kind::Array:
+    case Kind::ReactiveList:
       Canonicalize(result_.arrays.at(type.index).element);
       break;
     case Kind::Set:
@@ -166,6 +167,7 @@ layout::Type LayoutDescription::Type(const SourceType& type) {
       result.index = model_->interfaces.at(frontend::NonNullableTypeName(type)).index;
       break;
     case Source::Array:
+    case Source::ReactiveList:
       result.index = Array(type);
       break;
     case Source::Set:

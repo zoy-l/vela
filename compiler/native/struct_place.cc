@@ -1,4 +1,5 @@
 #include "base/declaration.h"
+#include "compiler/ir/ir.h"
 #include "compiler/native/native_values.h"
 #include "compiler/native/struct_values.h"
 
@@ -17,7 +18,9 @@
 
 #include <absl/functional/function_ref.h>
 
+#include "base/builtin.h"
 #include "base/execution_status.h"
+#include "compiler/frontend/typing/type_names.h"
 #include "compiler/native/memory_regions.h"
 #include "runtime/heap/field_storage.h"
 #include "runtime/native/native_memory_layout.h"
@@ -450,6 +453,62 @@ llvm::Value* ObjectFieldStructPlace(Builder& builder,
   });
 }
 
+llvm::Value* ReactiveStructPlace(Builder& builder,
+                                 const ir::Program& program,
+                                 llvm::Value* object,
+                                 const SourceType& type,
+                                 std::uint32_t slot,
+                                 DeclarationId declaration) {
+  auto& module = *builder.GetInsertBlock()->getModule();
+  auto& context = builder.getContext();
+  return CreatePlace(builder, object, [&](PlaceAccess access) {
+    const auto name = AccessName("signal", type, access,
+                                 std::to_string(declaration.value) + "." + std::to_string(slot));
+    auto* function = module.getFunction(name);
+    if (function != nullptr) {
+      return function;
+    }
+    function = llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage, name,
+                                      module);
+    Builder body(llvm::BasicBlock::Create(context, "entry", function));
+    auto* record = NativeRecordType(context);
+    auto* arguments = body.CreateAlloca(llvm::ArrayType::get(record, 4));
+    auto* result = body.CreateAlloca(record);
+    const auto argument = [&](std::uint32_t index) {
+      return body.CreateConstGEP1_64(record, arguments, index);
+    };
+    body.CreateStore(EncodeValue(body, function->getArg(1), {.kind = Kind::Class, .name = {}}),
+                     argument(0));
+    const SourceType integer{.kind = Kind::Int, .name = frontend::kIntTypeName};
+    body.CreateStore(EncodeValue(body, body.getInt64(declaration.value), integer), argument(1));
+    body.CreateStore(EncodeValue(body, body.getInt64(slot), integer), argument(2));
+    if (access == PlaceAccess::Write) {
+      auto* value = body.CreateLoad(ValueType(context, type), function->getArg(2));
+      ReturnOnFailure(body, *function,
+                      BoxStructValue(body, program, function->getArg(0), value, type, argument(3)));
+    }
+    auto helper =
+        module.getOrInsertFunction(runtime::kNativeBuiltinSymbol, body.getInt8Ty(), body.getPtrTy(),
+                                   body.getInt32Ty(), body.getPtrTy(), body.getPtrTy());
+    const auto operation =
+        access == PlaceAccess::Read ? Builtin::ReactiveReadField : Builtin::ReactiveWriteField;
+    ReturnOnFailure(
+        body, *function,
+        body.CreateCall(helper, {
+                                    function->getArg(0),
+                                    body.getInt32(static_cast<std::uint32_t>(operation)),
+                                    arguments,
+                                    result,
+                                }));
+    if (access == PlaceAccess::Read) {
+      body.CreateStore(UnboxStructValue(body, body.CreateLoad(record, result), type),
+                       function->getArg(2));
+    }
+    body.CreateRet(Status(body, ExecutionStatus::Returned));
+    return function;
+  });
+}
+
 llvm::Value* GlobalStructPlace(Builder& builder,
                                llvm::Value* program,
                                std::uint32_t slot,
@@ -473,6 +532,68 @@ llvm::Value* ArrayStructPlace(Builder& builder,
   builder.CreateStore(array, context);
   builder.CreateStore(index, builder.CreateConstGEP1_64(builder.getPtrTy(), context, 1));
   return CreatePlace(builder, context, type, PlaceStorage::Array);
+}
+
+llvm::Value* ReactiveListStructPlace(Builder& builder,
+                                     const ir::Program& program,
+                                     llvm::Value* list,
+                                     llvm::Value* index,
+                                     const SourceType& type) {
+  auto& module = *builder.GetInsertBlock()->getModule();
+  auto& context = builder.getContext();
+  Builder allocation(&builder.GetInsertBlock()->getParent()->getEntryBlock(),
+                     builder.GetInsertBlock()->getParent()->getEntryBlock().begin());
+  auto* location = allocation.CreateAlloca(llvm::ArrayType::get(builder.getPtrTy(), 2));
+  builder.CreateStore(list, location);
+  builder.CreateStore(index, builder.CreateConstGEP1_64(builder.getPtrTy(), location, 1));
+  return CreatePlace(builder, location, [&](PlaceAccess access) {
+    const auto name = AccessName("reactive.list", type, access);
+    auto* function = module.getFunction(name);
+    if (function != nullptr) {
+      return function;
+    }
+    function = llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage, name,
+                                      module);
+    Builder body(llvm::BasicBlock::Create(context, "entry", function));
+    auto* record = NativeRecordType(context);
+    auto* arguments = body.CreateAlloca(llvm::ArrayType::get(record, 3));
+    auto* result = body.CreateAlloca(record);
+    const auto argument = [&](std::uint32_t offset) {
+      return body.CreateConstGEP1_64(record, arguments, offset);
+    };
+    auto* receiver = body.CreateLoad(body.getPtrTy(), function->getArg(1));
+    auto* position = body.CreateLoad(
+        body.getInt64Ty(), body.CreateConstGEP1_64(body.getPtrTy(), function->getArg(1), 1));
+    body.CreateStore(EncodeValue(body, receiver, {.kind = Kind::ReactiveList, .name = {}}),
+                     argument(0));
+    body.CreateStore(
+        EncodeValue(body, position, {.kind = Kind::Int, .name = frontend::kIntTypeName}),
+        argument(1));
+    if (access == PlaceAccess::Write) {
+      auto* value = body.CreateLoad(ValueType(context, type), function->getArg(2));
+      ReturnOnFailure(body, *function,
+                      BoxStructValue(body, program, function->getArg(0), value, type, argument(2)));
+    }
+    auto helper =
+        module.getOrInsertFunction(runtime::kNativeBuiltinSymbol, body.getInt8Ty(), body.getPtrTy(),
+                                   body.getInt32Ty(), body.getPtrTy(), body.getPtrTy());
+    const auto operation =
+        access == PlaceAccess::Read ? Builtin::ReactiveListGet : Builtin::ReactiveListSet;
+    ReturnOnFailure(
+        body, *function,
+        body.CreateCall(helper, {
+                                    function->getArg(0),
+                                    body.getInt32(static_cast<std::uint32_t>(operation)),
+                                    arguments,
+                                    result,
+                                }));
+    if (access == PlaceAccess::Read) {
+      body.CreateStore(UnboxStructValue(body, body.CreateLoad(record, result), type),
+                       function->getArg(2));
+    }
+    body.CreateRet(Status(body, ExecutionStatus::Returned));
+    return function;
+  });
 }
 
 llvm::Value* ProjectStructPlace(Builder& builder,

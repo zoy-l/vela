@@ -262,8 +262,14 @@ TEST(RuntimeTest, NestedArrayWriteBarrierRetainsChildrenAndRejectsWrongLayouts) 
   auto* other_record = isolate.CreateClassLayout(0, {});
   const auto* records = isolate.CreateArrayLayout(
       {.element = {.kind = ValueKind::Object, .nominal = &record->nominal_type()}});
-  const auto* nested =
-      isolate.CreateArrayLayout({.element = {.kind = ValueKind::Object, .array = records}});
+  const auto* nested = isolate.CreateArrayLayout({
+      .element =
+          {
+              .kind = ValueKind::Object,
+              .object_kind = ObjectKind::Array,
+              .array = records,
+          },
+  });
   Value root = Value::Object(heap.AllocateArray(*nested, 1));
   RootRange roots(heap, &root, 1);
   auto* inner = heap.AllocateArray(*records, 1);

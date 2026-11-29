@@ -40,6 +40,28 @@ constexpr auto kAsyncNames = std::to_array<std::string_view>(
     {kFutureTypeName, kCompleterTypeName, kTimerTypeName, kTimeoutExceptionTypeName});
 
 constexpr auto kDeclarations = std::to_array<StandardDeclaration>({
+    {
+        .name = kReactiveTypeName,
+        .source = R"(class Reactive {
+  #constructor() {}
+  static external func update(work: () => void): void;
+  static external func watch<T>(read: () => T, onChanged: (T, T) => void): WatchSubscription;
+}
+)",
+    },
+    {
+        .name = kWatchSubscriptionTypeName,
+        .source = R"(class WatchSubscription {
+  #computation: dynamic = null;
+  #callback: dynamic = null;
+  #baseline: dynamic = null;
+  #candidate: dynamic = null;
+  #failure: dynamic = null;
+  #constructor() {}
+  dispose(): void;
+}
+)",
+    },
     {.name = kReflectionModuleName, .source = kReflectionStandardSource},
     {
         .name = kMathTypeName,
@@ -370,6 +392,9 @@ std::optional<Builtin> Intrinsic(std::string_view owner, const Function& declara
   }
   static const absl::flat_hash_map<std::pair<std::string_view, std::string_view>, Builtin>
       kIntrinsics = {
+          {{kReactiveTypeName, "update"}, Builtin::ReactiveUpdate},
+          {{kReactiveTypeName, "watch"}, Builtin::ReactiveWatch},
+          {{kWatchSubscriptionTypeName, "dispose"}, Builtin::ReactiveDispose},
           {{kJsonTypeName, "parse"}, Builtin::JsonParse},
           {{kJsonTypeName, "safeParse"}, Builtin::JsonSafeParse},
           {{kJsonTypeName, "stringify"}, Builtin::JsonStringify},
@@ -503,6 +528,9 @@ Diagnostics AddStandardEnvironment(Program& program) {
   }
   if (used.contains(kDateTypeName)) {
     used.insert(std::string(kDatePartsTypeName));
+  }
+  if (used.contains(kReactiveTypeName)) {
+    used.insert(std::string(kWatchSubscriptionTypeName));
   }
   if (used.contains(kJsonTypeName) || used.contains(kJsonParseResultTypeName)) {
     used.insert(std::string(kJsonParseResultTypeName));

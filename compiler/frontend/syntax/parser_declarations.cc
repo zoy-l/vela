@@ -12,6 +12,12 @@
 #include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
+namespace {
+bool IsConstructorToken(const Token& token) {
+  return token.kind == TokenKind::Constructor ||
+         (token.kind == TokenKind::PrivateIdentifier && token.lexeme == kPrivateConstructorName);
+}
+}  // namespace
 
 std::optional<std::vector<Attribute>> Parser::ParseAttributes() {
   std::vector<Attribute> attributes;
@@ -168,15 +174,25 @@ Parser::MemberModifiers Parser::ParseMemberModifiers() {
            IsMemberName(tokens_[current_ + 1].kind);
   };
   while (Check(TokenKind::Static) || Check(TokenKind::Const) || Check(TokenKind::Override) ||
-         is_accessor_modifier()) {
+         is_accessor_modifier() || ReactiveDeclaration() != Reactivity::None) {
+    const auto reactivity = ReactiveDeclaration();
     const auto modifier = Advance();
-    if (modifier.kind == TokenKind::Static) {
+    if (reactivity != Reactivity::None) {
+      AnnotatePrevious(TokenRole::ReactiveDeclaration);
+      if (modifiers.reactivity != Reactivity::None || modifiers.binding == BindingKind::Constant) {
+        AddDiagnostic(modifier.location, "reactive storage modifiers cannot be combined");
+      }
+      modifiers.reactivity = reactivity;
+    } else if (modifier.kind == TokenKind::Static) {
       if (has_storage) {
         AddDiagnostic(modifier.location, "duplicate static modifier");
       }
       has_storage = true;
       modifiers.storage = MemberStorage::Static;
     } else if (modifier.kind == TokenKind::Const) {
+      if (modifiers.reactivity != Reactivity::None) {
+        AddDiagnostic(modifier.location, "reactive storage modifiers cannot be combined");
+      }
       if (modifiers.binding == BindingKind::Constant) {
         AddDiagnostic(modifier.location, "duplicate const modifier");
       }
@@ -266,12 +282,13 @@ Parser::MemberParseResult Parser::ParseClassMember(Class& declaration) {
     return ParseNativeClassMember(declaration, std::move(*attributes));
   }
   const auto modifiers = ParseMemberModifiers();
+  if (modifiers.reactivity != Reactivity::None && declaration.kind == Class::Kind::Value) {
+    AddDiagnostic(Peek().location, "struct members cannot be reactive");
+  }
   const auto& member = Peek();
   const auto kind = member.kind;
   const bool external = kind == TokenKind::External;
-  const bool is_constructor =
-      kind == TokenKind::Constructor ||
-      (kind == TokenKind::PrivateIdentifier && member.lexeme == kPrivateConstructorName);
+  const bool is_constructor = IsConstructorToken(member);
   if (!external && !is_constructor) {
     if (!IsMemberName(kind)) {
       AddDiagnostic(member.location, "expected field or method name");
@@ -288,12 +305,25 @@ Parser::MemberParseResult Parser::ParseClassMember(Class& declaration) {
       return MemberParseResult::Parsed;
     }
   }
+  return ParseCallableMember(declaration, member, modifiers, std::move(*attributes));
+}
+
+Parser::MemberParseResult Parser::ParseCallableMember(Class& declaration,
+                                                      const Token& member,
+                                                      MemberModifiers modifiers,
+                                                      std::vector<Attribute> attributes) {
+  const bool external = member.kind == TokenKind::External;
+  const bool is_constructor = IsConstructorToken(member);
+  if (modifiers.reactivity != Reactivity::None) {
+    AddDiagnostic(member.location, "reactive storage modifiers apply only to fields");
+    return MemberParseResult::Failed;
+  }
   if (modifiers.binding == BindingKind::Constant) {
     AddDiagnostic(member.location, "const applies only to fields");
     return MemberParseResult::Failed;
   }
   const auto append_method = [&declaration, &attributes, modifiers](Function method) -> void {
-    method.attributes = std::move(*attributes);
+    method.attributes = std::move(attributes);
     method.visibility = IsPrivateName(method.name) ? Visibility::Private : Visibility::Public;
     method.storage = modifiers.storage;
     method.is_override = modifiers.is_override;
@@ -315,7 +345,7 @@ Parser::MemberParseResult Parser::ParseClassMember(Class& declaration) {
     if (!constructor) {
       return MemberParseResult::Failed;
     }
-    constructor->attributes = std::move(*attributes);
+    constructor->attributes = std::move(attributes);
     declaration.constructor = std::move(constructor);
     return MemberParseResult::Parsed;
   }
@@ -337,34 +367,90 @@ std::optional<Function> Parser::ParseClassMethod(const Token& name, MemberModifi
 }
 
 std::optional<Field> Parser::ParseField(const Token& name, MemberModifiers modifiers) {
-  if (Expect(TokenKind::Colon, "expected ':' after field name") == nullptr) {
-    return std::nullopt;
+  if (modifiers.reactivity != Reactivity::None &&
+      (modifiers.storage == MemberStorage::Static || modifiers.is_getter || modifiers.is_setter ||
+       modifiers.is_async || modifiers.is_override)) {
+    AddDiagnostic(name.location, "reactive declarations require an instance field");
   }
-  auto type = ParseType();
-  if (!type) {
+  TypeName type;
+  if (Match(TokenKind::Colon)) {
+    auto parsed = ParseType();
+    if (!parsed) {
+      return std::nullopt;
+    }
+    type = std::move(*parsed);
+  } else if (modifiers.reactivity == Reactivity::None) {
+    AddDiagnostic(Peek().location, "expected ':' after field name");
     return std::nullopt;
   }
   std::unique_ptr<Expression> initializer;
-  if (Match(TokenKind::Equal)) {
+  if (modifiers.reactivity == Reactivity::Computed) {
+    initializer = ParseComputedInitializer(type, name.location);
+    if (!initializer) {
+      return std::nullopt;
+    }
+  } else if (Match(TokenKind::Equal)) {
     initializer = ParseExpression();
     if (!initializer) {
       return std::nullopt;
     }
   }
-  InitializeNullableDefault(*type, initializer);
-  if (Expect(TokenKind::Semicolon, "expected ';' after field declaration") == nullptr) {
-    return std::nullopt;
+  if (modifiers.reactivity != Reactivity::Computed) {
+    InitializeNullableDefault(type, initializer);
+    if (Expect(TokenKind::Semicolon, "expected ';' after field declaration") == nullptr) {
+      return std::nullopt;
+    }
   }
   return Field{
-      .type = std::move(*type),
+      .type = std::move(type),
       .name = name.lexeme,
       .location = name.location,
       .visibility = modifiers.visibility,
       .storage = modifiers.storage,
-      .binding = modifiers.binding,
+      .binding =
+          modifiers.reactivity == Reactivity::Computed ? BindingKind::Constant : modifiers.binding,
+      .reactivity = modifiers.reactivity,
       .initializer = std::move(initializer),
       .attributes = {},
   };
+}
+
+std::unique_ptr<Expression> Parser::ParseComputedInitializer(const TypeName& type,
+                                                             SourceLocation location) {
+  auto function = std::make_unique<Function>();
+  function->location = location;
+  function->return_type = type;
+  if (Check(TokenKind::LeftBrace)) {
+    if (type.kind == TypeName::Kind::Inferred) {
+      AddDiagnostic(location, "computed block bodies require an explicit result type");
+    }
+    function->body = ParseBlock(BlockKind::Lambda);
+  } else {
+    if (Expect(TokenKind::Equal, "computed declarations require an expression or block body") ==
+        nullptr) {
+      return nullptr;
+    }
+    function->body = MakeBlockStatement(location);
+    auto returned = std::make_unique<Statement>();
+    returned->kind = Statement::Kind::Return;
+    returned->location = location;
+    returned->expression = ParseExpression();
+    if (!returned->expression) {
+      return nullptr;
+    }
+    function->body->statements.push_back(std::move(returned));
+    if (Expect(TokenKind::Semicolon, "expected ';' after computed expression") == nullptr) {
+      return nullptr;
+    }
+  }
+  if (!function->body) {
+    return nullptr;
+  }
+  auto expression = std::make_unique<Expression>();
+  expression->kind = Expression::Kind::Lambda;
+  expression->location = location;
+  expression->function = std::move(function);
+  return expression;
 }
 
 std::optional<Interface> Parser::ParseInterface() {

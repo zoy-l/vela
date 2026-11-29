@@ -20,6 +20,8 @@ python -m tools.vl bench --escape-compare
 python -m tools.vl bench --gc-report
 python -m tools.vl bench --reflection-compare
 python -m tools.vl bench --production-compare --retain
+python -m tools.vl bench --production-coverage
+python -m tools.vl bench --production-soak --soak-seconds=60
 ```
 
 The runner builds Release by default. Arguments after `--` are passed to Google
@@ -33,24 +35,39 @@ targets use the same settings as the SDK; they do not override optimization loca
 
 ## Production AOT versus C++
 
-`--production-compare` checks 46 workload pairs in [production/](production/). It uses the
-production AOT CLI and ordinary Release C++ optimization. Compilation, input preparation and
-warm-up are excluded; complete invocations, result consumption, C++ destruction, Vela automatic
-GC and asynchronous completion are timed. Production defaults and language semantics are unchanged.
+`--production-compare` checks 268 workload pairs in [production/](production/), collects the
+existing AOT/C++ suites and runs duration-based soaks. It uses the production AOT CLI and ordinary
+Release C++ optimization. Compilation and warm-up are excluded. Complete invocations, result
+consumption, owned result allocation, C++ destruction, Vela automatic GC and asynchronous completion
+are timed. Production defaults and language semantics are unchanged.
 
 | Family | Contract |
 | --- | --- |
-| Containers (23 pairs) | Fresh filter results with natural growth and order-sensitive checksums; late/missing find/includes; object identity, struct equality and tagged numeric values; narrowed filter; empty/small/large/duplicate/dynamic/nested Map literals; NaN and signed-zero equality. C++ ordered Maps combine contiguous entries with an Abseil hash index; updating a duplicate preserves its first position. |
-| Typed JSON (11 pairs) | Shared serialized input bytes; scalar, object, 1,024-item arrays and nested generic models; field presence, unknown-field and type checks; error code/path/expected/actual and byte offset, including UTF-8 before the failure. Both use pinned yyjson syntax parsing. C++ constructs owned structs/strings/vectors; Vela uses `JSON.safeParse<T>`. Constructors run only after the complete batch validates; early/late failures have zero constructor calls. Valid outputs are fully consumed in order. |
-| Async (10 pairs) | Eager start, completed await, queued suspension/resumption, 64 then continuations, shared completion fanout at 1/100/1,000 tasks and zero-delay timers at 1/100/1,000. C++ uses standard coroutine frames, a FIFO ready queue and deadline/sequence timer heap, with no Vela Future or scheduler dependency. This is a reference executor, not a comparison to a third-party C++ async library. |
-| Long run (2 pairs) | A ring retains 64 owned records with generation, string and 64/1,024 integers. Each call replaces one record and checks every retained slot and element. Warm-up fills the ring. The allocation pass checks the ending live-memory plateau and complete cleanup; Vela allows at most 4 KiB growth for variable-length generation strings/allocation granularity. |
+| Original containers (23 pairs) | Fresh filter results with natural growth and order-sensitive checksums; late/missing find/includes; object identity, struct equality and tagged numeric values; narrowed filter; empty/small/large/duplicate/dynamic/nested Map literals; NaN and signed-zero equality. |
+| Set and mutable Map (86 pairs) | Build, duplicate insertion, hit/miss, deletion, clearing, iteration, delete/reinsert ordering, Map get/update/keys and Set union/intersection/difference. Integer sets use 64/4,096 keys; other cases use string, object-identity, struct-value and tagged dynamic keys. Set checks NaN, signed zero and distinct integer/double keys. Ordered C++ storage combines reusable contiguous nodes with an Abseil hash index; Set nodes carry no Map payload. |
+| Array builtins (88 pairs) | map, reduce, forEach, some/every/findIndex/find/includes at first/middle/last/missing positions; 0%/100% filter, captured callbacks, double and struct results; default/comparator/descending sort, slice/fill/reverse, batched push/unshift, pop/shift/clear/reserve/splice. Inputs have 64/4,096 elements. Default sort uses lexical text order on both sides; comparator cases use numeric order. |
+| Strings and Unicode (18 pairs) | Concatenation, interpolation, join, builder, full lower/upper casing, code points, graphemes and grapheme slicing. Both consume owned outputs using a corpus with Chinese, combining marks, emoji/ZWJ sequences, expanding case mappings and contextual Greek sigma. C++ uses ordinary strings/vectors, pinned utf8proc segmentation and shared generated Unicode mapping data; it does not call Vela Heap operations. |
+| Typed JSON (26 pairs) | Shared serialized bytes; scalar/object/arrays from 1 to 4,096 records; escaped Unicode text, generic depth 8/32 and schema width 8/32. Both use pinned yyjson syntax parsing. C++ creates owned structs/strings/vectors; Vela uses `JSON.safeParse<T>`. Field presence, unknown fields, types and numeric limits are checked. Errors require matching code/path/expected/actual and byte offset, including UTF-8 before failure. Constructors run only after complete batch validation; early/late failures construct nothing. Valid int64 limits, overflow/underflow and syntax errors are included. |
+| Async (22 pairs) | Eager start, completed await, queued suspension/resumption, continuation chains, fanout, zero-delay and 1 ms timers at 1/100/1,000 tasks; failure propagation/recovery/finally, partial-wait cleanup, idempotent cancellation, canceled timers and timeout replacement. C++ uses standard coroutines, `std::expected` with owned failure payloads, a FIFO ready queue and a deadline/sequence timer heap, independently of Vela Future/scheduler. C++ exceptions are disabled by the project. |
+| Long run (5 pairs) | A 64-slot owned-record ring at two widths, bounded Set/Map turnover, 64 suspended tasks with completion/replacement, and repeated typed JSON decoding. Each invocation validates its result; retained fixtures validate their live graph and release owned state through fixture-specific cleanup. Allocation passes check a stable plateau and final cleanup; Vela permits at most 4 KiB plateau growth for generation-string lengths/allocation granularity. |
+
+Readonly Array and collection lookup inputs are prepared before timing. Mutating Array cases copy
+the input inside each invocation. Set/Map mutation, iteration and combination cases construct fresh
+inputs inside each invocation and materialize ordered result snapshots; their times are complete
+workload costs, not isolated operation latency. String cases include output code-point validation.
+Normal compiler elimination, value storage and C++ small-string optimization remain enabled.
+
+Nonzero timer cases also report callback count and mean/maximum lateness relative to their scheduled
+deadline. A benchmark-only probe takes the target immediately before scheduling and arrival at
+callback entry. These observations do not impose a real-time guarantee or change runtime policy.
 
 Throughput uses normal allocators, seven repetitions, random interleaving and a 0.2-second minimum
 by default. Each latency/allocation backend, case and repetition then runs in its own fresh process.
 Latency uses 2,048 invocations; allocation accounting uses 256. Long-run profiles use 100,000
 invocations per process instead. Override these with `--profile-samples`, `--allocation-samples`
-and `--longrun-samples`. Reports retain the actual counts and measured durations, so a short smoke
-run cannot be mistaken for a long soak. To run a smaller paired selection:
+and `--longrun-samples`. Reports retain actual counts and durations. A full selection also measures
+the existing suites and all five long-run workloads for both backends, with `--soak-seconds=60` by
+default. A smaller paired selection runs only its throughput and isolated profiles:
 
 ```powershell
 python -m tools.vl bench --production-compare --profile-samples=256 --allocation-samples=64 -- --benchmark_filter='^production/(cpp|aot)/json/' --benchmark_repetitions=3
@@ -79,6 +96,27 @@ non-comparable. See [retention rules](../.agents/benchmark_results.md).
 
 Existing async C++ cases in [aot_benchmark.cc](aot_benchmark.cc) remain shared-Vela-runtime controls.
 The independent production references are explicitly named `production/cpp/async/*`.
+
+`--production-coverage` checks the generated registry against both registered backends and the
+required contract groups. The integrated report includes 83 existing AOT/C++ workload pairs
+(including the shared-runtime async control), 14 native free-call pairs, 20 native class-call pairs,
+eight reflection references and five saved-callback references. Qualified reflection/callback
+references, shared-runtime controls and direct ABI references have separate ratio summaries.
+Unpaired/alternative controls retain measurements without fabricated C++ ratios. Existing suites
+retain their timing units and validators; their throughput-only records have no invented memory
+or tail-latency values.
+
+`--production-soak` runs each selected long-run case/backend in a fresh process. A fixed 65,536-call
+buffer exports every latency window to JSONL, and RSS snapshots are taken about once per second.
+Reports show the last window's p95/p99 and the worst window's p99, not a pooled run-wide percentile.
+Sampling, sorting and serialization are outside call latency. Google Benchmark uses accumulated
+manual call time for its minimum duration, so wall time can exceed the requested seconds. Binary
+hashes, exact commands, call counts, durations and complete timeline paths are retained in reports.
+Use a short duration for runner verification, not as evidence of long-term stability:
+
+```powershell
+python -m tools.vl bench --production-soak --soak-seconds=60 -- --benchmark_filter='^production/(cpp|aot)/longrun/collections/'
+```
 
 ## Math and UTF-8 byte APIs versus C++
 
@@ -296,6 +334,13 @@ GC are part of each complete workload, not isolated ABI overhead.
 See [representative_benchmark.cc](representative_benchmark.cc) for checksums and
 measurement boundaries.
 
+All 27 representative workloads also have offline AOT/C++ registrations at both sizes, generated
+from [representative_workloads.json](representative_workloads.json). Their names are
+`aot/native/representative/<name>/<size>` and `aot/cpp/representative/<name>/<size>`;
+[representative_aot_benchmark.cc](representative_aot_benchmark.cc) shares the existing C++ kernels
+and workload sources. This namespace distinguishes representative ports from algorithm suites
+with the same short name.
+
 ## Offline AOT and reloadable JIT
 
 `--aot-compare` compares offline native execution with C++ and separates
@@ -331,8 +376,10 @@ There is no repeated-operation loop added solely to divide away entry overhead,
 and no subtraction of independently timed wrappers.
 
 The `aot_workload_contract=runtime-inputs/specialized-completion/v3` context marks
-this boundary. The suite has 24 workload names and 26 workload/size pairs;
-aggregate ratios weight each selected size separately. Earlier arithmetic
+this boundary. The common AOT/reloadable comparison has 29 workload/size pairs:
+13 cases from [aot_cases.json](aot_cases.json) and 16 algorithm ports. Another 54
+representative AOT/C++ pairs bring the AOT/C++ total to 83. Aggregate ratios weight
+each selected size separately. Earlier arithmetic
 results used a closed-form sum and an asymmetric result wrapper, and earlier
 `calls` results forced C++ calls to remain out of line. Those timings are not a
 performance baseline for the revised workload contract.
@@ -351,7 +398,9 @@ native dispatch and normal GC. The optimized tier also retains recovery state.
 The report requires all four backends for each selected steady workload.
 Its default filter selects these steady workloads. Reload lifecycle and scaling
 measurements use `--benchmark_filter='^hot/(baseline|optimized|scaling)/'`.
-Use `--benchmark_filter='^(aot/(native|cpp)/|hot/)'` to include both groups.
+Use `--benchmark_filter='^(aot/(native|cpp)/[^/]+/[0-9]+/real_time$|hot/)'` to include both groups.
+Representative AOT workloads have no reloadable-tier counterparts and are selected through
+`--aot-compare` or `--production-compare` instead.
 
 Each selected source suite/tier compiles once before any calibration or sampling.
 Registrations, calibration attempts and repetitions share the immutable linked
@@ -390,7 +439,7 @@ These independent measurements help locate fixed costs; their times are not addi
 and do not replace the complete reloadable invocation measured by `hot/steady/`.
 
 ```powershell
-python -m tools.vl bench --jit-compare -- --benchmark_filter='^(aot/(native|cpp)/|hot/steady/)'
+python -m tools.vl bench --jit-compare
 ```
 
 The `hot/` lifecycle cases measure edits, retained closures/instances,

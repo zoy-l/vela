@@ -272,6 +272,7 @@ void RenderType(const TypeName& type, TypeText mode, std::string& text) {
       text += type.kind == Kind::Array ? "[]" : "?";
       return;
     }
+    case Kind::ReactiveList:
     case Kind::Generic:
       text += type.name;
       text += '<';

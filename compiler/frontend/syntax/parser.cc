@@ -145,6 +145,11 @@ void Parser::ParseDeclaration(Program& program) {
     }
   };
   const auto kind = Peek().kind;
+  if (ReactiveDeclaration() != Reactivity::None) {
+    AddDiagnostic(Peek().location, "reactive declarations are not allowed at module scope");
+    static_cast<void>(ParseVariableDeclaration());
+    return;
+  }
   switch (kind) {
     case TokenKind::External:
       if (tokens_[current_ + 1].kind == TokenKind::Class) {
@@ -355,7 +360,20 @@ std::unique_ptr<Statement> Parser::ParseBlock(BlockKind kind) {
 }
 
 bool Parser::IsVariableDeclaration() const {
-  return Check(TokenKind::Let) || Check(TokenKind::Const);
+  return Check(TokenKind::Let) || Check(TokenKind::Const) ||
+         ReactiveDeclaration() != Reactivity::None;
+}
+
+Reactivity Parser::ReactiveDeclaration() const {
+  if (!Check(TokenKind::Identifier) || current_ + 1 >= tokens_.size() ||
+      !IsMemberName(tokens_[current_ + 1].kind)) {
+    return Reactivity::None;
+  }
+  const auto name = Peek().lexeme;
+  if (name == "signal") {
+    return Reactivity::Signal;
+  }
+  return name == "computed" ? Reactivity::Computed : Reactivity::None;
 }
 
 std::unique_ptr<Statement> Parser::ParseStatement() {
@@ -561,8 +579,12 @@ std::unique_ptr<Statement> Parser::ParseWhileStatement() {
 }
 
 std::unique_ptr<Statement> Parser::ParseVariableDeclaration() {
+  const auto reactivity = ReactiveDeclaration();
   const auto binding =
       Advance().kind == TokenKind::Const ? BindingKind::Constant : BindingKind::Mutable;
+  if (reactivity != Reactivity::None) {
+    AnnotatePrevious(TokenRole::ReactiveDeclaration);
+  }
   const auto* const name = TakeName();
   if (name == nullptr) {
     return nullptr;
@@ -572,12 +594,20 @@ std::unique_ptr<Statement> Parser::ParseVariableDeclaration() {
   statement->location = name->location;
   statement->name = name->lexeme;
   statement->binding = binding;
+  statement->reactivity = reactivity;
+  if (reactivity == Reactivity::Computed) {
+    statement->binding = BindingKind::Constant;
+  }
   if (Match(TokenKind::Colon)) {
     auto type = ParseType();
     if (!type) {
       return nullptr;
     }
     statement->type = std::move(*type);
+  }
+  if (reactivity == Reactivity::Computed) {
+    statement->expression = ParseComputedInitializer(statement->type, statement->location);
+    return statement->expression ? std::move(statement) : nullptr;
   }
   if (Expect(TokenKind::Equal, "variable declarations require an initializer") == nullptr) {
     return nullptr;

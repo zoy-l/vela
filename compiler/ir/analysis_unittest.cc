@@ -5,16 +5,84 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "base/builtin.h"
+#include "base/byte_access.h"
+#include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/optimizer.h"
 
 namespace vela::ir {
 namespace {
+
+TEST(AnalysisTest, ByteStorageAccessKeepsFailureAndMutationWithoutSuccessfulCollection) {
+  Function function;
+  constexpr RegisterId kResult = 4;
+  function.register_count = kResult + 1;
+  function.value_types.resize(function.register_count);
+  for (auto index = static_cast<std::uint32_t>(Builtin::NewByteArray);
+       index <= static_cast<std::uint32_t>(Builtin::ByteDataSetFloat64); ++index) {
+    const auto builtin = static_cast<Builtin>(index);
+    if (!IsByteStorageAccess(builtin)) {
+      continue;
+    }
+    const Instruction instruction{
+        .opcode = Opcode::BuiltinCall,
+        .dst = kResult,
+        .lhs = 0,
+        .index = index,
+        .location = {},
+    };
+    const auto effects = AnalyzeEffects(function, instruction);
+    const auto* access = FindByteAccess(builtin);
+    EXPECT_TRUE(effects.may_fail);
+    EXPECT_TRUE(effects.reads_state);
+    EXPECT_FALSE(effects.MayCollectOnSuccess());
+    EXPECT_FALSE(effects.may_suspend);
+    EXPECT_EQ(effects.writes_state, builtin == Builtin::ByteArraySetIndex ||
+                                        (access != nullptr && builtin == access->set));
+  }
+  const Instruction allocate{
+      .opcode = Opcode::BuiltinCall,
+      .dst = kResult,
+      .lhs = 0,
+      .index = static_cast<std::uint32_t>(Builtin::NewByteArray),
+      .location = {},
+  };
+  EXPECT_TRUE(AnalyzeEffects(function, allocate).MayCollectOnSuccess());
+}
+
+TEST(AnalysisTest, ReadonlyStructCollectionKeysBorrowFieldsButInsertionStillBoxes) {
+  Function function;
+  function.register_count = 4;
+  function.value_types.resize(function.register_count);
+  function.value_types[1].value_layout = std::make_shared<frontend::StructLayout>();
+  for (const auto builtin : {Builtin::CollectionHas, Builtin::MapGet, Builtin::MapSet}) {
+    const Instruction instruction{
+        .opcode = Opcode::BuiltinCall,
+        .dst = 3,
+        .lhs = 0,
+        .index = static_cast<std::uint32_t>(builtin),
+        .location = {},
+    };
+    const auto borrowed = builtin != Builtin::MapSet;
+    EXPECT_EQ(HasBorrowedCollectionKey(function, instruction), borrowed);
+    const auto effects = AnalyzeEffects(function, instruction);
+    EXPECT_EQ(effects.MayCollectOnSuccess(), !borrowed);
+    EXPECT_TRUE(effects.may_fail);
+    EXPECT_TRUE(effects.reads_state);
+  }
+  const Function untyped;
+  EXPECT_FALSE(HasBorrowedCollectionKey(
+      untyped, {.opcode = Opcode::BuiltinCall,
+                .index = static_cast<std::uint32_t>(Builtin::CollectionHas),
+                .location = {}}));
+}
 
 TEST(AnalysisTest, ReachabilityHandlesEmptyGraphsCyclesAndUnreachablePredecessors) {
   EXPECT_TRUE(FindReachableBlocks({}).empty());

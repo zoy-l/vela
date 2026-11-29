@@ -1,4 +1,4 @@
-#include "runtime/native/handle_access.h"
+#include "runtime/native/host_value.h"
 #include "runtime/native/native_context.h"
 #include "runtime/native/native_function.h"
 
@@ -44,25 +44,7 @@ std::expected<Value, ExecutionStatus> internal::CompleteNativeResult(NativeExecu
                                                                      NativeResult result) {
   result = ValidateNativeResult(std::move(result));
   if (!result) {
-    auto& error = result.error();
-    const auto status = error.status;
-    if (status == ExecutionStatus::OutOfMemory) {
-      execution.AbortWithOutOfMemory();
-      return std::unexpected(status);
-    }
-    if (status == ExecutionStatus::ExecutionStopped) {
-      return std::unexpected(status);
-    }
-    if (!error.payload.IsEmpty()) {
-      const auto& payload = vela::internal::HandleAccess::ReadErrorPayload(error);
-      if (&payload.isolate() != &execution.isolate()) {
-        return std::unexpected(
-            execution.HandleFailure(ExecutionStatus::InvalidIsolate,
-                                    "host error belongs to another isolate: " + error.message));
-      }
-      return std::unexpected(execution.RestoreHostError(std::move(error)));
-    }
-    return std::unexpected(execution.HandleFailure(status, error.message));
+    return std::unexpected(vela::internal::RestoreHostError(execution, std::move(result.error())));
   }
   const auto& instance = execution.instance();
   const auto result_type = instance.image().function(function).result_type;

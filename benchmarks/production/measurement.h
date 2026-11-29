@@ -3,8 +3,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <ratio>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <benchmark/benchmark.h>
@@ -12,6 +14,7 @@
 #include "benchmarks/process_memory.h"
 #include "benchmarks/production/allocation.h"
 #include "benchmarks/production/contract.h"
+#include "benchmarks/production/soak.h"
 
 namespace vela::benchmarks::production {
 
@@ -54,10 +57,20 @@ void FinishReferenceAllocations(benchmark::State& state,
     if constexpr (requires { reference.Cleanup(); }) {
       reference.Cleanup();
     }
+    if constexpr (requires { reference.IsValid(); }) {
+      if (!reference.IsValid()) {
+        state.SkipWithError("C++ retained workload cleanup failed");
+      }
+    }
+    std::uint64_t expected = 0;
+    if constexpr (requires { reference.ExpectedRetainedBytes(); }) {
+      expected = reference.ExpectedRetainedBytes();
+    }
     state.counters["retained_bytes"] = static_cast<double>(ledger.statistics().live_bytes);
-    state.counters["expected_retained_bytes"] = 0;
-    if (ledger.statistics().live_bytes != 0) {
-      state.SkipWithError("C++ churn cleanup retained storage");
+    state.counters["expected_retained_bytes"] = static_cast<double>(expected);
+    if (ledger.statistics().live_bytes != expected) {
+      state.SkipWithError("C++ churn cleanup retained " +
+                          std::to_string(ledger.statistics().live_bytes) + " bytes");
     }
   } else {
     state.counters["expected_retained_bytes"] = static_cast<double>(baseline);
@@ -67,12 +80,25 @@ void FinishReferenceAllocations(benchmark::State& state,
   }
 }
 
+template <class Reference>
+void FinishReferenceSoak(benchmark::State& state, Reference& reference, SoakSamples& soak) {
+  soak.Report(state);
+  if constexpr (requires { reference.Cleanup(); }) {
+    reference.Cleanup();
+  }
+  if constexpr (requires { reference.IsValid(); }) {
+    if (!reference.IsValid()) {
+      state.SkipWithError("Soak cleanup failed");
+    }
+  }
+}
+
 template <Measurement Mode, class Reference>
 void RunReference(benchmark::State& state,
                   const Case& problem,
                   Reference& reference,
                   const Options& options) {
-  const auto warmups = problem.family == Family::Churn ? kRingCapacity : std::size_t{1};
+  const auto warmups = WarmupCount(problem);
   for (std::size_t warmup = 0; warmup < warmups; ++warmup) {
     if (reference.Run() != problem.expected) {
       state.SkipWithError("C++ warm-up checksum mismatch");
@@ -80,6 +106,17 @@ void RunReference(benchmark::State& state,
     }
   }
   LatencySamples samples(Mode == Measurement::Latency ? options.samples : 0);
+  std::unique_ptr<SoakSamples> soak;
+  if constexpr (Mode == Measurement::Soak) {
+    soak = std::make_unique<SoakSamples>(options, "cpp", problem.name);
+    if (!soak->IsReady()) {
+      state.SkipWithError("Cannot create soak timeline");
+      return;
+    }
+  }
+  if constexpr (requires { reference.ResetMetrics(); }) {
+    reference.ResetMetrics();
+  }
   std::uint64_t baseline = 0;
   std::uint64_t resident = 0;
   if constexpr (Mode == Measurement::Allocations) {
@@ -99,7 +136,7 @@ void RunReference(benchmark::State& state,
     benchmark::DoNotOptimize(iteration);
     benchmark::ClobberMemory();
     [[maybe_unused]] LatencySamples::Clock::time_point started;
-    if constexpr (Mode == Measurement::Latency) {
+    if constexpr (Mode == Measurement::Latency || Mode == Measurement::Soak) {
       started = LatencySamples::Clock::now();
     }
     auto value = reference.Run();
@@ -110,6 +147,8 @@ void RunReference(benchmark::State& state,
     }
     if constexpr (Mode == Measurement::Latency) {
       samples.Record(state, started);
+    } else if constexpr (Mode == Measurement::Soak) {
+      soak->Record(state, started);
     }
   }
   if constexpr (Mode == Measurement::Latency) {
@@ -119,7 +158,13 @@ void RunReference(benchmark::State& state,
   if constexpr (Mode == Measurement::Allocations) {
     FinishReferenceAllocations(state, problem, reference, baseline);
   }
+  if constexpr (Mode == Measurement::Soak) {
+    FinishReferenceSoak(state, reference, *soak);
+  }
   state.counters["result"] = static_cast<double>(problem.expected);
+  if constexpr (requires { reference.ReportMetrics(state); }) {
+    reference.ReportMetrics(state);
+  }
   state.counters["expected_result"] = static_cast<double>(problem.expected);
 }
 

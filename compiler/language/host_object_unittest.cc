@@ -18,6 +18,7 @@
 #include "runtime/native/handle_access.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_instance.h"
+#include "runtime/reactivity/context.h"
 #include "runtime/value/object.h"
 #include "vela/entry.h"
 #include "vela/handles.h"
@@ -75,6 +76,44 @@ namespace compiler {
 namespace {
 
 constexpr std::int64_t kInitialCounter = 41;
+
+TEST(HostObjectTest, ReactiveFieldsKeepPayloadTypesAndUseTheSharedHostUpdateScope) {
+  runtime::Isolate isolate(1);
+  const auto instance = test::CompileCleanSource(R"(
+export class Counter { signal value: int = 1; computed doubled: int = this.value * 2; }
+)",
+                                                 isolate);
+  ASSERT_TRUE(instance) << instance.error();
+  const auto type = Type<Object<CounterTag>>::Bind(**instance);
+  ASSERT_TRUE(type);
+  HandleScope scope(isolate);
+  const auto object = type->Construct(scope);
+  ASSERT_TRUE(object);
+  const auto outside = type->Set<std::int64_t>(scope, *object, "value", 100);
+  ASSERT_FALSE(outside);
+  EXPECT_EQ(outside.error().status, ExecutionStatus::ReactiveWriteOutsideUpdate);
+  EXPECT_TRUE(outside.error().message.contains("Counter.value"));
+  EXPECT_TRUE(outside.error().message.contains("default declared at main.vela:"));
+  auto doubled = type->Get<std::int64_t>(scope, *object, "doubled");
+  ASSERT_TRUE(doubled);
+  EXPECT_EQ(*doubled, 2);
+  {
+    const auto update = ReactiveUpdateScope::Enter(scope);
+    ASSERT_TRUE(update);
+    EXPECT_TRUE(type->Set<std::int64_t>(scope, *object, "value", 21));
+    const auto readonly = runtime::ReactiveReadScope::Collect(isolate.reactivity());
+    const auto rejected = type->Set<std::int64_t>(scope, *object, "value", 22);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().status, ExecutionStatus::ReactiveReadOnly);
+    EXPECT_FALSE(ReactiveUpdateScope::Enter(scope));
+  }
+  isolate.heap().Collect();
+  doubled = type->Get<std::int64_t>(scope, *object, "doubled");
+  ASSERT_TRUE(doubled);
+  EXPECT_EQ(*doubled, 42);
+  EXPECT_FALSE(type->Set<std::int64_t>(scope, *object, "doubled", 100));
+  EXPECT_EQ(isolate.reactivity().update_depth(), 0U);
+}
 
 using GraphCallback = Function<std::int64_t(bool)>;
 struct RetainedGraph final {

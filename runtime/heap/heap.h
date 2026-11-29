@@ -20,8 +20,10 @@
 #include "base/declaration.h"
 #include "base/execution_status.h"
 #include "runtime/async/future.h"
+#include "runtime/heap/field_storage.h"
 #include "runtime/heap/host_index.h"
 #include "runtime/heap/host_memory.h"
+#include "runtime/heap/instance_storage.h"
 #include "runtime/heap/intrusive_link_internal.h"
 #include "runtime/heap/local_handle_stack.h"
 #include "runtime/isolate/external_resources.h"
@@ -37,11 +39,11 @@ class NativeMetadataTracer;
 struct RegExpStorage;
 struct RegExpMatchStorage;
 struct NativeProgramState;
-struct InstanceStorage;
 class InstanceMigration;
 struct NativeRetainedFunction;
 struct LayoutCounts;
 struct ReflectionHandle;
+class ReactiveList;
 
 // 同步原生根严格后进先出；生成帧的槽在发布前清空，宿主实参保留新根写屏障。
 // 根链不持有独立外部资源。
@@ -242,6 +244,11 @@ class Heap final {
   void SetValueSlot(HeapObject& object, std::size_t index, Value value) noexcept;
   // 非空引用数组的初始空槽只供构建使用；交给脚本或宿主前必须完成所有元素初始化。
   [[nodiscard]] HeapObject* AllocateArray(const ArrayLayout& layout, std::size_t length) noexcept;
+  [[nodiscard]] HeapObject* AllocateReactiveList(const ArrayLayout& layout,
+                                                  std::size_t length) noexcept;
+  // 仅用于尚未发布的列表字面量填充，不授予任何脚本可调用的修改入口。
+  [[nodiscard]] std::expected<void, ArrayAccessError> InitializeReactiveListElement(
+      HeapObject& list, std::uint32_t index, Value value) noexcept;
   [[nodiscard]] HeapObject* AllocateByteArray(std::size_t length) noexcept;
   // 原生块参与堆压力核算；调用者负责配对释放，分配期间须保根所有借用对象。
   [[nodiscard]] void* AllocateNative(std::size_t size) noexcept;
@@ -273,6 +280,23 @@ class Heap final {
                                                                    Value key,
                                                                    Value value) noexcept;
   [[nodiscard]] static Value LoadMapValue(HeapObject& object, Value key) noexcept;
+  // 标量键仍按实际 Map 布局查找；StringObject* 只接收非空字符串。
+  [[nodiscard]] static Value LoadMapValue(HeapObject& object, std::int64_t key) noexcept;
+  [[nodiscard]] static Value LoadMapValue(HeapObject& object, StringObject* key) noexcept;
+  // 扁平字段按给定结构体布局借用；查询期间不分配或保留字段地址。
+  [[nodiscard]] static Value LoadMapValue(HeapObject& object,
+                                          const ClassLayout& type,
+                                          std::span<const Value> fields) noexcept;
+  // Typed IR 保证集合及键符合固定布局；查询不分配，也不改变插入顺序或迭代状态。
+  // 标量重载保留实际集合表示；StringObject* 键须非空，可空键使用 Value。
+  [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object, Value key) noexcept;
+  [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
+                                                  std::int64_t key) noexcept;
+  [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
+                                                  StringObject* key) noexcept;
+  [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
+                                                  const ClassLayout& type,
+                                                  std::span<const Value> fields) noexcept;
   struct MapLookup final {
     std::size_t hash;
     std::uint32_t bucket;
@@ -396,7 +420,9 @@ class Heap final {
   [[nodiscard]] static std::optional<Value> GetField(const HeapObject& object,
                                                      std::uint32_t index) noexcept;
   // 调用者的布局契约保证字段存在；返回值借用对象所属的堆。
-  [[nodiscard]] static Value LoadField(const HeapObject& object, std::uint32_t index) noexcept;
+  [[nodiscard]] static Value LoadField(const HeapObject& object, std::uint32_t index) noexcept {
+    return FieldStorage::Load(ObjectFieldStorage(object), object.layout->field_count(), index);
+  }
   // struct 使用逻辑字段编号，class 使用成员解析后的首物理槽。
   // 内嵌值的读取返回独立副本，分配失败可恢复；普通字段直接返回其值。
   [[nodiscard]] std::expected<Value, ExecutionStatus> ReadValueField(HeapObject& object,
@@ -443,6 +469,10 @@ class Heap final {
 
   [[nodiscard]] GcPhase phase() const noexcept { return barrier_state_.phase; }
   [[nodiscard]] bool IsCollecting() const noexcept { return phase() != GcPhase::Idle; }
+  // 仅供清扫前的弱索引清理使用；此时所有托管对象仍完整存在。
+  [[nodiscard]] bool IsMarkedForCurrentCollection(const HeapObject& object) const noexcept {
+    return object.mark_bit == barrier_state_.mark_bit;
+  }
   [[nodiscard]] const GcBarrierState& barrier_state() const noexcept { return barrier_state_; }
   [[nodiscard]] std::size_t object_count() const noexcept { return object_count_; }
   [[nodiscard]] std::size_t allocated_bytes() const noexcept { return allocated_bytes_; }
@@ -463,6 +493,8 @@ class Heap final {
   void AppendExternalRoots(std::vector<ExternalResourceInfo>& result) const;
 
  private:
+  friend class ReactiveList;
+  friend class ReactiveListJournal;
   friend class Isolate;
   friend class HostMemory;
   friend class HostConstruction;

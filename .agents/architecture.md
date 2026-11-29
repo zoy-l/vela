@@ -492,6 +492,22 @@ the map and key have unchanged single-definition origins, and every intervening 
 access, allocation and user calls. Existing untagged integer entries can then be written directly;
 insertions retain the normal allocation, GC, iteration-order and failure behavior.
 
+Linked Release AOT imports selected integer/string Map reads and Map/Set membership queries from
+the same runtime C++ sources. `runtime:collection_query_bitcode` derives their bitcode from the
+runtime compilation database and tracks compiler and header dependencies. `compiler/native`
+validates the build identity, target layout and helper signatures before importing the definitions;
+an incompatible resource is a compilation error. Imported definitions belong to that AOT module,
+while external state such as the hash seed remains owned by the runtime. Only bodies without
+target-specific intrinsics or inline assembly shed Clang CPU attributes for legalization under the
+AOT target. The import preserves source `noinline` and `optnone` constraints and does not add global
+initialization. The shared runtime ABI remains the entry for dynamic code and lower optimization
+levels.
+
+Closed linked code with safepoint-only observation gives scalar Map queries without a located
+get/set cache a separate frame-planned result span. Decoding copies the result into its typed local
+before subsequent collecting operations. This temporary follows the ordinary auxiliary storage
+budget and heap-frame path; it is not shared with lazy initialization or failure envelopes.
+
 Untagged integer arrays carry a conservative storage fact when every element is a nonnegative
 31-bit integer. Zero-initialized arrays establish this fact; runtime writes can only weaken it,
 and slices and splices transfer only facts already held by their sources. Exposing a mutable

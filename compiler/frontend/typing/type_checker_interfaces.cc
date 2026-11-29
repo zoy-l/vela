@@ -221,6 +221,11 @@ void TypeChecker::MergeBaseClass(std::string_view name) {
     }
     MergeInheritedMembers(info, base->second);
   }
+  for (const auto& field : info.declaration->fields) {
+    if (field.reactivity != Reactivity::None && field.type.kind == TypeName::Kind::Inferred) {
+      static_cast<void>(InferReactiveField(info, field));
+    }
+  }
   ResolveClassConstructor(*info.declaration, info);
   CheckOverrides(info);
   visiting_classes_.erase(name);

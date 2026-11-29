@@ -16,6 +16,7 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/declaration_ids.h"
 #include "compiler/frontend/syntax/ast.h"
+#include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
 namespace {
@@ -94,7 +95,8 @@ std::optional<TypeName> SpecializationRequests::Type(const TypeIdentity& identit
       type.kind = TypeName::Kind::Function;
       break;
     case Kind::Generic:
-      type.kind = TypeName::Kind::Generic;
+      type.kind = type.name == kReactiveListTypeName ? TypeName::Kind::ReactiveList
+                                                   : TypeName::Kind::Generic;
       break;
   }
   auto children = Types(arguments);

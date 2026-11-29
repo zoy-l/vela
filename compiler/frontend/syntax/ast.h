@@ -13,6 +13,7 @@
 
 #include "base/builtin.h"
 #include "base/declaration.h"
+#include "base/reactivity.h"
 
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_file.h"
@@ -33,7 +34,9 @@ struct TypeParameterId final {
 };
 
 struct TypeName final {
-  enum class Kind : std::uint8_t { Inferred, Named, Array, Nullable, Function, Generic, Parameter };
+  enum class Kind : std::uint8_t {
+    Inferred, Named, Array, Nullable, Function, Generic, Parameter, ReactiveList,
+  };
   // 仅命名类型、泛型构造器和参数保留名字；结构类型从 arguments 渲染。
   std::string name;
   SourceLocation location;
@@ -239,6 +242,8 @@ struct Parameter final {
   std::string member_name;
 };
 
+using ::vela::Reactivity;
+
 struct Field final {
   TypeName type;
   std::string name;
@@ -246,6 +251,7 @@ struct Field final {
   Visibility visibility = Visibility::Public;
   MemberStorage storage = MemberStorage::Instance;
   BindingKind binding = BindingKind::Mutable;
+  Reactivity reactivity = Reactivity::None;
   std::unique_ptr<Expression> initializer;
   std::vector<Attribute> attributes;
 };
@@ -274,6 +280,7 @@ struct Statement final {
   SourceLocation location;
   TypeName type;
   BindingKind binding = BindingKind::Mutable;
+  Reactivity reactivity = Reactivity::None;
   std::string name;
   std::unique_ptr<Expression> expression;
   std::unique_ptr<Expression> condition;
@@ -392,7 +399,8 @@ struct Class final {
 
   [[nodiscard]] bool IsConstructorField(const Field& field) const {
     return constructor_kind == ConstructorKind::Generated &&
-           field.storage == MemberStorage::Instance && field.visibility == Visibility::Public;
+           field.storage == MemberStorage::Instance && field.visibility == Visibility::Public &&
+           field.reactivity != Reactivity::Computed;
   }
 
   [[nodiscard]] bool HasExplicitSuperCall() const {

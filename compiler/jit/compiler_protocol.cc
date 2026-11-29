@@ -26,6 +26,7 @@
 #include "base/member.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "base/reactivity.h"
 #include "base/reflection.h"
 #include "base/type_kind.h"
 #include "compiler/development/development_changes.h"
@@ -177,7 +178,7 @@ template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, ir::StructReceiver>
 auto Fields(Record& value) {
   return std::tie(value.kind, value.receiver, value.index, value.slot, value.declaration,
-                  value.type, value.fields);
+                  value.reactivity, value.type, value.fields);
 }
 
 template <class Record>
@@ -187,14 +188,14 @@ auto Fields(Record& value) {
                   value.location, value.handler, value.array_type, value.field_declaration,
                   value.binding_receiver, value.reflection_member, value.construction,
                   value.completes_construction, value.inline_value, value.struct_receiver,
-                  value.no_normal_return);
+                  value.no_normal_return, value.class_index_constant);
 }
 
 template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, ir::Class::Field>
 auto Fields(Record& value) {
-  return std::tie(value.declaration, value.type, value.visibility, value.binding,
-                  value.initializer);
+  return std::tie(value.declaration, value.type, value.visibility, value.binding, value.reactivity,
+                  value.initializer, value.default_location);
 }
 
 template <class Record>
@@ -422,7 +423,7 @@ struct WireRecords {
   static constexpr auto EnumMaximum(CallableMode /*kind*/) { return CallableMode::VirtualMethod; }
   static constexpr auto EnumMaximum(MemberKind /*unused*/) { return MemberKind::Property; }
   static constexpr auto EnumMaximum(LanguageTypeKind /*unused*/) {
-    return LanguageTypeKind::Parameter;
+    return LanguageTypeKind::ReactiveList;
   }
   static constexpr auto EnumMaximum(InlineSlotKind /*unused*/) {
     return InlineSlotKind::NullableDouble;
@@ -439,6 +440,7 @@ struct WireRecords {
   static constexpr auto EnumMaximum(frontend::BindingKind /*unused*/) {
     return frontend::BindingKind::Constant;
   }
+  static constexpr auto EnumMaximum(Reactivity /*unused*/) { return Reactivity::Computed; }
   static constexpr auto EnumMaximum(DeclarationKind /*unused*/) {
     return DeclarationKind::EnumMember;
   }
@@ -449,13 +451,13 @@ struct WireRecords {
     return NativeProgramMode::Reloadable;
   }
   static constexpr auto EnumMaximum(reflection::TypeKind /*unused*/) {
-    return reflection::TypeKind::Never;
+    return reflection::TypeKind::ReactiveList;
   }
   static constexpr auto EnumMaximum(reflection::MemberKind /*unused*/) {
     return reflection::MemberKind::EnumMember;
   }
   static constexpr auto EnumMaximum(frontend::TypeName::Kind /*unused*/) {
-    return frontend::TypeName::Kind::Parameter;
+    return frontend::TypeName::Kind::ReactiveList;
   }
   static constexpr auto EnumMaximum(frontend::ReflectionMemberKind /*unused*/) {
     return frontend::ReflectionMemberKind::EnumMember;

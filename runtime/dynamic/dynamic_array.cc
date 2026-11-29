@@ -14,6 +14,7 @@
 #include "base/execution_status.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/reactivity/list.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
@@ -47,7 +48,7 @@ OperationResult CheckCallback(const TypeSignature& callback,
                               ArrayAlgorithm algorithm,
                               Value receiver,
                               const TypeConstraint& accumulator) {
-  const auto* layout = Heap::ArrayTypeOf(*receiver.AsObject());
+  const auto* layout = Heap::TypeOf(receiver).array;
   const auto element = layout->value_type();
   const TypeConstraint integer{.kind = ValueKind::Integer};
   const auto array = Heap::TypeOf(receiver);
@@ -148,7 +149,7 @@ OperationResult InitializeOutput(Isolate& isolate,
   std::optional<TypeConstraint> type;
   if (algorithm == ArrayAlgorithm::Filter) {
     const auto receiver = Heap::ValueSlots(plan)[kReceiver];
-    const auto* layout = Heap::ArrayTypeOf(*receiver.AsObject());
+    const auto* layout = Heap::TypeOf(receiver).array;
     auto selected = layout->value_type();
     const auto narrowed = signature.narrowed_parameter;
     if (narrowed && (selected.IsDynamic() || narrowed->IsSubtypeOf(selected))) {
@@ -188,7 +189,9 @@ std::expected<DynamicArrayPreparation, ExecutionStatus> PrepareDynamicArray(
   if (!receiver.IsObject() || !decoded) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  const auto length = Heap::ArrayLength(*receiver.AsObject());
+  const auto length = Heap::KindOf(*receiver.AsObject()) == ObjectKind::ReactiveList
+                          ? ReactiveList::Length(isolate, *receiver.AsObject())
+                          : Heap::ArrayLength(*receiver.AsObject()).transform_error(ArrayExecutionStatus);
   if (!length) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
@@ -236,7 +239,7 @@ std::expected<DynamicArrayInvocation, ExecutionStatus> PrepareDynamicArrayInvoca
   const auto slots = Heap::ValueSlots(*input.front().AsObject());
   const auto algorithm = static_cast<ArrayAlgorithm>(slots.subspan(kAlgorithm).front().AsInteger());
   const auto callback = slots.subspan(kCallback).front();
-  const auto* source = Heap::ArrayTypeOf(*slots.subspan(kReceiver).front().AsObject());
+  const auto* source = Heap::TypeOf(slots[kReceiver]).array;
   auto& arguments = *slots.subspan(kArguments).front().AsObject();
   const auto count = *Heap::ArrayLength(arguments);
   for (std::uint32_t index = 0; index < count; ++index) {
@@ -291,7 +294,7 @@ std::expected<Value, ExecutionStatus> AppendDynamicArrayValue(Heap& heap,
                                                               std::span<const Value> input) {
   const auto slots = Heap::ValueSlots(*input.front().AsObject());
   auto& output = *slots[kOutput].AsObject();
-  const auto* source = Heap::ArrayTypeOf(*slots[kReceiver].AsObject());
+  const auto* source = Heap::TypeOf(slots[kReceiver]).array;
   auto value = input[1];
   if (source->element.IsDynamic()) {
     value = UnboxDynamicValue(value, Heap::ArrayTypeOf(output)->element);

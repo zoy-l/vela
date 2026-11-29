@@ -18,6 +18,7 @@
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/field_storage.h"
+#include "runtime/heap/instance_storage.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 

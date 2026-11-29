@@ -651,7 +651,7 @@ TypeChecker::Type TypeChecker::CheckMethodReceiver(const Expression& expression,
       receiver.kind == Type::Kind::Timer || receiver.kind == Type::Kind::CancellationToken) {
     return CheckAsyncMethod(expression, receiver);
   }
-  if (receiver.kind == Type::Kind::Array) {
+  if (receiver.kind == Type::Kind::Array || receiver.kind == Type::Kind::ReactiveList) {
     return CheckArrayMethod(expression, receiver, expected);
   }
   if (receiver.kind == Type::Kind::Set || receiver.kind == Type::Kind::Map) {
@@ -850,7 +850,12 @@ TypeChecker::Type TypeChecker::LookupName(const Expression& expression, const Ty
   if (local != nullptr) {
     CaptureLocal(expression, *local);
     const auto* refined = refinements_.Find(local->id);
-    return refined == nullptr ? local->type : *refined;
+    const auto type = refined == nullptr ? local->type : *refined;
+    if (local->reactivity == Reactivity::Computed) {
+      // 计算体不能改响应式源，但可经同步回调修改普通可变捕获。
+      refinements_.Erase(unstable_captures_);
+    }
+    return type;
   }
   if (globals_.contains(expression.text)) {
     return ResolveGlobal(expression.text);
@@ -904,6 +909,11 @@ void TypeChecker::BeginScope() {
 void TypeChecker::EndScope() {
   for (const auto& [name, binding] : scopes_.back()) {
     refinements_.Invalidate(binding.id);
+    if (binding.reactivity == Reactivity::Signal) {
+      signal_bindings_.erase(binding.id);
+    } else if (binding.reactivity == Reactivity::Computed) {
+      computed_bindings_.erase(binding.id);
+    }
   }
   scopes_.pop_back();
 }
@@ -912,7 +922,8 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
                                                            const Type& type,
                                                            SourceLocation location,
                                                            BindingKind kind,
-                                                           const void* declaration) {
+                                                           const void* declaration,
+                                                           Reactivity reactivity) {
   auto& scope = scopes_.back();
   if (name == kReceiverName) {
     AddDiagnostic(location, "'this' is reserved for the method receiver");
@@ -924,6 +935,7 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
                                                                .kind = kind,
                                                                .id = binding_id,
                                                                .scope = scopes_.size() - 1,
+                                                               .reactivity = reactivity,
                                                            });
   if (!inserted) {
     AddDiagnostic(location, "duplicate local name '" + std::string(name) + "'");
@@ -931,12 +943,16 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
   }
   if (captured_declarations_.mutables.contains(declaration)) {
     captured_mutables_.insert(binding_id);
-    if (captured_declarations_.assigned.contains(declaration)) {
+    if (reactivity == Reactivity::None && captured_declarations_.assigned.contains(declaration)) {
       unstable_captures_.insert(binding_id);
     }
   }
   if (declaration != nullptr) {
     facts_.bindings.emplace(declaration, binding_id);
+  }
+  if (reactivity != Reactivity::None) {
+    facts_.reactive_bindings.emplace(binding_id, reactivity);
+    (reactivity == Reactivity::Signal ? signal_bindings_ : computed_bindings_).insert(binding_id);
   }
   return &binding->second;
 }
@@ -947,39 +963,47 @@ bool TypeChecker::IsAssignable(const Expression& expression) {
 }
 
 void TypeChecker::CheckVariableDeclaration(const Statement& statement) {
+  if (statement.reactivity == Reactivity::Signal) {
+    PreferReactiveListLiterals(*statement.expression);
+  }
   const bool inferred = statement.type.kind == TypeName::Kind::Inferred;
   Type type = inferred ? InvalidType() : ResolveType(statement.type, VoidTypePolicy::Forbidden);
-  const Type initializer = CheckExpression(*statement.expression, inferred ? nullptr : &type);
-  if (!inferred) {
+  const bool computed = statement.reactivity == Reactivity::Computed;
+  const Type initializer =
+      CheckExpression(*statement.expression, inferred || computed ? nullptr : &type);
+  const Type payload = computed && initializer.kind == Type::Kind::Function
+                           ? function_types_.at(initializer.name).return_type
+                           : initializer;
+  if (!inferred && !computed) {
     RecordConversion(*statement.expression, type, initializer);
   }
   if (inferred) {
-    type = initializer;
+    type = payload;
   }
   if (type.kind == Type::Kind::Void) {
     AddDiagnostic(statement.location, "void is not a value type");
   }
-  const bool valid = IsValid(type) && IsValid(initializer);
-  const bool assignable = valid && CanAssign(type, initializer);
+  const bool valid = IsValid(type) && IsValid(payload);
+  const bool assignable = valid && CanAssign(type, payload);
   if (valid && !assignable) {
     AddDiagnostic(statement.location, "cannot initialize '" + TypeNameFor(type) + "' with '" +
-                                          TypeNameFor(initializer) + "'");
+                                          TypeNameFor(payload) + "'");
   }
-  const auto constant = statement.binding == BindingKind::Constant
+  const auto constant = statement.binding == BindingKind::Constant && !computed
                             ? EvaluateConstant(*statement.expression)
                             : std::nullopt;
   const auto condition = assignable && type.kind == Type::Kind::Bool && !type.nullable &&
-                                 statement.binding == BindingKind::Constant
+                                 statement.binding == BindingKind::Constant && !computed
                              ? CaptureCondition(*statement.expression)
                              : nullptr;
   facts_.local_types.insert_or_assign(&statement, type);
-  const auto* local =
-      DeclareLocal(statement.name, type, statement.location, statement.binding, &statement);
+  const auto* local = DeclareLocal(statement.name, type, statement.location, statement.binding,
+                                   &statement, statement.reactivity);
   if (local == nullptr) {
     return;
   }
   if (assignable) {
-    RefineAssignedLocal(*local, initializer);
+    RefineAssignedLocal(*local, payload);
   }
   if (condition) {
     refinements_.SetCondition(local->id, condition);
@@ -1064,8 +1088,9 @@ TypeChecker::Type TypeChecker::CheckIndex(const Expression& expression) {
   if (CheckReceiverNullability(expression, object) == CheckStatus::Failed) {
     return InvalidType();
   }
-  if (object.kind != Type::Kind::Array && object.kind != Type::Kind::String &&
-      object.kind != Type::Kind::ByteArray && object.kind != Type::Kind::RegExpMatch) {
+  if (object.kind != Type::Kind::Array && object.kind != Type::Kind::ReactiveList &&
+      object.kind != Type::Kind::String && object.kind != Type::Kind::ByteArray &&
+      object.kind != Type::Kind::RegExpMatch) {
     AddDiagnostic(expression.location,
                   "indexing requires an array, ByteArray, string, or RegExpMatch");
   }
@@ -1081,7 +1106,7 @@ TypeChecker::Type TypeChecker::CheckIndex(const Expression& expression) {
     Type result{.kind = Type::Kind::Int, .name = kIntTypeName};
     return expression.null_safe ? NullableType(result) : result;
   }
-  if (object.kind != Type::Kind::Array) {
+  if (object.kind != Type::Kind::Array && object.kind != Type::Kind::ReactiveList) {
     return InvalidType();
   }
   auto result = array_elements_.at(object.name);
@@ -1091,16 +1116,20 @@ TypeChecker::Type TypeChecker::CheckIndex(const Expression& expression) {
   return result;
 }
 
-TypeChecker::Type TypeChecker::CheckArrayLiteral(const Expression& expression,
-                                                 const Type* expected) {
-  Type element_type;
-  if (expected != nullptr && expected->kind == Type::Kind::Dynamic) {
-    element_type = *expected;
+void TypeChecker::PreferReactiveListLiterals(const Expression& expression) {
+  if (expression.kind == Expression::Kind::ArrayLiteral) {
+    reactive_list_literals_.insert(&expression);
+  } else if (expression.kind == Expression::Kind::Conditional) {
+    PreferReactiveListLiterals(*expression.left);
+    PreferReactiveListLiterals(*expression.right);
+  } else if (expression.kind == Expression::Kind::Match) {
+    for (const auto& arm : expression.arms) {
+      PreferReactiveListLiterals(*arm.value);
+    }
   }
-  if (expected != nullptr && expected->kind == Type::Kind::Array) {
-    const auto array = NonNullable(*expected);
-    element_type = array_elements_.at(array.name);
-  }
+}
+
+TypeChecker::Type TypeChecker::CheckArrayElements(const Expression& expression, Type element_type) {
   const bool has_context = IsValid(element_type);
   for (const auto& element : expression.elements) {
     const Type actual = CheckExpression(*element, IsValid(element_type) ? &element_type : nullptr);
@@ -1119,13 +1148,33 @@ TypeChecker::Type TypeChecker::CheckArrayLiteral(const Expression& expression,
                     "array element type does not match '" + TypeNameFor(element_type) + "'");
     }
   }
+  return element_type;
+}
+
+TypeChecker::Type TypeChecker::CheckArrayLiteral(const Expression& expression,
+                                                 const Type* expected) {
+  Type element_type;
+  const bool reactive = expected != nullptr && (expected->kind == Type::Kind::Array ||
+                                                expected->kind == Type::Kind::ReactiveList)
+                            ? expected->kind == Type::Kind::ReactiveList
+                            : reactive_list_literals_.contains(&expression);
+  if (!reactive && expected != nullptr && expected->kind == Type::Kind::Dynamic) {
+    element_type = *expected;
+  }
+  if (expected != nullptr &&
+      (expected->kind == Type::Kind::Array || expected->kind == Type::Kind::ReactiveList)) {
+    const auto array = NonNullable(*expected);
+    element_type = array_elements_.at(array.name);
+  }
+  element_type = CheckArrayElements(expression, element_type);
   if (!IsValid(element_type)) {
     if (expression.elements.empty()) {
-      AddDiagnostic(expression.location, "empty array requires an expected array type");
+      AddDiagnostic(expression.location, reactive ? "empty Reactive.list requires an element type"
+                                                  : "empty array requires an expected array type");
     }
     return InvalidType();
   }
-  return ArrayType(element_type);
+  return reactive ? ReactiveListType(element_type) : ArrayType(element_type);
 }
 
 TypeChecker::Type TypeChecker::CheckUnary(const Expression& expression) {
@@ -1133,6 +1182,7 @@ TypeChecker::Type TypeChecker::CheckUnary(const Expression& expression) {
   operand = ParameterCapability(operand, expression.operand->location);
   if (expression.operation == TokenKind::PlusPlus ||
       expression.operation == TokenKind::MinusMinus) {
+    static_cast<void>(CheckAssignedBinding(*expression.operand));
     CheckBuiltinAssignment(*expression.operand);
     if (!IsAssignable(*expression.operand)) {
       AddDiagnostic(expression.operand->location, "increment operand is not assignable");
@@ -1140,6 +1190,7 @@ TypeChecker::Type TypeChecker::CheckUnary(const Expression& expression) {
     if (expression.operand->kind == Expression::Kind::Member) {
       CheckMemberAssignment(*expression.operand);
     }
+    InvalidateReactiveWrite(*expression.operand);
   }
   if (expression.operation == TokenKind::Bang) {
     CheckBooleanOperand(*expression.operand, operand, "'!' requires a bool operand");
@@ -1179,14 +1230,30 @@ TypeChecker::Type TypeChecker::CheckConditional(const Expression& expression,
                                                 const Type* expected) {
   const auto condition = CheckExpression(*expression.operand, nullptr);
   CheckBooleanOperand(*expression.operand, condition, "conditional condition must be bool");
-  const auto true_branch = refinements_.BeginBranch();
-  RefineCondition(*expression.operand, ConditionTruth::AlwaysTrue);
-  auto when_true = CheckExpression(*expression.left, expected);
-  auto true_facts = refinements_.Capture(true_branch);
-  const auto false_branch = refinements_.BeginBranch();
-  RefineCondition(*expression.operand, ConditionTruth::AlwaysFalse);
-  auto when_false = CheckExpression(*expression.right, expected);
-  const auto false_facts = refinements_.Capture(false_branch);
+  const auto check_branch = [&](const Expression& branch, ConditionTruth truth,
+                                const Type* context) {
+    const auto transaction = refinements_.BeginBranch();
+    RefineCondition(*expression.operand, truth);
+    const auto type = CheckExpression(branch, context);
+    return std::pair{type, refinements_.Capture(transaction)};
+  };
+  // 先取得无需上下文的分支证据，再检查空字面量或未定型回调；两条分支的流事实仍独立。
+  const bool defer_true = expected == nullptr && !CanCheckExpression(*expression.left, nullptr) &&
+                          CanCheckExpression(*expression.right, nullptr);
+  const auto& first = defer_true ? *expression.right : *expression.left;
+  const auto& second = defer_true ? *expression.left : *expression.right;
+  auto first_checked = check_branch(
+      first, defer_true ? ConditionTruth::AlwaysFalse : ConditionTruth::AlwaysTrue, expected);
+  const auto* context = expected;
+  if (context == nullptr && IsValid(first_checked.first) && !CanCheckExpression(second, nullptr)) {
+    context = &first_checked.first;
+  }
+  auto second_checked = check_branch(
+      second, defer_true ? ConditionTruth::AlwaysTrue : ConditionTruth::AlwaysFalse, context);
+  const auto& when_true = defer_true ? second_checked.first : first_checked.first;
+  const auto& when_false = defer_true ? first_checked.first : second_checked.first;
+  auto& true_facts = defer_true ? second_checked.second : first_checked.second;
+  const auto& false_facts = defer_true ? first_checked.second : second_checked.second;
   const bool true_completes = ExpressionCanComplete(*expression.left);
   const bool false_completes = ExpressionCanComplete(*expression.right);
   refinements_.MergeAlternatives(true_facts, false_facts,
@@ -1231,6 +1298,7 @@ TypeChecker::Type TypeChecker::CheckCompoundAssignment(const Expression& express
   if (expression.left->kind == Expression::Kind::Member) {
     CheckMemberAssignment(*expression.left);
   }
+  InvalidateReactiveWrite(*expression.left);
   if (left.kind == Type::Kind::Dynamic || right.kind == Type::Kind::Dynamic) {
     RecordConversion(*expression.right, left, right);
     if (binding) {
@@ -1504,6 +1572,7 @@ TypeChecker::Type TypeChecker::CheckAssignment(const Expression& expression) {
   RecordConversion(value, left, right);
   const bool valid = IsValid(left) && IsValid(right);
   const bool assignable = valid && CanAssign(left, right);
+  InvalidateReactiveWrite(target);
   if (binding) {
     RefineAssignedLocal(*binding, assignable ? right : InvalidType());
   }
@@ -1573,6 +1642,10 @@ TypeChecker::CheckStatus TypeChecker::CheckAssignmentTarget(const Expression& ta
 TypeChecker::CheckStatus TypeChecker::CheckConstFieldAssignment(const Expression& member,
                                                                 const ClassInfo::Field& field,
                                                                 MemberWrite mode) {
+  if (field.declaration->reactivity == Reactivity::Computed) {
+    AddDiagnostic(member.location, "cannot assign to computed field '" + member.text + "'");
+    return CheckStatus::Failed;
+  }
   if (field.binding != BindingKind::Constant) {
     return CheckStatus::Succeeded;
   }

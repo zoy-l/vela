@@ -1,10 +1,13 @@
 #include "runtime/native/native_operations.h"
+#include "base/reactivity.h"
+#include "runtime/reactivity/context.h"
 #include "runtime/reflection/script_reflection.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -26,6 +29,10 @@
 #include "runtime/native/native_dynamic.h"
 #include "runtime/native/native_instance.h"
 #include "runtime/native/native_json.h"
+#include "runtime/native/native_program_state.h"
+#include "runtime/reactivity/native_fields.h"
+#include "runtime/reactivity/native_list.h"
+#include "runtime/reactivity/native_watch.h"
 #include "runtime/regexp/regexp.h"
 #include "runtime/strings/string.h"
 #include "runtime/strings/string_byte_operations.h"
@@ -78,6 +85,39 @@ std::expected<Value, ExecutionStatus> ExecuteNativeRegExp(NativeExecution& execu
   }
   return NativeLibraryResult(
       execution, ExecuteRegExpBuiltin(builtin, arguments, execution.isolate().heap(), layout));
+}
+
+std::optional<std::expected<Value, ExecutionStatus>> ExecuteReactiveBuiltin(
+    NativeExecution& execution,
+    Builtin builtin,
+    std::span<const Value> decoded) {
+  if (IsReactiveListBuiltin(builtin)) {
+    return ExecuteReactiveListBuiltin(execution.isolate(), builtin, decoded);
+  }
+  if (builtin == Builtin::ReactiveWatch) {
+    return CreateReactiveWatch(execution, decoded[0], decoded[1],
+                               static_cast<std::uint32_t>(decoded[2].AsInteger()));
+  }
+  if (builtin == Builtin::ReactiveDispose) {
+    DisposeReactiveWatch(execution, *decoded[0].AsObject());
+    return Value::Null();
+  }
+  if (builtin == Builtin::ReactiveReadField || builtin == Builtin::ReactiveReadComputed ||
+      builtin == Builtin::ReactiveReadComputedField ||
+      builtin == Builtin::ReactiveReadStorageField || builtin == Builtin::ReactiveWriteField ||
+      builtin == Builtin::ReactiveInitializeField) {
+    return ExecuteReactiveField(execution, builtin, decoded);
+  }
+  if (builtin == Builtin::ReactiveUpdate) {
+    auto& context = execution.isolate().reactivity();
+    const auto entered = ReactiveUpdateScope::Enter(context);
+    if (!entered) {
+      return std::unexpected(entered.error());
+    }
+    const auto value = InvokeNativeCallable(execution, decoded.front());
+    return value;
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -142,6 +182,13 @@ extern "C" HeapObject* vela_native_v10_new_array(NativeExecution* execution,
   return execution->isolate().heap().AllocateArray(*type, static_cast<std::size_t>(length));
 }
 
+extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* execution,
+                                                        NativeArrayLayoutIndex index,
+                                                        std::uint64_t length) noexcept {
+  const auto* type = execution->instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
+  return execution->isolate().heap().AllocateReactiveList(*type, static_cast<std::size_t>(length));
+}
+
 extern "C" std::uint8_t vela_native_v1_new_collection(NativeExecution* execution,
                                                       std::uint32_t index,
                                                       NativeValue* result) noexcept {
@@ -189,6 +236,31 @@ extern "C" void vela_native_v11_map_get(HeapObject* map,
   *result = EncodeNativeValue(Heap::LoadMapValue(*map, DecodeNativeValue(*key)));
 }
 
+extern "C" void vela_native_v1_integer_map_get(HeapObject* map,
+                                               std::int64_t key,
+                                               NativeValue* result) noexcept {
+  *result = EncodeNativeValue(Heap::LoadMapValue(*map, key));
+}
+
+extern "C" void vela_native_v1_string_map_get(HeapObject* map,
+                                              StringObject* key,
+                                              NativeValue* result) noexcept {
+  *result = EncodeNativeValue(Heap::LoadMapValue(*map, key));
+}
+
+extern "C" void vela_native_v1_struct_map_get(const NativeProgramState* program,
+                                              HeapObject* map,
+                                              std::uint32_t type,
+                                              const Value* fields,
+                                              NativeValue* result) noexcept {
+  if (fields == nullptr) {
+    *result = EncodeNativeValue(Heap::LoadMapValue(*map, Value::Null()));
+    return;
+  }
+  const auto& layout = *program->layouts.classes.at(type);
+  *result = EncodeNativeValue(Heap::LoadMapValue(*map, layout, {fields, layout.field_count()}));
+}
+
 extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
                                                 HeapObject* map,
                                                 const NativeValue* key,
@@ -196,6 +268,32 @@ extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
   const auto inserted = execution->isolate().heap().StoreMapValue(*map, DecodeNativeValue(*key),
                                                                   DecodeNativeValue(*value));
   return ToNativeStatus(inserted);
+}
+
+extern "C" std::uint8_t vela_native_v1_collection_has(const HeapObject* collection,
+                                                      const NativeValue* key) noexcept {
+  return Heap::HasTypedCollectionKey(*collection, DecodeNativeValue(*key)) ? 1 : 0;
+}
+
+extern "C" std::uint8_t vela_native_v1_integer_collection_has(const HeapObject* collection,
+                                                              std::int64_t key) noexcept {
+  return Heap::HasTypedCollectionKey(*collection, key) ? 1 : 0;
+}
+
+extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* collection,
+                                                             StringObject* key) noexcept {
+  return Heap::HasTypedCollectionKey(*collection, key) ? 1 : 0;
+}
+
+extern "C" std::uint8_t vela_native_v1_struct_collection_has(const NativeProgramState* program,
+                                                             const HeapObject* collection,
+                                                             std::uint32_t type,
+                                                             const Value* fields) noexcept {
+  if (fields == nullptr) {
+    return Heap::HasTypedCollectionKey(*collection, Value::Null()) ? 1 : 0;
+  }
+  const auto& layout = *program->layouts.classes.at(type);
+  return Heap::HasTypedCollectionKey(*collection, layout, {fields, layout.field_count()}) ? 1 : 0;
 }
 
 extern "C" std::uint8_t vela_native_v1_string_int_map_get(HeapObject* map,
@@ -282,11 +380,14 @@ extern "C" std::uint8_t vela_native_v1_builtin(NativeExecution* execution,
     decoded.subspan(index).front() = DecodeNativeValue(input.subspan(index).front());
   }
   auto& heap = execution->isolate().heap();
+  if (const auto reactive = ExecuteReactiveBuiltin(*execution, builtin, decoded)) {
+    return StoreNativeResult(result, *reactive);
+  }
   if (builtin == Builtin::Reflection || builtin == Builtin::ReflectionTypeInfo) {
     return StoreNativeResult(result, ExecuteNativeReflection(*execution, builtin, decoded));
   }
   if (builtin >= Builtin::DynamicBinary && builtin <= Builtin::DynamicIndexWrite) {
-    return StoreNativeResult(result, ExecuteDynamicValue(builtin, decoded, heap));
+    return StoreNativeResult(result, ExecuteDynamicValue(builtin, decoded, execution->isolate()));
   }
   if (builtin == Builtin::DynamicAsync) {
     return StoreNativeResult(result, ExecuteNativeDynamicAsync(*execution, decoded));

@@ -144,6 +144,7 @@ def compiler_build_identity() -> str:
     paths = {ROOT / "DEPS", ROOT / "BUILD.gn", ROOT / "tools" / "config.py",
              ROOT / "tools" / "llvm.py",
              ROOT / "tools" / "llvm_support_archive.py",
+             ROOT / "tools" / "native_query_bitcode.py",
              ROOT / "third_party" / "BUILD.gn"}
     paths.update({ROOT / "third_party/unicode_data/manifest.json", ROOT / "tools/unicode_case.py"})
     paths.update((ROOT / "third_party").glob("*.gni"))

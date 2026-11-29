@@ -113,7 +113,8 @@ void NativeControl::ExitInitialization() noexcept {
 }
 
 bool NativeControl::CanPublish() const noexcept {
-  return !IsStopRequested() && !HasHostBorrow() && !IsInitializing();
+  return !IsStopRequested() && !HasHostBorrow() && !IsInitializing() &&
+         queue_->control.reactive_scopes == 0;
 }
 
 bool NativeControl::IsInitializing() const noexcept {

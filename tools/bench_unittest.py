@@ -640,7 +640,7 @@ class BenchmarkReportTest(unittest.TestCase):
              {"benchmarks": reflection_samples(7)[1]}, "Runtime reflection (Release)"),
             ("--native-compare", "vela_aot_benchmarks", "^native/",
              {"benchmarks": native_samples(7)}, "Baseline JIT native ns"),
-            ("--jit-compare", "vela_aot_benchmarks", "^(aot/(native|cpp)/|hot/steady/)",
+            ("--jit-compare", "vela_aot_benchmarks", "^(aot/(native|cpp)/[^/]+/[0-9]+/real_time$|hot/steady/)",
              reloadable_samples(7), "Fresh-Isolate setup"),
             ("--gc-report", "vela_benchmarks", "^gc/cohort/",
              {"benchmarks": gc_samples(7)}, "Vela GC: complete incremental collection cycles"),

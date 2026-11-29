@@ -38,24 +38,6 @@ void ClassLayout::BindValueFields(std::vector<ValueField> fields) {
   value_fields_ = std::move(fields);
 }
 
-std::span<std::byte> ObjectFieldStorage(HeapObject& object) noexcept {
-  if (object.layout->storage() == ClassStorage::Reloadable) {
-    return static_cast<InstanceStorage*>(object.native_payload())->fields();
-  }
-  const auto header = std::as_writable_bytes(std::span(&object, 1));
-  return {header.subspan(object.inline_field_offset).data(),
-          FieldStorage::Size(object.auxiliary_length)};
-}
-
-std::span<const std::byte> ObjectFieldStorage(const HeapObject& object) noexcept {
-  if (object.layout->storage() == ClassStorage::Reloadable) {
-    return static_cast<const InstanceStorage*>(object.native_payload())->fields();
-  }
-  const auto header = std::as_bytes(std::span(&object, 1));
-  return {header.subspan(object.inline_field_offset).data(),
-          FieldStorage::Size(object.auxiliary_length)};
-}
-
 InstanceStorage* Heap::AllocateInstanceStorage(std::uint32_t count) noexcept {
   static_assert(sizeof(std::size_t) > sizeof(count));
   const auto bytes = InstanceFieldBytes(count);
@@ -122,10 +104,6 @@ std::optional<Value> Heap::GetField(const HeapObject& object, std::uint32_t inde
     return std::nullopt;
   }
   return LoadField(object, index);
-}
-
-Value Heap::LoadField(const HeapObject& object, std::uint32_t index) noexcept {
-  return FieldStorage::Load(ObjectFieldStorage(object), object.layout->field_count(), index);
 }
 
 std::expected<Value, ExecutionStatus> Heap::ReadValueField(HeapObject& object,

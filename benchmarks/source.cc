@@ -3,6 +3,7 @@
 #include <string>
 #include <string_view>
 
+#include "base/native_program_mode.h"
 #include "benchmark/benchmark.h"
 
 #include <utility>
@@ -28,13 +29,16 @@ std::optional<std::string> LoadBenchmarkSource(benchmark::State& state, std::str
 
 std::unique_ptr<runtime::NativeInstance> CompileBenchmarkSource(benchmark::State& state,
                                                                 std::string_view source,
-                                                                runtime::Isolate& isolate) {
+                                                                runtime::Isolate& isolate,
+                                                                NativeCodeTier tier) {
   auto compiler = compiler::jit::Compiler::Create();
   if (!compiler) {
     state.SkipWithError(frontend::DiagnosticsText(compiler.error()));
     return nullptr;
   }
-  auto compiled = compiler::jit::CompileSource(**compiler, source);
+  auto compiled = compiler::jit::CompileSource(
+      **compiler, source,
+      {.diagnostics = {}, .compilation = {.tier = tier}, .reflection = {}, .imports = {}});
   if (!compiled.Succeeded()) {
     state.SkipWithError(frontend::DiagnosticsText(compiled.diagnostics));
     return nullptr;

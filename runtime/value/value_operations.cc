@@ -2,10 +2,8 @@
 #include "runtime/reflection/reflection_handle.h"
 
 #include <array>
-#include <cmath>
 #include <cstdint>
 #include <expected>
-#include <functional>
 #include <limits>
 #include <utility>
 
@@ -25,38 +23,11 @@ std::expected<std::uint32_t, ExecutionStatus> ArrayIndex(std::int64_t index) {
   return static_cast<std::uint32_t>(index);
 }
 
-template <class DoubleEquality>
-bool IsEqualObjectWithDouble(const HeapObject& left,
-                             const HeapObject& right,
-                             const DoubleEquality& equal) noexcept;
+}  // namespace
 
-template <class DoubleEquality>
-bool IsEqualWithDouble(Value left, Value right, const DoubleEquality& equal) noexcept {
-  const auto kind = left.kind();
-  if (kind != right.kind()) {
-    return false;
-  }
-  switch (kind) {
-    case ValueKind::Null:
-      return true;
-    case ValueKind::Boolean:
-      return left.AsBoolean() == right.AsBoolean();
-    case ValueKind::Integer:
-      return left.AsInteger() == right.AsInteger();
-    case ValueKind::Double:
-      return equal(left.AsDouble(), right.AsDouble());
-    case ValueKind::String:
-      return IsEqualString(*left.AsString(), *right.AsString());
-    case ValueKind::Object:
-      return IsEqualObjectWithDouble(*left.AsObject(), *right.AsObject(), equal);
-  }
-  std::unreachable();
-}
-
-template <class DoubleEquality>
-bool IsEqualObjectWithDouble(const HeapObject& left,
+bool internal::IsEqualObject(const HeapObject& left,
                              const HeapObject& right,
-                             const DoubleEquality& equal) noexcept {
+                             ValueEquality equality) noexcept {
   const auto* layout = Heap::ClassOf(left);
   if (layout != nullptr && layout->IsStruct()) {
     const auto* right_layout = Heap::ClassOf(right);
@@ -64,7 +35,7 @@ bool IsEqualObjectWithDouble(const HeapObject& left,
       return false;
     }
     for (std::uint32_t field = 0; field < layout->field_count(); ++field) {
-      if (!IsEqualWithDouble(Heap::LoadField(left, field), Heap::LoadField(right, field), equal)) {
+      if (!IsEqualValue(Heap::LoadField(left, field), Heap::LoadField(right, field), equality)) {
         return false;
       }
     }
@@ -85,8 +56,6 @@ bool IsEqualObjectWithDouble(const HeapObject& left,
   return false;
 }
 
-}  // namespace
-
 std::expected<Value, ExecutionStatus> AllocatedValue(HeapObject* object) noexcept {
   if (object == nullptr) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
@@ -105,18 +74,8 @@ std::int64_t EnumOrdinal(const HeapObject& object) noexcept {
   return Heap::LoadField(object, 0).AsInteger();
 }
 
-bool IsEqualValue(Value left, Value right) noexcept {
-  return IsEqualWithDouble(left, right, std::equal_to<double>{});
-}
-
 bool IsEqualObject(const HeapObject& left, const HeapObject& right) noexcept {
-  return IsEqualObjectWithDouble(left, right, std::equal_to<double>{});
-}
-
-bool IsSameValueZero(Value left, Value right) noexcept {
-  return IsEqualWithDouble(left, right, [](double first, double second) {
-    return first == second || (std::isnan(first) && std::isnan(second));
-  });
+  return internal::IsEqualObject(left, right, internal::ValueEquality::Language);
 }
 
 std::expected<Value, ExecutionStatus> ConcatenateValues(Heap& heap, Value left, Value right) {

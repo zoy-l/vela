@@ -40,11 +40,12 @@ std::string ContractText(const TypeName& type,
       // 方法上界可引用所属 class 的参数；两层作用域分别以前缀区分，不依赖参数名。
       return (type.parameter.owner == owner ? "#" : "^#") + std::to_string(type.parameter.index);
     case Kind::Named:
+    case Kind::ReactiveList:
     case Kind::Generic: {
       const auto origin = origins.find(type.name);
       auto text = origin == origins.end() ? type.name
                                           : origin->second.module_uri + "::" + origin->second.name;
-      if (type.kind == Kind::Generic) {
+      if (type.kind == Kind::Generic || type.kind == Kind::ReactiveList) {
         text += '<';
         for (std::size_t index = 0; index < type.arguments.size(); ++index) {
           text += (index == 0 ? "" : ", ") + ContractText(type.arguments.at(index), owner, origins);

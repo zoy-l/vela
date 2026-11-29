@@ -36,6 +36,7 @@ void NameRoot(NativeTypeBlueprint& description) {
   using Kind = layout::Type::Kind;
   switch (type.kind) {
     case Kind::Array:
+    case Kind::ReactiveList:
       description.layouts.arrays[type.index].name = name;
       break;
     case Kind::Set:
@@ -54,16 +55,27 @@ void NameRoot(NativeTypeBlueprint& description) {
 
 }  // namespace
 
-NativeTypeBlueprint DescribeNativeArray(NativeType element) {
+namespace {
+NativeTypeBlueprint DescribeNativeSequence(NativeType element, layout::Type::Kind kind) {
   NativeTypeBlueprint result;
   const auto imported = Import(result, element);
   result.type = layout::Type{
-      .kind = layout::Type::Kind::Array,
+      .kind = kind,
       .index = static_cast<std::uint32_t>(result.layouts.arrays.size()),
   };
   result.layouts.arrays.push_back({.name = {}, .element = imported});
   NameRoot(result);
   return result;
+}
+
+}  // namespace
+
+NativeTypeBlueprint DescribeNativeArray(NativeType element) {
+  return DescribeNativeSequence(element, layout::Type::Kind::Array);
+}
+
+NativeTypeBlueprint DescribeNativeReactiveList(NativeType element) {
+  return DescribeNativeSequence(element, layout::Type::Kind::ReactiveList);
 }
 
 NativeTypeBlueprint DescribeNativeCollection(NativeType key, std::optional<NativeType> value) {

@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -67,6 +68,7 @@
 #include "compiler/native/local_ssa.h"
 #include "compiler/native/loop_cloning.h"
 #include "compiler/native/memory_regions.h"
+#include "compiler/native/strided_bounds.h"
 #include "runtime/value/value.h"
 
 namespace vela::compiler::native {
@@ -846,10 +848,13 @@ llvm::LoadInst* ArrayLengthLoad(llvm::Value* value) {
   return length;
 }
 
+using StridedBoundsMap = llvm::DenseMap<llvm::CondBrInst*, StridedBounds>;
+
 struct StripMinePlan final {
   CountedLoop counted;
   RecheckedBounds rechecked;
   llvm::LoadInst* array_length = nullptr;
+  StridedBoundsMap strided_bounds;
 };
 
 llvm::Value* ArrayLengthOwner(llvm::LoadInst& length) {
@@ -886,7 +891,9 @@ std::optional<unsigned> CheckedArrayIndexEdge(llvm::CondBrInst& branch,
 
 void FindRecheckedBounds(StripMinePlan& plan,
                          const BoundedRegion& region,
-                         llvm::AAResults& aliases) {
+                         llvm::AAResults& aliases,
+                         llvm::AssumptionCache& assumptions,
+                         llvm::DominatorTree& dominators) {
   const auto& counted = plan.counted;
   auto* snapshot = ArrayLengthLoad(counted.bound);
   const auto& loop = *counted.loop;
@@ -908,13 +915,21 @@ void FindRecheckedBounds(StripMinePlan& plan,
     }
     if (ready) {
       plan.rechecked.try_emplace(branch, *ready);
+    } else if (counted.direction == 1) {
+      if (const auto strided =
+              AnalyzeStridedBounds(*branch, *counted.index, loop, assumptions, dominators)) {
+        plan.strided_bounds.try_emplace(branch, *strided);
+        plan.rechecked.try_emplace(branch, strided->ready_edge);
+      }
     }
   }
 }
 
 std::optional<StripMinePlan> PlanStripMining(const CountedLoop& counted,
                                              const BoundedRegion& region,
-                                             llvm::AAResults& aliases) {
+                                             llvm::AAResults& aliases,
+                                             llvm::AssumptionCache& assumptions,
+                                             llvm::DominatorTree& dominators) {
   const auto& loop = *counted.loop;
   const auto* header = loop.getHeader();
   // 分块边界会重新执行循环条件；条件前不得存在可观察的写入或调用。
@@ -925,8 +940,12 @@ std::optional<StripMinePlan> PlanStripMining(const CountedLoop& counted,
       })) {
     return std::nullopt;
   }
-  StripMinePlan plan{.counted = counted, .rechecked = RecheckedBounds{}};
-  FindRecheckedBounds(plan, region, aliases);
+  StripMinePlan plan{
+      .counted = counted,
+      .rechecked = RecheckedBounds{},
+      .strided_bounds = StridedBoundsMap{},
+  };
+  FindRecheckedBounds(plan, region, aliases, assumptions, dominators);
   const auto& guards = region.guards;
   if (guards.empty()) {
     return plan;
@@ -1130,6 +1149,33 @@ void StripMineBoundedLoop(const StripMinePlan& plan,
   llvm::IRBuilder<>(exit).CreateBr(outer);
   auto* more = counted.direction == 1 ? guard.CreateICmpSLT(start, full_bound)
                                       : guard.CreateICmpSGT(start, full_bound);
+  if (!plan.strided_bounds.empty()) {
+    auto* last = guard.CreateSub(bound, guard.getInt64(1));
+    more = guard.CreateAnd(more, guard.CreateICmpSGE(start, guard.getInt64(0)));
+    for (const auto& [checked, proof] : plan.strided_bounds) {
+      llvm::ValueToValueMapTy at_last;
+      at_last[counted.index] = last;
+      auto* condition_at_last = CopyPollCondition(checked->getCondition(), loop, placeholder,
+                                                  at_last, region.projections);
+      for (const auto& [original, copied] : at_last) {
+        if (copied != original) {
+          llvm::Value* projected_value = copied;
+          if (auto* projected = llvm::dyn_cast<llvm::Instruction>(projected_value);
+              projected != nullptr && projected->getParent() == outer) {
+            projected->dropPoisonGeneratingFlags();
+          }
+        }
+      }
+      guard.SetInsertPoint(placeholder);
+      if (proof.ready_edge != 0) {
+        condition_at_last = guard.CreateNot(condition_at_last);
+      }
+      // uint32 长度域同时限制乘法的最大索引，不能让地址偏移回绕后误通过上界。
+      auto* no_wrap = guard.CreateICmpULE(
+          last, guard.getInt64(std::numeric_limits<std::uint32_t>::max() / proof.stride));
+      more = guard.CreateAnd(more, guard.CreateAnd(no_wrap, condition_at_last));
+    }
+  }
   if (auto* snapshot = plan.array_length) {
     // 旧长度只用于计数。轮询可能改变数组，必须在每个片段入口重新读取当前长度。
     auto* length = guard.CreateAlignedLoad(snapshot->getType(), snapshot->getPointerOperand(),
@@ -1215,6 +1261,51 @@ void StripMineLatchCountedLoop(llvm::Loop& loop,
   RemoveBoundedPolls(region.polls, mapped);
 }
 
+bool CanMovePolls(const llvm::Loop& loop, const BoundedRegion& region) {
+  const auto& polls = region.polls;
+  if (polls.empty() && std::ranges::none_of(region.guards, &BoundedPoll::guarded_poll)) {
+    return false;
+  }
+  llvm::SmallPtrSet<llvm::Value*, kInlineGuardValues> copied;
+  return std::ranges::all_of(polls, [&](const auto& poll) {
+    return CanCopyCondition(poll.branch->getCondition(), loop, copied, region.projections,
+                            [](const auto&) { return true; });
+  });
+}
+
+bool HasElementReduction(const std::optional<CountedLoop>& shape) {
+  if (!shape) {
+    return false;
+  }
+  const auto& counted = *shape;
+  const auto& loop = *counted.loop;
+  if (std::distance(loop.getHeader()->phis().begin(), loop.getHeader()->phis().end()) != 2) {
+    return false;
+  }
+  for (auto& phi : loop.getHeader()->phis()) {
+    if (&phi == counted.index) {
+      continue;
+    }
+    const auto update = MatchUpdate(phi.getIncomingValueForBlock(loop.getLoopLatch()), loop);
+    if (!update || update->call->getIntrinsicID() != llvm::Intrinsic::sadd_with_overflow) {
+      return false;
+    }
+    auto* left = update->call->getArgOperand(0);
+    auto* term = update->call->getArgOperand(1);
+    if (term == &phi) {
+      std::swap(left, term);
+    }
+    if (const auto* reversed = llvm::dyn_cast<llvm::IntrinsicInst>(term);
+        reversed != nullptr && reversed->getIntrinsicID() == llvm::Intrinsic::bswap) {
+      term = reversed->getArgOperand(0);
+    }
+    const auto* element = llvm::dyn_cast<llvm::LoadInst>(term);
+    return left == &phi && element != nullptr && element->isSimple() &&
+           HasStorageTag(*element, MemoryRegion::Elements);
+  }
+  return false;
+}
+
 class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
  public:
   static llvm::PreservedAnalyses run(llvm::Function& function,
@@ -1223,6 +1314,7 @@ class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
     auto& dominators = analyses.getResult<llvm::DominatorTreeAnalysis>(function);
     auto& evolution = analyses.getResult<llvm::ScalarEvolutionAnalysis>(function);
     auto& aliases = analyses.getResult<llvm::AAManager>(function);
+    auto& assumptions = analyses.getResult<llvm::AssumptionAnalysis>(function);
     struct Plan final {
       llvm::Loop* loop;
       llvm::Value* bounded;
@@ -1236,13 +1328,7 @@ class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
     FindGuardFailureBlocks(function, failures);
     for (auto* loop : loops.getLoopsInPreorder()) {
       auto region = FindBoundedRegion(*loop, failures);
-      auto& polls = region.polls;
-      llvm::SmallPtrSet<llvm::Value*, kInlineGuardValues> copied;
-      if ((polls.empty() && std::ranges::none_of(region.guards, &BoundedPoll::guarded_poll)) ||
-          !std::ranges::all_of(polls, [&](const auto& poll) {
-            return CanCopyCondition(poll.branch->getCondition(), *loop, copied, region.projections,
-                                    [](const auto&) { return true; });
-          })) {
+      if (!CanMovePolls(*loop, region)) {
         continue;
       }
       llvm::SmallPtrSet<llvm::Value*, kInlineGuardValues> stable;
@@ -1250,9 +1336,13 @@ class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
         continue;
       }
       const auto counted = MatchCountedLoop(*loop, dominators, &stable);
-      const auto limit = NativePollBudget(region.instructions);
-      auto strip_mine =
-          counted && limit != 0 ? PlanStripMining(*counted, region, aliases) : std::nullopt;
+      // 逐项受查求和可在后续阶段先做窄域试算；失败后仍会执行原循环，
+      // 因此生产片段时即为两次遍历预留同一个免轮询预算。
+      const auto passes = HasElementReduction(counted) ? 2U : 1U;
+      const auto limit = NativePollBudget(region.instructions) / passes;
+      auto strip_mine = counted && limit != 0
+                            ? PlanStripMining(*counted, region, aliases, assumptions, dominators)
+                            : std::nullopt;
       if (strip_mine) {
         plans.push_back({
             .loop = loop,

@@ -1,6 +1,7 @@
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_deoptimization.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -836,8 +837,10 @@ std::expected<Value, ExecutionStatus> NativeDispatch::LoadFieldAt(NativeExecutio
   const NativeInstanceScope scope(execution, instance);
   storage.SetFieldState(slot, FieldState::Initializing);
   NativeValue result;
+  const auto& target = instance.image().function(initializer);
+  const std::array arguments{EncodeNativeValue(anchor)};
   const auto status = static_cast<ExecutionStatus>(
-      instance.image().function(initializer).entry(&execution, nullptr, 0, &result));
+      target.entry(&execution, arguments.data(), target.hidden_parameters, &result));
   if (status != ExecutionStatus::Returned) {
     storage.SetFieldState(slot, FieldState::Uninitialized);
     return std::unexpected(status);

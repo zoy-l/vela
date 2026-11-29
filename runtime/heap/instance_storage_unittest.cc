@@ -51,7 +51,10 @@ TEST(InstanceStorageTest, NestedStructSnapshotsReportOomAndWritesTraceReferenceL
                   InlineSlotKind::Integer,
               },
       });
-  outer->BindValueFields({{.offset = 0, .layout = nested, .nullable = true}, {.offset = 3}});
+  outer->BindValueFields({
+      {.offset = 0, .layout = nested, .nullable = true, .declaration = {}},
+      {.offset = 3, .declaration = {}},
+  });
   std::array values{Value::Object(heap.AllocateInstance(*outer)), Value::Null(), Value::Null()};
   ASSERT_NE(values[0].AsObject(), nullptr);
   const RootRange roots(heap, values.data(), values.size());

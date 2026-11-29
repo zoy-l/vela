@@ -99,7 +99,9 @@ def extract_sdk(archive: Path, destination: Path) -> None:
 
 def validate_sdk(directory: Path, version: str) -> None:
     llvm_tools(directory)
-    for relative in ("bin/" + executable_name("llvm-config"), "include/llvm/IR/Module.h",
+    for relative in ("bin/" + executable_name("llvm-config"),
+                     "bin/" + executable_name("llvm-link"),
+                     "bin/" + executable_name("llvm-extract"), "include/llvm/IR/Module.h",
                      "include/clang/Tooling/Tooling.h",
                      f"lib/clang/{version.split('.')[0]}/include/stddef.h"):
         if not (directory / relative).is_file():
@@ -194,7 +196,7 @@ def link_configuration() -> dict[str, str | list[str]]:
                 raise RuntimeError(f"Unmanaged LLVM system library: {argument}")
         return checked, system
 
-    core = ("core", "passes", "nativecodegen")
+    core = ("core", "passes", "nativecodegen", "bitreader", "linker")
     libraries, system = select(core)
     jit_libraries, jit_system = select(core + ("orcjit", "orcdebugging", "jitlink",
                                              "orctargetprocess"))

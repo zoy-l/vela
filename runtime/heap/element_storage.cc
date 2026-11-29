@@ -8,6 +8,7 @@
 
 #include "base/inline_layout.h"
 #include "runtime/heap/field_storage.h"
+#include "runtime/heap/instance_storage.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"

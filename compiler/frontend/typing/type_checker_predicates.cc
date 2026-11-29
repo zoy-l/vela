@@ -36,7 +36,8 @@ void TypeChecker::RefinePredicateCall(const Expression& condition, ConditionTrut
       return;
     }
     const auto* binding = LookupLocal(argument.text);
-    if (binding == nullptr || unstable_captures_.contains(binding->id)) {
+    if (binding == nullptr || unstable_captures_.contains(binding->id) ||
+        signal_bindings_.contains(binding->id) || computed_bindings_.contains(binding->id)) {
       return;
     }
     const auto binding_id = binding->id;
@@ -44,7 +45,7 @@ void TypeChecker::RefinePredicateCall(const Expression& condition, ConditionTrut
     if (!narrowed) {
       return;
     }
-    AssignmentEffects later;
+    AssignmentEffects later(captured_declarations_);
     for (const auto& following : std::span(condition.arguments).subspan(index + 1)) {
       CollectAssignments(*following.value, later);
     }

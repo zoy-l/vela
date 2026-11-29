@@ -47,6 +47,18 @@ NATIVE_BASELINES = {
 }
 
 
+def benchmark_option(arguments: list[str], name: str, default: str) -> str:
+    value = default
+    for index, argument in enumerate(arguments):
+        if argument == f'--{name}':
+            if index + 1 == len(arguments):
+                raise ValueError(f'--{name} requires a value')
+            value = arguments[index + 1]
+        elif argument.startswith(f'--{name}='):
+            value = argument.partition('=')[2]
+    return value
+
+
 def variation(values: list[float]) -> str:
     return f"{stdev(values) / mean(values):.1%}" if len(values) > 1 else "-"
 
@@ -138,7 +150,7 @@ def append_temporary_object_allocations(lines: list[str], rows: dict[str, list[d
 
 
 def aot_comparison_report(report: dict, expected_cases: list[str], repetitions: int) -> str:
-    pattern = re.compile(r"^aot/(native|cpp|first_native)/([^/]+)/(\d+)/real_time$")
+    pattern = re.compile(r"^aot/(native|cpp|first_native)/(.+)/(\d+)/real_time$")
     if not expected_cases or any(pattern.fullmatch(name) is None for name in expected_cases):
         raise ValueError("No supported AOT comparison cases selected")
     rows = iteration_rows(report, expected_cases, repetitions)

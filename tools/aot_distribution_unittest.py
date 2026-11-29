@@ -72,7 +72,7 @@ class NativeDistributionTest(unittest.TestCase):
     def test_existing_language_corpus_matches_jit(self) -> None:
         categories = [
             "class", "constructor_reference", "constructor_initialization", "default_parameter", "interface", "generic", "generic_method", "test_sources", "global", "exception", "dynamic_array",
-            "double", "numeric_conversion", "byte_data", "collection", "function_value",
+            "double", "numeric_conversion", "byte_data", "collection", "reactivity", "reactivity_list", "function_value",
             "builtin_function_value", "string", "regexp", "json", "typed_json", "standard_library", "async_contract",
             "language_basics", "control_flow", "match", "cast", "optimization", "recursion",
         ]

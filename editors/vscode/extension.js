@@ -65,6 +65,7 @@ class Connection {
     }}).then(reply => {
       if (reply.capabilities.positionEncoding !== "utf-16") throw new Error("Server did not select UTF-16 positions.");
       this.notify("initialized", {});
+      return reply.capabilities;
     });
   }
   fail(error) {
@@ -159,7 +160,7 @@ function editorRange(range) {
 
 const isVela = document => document.languageId === "vela" && document.uri.scheme === "file";
 
-function registerSymbolProviders(context, client, flush) {
+function registerSymbolProviders(context, client, flush, legend) {
   async function query(documents, method, params, token) {
     if (token.isCancellationRequested) return;
     const document = documents[0];
@@ -176,8 +177,7 @@ function registerSymbolProviders(context, client, flush) {
   const linksChanged = new vscode.EventEmitter();
   const tokensChanged = new vscode.EventEmitter();
   const tokenLegend = new vscode.SemanticTokensLegend(
-    ["class", "interface", "enum", "type", "typeParameter", "enumMember", "struct", "variable", "parameter"],
-    ["declaration", "defaultLibrary", "readonly"]);
+    legend.tokenTypes, legend.tokenModifiers);
   context.subscriptions.push(
     linksChanged,
     tokensChanged,
@@ -320,7 +320,7 @@ async function runFile() {
   catch (error) { await vscode.window.showErrorMessage(`Unable to run Vela: ${error.message}`); }
 }
 
-function activate(context) {
+async function activate(context) {
   const output = vscode.window.createOutputChannel("Vela");
   const diagnostics = vscode.languages.createDiagnosticCollection("vela");
   context.subscriptions.push(output, diagnostics,
@@ -333,9 +333,9 @@ function activate(context) {
   }
   const { root, executable } = runtime;
   connection = new Connection(executable, root, output, diagnostics);
+  const capabilities = await connection.ready;
   context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider("sdk", {
     async provideTextDocumentContent(uri, token) {
-      await connection.ready;
       return connection.request("vela/sdkSource", { uri: uri.toString() }, token);
     }
   }));
@@ -344,7 +344,6 @@ function activate(context) {
   const report = error => output.appendLine(error.message);
   const open = async document => {
     if (!isVela(document)) return;
-    await connection.ready;
     if (document.isClosed) return;
     const uri = document.uri.toString();
     if (opened.has(uri)) return;
@@ -364,7 +363,7 @@ function activate(context) {
     connection.notify("textDocument/didChange", { textDocument: { uri, version: document.version },
       contentChanges: [{ text: document.getText() }] });
   };
-  const refreshLinks = registerSymbolProviders(context, connection, flush);
+  const refreshLinks = registerSymbolProviders(context, connection, flush, capabilities.semanticTokensProvider.legend);
   for (const document of vscode.workspace.textDocuments) open(document).catch(report);
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument(document => {
@@ -395,16 +394,15 @@ function activate(context) {
   );
   const changed = uri => {
     if (opened.has(uri.toString())) return;
-    connection.ready.then(() => {
+    try {
       connection.notify("workspace/didChangeWatchedFiles", {
         changes: [{ uri: uri.toString(), type: 2 }]
       });
       refreshLinks();
-    }).catch(report);
+    } catch (error) { report(error); }
   };
   const watcher = vscode.workspace.createFileSystemWatcher("**/*.vela");
   context.subscriptions.push(watcher, watcher.onDidChange(changed), watcher.onDidCreate(changed), watcher.onDidDelete(changed));
-  connection.ready.catch(report);
 }
 
 async function deactivate() { await connection?.stop(); }

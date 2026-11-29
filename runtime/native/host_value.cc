@@ -14,6 +14,7 @@
 #include "runtime/heap/field_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/heap/host_root.h"
+#include "runtime/heap/instance_storage.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/handle_access.h"
 #include "runtime/native/host_callback.h"
@@ -52,6 +53,26 @@ Error CaptureHostError(runtime::Isolate& isolate,
 Error CaptureHostError(runtime::NativeExecution& execution, ExecutionStatus status) {
   return CaptureHostError(execution.isolate(), status, execution.ExceptionPayload(),
                           execution.FailureDiagnostic(status));
+}
+
+ExecutionStatus RestoreHostError(runtime::NativeExecution& execution, Error error) {
+  const auto status = error.status;
+  if (status == ExecutionStatus::OutOfMemory) {
+    execution.AbortWithOutOfMemory();
+    return status;
+  }
+  if (status == ExecutionStatus::ExecutionStopped) {
+    return status;
+  }
+  if (!error.payload.IsEmpty()) {
+    const auto& payload = HandleAccess::ReadErrorPayload(error);
+    if (&payload.isolate() != &execution.isolate()) {
+      return execution.HandleFailure(ExecutionStatus::InvalidIsolate,
+                                     "host error belongs to another isolate: " + error.message);
+    }
+    return execution.RestoreHostError(std::move(error));
+  }
+  return execution.HandleFailure(status, error.message);
 }
 
 void StoreHostResult(runtime::Heap& heap, runtime::Value& output, runtime::Value value) noexcept {

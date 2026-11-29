@@ -1,0 +1,253 @@
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <vela/entry.h>
+#include <vela/error.h>
+#include <vela/handles.h>
+#include <vela/reactivity.h>
+#include <vela/types.h>
+
+#include "base/native_program_mode.h"
+#include "compiler/development/development_session.h"
+#include "compiler/test_support/checkpoint_publication.h"
+#include "compiler/test_support/development_test_support.h"
+#include "runtime/async/future.h"
+#include "runtime/isolate/isolate.h"
+#include "runtime/native/handle_access.h"
+#include "runtime/reactivity/context.h"
+
+namespace vela::compiler::jit {
+namespace {
+
+constexpr std::int64_t kReplacementOffset = 100;
+
+std::string ReactiveSource(std::int64_t offset, std::string_view extra_field = {}) {
+  return "class Model { " + std::string(extra_field) + R"(
+  signal value: int = 1;
+  signal items: Reactive.list<int> = [1];
+  computed doubled: int = this.value * 2;
+}
+const model = Model();
+let subscription: WatchSubscription? = null;
+let delivered = 0;
+func read(): int { return model.doubled + )" +
+         std::to_string(offset) + R"(; }
+func changed(current: int, previous: int): void { delivered = current + previous + )" +
+         std::to_string(offset) + R"(; }
+export func start(): void {
+  subscription = Reactive.watch(() => model.doubled, changed);
+}
+export func makeRead(): () => int { return read; }
+export func list(): Reactive.list<int> { return model.items; }
+export func change(): void {
+  Reactive.update(() => { model.value = 2; model.items.push(2); });
+}
+export func notified(): int { return delivered; }
+func checkpoint(): void {}
+export func batched(): int {
+  Reactive.update(() => {
+    model.value = 3;
+    checkpoint();
+    model.value = 4;
+    model.items.push(4);
+  });
+  return model.doubled;
+}
+)";
+}
+
+class ReactiveReloadTest : public testing::TestWithParam<NativeCodeTier> {
+ protected:
+  void SetUp() override {
+    DevelopmentOptions options;
+    options.gc_threshold = 1;
+    options.compilation.tier = GetParam();
+    auto session = DevelopmentSession::Create("main.vela", {}, std::move(options));
+    ASSERT_TRUE(session);
+    session_ = std::move(*session);
+  }
+  DevelopmentResult Update(std::string source) {
+    const auto revision = session_->snapshot()->revision;
+    return test::ApplyUpdate(
+        *session_,
+        {
+            .base_revision = revision,
+            .changes = {{.path = "main.vela", .text = std::move(source)}},
+            .added_roots = {},
+        },
+        revision == 0 ? DevelopmentOperation::Load : DevelopmentOperation::HotReload);
+  }
+  DevelopmentSession& session() { return *session_; }
+
+ private:
+  std::unique_ptr<DevelopmentSession> session_;
+};
+
+TEST_P(ReactiveReloadTest, PreservesSourceListAndCallbackIdentitiesUntilExplicitReadRebinding) {
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(ReactiveSource(0))));
+  auto& owner = session().isolate();
+  ASSERT_TRUE(session().Invoke("main.vela", "start"));
+  HandleScope scope(owner);
+  using Read = Function<std::int64_t()>;
+  const auto factory = Entry<Read()>::Bind(owner.native_dispatch(), "main.vela", "makeRead");
+  ASSERT_TRUE(factory);
+  const auto read = factory->Call(scope);
+  ASSERT_TRUE(read);
+  const auto get_list =
+      Entry<vela::ReactiveList<std::int64_t>()>::Bind(owner.native_dispatch(), "main.vela", "list");
+  ASSERT_TRUE(get_list);
+  const auto original_list = get_list->Call(scope);
+  ASSERT_TRUE(original_list);
+  auto pull = vela::ReactiveListSubscription<std::int64_t>::Subscribe(scope, *original_list);
+  ASSERT_TRUE(pull);
+  const auto initial = pull->Next();
+  ASSERT_TRUE(initial);
+  ASSERT_TRUE(*initial);
+  const auto version = (**initial).end_version();
+  ASSERT_TRUE(pull->Acknowledge(version));
+  std::vector<std::int64_t> values;
+  auto binding = vela::ReactiveReadBinding<std::int64_t>::Subscribe(
+      scope, *read,
+      {
+          .commit = [&](HandleScope&, std::int64_t value) -> Result<ReactiveCommit> {
+            values.push_back(value);
+            return ReactiveCommit::Changed;
+          },
+          .effect = {},
+          .cleanup = {},
+      });
+  ASSERT_TRUE(binding);
+  EXPECT_EQ(owner.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  ASSERT_NO_FATAL_FAILURE(
+      test::ExpectAccepted(Update(ReactiveSource(kReplacementOffset, "prefix: int = 7;"))));
+  owner.heap().Collect();
+  const auto current_list = get_list->Call(scope);
+  ASSERT_TRUE(current_list);
+  EXPECT_EQ(internal::HandleAccess::Read(*original_list).AsObject(),
+            internal::HandleAccess::Read(*current_list).AsObject());
+  ASSERT_TRUE(session().Invoke("main.vela", "change"));
+  EXPECT_EQ(owner.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  EXPECT_EQ(values, (std::vector<std::int64_t>{2, 4}));
+  const auto notified = session().Invoke("main.vela", "notified");
+  ASSERT_TRUE(notified);
+  EXPECT_EQ(notified->AsInteger(), 6);
+  const auto delta = pull->Next();
+  ASSERT_TRUE(delta);
+  ASSERT_TRUE(*delta);
+  EXPECT_FALSE((**delta).IsInitial());
+  EXPECT_EQ((**delta).start_version(), version);
+  EXPECT_EQ((**delta).end_version(), version + 1);
+  ASSERT_TRUE(pull->Acknowledge((**delta).end_version()));
+  const auto replacement = factory->Call(scope);
+  ASSERT_TRUE(replacement);
+  ASSERT_TRUE(binding->Rebind(scope, *replacement));
+  EXPECT_EQ(owner.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  EXPECT_EQ(values, (std::vector<std::int64_t>{2, 4, 104}));
+}
+
+TEST_P(ReactiveReloadTest, ExistingComputedClosuresKeepTheirVersionAndNewInstancesUseTheNewBody) {
+  const auto source = [](std::string_view factor) {
+    return "class Model { signal value: int = 2; computed result: int = this.value * " +
+           std::string(factor) +
+           "; } const model = Model(); "
+           "export func keep(): int { return model.value; } "
+           "export func existing(): int { return model.result; } "
+           "export func fresh(): int { return Model().result; } "
+           "export func change(): void { Reactive.update(() => { model.value = 3; }); }";
+  };
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(source("2"))));
+  ASSERT_TRUE(session().Invoke("main.vela", "keep"));
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(source("3"))));
+  const auto existing = session().Invoke("main.vela", "existing");
+  ASSERT_TRUE(existing);
+  EXPECT_EQ(existing->AsInteger(), 4);
+  const auto fresh = session().Invoke("main.vela", "fresh");
+  ASSERT_TRUE(fresh);
+  EXPECT_EQ(fresh->AsInteger(), 6);
+  ASSERT_TRUE(session().Invoke("main.vela", "change"));
+  const auto changed = session().Invoke("main.vela", "existing");
+  ASSERT_TRUE(changed);
+  EXPECT_EQ(changed->AsInteger(), 6);
+}
+
+TEST_P(ReactiveReloadTest, RejectsReactiveQualificationPayloadAndContainerChanges) {
+  const auto source = [](std::string_view field) {
+    return "export class State { " + std::string(field) +
+           " } const state = State(); export func keep(): dynamic { return state; }";
+  };
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(source("signal value: int = 1;"))));
+  ASSERT_TRUE(session().Invoke("main.vela", "keep"));
+  for (const auto* field :
+       {"value: int = 1;", "computed value: int = 1;", "signal value: bool = true;"}) {
+    SCOPED_TRACE(field);
+    const auto result = Update(source(field));
+    EXPECT_EQ(result.status, DevelopmentStatus::RequiresReload) << result.message;
+    EXPECT_EQ(session().snapshot()->revision, 1U);
+  }
+}
+
+TEST_P(ReactiveReloadTest, RejectsListArrayReplacement) {
+  const auto source = [](std::string_view container) {
+    return "export class State { signal items: " + std::string(container) +
+           " = [1]; } const state = State(); export func keep(): dynamic { return state; }";
+  };
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(source("Reactive.list<int>"))));
+  ASSERT_TRUE(session().Invoke("main.vela", "keep"));
+  const auto replaced = Update(source("int[]"));
+  EXPECT_EQ(replaced.status, DevelopmentStatus::RequiresReload) << replaced.message;
+}
+
+TEST_P(ReactiveReloadTest, RejectsChangedStructPayloadLayouts) {
+  const std::string suffix =
+      " class State { signal point: Point; } const state = State(point: Point(x: 1)); "
+      "export func keep(): dynamic { return state; }";
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update("struct Point { x: int; }" + suffix)));
+  ASSERT_TRUE(session().Invoke("main.vela", "keep"));
+  const std::string replacement = "struct Point { x: int; y: int = 0; }" + suffix;
+  const auto result = Update(replacement);
+  EXPECT_EQ(result.status, DevelopmentStatus::RequiresReload) << result.message;
+}
+
+TEST_P(ReactiveReloadTest, HoldsPublicationUntilTheOutermostReactiveBatchIsSealed) {
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(ReactiveSource(0))));
+  auto candidate = session().Prepare(
+      {
+          .base_revision = session().snapshot()->revision,
+          .changes =
+              {
+                  {
+                      .path = "main.vela",
+                      .text = ReactiveSource(kReplacementOffset, "prefix: int = 7;"),
+                  },
+              },
+          .added_roots = {},
+      },
+      DevelopmentOperation::HotReload);
+  ASSERT_TRUE(candidate);
+  test::CheckpointPublication publication(session());
+  publication.Stage(std::move(*candidate));
+  session().SetDebugger(&publication);
+  const auto result = session().Invoke("main.vela", "batched");
+  session().SetDebugger(nullptr);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->AsInteger(), 8);
+  EXPECT_FALSE(publication.HasPending());
+  EXPECT_EQ(publication.result().status, DevelopmentStatus::WaitingForSafepoint);
+  EXPECT_EQ(session().Pump().status, DevelopmentStatus::Accepted);
+  EXPECT_EQ(session().snapshot()->revision, 2U);
+  EXPECT_EQ(session().isolate().reactivity().update_depth(), 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(NativeTiers,
+                         ReactiveReloadTest,
+                         testing::Values(NativeCodeTier::Baseline, NativeCodeTier::Optimized));
+
+}  // namespace
+}  // namespace vela::compiler::jit

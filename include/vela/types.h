@@ -29,6 +29,8 @@ struct Null;
 
 template <class T>
 struct Array;
+template <class T>
+struct ReactiveList;
 template <class K, class V>
 struct Map;
 template <class T>
@@ -76,6 +78,11 @@ inline constexpr bool kValueLogicalType = LogicalType<T>::kValid && !std::is_voi
 
 template <class T>
 struct LogicalType<Array<T>> {
+  static constexpr bool kValid = kValueLogicalType<T>;
+};
+
+template <class T>
+struct LogicalType<ReactiveList<T>> {
   static constexpr bool kValid = kValueLogicalType<T>;
 };
 template <class K, class V>
@@ -168,6 +175,17 @@ template <class T>
 struct ArrayType<Array<T>> {
   using Element = T;
   static constexpr bool kIsArray = true;
+};
+
+template <class T>
+struct ReactiveListType {
+  static constexpr bool kIsList = false;
+};
+
+template <class T>
+struct ReactiveListType<ReactiveList<T>> {
+  using Element = T;
+  static constexpr bool kIsList = true;
 };
 
 template <class T>

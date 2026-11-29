@@ -16,7 +16,6 @@ namespace {
 
 struct ByteView final {
   HeapObject* owner;
-  std::uint32_t offset;
 };
 
 }  // namespace
@@ -36,8 +35,7 @@ std::span<std::uint8_t> Heap::ByteArrayBytes(HeapObject& object) noexcept {
 
 std::span<std::uint8_t> Heap::ByteDataBytes(HeapObject& object) noexcept {
   assert(IsByteData(object));
-  const auto& view = *StorageAfter<ByteView>(object);
-  return ByteArrayBytes(*view.owner).subspan(view.offset, object.length);
+  return {static_cast<std::uint8_t*>(object.native_payload()), object.length};
 }
 
 HeapObject* Heap::AllocateByteArray(std::size_t length) noexcept {
@@ -57,7 +55,9 @@ HeapObject* Heap::AllocateByteData(HeapObject& owner, ByteViewRange range) noexc
   const auto size = sizeof(HeapObject) + sizeof(ByteView);
   return AllocateObject(ObjectKind::ByteData, size, [&owner, range](HeapObject& object) {
     object.length = range.length;
-    std::construct_at(StorageAfter<ByteView>(object), &owner, range.offset);
+    // ByteArray 不可调整长度，且 Heap 不移动对象；视图保根 owner 后可借用固定字节地址。
+    object.SetNativePayload(ByteArrayBytes(owner).subspan(range.offset).data());
+    std::construct_at(StorageAfter<ByteView>(object), &owner);
   });
 }
 

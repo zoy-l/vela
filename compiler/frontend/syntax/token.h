@@ -126,6 +126,7 @@ enum class TokenRole : std::uint8_t {
   ArrayDelimiter,
   EnumDelimiter,
   MatchDelimiter,
+  ReactiveDeclaration,
 };
 
 [[nodiscard]] constexpr bool IsStringToken(TokenKind kind) noexcept {

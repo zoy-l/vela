@@ -10,6 +10,7 @@
 
 #include "base/async_operation.h"
 #include "base/builtin.h"
+#include "base/byte_access.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
@@ -721,6 +722,16 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
       if (IsArrayMetadataRead(builtin)) {
         return {.may_fail = true, .reads_state = true};
       }
+      if (IsByteStorageAccess(builtin)) {
+        const auto* access = FindByteAccess(builtin);
+        // 固定长度字节存储的读写不调用用户代码，也不在成功路径分配或收集。
+        return {
+            .may_fail = true,
+            .reads_state = true,
+            .writes_state = builtin == Builtin::ByteArraySetIndex ||
+                            (access != nullptr && builtin == access->set),
+        };
+      }
       switch (builtin) {
         case Builtin::NumericToInt:
         case Builtin::ScalarTextLength:
@@ -844,6 +855,9 @@ bool RequiresValueBox(const Function& function, const Instruction& instruction) 
       return is_struct(instruction.lhs);
     case Opcode::BuiltinCall:
       for (RegisterId argument = 0; argument < CallArgumentCount(instruction); ++argument) {
+        if (argument == 1 && HasBorrowedCollectionKey(function, instruction)) {
+          continue;
+        }
         if (is_struct(instruction.lhs + argument)) {
           return true;
         }
@@ -855,6 +869,13 @@ bool RequiresValueBox(const Function& function, const Instruction& instruction) 
 }
 
 }  // namespace
+
+bool HasBorrowedCollectionKey(const Function& function, const Instruction& instruction) {
+  return !function.value_types.empty() &&
+         (IsBuiltinCall(instruction, Builtin::CollectionHas) ||
+          IsBuiltinCall(instruction, Builtin::MapGet)) &&
+         function.value_types.at(instruction.lhs + 1).value_layout != nullptr;
+}
 
 InstructionEffects AnalyzeEffects(const Function& function, const Instruction& instruction) {
   // 直接调用需要函数表来计算实参窗口；该分支无需分析接收者，不能传空表。

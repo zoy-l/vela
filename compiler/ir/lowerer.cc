@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include "base/builtin.h"
 #include "base/callable.h"
 #include "base/native_program_mode.h"
+#include "base/reactivity.h"
 #include "compiler/frontend/builtins/standard_environment.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
@@ -152,11 +154,50 @@ LoweringResult Lowerer::Lower() && {
     }
     program_.selector_declarations.at(selector) = declarations_->selectors.at(name);
   }
-  if (!model_.captured_mutables.empty()) {
-    class_ids_.emplace(kCaptureCellName, static_cast<ClassId>(program_.classes.size()));
+  const auto ordinary_cell = std::ranges::any_of(model_.captured_mutables, [&](const auto binding) {
+    return !model_.reactive_bindings.contains(binding);
+  });
+  const auto has_reactive_binding = [&](frontend::Reactivity kind) {
+    return std::ranges::any_of(model_.reactive_bindings,
+                               [kind](const auto& binding) { return binding.second == kind; });
+  };
+  const bool has_computed_field = std::ranges::any_of(source_.classes, [](const auto& owner) {
+    return std::ranges::any_of(owner.fields, [](const auto& field) {
+      return field.reactivity == frontend::Reactivity::Computed;
+    });
+  });
+  struct CellStorage final {
+    const char* name;
+    bool required;
+    std::uint32_t fields;
+  };
+  const std::array storage{
+      CellStorage{
+          .name = kCaptureCellName,
+          .required = ordinary_cell,
+          .fields = 1,
+      },
+      CellStorage{
+          .name = kSignalCellName,
+          .required = has_reactive_binding(frontend::Reactivity::Signal),
+          .fields = 1,
+      },
+      CellStorage{
+          .name = kComputedCellName,
+          .required = has_reactive_binding(frontend::Reactivity::Computed) || has_computed_field,
+          .fields = kComputedStorageFieldCount,
+      },
+  };
+  for (const auto& cell : storage) {
+    if (!cell.required) {
+      continue;
+    }
+    const auto* name = cell.name;
+    class_ids_.emplace(name, static_cast<ClassId>(program_.classes.size()));
     program_.classes.push_back({
-        .name = kCaptureCellName,
-        .field_types = {{.kind = frontend::TypeDescriptor::Kind::Class, .name = kCaptureCellName}},
+        .name = name,
+        .field_types = std::vector<frontend::TypeDescriptor>(
+            cell.fields, {.kind = frontend::TypeDescriptor::Kind::Class, .name = name}),
         .callable = std::nullopt,
         .interfaces = {},
         .dispatch_targets = {},
@@ -328,15 +369,21 @@ Class Lowerer::BuildClass(const frontend::Class& source_class,
   for (const auto& name : class_info.field_order) {
     const auto identity = declarations.fields.at(name);
     const auto& field = class_info.fields.at(name);
-    output_class.field_types.push_back(field.type);
+    output_class.field_types.push_back(
+        field.declaration->reactivity == frontend::Reactivity::Computed ? ComputedStorageType()
+                                                                        : field.type);
     const auto initializer = field_initializers_.find(identity);
     output_class.fields.push_back({
         .declaration = identity,
         .type = RegisterRuntimeType(field.type),
         .visibility = field.visibility,
         .binding = field.binding,
+        .reactivity = field.declaration->reactivity,
         .initializer =
             initializer == field_initializers_.end() ? kInvalidFunctionTarget : initializer->second,
+        .default_location = field.declaration->initializer != nullptr
+                                ? std::optional(field.declaration->initializer->location)
+                                : std::nullopt,
     });
   }
   return output_class;
@@ -464,9 +511,9 @@ void Lowerer::LowerCaptures(const frontend::Function& source,
   for (const auto& capture : lambda.captures) {
     const auto reg = AllocateRegister(source.location);
     RecordValueType(reg,
-                    capture.kind == frontend::BindingKind::Mutable
+                    capture.UsesCell()
                         ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Class,
-                                                   .name = kCaptureCellName,}
+                                                   .name = CaptureCellName(capture.reactivity),}
                         : capture.type);
     Emit({
         .opcode = Opcode::GetField,
@@ -475,11 +522,12 @@ void Lowerer::LowerCaptures(const frontend::Function& source,
         .index = offset,
         .location = source.location,
     });
-    offset += capture.kind == frontend::BindingKind::Mutable ? 1U : FieldSlotCount(capture.type);
+    offset += capture.UsesCell() ? 1U : FieldSlotCount(capture.type);
     scopes_.back().emplace(capture.name, Local{
                                              .reg = reg,
                                              .type = capture.type,
-                                             .cell = capture.kind == frontend::BindingKind::Mutable,
+                                             .cell = capture.UsesCell(),
+                                             .reactivity = capture.reactivity,
                                          });
     binding_registers_.emplace(capture.binding, reg);
   }
@@ -503,12 +551,12 @@ void Lowerer::LowerFunctionParameters(const frontend::Function& source,
   if (lambda != nullptr) {
     RecordValueType(0, model_.expression_types.at(lambda->expression));
   }
-  if (constructor != nullptr) {
-    // 初始化器只看声明处的全局环境；构造参数与 this 尚未发布到词法作用域。
-    LowerConstructorInitializers(*constructor);
-  }
   if (has_receiver) {
     DeclareLocal(frontend::kReceiverName, 0, owner_info->type, source.location, source.body.get());
+  }
+  if (constructor != nullptr) {
+    // 普通初值仍按声明环境绑定；内部接收者只供延迟 computed 捕获，构造形参尚未进入作用域。
+    LowerConstructorInitializers(*constructor);
   }
   if (lambda != nullptr) {
     LowerCaptures(source, *lambda);
@@ -1110,14 +1158,17 @@ Lowerer::LoweredValue Lowerer::LowerMemberAssignment(const frontend::Expression&
   }
   const auto& field = class_info.fields.at(class_info.FieldKey(left.text));
   const auto value = LowerExpression(right);
-  Emit({
-      .opcode = Opcode::SetField,
-      .dst = object.reg,
-      .lhs = value.reg,
-      .index = field.index,
-      .location = left.location,
-      .field_declaration = FieldDeclaration(object.type, field.index),
-  });
+  Emit(
+      {
+          .opcode = Opcode::SetField,
+          .dst = object.reg,
+          .lhs = value.reg,
+          .index = field.index,
+          .location = left.location,
+          .field_declaration = FieldDeclaration(object.type, field.index),
+      },
+      model_.initializing_signal_fields.contains(&left) ? FieldWrite::Initialization
+                                                        : FieldWrite::Mutation);
   return {.reg = value.reg, .type = field.type};
 }
 
@@ -1673,7 +1724,113 @@ void Lowerer::BindJump(std::size_t jump) {
       static_cast<std::uint32_t>(current_function_->instructions.size());
 }
 
-void Lowerer::Emit(Instruction instruction) {
+std::optional<Lowerer::ReactiveField> Lowerer::ReactiveFieldFor(
+    const Instruction& instruction) const {
+  if (instruction.opcode != Opcode::GetField && instruction.opcode != Opcode::SetField) {
+    return std::nullopt;
+  }
+  const auto receiver = instruction.opcode == Opcode::GetField ? instruction.lhs : instruction.dst;
+  const auto& type = current_function_->value_types.at(receiver);
+  if (type.name == kSignalCellName) {
+    return ReactiveField{.declaration = {}, .kind = frontend::Reactivity::Signal};
+  }
+  const auto* owner = FindClass(frontend::NonNullableTypeName(type));
+  if (owner == nullptr || owner->type.value_layout != nullptr) {
+    return std::nullopt;
+  }
+  const auto& field = owner->fields.at(owner->field_order.at(instruction.index));
+  if (field.declaration->reactivity == frontend::Reactivity::None) {
+    return std::nullopt;
+  }
+  return ReactiveField{
+      .declaration = program_.classes.at(class_ids_.at(owner->type.name))
+                         .fields.at(instruction.index)
+                         .declaration,
+      .kind = field.declaration->reactivity,
+  };
+}
+
+void Lowerer::EmitReactiveField(const Instruction& instruction,
+                                ReactiveField field,
+                                FieldWrite write) {
+  const auto location = instruction.location;
+  const auto identity = EmitTemporary({
+      .opcode = Opcode::LoadInt,
+      .immediate = std::bit_cast<std::int64_t>(field.declaration.value),
+      .location = location,
+  });
+  const auto receiver = instruction.opcode == Opcode::GetField ? instruction.lhs : instruction.dst;
+  const auto& receiver_type = current_function_->value_types.at(receiver);
+  const auto& owner =
+      program_.classes.at(class_ids_.at(frontend::NonNullableTypeName(receiver_type)));
+  const auto physical_slot = PhysicalFieldOffset(owner, instruction.index);
+  const auto slot =
+      EmitTemporary({.opcode = Opcode::LoadInt, .immediate = physical_slot, .location = location});
+  if (instruction.opcode == Opcode::GetField) {
+    const std::array arguments{instruction.lhs, identity, slot};
+    auto operation = field.kind == frontend::Reactivity::Computed
+                         ? Builtin::ReactiveReadComputedField
+                         : Builtin::ReactiveReadField;
+    if (write == FieldWrite::Initialization) {
+      operation = Builtin::ReactiveReadStorageField;
+    }
+    EmitBuiltinCall(operation, instruction.dst, arguments, location);
+    return;
+  }
+  const std::array arguments{instruction.dst, identity, slot, instruction.lhs};
+  const auto result = AllocateRegister(location);
+  EmitBuiltinCall(write == FieldWrite::Initialization ? Builtin::ReactiveInitializeField
+                                                      : Builtin::ReactiveWriteField,
+                  result, arguments, location);
+}
+
+Lowerer::Emission Lowerer::LowerReactiveListAccess(Instruction& instruction) {
+  if (instruction.opcode == Opcode::GetIndex || instruction.opcode == Opcode::SetIndex) {
+    const bool reading = instruction.opcode == Opcode::GetIndex;
+    const auto array = reading ? instruction.lhs : instruction.dst;
+    if (current_function_->value_types.at(array).kind ==
+        frontend::TypeDescriptor::Kind::ReactiveList) {
+      const std::array arguments{
+          array,
+          reading ? instruction.rhs : instruction.lhs,
+          instruction.rhs,
+      };
+      EmitBuiltinCall(reading ? Builtin::ReactiveListGet : Builtin::ReactiveListSet,
+                      reading ? instruction.dst : AllocateRegister(instruction.location),
+                      std::span(arguments).first(reading ? 2 : 3), instruction.location);
+      return Emission::Emitted;
+    }
+  }
+  if (instruction.opcode == Opcode::BuiltinCall &&
+      BuiltinArity(static_cast<Builtin>(instruction.index)) != 0 &&
+      !IsReactiveListBuiltin(static_cast<Builtin>(instruction.index)) &&
+      current_function_->value_types.at(instruction.lhs).kind ==
+          frontend::TypeDescriptor::Kind::ReactiveList) {
+    if (const auto list_builtin = ReactiveListBuiltin(static_cast<Builtin>(instruction.index))) {
+      instruction.index = static_cast<std::uint32_t>(*list_builtin);
+    }
+  }
+  return Emission::Pending;
+}
+
+void Lowerer::Emit(Instruction instruction, FieldWrite write) {
+  if (LowerReactiveListAccess(instruction) == Emission::Emitted) {
+    return;
+  }
+  if (instruction.opcode == Opcode::GetField &&
+      current_function_->value_types.at(instruction.lhs).name == kComputedCellName) {
+    const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = instruction.location});
+    const std::array arguments{instruction.lhs, zero, zero};
+    EmitBuiltinCall(Builtin::ReactiveReadComputed, instruction.dst, arguments,
+                    instruction.location);
+    return;
+  }
+  if (const auto field = ReactiveFieldFor(instruction);
+      field &&
+      (field->kind == frontend::Reactivity::Signal || instruction.opcode == Opcode::GetField)) {
+    EmitReactiveField(instruction, *field, write);
+    return;
+  }
   if (instruction.opcode == Opcode::GetIndex || instruction.opcode == Opcode::SetIndex ||
       (instruction.opcode == Opcode::BuiltinCall &&
        instruction.index == static_cast<std::uint32_t>(Builtin::ArrayPush))) {
@@ -1744,24 +1901,35 @@ void Lowerer::DeclareLocal(std::string_view name,
                            const frontend::TypeDescriptor& type,
                            frontend::SourceLocation location,
                            const void* declaration) {
-  RecordValueType(reg, type, ValueTypeRecording::Declare);
   const auto binding = model_.bindings.find(declaration);
   const auto binding_id = binding == model_.bindings.end() ? 0 : binding->second;
+  const auto reactive_binding = binding == model_.bindings.end()
+                                    ? model_.reactive_bindings.end()
+                                    : model_.reactive_bindings.find(binding_id);
+  const auto reactivity = reactive_binding == model_.reactive_bindings.end()
+                              ? frontend::Reactivity::None
+                              : reactive_binding->second;
+  if (reactivity != frontend::Reactivity::Computed) {
+    RecordValueType(reg, type, ValueTypeRecording::Declare);
+  }
   const bool cell =
-      binding != model_.bindings.end() && model_.captured_mutables.contains(binding_id);
+      binding != model_.bindings.end() &&
+      (model_.captured_mutables.contains(binding_id) || reactivity != frontend::Reactivity::None);
   if (cell) {
     const auto boxed = AllocateRegister(location);
     Emit({
         .opcode = Opcode::NewInstance,
         .dst = boxed,
-        .index = class_ids_.at(kCaptureCellName),
+        .index = class_ids_.at(CaptureCellName(reactivity)),
         .location = location,
     });
-    Emit({.opcode = Opcode::SetField, .dst = boxed, .lhs = reg, .location = location});
+    Emit({.opcode = Opcode::SetField, .dst = boxed, .lhs = reg, .location = location},
+         FieldWrite::Initialization);
     reg = boxed;
   }
   // 同作用域的名称唯一性由 checker 保证；这里只建立寄存器与绑定的对应关系。
-  scopes_.back().emplace(name, Local{.reg = reg, .type = type, .cell = cell});
+  scopes_.back().emplace(name,
+                         Local{.reg = reg, .type = type, .cell = cell, .reactivity = reactivity});
   if (binding != model_.bindings.end()) {
     binding_registers_.insert_or_assign(binding_id, reg);
   }
@@ -1885,14 +2053,25 @@ StructReceiver Lowerer::DescribeStructReceiver(const MutationTarget& target) {
     case MutationTarget::Kind::Global:
       place.kind = StructReceiver::Kind::Global;
       break;
-    case MutationTarget::Kind::Field:
+    case MutationTarget::Kind::Field: {
       place.kind = StructReceiver::Kind::Field;
       place.declaration = FieldDeclaration(target.receiver.type, target.slot);
+      const auto reactive = ReactiveFieldFor({
+          .opcode = Opcode::GetField,
+          .lhs = target.receiver.reg,
+          .index = target.slot,
+          .location = {},
+      });
+      if (reactive) {
+        place.reactivity = reactive->kind;
+        place.declaration = reactive->declaration;
+      }
       break;
+    }
     case MutationTarget::Kind::Index:
       place.kind = StructReceiver::Kind::Index;
       break;
-    case MutationTarget::Kind::Member:
+    case MutationTarget::Kind::DynamicPlace:
     case MutationTarget::Kind::Setter:
       std::unreachable();
   }
@@ -1908,7 +2087,7 @@ Lowerer::MutationTarget Lowerer::LowerMutationTarget(const frontend::Expression&
           .reg = local->reg,
           .type = local->cell
                       ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Class,
-                                                 .name = kCaptureCellName,}
+                                                 .name = CaptureCellName(local->reactivity),}
                       : local->type,
       };
       destination.value = ReadLocal(*local, target.location);
@@ -1954,6 +2133,17 @@ Lowerer::MutationTarget Lowerer::LowerMutationTarget(const frontend::Expression&
 Lowerer::MutationTarget Lowerer::LowerMemberMutationTarget(const frontend::Expression& target,
                                                            MutationAccess access) {
   MutationTarget destination;
+  if (IsDynamicMember(target)) {
+    destination.kind = MutationTarget::Kind::DynamicPlace;
+    destination.receiver.reg = LowerDynamicPlace(target);
+    destination.value.type = model_.expression_types.at(&target);
+    if (access == MutationAccess::Read) {
+      destination.value.reg = AllocateRegister(target.location);
+      const std::array arguments{destination.receiver.reg};
+      EmitBuiltinCall(Builtin::DynamicPlaceRead, destination.value.reg, arguments, target.location);
+    }
+    return destination;
+  }
   LoweredValue receiver;
   if (!model_.super_members.contains(&target) &&
       model_.expression_types.at(target.object.get()).value_layout != nullptr) {
@@ -1963,17 +2153,6 @@ Lowerer::MutationTarget Lowerer::LowerMemberMutationTarget(const frontend::Expre
     receiver = LowerMemberReceiver(target);
     receiver.reg =
         EmitTemporary({.opcode = Opcode::Move, .lhs = receiver.reg, .location = target.location});
-  }
-  if (receiver.type.kind == frontend::TypeDescriptor::Kind::Dynamic) {
-    const auto text = EmitStringConstant(target.text, target.location);
-    const auto value = AllocateRegister(target.location);
-    const std::array values{receiver.reg, text.reg};
-    EmitBuiltinCall(Builtin::DynamicMemberGet, value, values, target.location);
-    destination.kind = MutationTarget::Kind::Member;
-    destination.receiver = std::move(receiver);
-    destination.index = text.reg;
-    destination.value = {.reg = value, .type = model_.expression_types.at(&target)};
-    return destination;
   }
   const auto& owner = MemberClass(target, receiver.type);
   const auto field = owner.fields.find(owner.FieldKey(target.text));
@@ -2094,10 +2273,9 @@ void Lowerer::StoreMutationTarget(const MutationTarget& destination,
           .field_declaration = FieldDeclaration(receiver.type, destination.slot),
       });
       return;
-    case MutationTarget::Kind::Member: {
-      const std::array values{receiver.reg, destination.index, value};
-      const auto result = AllocateRegister(location);
-      EmitBuiltinCall(Builtin::DynamicMemberSet, result, values, location);
+    case MutationTarget::Kind::DynamicPlace: {
+      const std::array arguments{receiver.reg, value};
+      EmitBuiltinCall(Builtin::DynamicPlaceWrite, AllocateRegister(location), arguments, location);
       return;
     }
     case MutationTarget::Kind::Index:
@@ -2135,7 +2313,11 @@ Lowerer::LoweredValue Lowerer::ReadMutationTarget(const MutationTarget& target,
     case MutationTarget::Kind::Index:
       EmitIndexRead(value, receiver, target.index, location);
       break;
-    case MutationTarget::Kind::Member:
+    case MutationTarget::Kind::DynamicPlace: {
+      const std::array arguments{receiver.reg};
+      EmitBuiltinCall(Builtin::DynamicPlaceRead, value, arguments, location);
+      break;
+    }
     case MutationTarget::Kind::Setter:
       std::unreachable();
   }
@@ -2350,7 +2532,8 @@ Lowerer::LoweredValue Lowerer::LowerBinaryValue(const frontend::Expression& expr
       (left.type.nullable || right.type.nullable || left.type.kind == Kind::Null ||
        right.type.kind == Kind::Null || left.type.kind == Kind::Class ||
        left.type.kind == Kind::Interface || left.type.kind == Kind::Function ||
-       left.type.kind == Kind::Array || left.type.kind == Kind::Map || left.type.kind == Kind::Set ||
+       left.type.kind == Kind::Array || left.type.kind == Kind::ReactiveList ||
+       left.type.kind == Kind::Map || left.type.kind == Kind::Set ||
        left.type.kind == Kind::ByteArray || left.type.kind == Kind::ByteData ||
        left.type.kind == Kind::RegExp || left.type.kind == Kind::RegExpMatch)) {
     const auto result = AllocateRegister(expression.location);

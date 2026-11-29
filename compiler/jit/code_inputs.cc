@@ -131,6 +131,14 @@ std::vector<Fingerprint> ClassInputs(const ir::Program& program) {
       Put(fields, field.initializer);
       Put(fields, field.visibility);
       Put(fields, field.binding);
+      Put(fields, field.reactivity);
+      Put(fields, field.default_location.has_value());
+      if (field.default_location) {
+        const auto location = *field.default_location;
+        Put(fields, location.line);
+        Put(fields, location.column);
+        Put(fields, location.source_id);
+      }
     });
     Put(output, type.callable.has_value());
     if (type.callable) {
@@ -231,6 +239,7 @@ void Instruction(BinaryWriter& writer, const ir::Instruction& instruction) {
   Put(writer, instruction.completes_construction);
   Put(writer, instruction.no_normal_return);
   Put(writer, instruction.inline_value);
+  Put(writer, instruction.class_index_constant);
   Put(writer, instruction.struct_receiver != nullptr);
   if (instruction.struct_receiver) {
     const auto& place = *instruction.struct_receiver;
@@ -239,6 +248,7 @@ void Instruction(BinaryWriter& writer, const ir::Instruction& instruction) {
     Put(writer, place.index);
     Put(writer, place.slot);
     Put(writer, place.declaration.value_or(DeclarationId{}).value);
+    Put(writer, place.reactivity);
     Put(writer, place.type);
     Sequence(writer, place.fields, [](BinaryWriter& output, auto field) { Put(output, field); });
   }

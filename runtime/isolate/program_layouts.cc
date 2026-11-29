@@ -112,7 +112,9 @@ TypeConstraint LayoutInstantiation::Constraint(const layout::Type& type) {
       result.interface = interfaces_[type.index];
       break;
     case Kind::Array:
-      result.object_kind = ObjectKind::Array;
+    case Kind::ReactiveList:
+      result.object_kind = type.kind == Kind::ReactiveList ? ObjectKind::ReactiveList
+                                                          : ObjectKind::Array;
       result.array = Array(type.index);
       break;
     case Kind::Set:

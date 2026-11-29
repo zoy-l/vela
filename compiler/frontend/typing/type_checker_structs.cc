@@ -109,7 +109,8 @@ bool TypeChecker::IsMutableStructPlace(const Expression& expression) const {
     return global != globals_.end() && global->second.declaration->binding == BindingKind::Mutable;
   }
   if (expression.kind == Expression::Kind::Index) {
-    return facts_.expression_types.at(expression.object.get()).kind == Type::Kind::Array;
+    const auto kind = facts_.expression_types.at(expression.object.get()).kind;
+    return kind == Type::Kind::Array || kind == Type::Kind::ReactiveList;
   }
   if (expression.kind != Expression::Kind::Member) {
     return false;

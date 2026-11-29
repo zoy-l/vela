@@ -41,6 +41,7 @@ std::string_view ScalarTypeName(Type::Kind kind) noexcept {
     case Kind::Enum:
     case Kind::Interface:
     case Kind::Array:
+    case Kind::ReactiveList:
     case Kind::Set:
     case Kind::Map:
     case Kind::Function:
@@ -102,6 +103,7 @@ void AppendTypeKey(std::string& output, const Program& program, const Type& type
       AppendPart(output, program.interfaces.at(type.index));
       break;
     case Kind::Array:
+    case Kind::ReactiveList:
       AppendTypeKey(output, program, program.arrays.at(type.index).element);
       break;
     case Kind::Set:
@@ -198,6 +200,7 @@ bool IsSameType(const Program& left_program,
     case Kind::Interface:
       return left_program.interfaces.at(left.index) == right_program.interfaces.at(right.index);
     case Kind::Array:
+    case Kind::ReactiveList:
       return IsSameType(left_program, left_program.arrays.at(left.index).element, right_program,
                         right_program.arrays.at(right.index).element);
     case Kind::Set:
@@ -261,6 +264,7 @@ Type ImportType(Program& target, const Program& source, const Type& type) {
       target.interfaces.push_back(source.interfaces.at(type.index));
       break;
     }
+    case Kind::ReactiveList:
     case Kind::Array: {
       const auto element = ImportType(target, source, source.arrays.at(type.index).element);
       result.index = static_cast<std::uint32_t>(target.arrays.size());

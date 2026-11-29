@@ -47,6 +47,31 @@ For example:
 
 ## Other examples
 
+### Reactive state and lists
+
+[reactivity.vela](reactivity.vela) demonstrates local signals, expression and block
+computed declarations, instance fields, watch subscriptions and explicit disposal.
+Its counters start at one computation, one watch read and zero callbacks. Updating
+both dimensions in one `Reactive.update` produces one `area: 200 -> 1200` callback;
+the computation and read counts each become two. Nested updates share a batch,
+and restoring the original result suppresses the callback.
+
+[reactive_list.vela](reactive_list.vela) demonstrates inferred `Reactive.list<int>`,
+index writes, push and splice in one batch, independent array snapshots,
+identity-preserving `replaceAll`, and signal reference reassignment. After
+reassignment, changes to the old list no longer notify the observer.
+
+Both examples await `sleep(1)` to let the scheduler deliver pending notifications
+before inspecting their effects. The update callbacks themselves execute
+synchronously. Comments show the expected output, and both programs exit `0`.
+See the [reactivity contract](../docs/zh-CN/reactivity.md) for notification timing
+and lifecycle rules.
+
+```powershell
+.\out\release\vela.exe run examples\reactivity.vela
+.\out\release\vela.exe run examples\reactive_list.vela
+```
+
 ### Runtime reflection
 
 Copy [reflection/main.vela](reflection/main.vela). The template uses `[Reflect]`

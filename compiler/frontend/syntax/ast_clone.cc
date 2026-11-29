@@ -165,6 +165,7 @@ std::unique_ptr<Statement> AstCloner::CloneStatement(const Statement* source) {
   result->type = CloneType(source->type);
   result->echo = source->echo;
   result->binding = source->binding;
+  result->reactivity = source->reactivity;
   result->name = source->name;
   result->initializer = CloneStatement(source->initializer.get());
   result->expression = CloneExpression(source->expression.get());
@@ -274,6 +275,13 @@ Function AstCloner::CloneFunction(const Function& source) {
 }
 
 Field AstCloner::CloneField(const Field& source) {
+  const auto bodies = bodies_;
+  if (source.reactivity == Reactivity::Computed && source.type.kind == TypeName::Kind::Inferred) {
+    // 抽象应用也需要表达式体来推导成员类型；不复制无关方法体。
+    bodies_ = Bodies::Include;
+  }
+  auto initializer = CloneExpression(source.initializer.get());
+  bodies_ = bodies;
   Field result{
       .type = CloneType(source.type),
       .name = source.name,
@@ -281,7 +289,8 @@ Field AstCloner::CloneField(const Field& source) {
       .visibility = source.visibility,
       .storage = source.storage,
       .binding = source.binding,
-      .initializer = CloneExpression(source.initializer.get()),
+      .reactivity = source.reactivity,
+      .initializer = std::move(initializer),
       .attributes = CloneAttributes(source.attributes),
   };
   if (transform_ != nullptr) {
