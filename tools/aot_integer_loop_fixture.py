@@ -110,6 +110,14 @@ export func callArray(values: int[], initial: int): int {
   }
   return sum;
 }
+export func weightedArray(values: int[], initial: int): int {
+  let sum = initial;
+  for (let index = 0; index < values.length; index++) {
+    const term = (index + 1) * values[index];
+    sum += term;
+  }
+  return sum;
+}
 export func writeArray(values: int[], value: int): void { values[0] = value; }
 export func appendArray(values: int[], value: int): void { values.push(value); }
 export func rootedArray(values: int[]): int {
@@ -163,6 +171,31 @@ void ExpectArrayOverflowTrace(NativeExecution& execution, std::string_view name)
   const auto& trace = execution.ExceptionDiagnostic().stack_trace;
   ASSERT_FALSE(trace.empty());
   EXPECT_EQ(trace.front().function, name);
+}
+
+struct ArrayParameterFunction final {
+  const NativeFunctionDescription* function;
+  const ArrayLayout* layout;
+};
+
+std::optional<ArrayParameterFunction> FindArrayParameterFunction(const NativeInstance& instance,
+                                                                 std::string_view name) {
+  const auto index = instance.FindFunction(name);
+  if (!index) { return std::nullopt; }
+  const auto& function = instance.image().function(*index);
+  const auto parameters = function.parameters.values();
+  if (parameters.size() != 2) { return std::nullopt; }
+  const auto* layout = instance.layouts().types[parameters.front().type].array;
+  if (layout == nullptr) { return std::nullopt; }
+  return ArrayParameterFunction{.function = &function, .layout = layout};
+}
+
+void ExpectArrayOverflow(NativeExecution& execution, const NativeFunctionDescription& function,
+                         Value input, std::int64_t initial) {
+  const std::array arguments{EncodeNativeValue(input), Integer(initial)};
+  NativeValue result;
+  ASSERT_EQ(Execute(function.entry, execution, arguments, result), ExecutionStatus::IntegerOverflow);
+  ASSERT_NO_FATAL_FAILURE(ExpectArrayOverflowTrace(execution, function.name.text()));
 }
 
 void ExpectAssignedField(NativeExecution& execution, std::int64_t expected) {
@@ -333,19 +366,14 @@ TEST_F(NativeIntegerLoopGcTest, ParameterArrayTrialsPreserveEmptySignedAndOverfl
   NativeExecution execution(*instance);
   for (const auto name : {"assignArray", "callArray"}) {
     SCOPED_TRACE(name);
-    const auto function = instance->FindFunction(name);
-    ASSERT_TRUE(function);
-    const auto& description = instance->image().function(*function);
-    const auto parameters = description.parameters.values();
-    ASSERT_EQ(parameters.size(), 2U);
-    const auto* layout = instance->layouts().types[parameters.front().type].array;
-    ASSERT_NE(layout, nullptr);
+    const auto parameter = FindArrayParameterFunction(*instance, name);
+    ASSERT_TRUE(parameter);
     auto& heap = isolate.heap();
     NativeValue previous_result;
     ASSERT_EQ(Execute(INTEGER_LOOP_ENTRY, execution, kObserveAssignedField, previous_result), ExecutionStatus::Returned);
     auto previous = std::bit_cast<std::int64_t>(previous_result.payload);
     const auto check = [&](std::span<const std::int64_t> values, std::int64_t initial) {
-      auto* array = heap.AllocateArray(*layout, values.size());
+      auto* array = heap.AllocateArray(*parameter->layout, values.size());
       ASSERT_NE(array, nullptr);
       Value retained = Value::Object(array);
       const RootRange root(heap, &retained, 1);
@@ -365,7 +393,7 @@ TEST_F(NativeIntegerLoopGcTest, ParameterArrayTrialsPreserveEmptySignedAndOverfl
       }
       const std::array arguments{EncodeNativeValue(retained), Integer(initial)};
       NativeValue result;
-      ASSERT_EQ(Execute(description.entry, execution, arguments, result), status);
+      ASSERT_EQ(Execute(parameter->function->entry, execution, arguments, result), status);
       if (status == ExecutionStatus::Returned) {
         EXPECT_EQ(std::bit_cast<std::int64_t>(result.payload), expected);
         EXPECT_FALSE(execution.HasException());
@@ -398,12 +426,43 @@ TEST_F(NativeIntegerLoopGcTest, ParameterArrayTrialsPreserveEmptySignedAndOverfl
   }
 }
 
+TEST_F(NativeIntegerLoopGcTest, WeightedArrayKeepsChunkResultsAndExactOverflowSites) {
+  const auto parameter = FindArrayParameterFunction(*instance, "weightedArray");
+  ASSERT_TRUE(parameter);
+  const auto& function = *parameter->function;
+  constexpr std::uint32_t kCount = 2049;
+  constexpr std::int64_t kExpected = 3LL * kCount * (kCount + 1) / 2;
+  auto& heap = isolate.heap();
+  auto* array = heap.AllocateArray(*parameter->layout, kCount);
+  ASSERT_NE(array, nullptr);
+  const auto retained = Value::Object(array);
+  const RootRange root(heap, &retained, 1);
+  ASSERT_TRUE(heap.FillArray(*array, Value::Integer(3), 0, kCount));
+  NativeExecution execution(*instance);
+  const auto expect_sum = [&](std::int64_t initial, std::int64_t expected) {
+    const std::array arguments{EncodeNativeValue(retained), Integer(initial)};
+    NativeValue result;
+    ASSERT_EQ(Execute(function.entry, execution, arguments, result), ExecutionStatus::Returned);
+    EXPECT_EQ(std::bit_cast<std::int64_t>(result.payload), expected);
+  };
+  constexpr auto minimum = std::numeric_limits<std::int64_t>::min();
+  constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+  ASSERT_NO_FATAL_FAILURE(expect_sum(7, kExpected + 7));
+  ASSERT_NO_FATAL_FAILURE(expect_sum(minimum, kExpected + minimum));
+  ASSERT_NO_FATAL_FAILURE(ExpectArrayOverflow(execution, function, retained, maximum - 2));
+  const auto addition_line = execution.ExceptionDiagnostic().stack_trace.front().line;
+  ASSERT_TRUE(heap.SetElement(*array, kCount - 1, Value::Integer(-2)));
+  ASSERT_NO_FATAL_FAILURE(expect_sum(7, kExpected + 7 - 5LL * kCount));
+  ASSERT_TRUE(heap.SetElement(*array, kCount - 1, Value::Integer(maximum)));
+  ASSERT_NO_FATAL_FAILURE(ExpectArrayOverflow(execution, function, retained, 0));
+  const auto multiplication_line = execution.ExceptionDiagnostic().stack_trace.front().line;
+  EXPECT_EQ(addition_line, multiplication_line + 1);
+}
+
 TEST_F(NativeIntegerLoopGcTest, ParameterArrayRangesInvalidateAtEveryMutableBoundary) {
-  const auto selected = instance->FindFunction("assignArray");
-  ASSERT_TRUE(selected);
-  const auto& description = instance->image().function(*selected);
-  const auto* layout = instance->layouts().types[description.parameters.values().front().type].array;
-  ASSERT_NE(layout, nullptr);
+  const auto parameter = FindArrayParameterFunction(*instance, "assignArray");
+  ASSERT_TRUE(parameter);
+  const auto& layout = *parameter->layout;
   auto& heap = isolate.heap();
   constexpr std::size_t kCount = 128;
   const auto maximum = std::numeric_limits<std::int64_t>::max();
@@ -411,16 +470,13 @@ TEST_F(NativeIntegerLoopGcTest, ParameterArrayRangesInvalidateAtEveryMutableBoun
     const auto function = instance->FindFunction(name);
     ASSERT_TRUE(function);
     NativeExecution execution(*instance);
-    const std::array arguments{EncodeNativeValue(input), Integer(initial)};
-    NativeValue result;
-    ASSERT_EQ(Execute(instance->image().function(*function).entry, execution, arguments, result),
-              ExecutionStatus::IntegerOverflow);
-    ASSERT_NO_FATAL_FAILURE(ExpectArrayOverflowTrace(execution, name));
+    ASSERT_NO_FATAL_FAILURE(ExpectArrayOverflow(execution, instance->image().function(*function),
+                                               input, initial));
     ASSERT_NO_FATAL_FAILURE(ExpectAssignedField(execution, maximum));
   };
   for (const auto name : {"writeArray", "appendArray"}) {
     SCOPED_TRACE(name);
-    Value input = Value::Object(heap.AllocateArray(*layout, kCount));
+    Value input = Value::Object(heap.AllocateArray(layout, kCount));
     ASSERT_NE(input.AsObject(), nullptr);
     const RootRange root(heap, &input, 1);
     ASSERT_TRUE(heap.ReserveArray(*input.AsObject(), kCount * 2));
@@ -437,7 +493,7 @@ TEST_F(NativeIntegerLoopGcTest, ParameterArrayRangesInvalidateAtEveryMutableBoun
       ASSERT_NO_FATAL_FAILURE(expect_overflow(input, 1, reader));
     }
   }
-  Value input = Value::Object(heap.AllocateArray(*layout, kCount));
+  Value input = Value::Object(heap.AllocateArray(layout, kCount));
   ASSERT_NE(input.AsObject(), nullptr);
   const RootRange root(heap, &input, 1);
   const auto elements = Heap::IntegerElements(*input.AsObject());

@@ -33,14 +33,37 @@ TEST(StringGcTest, StoresEmptyAndEmbeddedNullBytes) {
   EXPECT_EQ(empty->length(), 0U);
   EXPECT_EQ(empty->ByteOffset(0), 0U);
   constexpr std::string_view kBytes("a\0b", 3);
-  auto* joined = heap.AllocateString(kBytes, kBytes);
+  auto* source = heap.AllocateString(kBytes);
+  ASSERT_NE(source, nullptr);
+  auto* joined = heap.ConcatenateStrings(*source, *source);
   ASSERT_NE(joined, nullptr);
   EXPECT_EQ(joined->value(), std::string_view("a\0ba\0b", 6));
   EXPECT_EQ(joined->length(), 6U);
   EXPECT_EQ(joined->ByteOffset(5), 5U);
-  EXPECT_EQ(heap.object_count(), 2U);
+  EXPECT_EQ(heap.object_count(), 3U);
   heap.Collect();
   EXPECT_EQ(heap.allocated_bytes(), 0U);
+}
+
+TEST(StringGcTest, PrivateAppendUsesRequiredCapacityWhenHeadroomExceedsHeapLimit) {
+  Heap heap(1);
+  constexpr std::size_t kFragmentBytes = 8192U;
+  const std::string fragment(kFragmentBytes, 'a');
+  std::array roots{Value::Null(), Value::Null()};
+  const RootRange root(heap, roots.data(), roots.size());
+  auto* empty = heap.AllocateString("");
+  ASSERT_NE(empty, nullptr);
+  roots.front() = Value::String(empty);
+  auto* suffix = heap.AllocateString(fragment);
+  ASSERT_NE(suffix, nullptr);
+  roots[1] = Value::String(suffix);
+  const auto baseline = heap.allocated_bytes();
+  heap.SetAllocationLimit(baseline + sizeof(StringObject) + kFragmentBytes);
+  auto* exact = heap.GrowPrivateString(*empty, *suffix);
+  ASSERT_NE(exact, nullptr);
+  EXPECT_EQ(exact->value(), fragment);
+  EXPECT_EQ(heap.allocated_bytes() - baseline, sizeof(StringObject) + kFragmentBytes);
+  EXPECT_TRUE(empty->value().empty());
 }
 
 TEST(StringGcTest, ByteReplacementAllocatesOnlyOneResultWithAliasedRootedInputs) {
@@ -208,9 +231,9 @@ TEST(StringGcTest, IndexedCodePointsAppendWithoutManagedCharacterAllocations) {
   }
 }
 
-TEST(StringGcTest, AccountsAndReleasesLargePayload) {
+TEST(StringGcTest, AccountsAndReleasesPayloadBeyondTheBlockCache) {
   Heap heap;
-  constexpr std::size_t kLength = 8192;
+  constexpr auto kLength = std::size_t{64} * 1024U;
   const std::string text(kLength, 'x');
   Value value = Value::String(heap.AllocateString(text));
   RootRange root(heap, &value, 1);

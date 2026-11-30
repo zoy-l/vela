@@ -22,6 +22,7 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
@@ -30,6 +31,7 @@
 #include <llvm/Support/AtomicOrdering.h>
 #include <llvm/Support/ModRef.h>
 
+#include "base/execution_limits.h"
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
@@ -69,6 +71,22 @@ void SetTypedArguments(std::span<llvm::Function* const> entries, const ir::Funct
       }
     }
   }
+}
+
+llvm::Value* HasNativeStackBudget(Builder& builder,
+                                  NativeStackState stack,
+                                  NativeStackReservation reservation) {
+  auto* word = builder.getInt64Ty();
+  auto* limit = builder.CreateLoad(word, stack.limit_address);
+  MarkInvariant(*limit);
+  auto* position = builder.CreateIntrinsic(llvm::Intrinsic::frameaddress, {builder.getPtrTy()},
+                                           {builder.getInt32(0)});
+  auto* stack_available =
+      builder.CreateICmpUGT(builder.CreatePtrToInt(position, word),
+                            builder.CreateAdd(limit, builder.getInt64(reservation.bytes)));
+  auto* depth_available = builder.CreateICmpULT(
+      stack.depth, builder.getInt64(kMaxCallFrames - reservation.additional_frames));
+  return builder.CreateAnd(depth_available, stack_available);
 }
 
 llvm::Value* NativeRequestAddress(Builder& builder, llvm::Value* control) {

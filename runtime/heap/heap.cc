@@ -98,6 +98,7 @@ void RootRange::AttachStridedValues(Heap& heap, const StridedValues& values) noe
 Heap::Heap(std::size_t gc_threshold, GcScheduling scheduling) noexcept
     : gc_threshold_(std::max<std::size_t>(gc_threshold, 1)),
       minimum_gc_threshold_(gc_threshold_),
+      large_block_cache_budget_(2U * std::min(minimum_gc_threshold_, kDefaultGcThreshold)),
       gc_scheduling_(scheduling),
       host_index_(*this),
       local_handles_(*this, next_root_identity_++) {}
@@ -115,16 +116,7 @@ void* Heap::AllocateExternal(std::size_t bytes, std::size_t replaced_bytes) noex
   if (!CanAllocate(bytes - replaced_bytes)) {
     return nullptr;
   }
-  const auto class_index = SelectBlockClass(bytes).second;
-  void* memory = nullptr;
-  if (class_index < available_pages_.size()) {
-    memory = AllocatePooledBlock(class_index);
-  } else {
-    memory = ::operator new(bytes, std::nothrow);
-    if (memory != nullptr) {
-      committed_bytes_ += bytes;
-    }
-  }
+  auto* memory = AcquireBlockStorage(SelectBlockClass(bytes));
   if (memory != nullptr) {
     RecordAllocation(bytes);
   }
@@ -187,22 +179,19 @@ void Heap::ReleaseExternalStorage(void* storage, std::size_t bytes) noexcept {
     return;
   }
   allocated_bytes_ -= bytes;
-  const auto class_index = SelectBlockClass(bytes).second;
-  if (class_index < available_pages_.size()) {
-    ReleasePooledBlock(storage, class_index);
-  } else {
-    committed_bytes_ -= bytes;
-    ::operator delete(storage);
-  }
+  ReleaseBlockStorage(storage, SelectBlockClass(bytes));
 }
 
-HeapObject* Heap::AllocateFuture(Future future) noexcept {
-  return AllocateFutureObject(ObjectKind::Future, std::move(future));
+HeapObject* Heap::AllocateFuture(Future future, std::size_t tail_bytes) noexcept {
+  return AllocateFutureObject(ObjectKind::Future, std::move(future), tail_bytes);
 }
 
-HeapObject* Heap::AllocateFutureObject(ObjectKind kind, Future future) noexcept {
+HeapObject* Heap::AllocateFutureObject(ObjectKind kind,
+                                       Future future,
+                                       std::size_t tail_bytes) noexcept {
   future.AttachHeap(*this);
-  return AllocateObject(kind, sizeof(HeapObject) + sizeof(Future), [&future](HeapObject& object) {
+  const auto bytes = sizeof(HeapObject) + sizeof(Future) + tail_bytes;
+  return AllocateObject(kind, bytes, [&future](HeapObject& object) {
     std::construct_at(StorageAfter<Future>(object), future.Internal());
   });
 }
@@ -339,6 +328,9 @@ void Heap::Step(std::size_t work_budget) noexcept {
 
     HeapObject* object = *sweep_link_;
     if (object == nullptr) {
+      if (!allocated_cacheable_block_) {
+        work_budget = ReleaseCachedLargeBlocks(work_budget);
+      }
       work_budget = ReleaseExcessCachedPages(work_budget);
       if (work_budget == 0) {
         return;
@@ -553,31 +545,83 @@ void Heap::WriteRootBarrier(const Future& future) noexcept {
   DrainGrayIfSweeping();
 }
 
-Heap::Allocation Heap::AllocateRaw(std::size_t requested_size) noexcept {
-  const auto [block_size, class_index] = SelectBlockClass(requested_size);
-  if (!CanAllocate(block_size)) {
-    return {};
-  }
-  void* memory = nullptr;
-
-  if (class_index < available_pages_.size()) {
-    memory = AllocatePooledBlock(class_index);
-  } else {
-    memory = ::operator new(block_size, std::nothrow);
-    if (memory != nullptr) {
-      committed_bytes_ += block_size;
+Heap::Allocation Heap::AllocateRaw(std::size_t requested_size,
+                                   std::size_t preferred_size) noexcept {
+  const auto block = SelectBlockClass(requested_size);
+  if (preferred_size > block.bytes) {
+    const auto preferred = AllocateBlock(SelectBlockClass(preferred_size));
+    if (preferred.memory != nullptr) {
+      return preferred;
     }
   }
+  return AllocateBlock(block);
+}
+
+Heap::Allocation Heap::AllocateBlock(BlockClass block) noexcept {
+  if (!CanAllocate(block.bytes)) {
+    return {};
+  }
+  auto* memory = AcquireBlockStorage(block);
   if (memory == nullptr) {
     return {};
   }
 
-  RecordAllocation(block_size);
+  RecordAllocation(block.bytes);
   return {
       .memory = memory,
-      .size = static_cast<std::uint32_t>(block_size),
-      .size_class = static_cast<std::uint8_t>(class_index),
+      .size = static_cast<std::uint32_t>(block.bytes),
+      .size_class = static_cast<std::uint8_t>(block.index),
   };
+}
+
+void* Heap::AcquireBlockStorage(BlockClass block) noexcept {
+  return block.index < kSizeClasses.size() ? AllocatePooledBlock(block.index)
+                                           : AllocateLargeBlock(block.bytes);
+}
+
+void Heap::ReleaseBlockStorage(void* storage, BlockClass block) noexcept {
+  if (block.index < kSizeClasses.size()) {
+    ReleasePooledBlock(storage, block.index);
+  } else {
+    ReleaseLargeBlock(storage, block.bytes);
+  }
+}
+
+void* Heap::AllocateLargeBlock(std::size_t bytes) noexcept {
+  const auto cacheable = bytes <= kLargestCachedBlock;
+  if (cacheable) {
+    auto** link = &cached_large_blocks_[LargeBlockBin(bytes)];
+    while (*link != nullptr && (*link)->bytes != bytes) {
+      link = &(*link)->next;
+    }
+    if (auto* block = *link) {
+      *link = block->next;
+      cached_large_bytes_ -= bytes;
+      allocated_cacheable_block_ = true;
+      std::destroy_at(block);
+      return block;
+    }
+  }
+  auto* memory = ::operator new(bytes, std::nothrow);
+  if (memory != nullptr) {
+    committed_bytes_ += bytes;
+    allocated_cacheable_block_ |= cacheable;
+  }
+  return memory;
+}
+
+void Heap::ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept {
+  // 保留至多两个默认 GC 阈值的空闲大块，较小的 Heap 按自己的阈值缩减。
+  // 上限同时限制每档查找的长度，避免一次回收留下与历史峰值成比例的链。
+  if (bytes <= kLargestCachedBlock && bytes <= large_block_cache_budget_ - cached_large_bytes_) {
+    auto& head = cached_large_blocks_[LargeBlockBin(bytes)];
+    head = std::construct_at(static_cast<CachedLargeBlock*>(memory),
+                             CachedLargeBlock{.next = head, .bytes = bytes});
+    cached_large_bytes_ += bytes;
+    return;
+  }
+  committed_bytes_ -= bytes;
+  ::operator delete(memory);
 }
 
 std::size_t Heap::BlockCapacity(std::size_t class_index) noexcept {
@@ -741,26 +785,16 @@ void Heap::ReleaseRaw(HeapObject& object) noexcept {
   void* memory = &object;
   // StringObject 仅含可平凡析构的对象头；复用或释放存储即结束其生命周期。
   std::destroy_at(&object);
-  ReleaseBlock({.memory = memory, .size = block_size, .size_class = class_index});
+  ReleaseBlockStorage(memory, {.bytes = block_size, .index = class_index});
 }
 
-void Heap::ReleaseBlock(const Allocation& allocation) noexcept {
-  if (allocation.size_class < available_pages_.size()) {
-    ReleasePooledBlock(allocation.memory, allocation.size_class);
-    return;
-  }
-
-  committed_bytes_ -= allocation.size;
-  ::operator delete(allocation.memory);
-}
-
-std::pair<std::size_t, std::size_t> Heap::SelectBlockClass(std::size_t requested_size) noexcept {
+Heap::BlockClass Heap::SelectBlockClass(std::size_t requested_size) noexcept {
   if (requested_size <= kSizeClasses[1]) {
     const auto index = static_cast<std::size_t>(requested_size > kSizeClasses.front());
-    return {kSizeClasses[index], index};
+    return {.bytes = kSizeClasses[index], .index = index};
   }
   if (requested_size > kSizeClasses.back()) {
-    return {requested_size, kSizeClasses.size()};
+    return {.bytes = requested_size, .index = kSizeClasses.size()};
   }
   const auto block_size = std::bit_ceil(requested_size);
   auto class_index =
@@ -769,7 +803,7 @@ std::pair<std::size_t, std::size_t> Heap::SelectBlockClass(std::size_t requested
   if (requested_size <= kSizeClasses[class_index - 1U]) {
     --class_index;
   }
-  return {kSizeClasses[class_index], class_index};
+  return {.bytes = kSizeClasses[class_index], .index = class_index};
 }
 
 bool Heap::ShouldCollect(std::size_t next_size) const noexcept {
@@ -805,7 +839,8 @@ std::size_t Heap::ReleaseExcessCachedPages(std::size_t work_budget) noexcept {
   for (std::size_t index = empty_pages_.size(); index != 0 && work_budget != 0; --index) {
     const auto class_index = index - 1U;
     auto& head = empty_pages_[class_index];
-    while (head != nullptr && committed_bytes_ - allocated_bytes_ > cache_budget &&
+    while (head != nullptr &&
+           committed_bytes_ - allocated_bytes_ - cached_large_bytes_ > cache_budget &&
            work_budget != 0) {
       ReleasePage(*head);
       --work_budget;
@@ -814,7 +849,27 @@ std::size_t Heap::ReleaseExcessCachedPages(std::size_t work_budget) noexcept {
   return work_budget;
 }
 
+std::size_t Heap::ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept {
+  for (auto& head : cached_large_blocks_) {
+    while (head != nullptr && work_budget != 0) {
+      auto* block = head;
+      head = block->next;
+      const auto bytes = block->bytes;
+      std::destroy_at(block);
+      ::operator delete(block);
+      committed_bytes_ -= bytes;
+      cached_large_bytes_ -= bytes;
+      --work_budget;
+    }
+    if (work_budget == 0) {
+      break;
+    }
+  }
+  return work_budget;
+}
+
 void Heap::FinishSweep() noexcept {
+  allocated_cacheable_block_ = false;
   ReleaseRetiredNativePrograms();
   if (isolate_ != nullptr) {
     isolate_->CollectNativeMetadata();
@@ -841,6 +896,7 @@ void Heap::DestroyAll() noexcept {
   }
   object_count_ = 0;
   ReleaseRetiredNativePrograms();
+  ReleaseCachedLargeBlocks(std::numeric_limits<std::size_t>::max());
 
   for (auto& page : empty_pages_) {
     while (page != nullptr) {

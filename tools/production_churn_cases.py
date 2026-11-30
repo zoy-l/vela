@@ -1,5 +1,8 @@
 """Bounded retained object graphs with repeated replacement and complete validation."""
 
+from tools.production_cases import make_case
+
+
 DECLARATIONS = """
 class ChurnRecord { generation: int; text: string; values: int[]; }
 let churnRing: ChurnRecord[] = [];
@@ -31,6 +34,6 @@ for (let i = 0; i < churnRing.length; i++) {{
 }}
 return 42;
 """
-        records.append(dict(name=f'longrun/ring/{width}', kind='Churn', size=width, expected=42,
-                            setup='churnRing = []; churnSequence = 0;', body=body))
+        records.append(make_case(f'longrun/ring/{width}', width, 42,
+                                 setup='churnRing = []; churnSequence = 0;', body=body))
     return records

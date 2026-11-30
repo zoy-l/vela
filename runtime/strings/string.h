@@ -32,7 +32,7 @@ class StringObject final {
  private:
   friend class Heap;
 
-  // 字节发布后不可变；位置缓存仅在 Isolate 所属线程更新，无需 GC 写屏障。
+  // 字节发布给脚本后不可变；位置缓存仅在 Isolate 所属线程更新，无需 GC 写屏障。
   HeapObject header_;
 };
 

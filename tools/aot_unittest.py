@@ -13,6 +13,8 @@ from tools.config import ROOT, executable_name, toolchain_tools
 from tools.test_support import (CommandTestCase, NATIVE_TEST_INCLUDES, compile_native_c_object,
                                 compile_native_host, native_command, native_test_libraries)
 from tools.aot_async_fixture import HOST_TESTS as ASYNC_COMPOSITION_TESTS, SOURCE as ASYNC_COMPOSITION_SOURCE
+from tools.aot_async_failure_fixture import (HOST_TESTS as ASYNC_FAILURE_TESTS,
+                                            SOURCE as ASYNC_FAILURE_SOURCE)
 from tools.aot_api_fixture import HOST_TESTS as PUBLIC_API_TESTS, SOURCE as PUBLIC_API_SOURCE
 from tools.aot_memory_fixture import HOST_TESTS as MEMORY_TESTS, SOURCE as MEMORY_SOURCE
 from tools.aot_map_literal_fixture import (HOST_TESTS as MAP_LITERAL_TESTS,
@@ -51,6 +53,7 @@ HOST_TESTS = r'''
 #include <limits>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -266,11 +269,47 @@ void ExpectIntegerOperations(Entry entry, NativeExecution& execution,
   }
 }
 
+void ExpectNoSuspendedFrames(const FutureScheduler& scheduler) {
+  EXPECT_EQ(scheduler.suspended_frame_count(), 0U);
+  EXPECT_EQ(scheduler.saved_state_bytes(), 0U);
+}
+
+void ExpectAsyncCleanup(Isolate& isolate, std::size_t baseline) {
+  auto& heap = isolate.heap();
+  heap.Collect();
+  ExpectNoSuspendedFrames(isolate.scheduler());
+  EXPECT_EQ(heap.object_count(), baseline);
+}
+
+enum class AsyncControlProbe { QueueOnly, Collect, Stop };
+constexpr std::array kAsyncControlProbes{
+    AsyncControlProbe::QueueOnly, AsyncControlProbe::Collect, AsyncControlProbe::Stop};
+
+void ScheduleAsyncControl(Isolate& isolate, AsyncControlProbe mode, bool& collected) {
+  auto& control = isolate.native_control();
+  if (mode == AsyncControlProbe::Collect) {
+    ASSERT_TRUE(control.ScheduleSafepoint([&] {
+      collected = true;
+      isolate.heap().Collect();
+    }));
+  } else if (mode == AsyncControlProbe::Stop) {
+    control.RequestStop();
+  }
+}
+
+void PostAsyncOrder(FutureScheduler& scheduler, std::int64_t& order, int next, int last) {
+  scheduler.PostMicrotask([&scheduler, &order, next, last] {
+    order = order * 10 + next;
+    if (next < last) {
+      PostAsyncOrder(scheduler, order, next + 1, last);
+    }
+  });
+}
+
 void ExpectFutureAnswer(Isolate& isolate, const Future& future) {
   ASSERT_EQ(future.state(), FutureState::Succeeded);
   EXPECT_EQ(future.result().value.AsInteger(), 42);
-  EXPECT_EQ(isolate.scheduler().suspended_frame_count(), 0U);
-  EXPECT_EQ(isolate.scheduler().saved_state_bytes(), 0U);
+  ExpectNoSuspendedFrames(isolate.scheduler());
 }
 
 void CompleteOnHostThread(Isolate& isolate, Future& future,
@@ -788,10 +827,7 @@ TEST(NativeHostTest, UnreachableNativeAwaitCyclesReleaseSnapshotsAndProgramState
     ASSERT_EQ(Execute(ASYNC_ENTRY, execution, arguments, result), ExecutionStatus::Returned);
     EXPECT_EQ(isolate.scheduler().suspended_frame_count(), 1U);
   }
-  isolate.heap().Collect();
-  EXPECT_EQ(isolate.scheduler().suspended_frame_count(), 0U);
-  EXPECT_EQ(isolate.scheduler().saved_state_bytes(), 0U);
-  EXPECT_EQ(isolate.heap().object_count(), baseline);
+  ExpectAsyncCleanup(isolate, baseline);
 }
 
 TEST_F(NativeAsyncTest, NativeAwaitSnapshotsRetainOnlyLiveDefinitions) {
@@ -857,7 +893,8 @@ class NativeObjectTest(CommandTestCase):
             "class_entry": ["createGraph", "createLink", "borrowedRecursion"],
             "callback_entry": ["savedCallbacks"],
             "global_leaf_entry": ["repair"],
-            "integer_loop_entry": ["assignArray", "callArray", "writeArray", "appendArray", "rootedArray"],
+            "integer_loop_entry": ["assignArray", "callArray", "weightedArray", "writeArray",
+                                   "appendArray", "rootedArray"],
             "field_loop_entry": ["floatPrepare", "floatUpdate", "floatRootUpdate",
                                  "guardedPrefix", "guardedStatus"],
             "host_entry": HOST_ENTRY_EXTRA_EXPORTS,
@@ -1575,6 +1612,7 @@ export async func calculate(): Future<int> {
             "\nasync func sparse(): Future<int> { const retained = 'alive';\n"
             + dead_locals + "\nawait 0; return retained.length + 37;\n}")
         fixtures["COMPOSITION_ENTRY"] = ASYNC_COMPOSITION_SOURCE
+        fixtures["ASYNC_FAILURE_ENTRY"] = ASYNC_FAILURE_SOURCE
         fixtures["PUBLIC_ENTRY"] = PUBLIC_API_SOURCE
         fixtures["MEMORY_ENTRY"] = MEMORY_SOURCE
         fixtures["MAP_LITERAL_ENTRY"] = MAP_LITERAL_SOURCE
@@ -1598,7 +1636,7 @@ export async func calculate(): Future<int> {
                 + NUMERIC_TESTS + CALLBACK_TESTS + CLASS_TESTS
                 + INTEGER_LOOP_TESTS + FIELD_LOOP_TESTS + GLOBAL_STORAGE_TESTS + BINDING_TESTS
                 + RECURSIVE_TESTS + RANGE_TESTS + REPEATED_FIELD_TESTS + MAP_LOOKUP_TESTS
-                + STRING_APPEND_TESTS)
+                + STRING_APPEND_TESTS + ASYNC_FAILURE_TESTS)
         loop_lines = [index for index, line in enumerate(INTEGER_LOOP_SOURCE.splitlines(), 1)
                       if "for (let index" in line][:5]
         host = host.replace("INTEGER_LOOP_TRACE_LINES", ", ".join(map(str, loop_lines)))
@@ -1636,7 +1674,7 @@ export async func calculate(): Future<int> {
         compile_native_host(self, [], c_executable, [c_object, *objects, runtime], [],
                             cwd=self.directory)
         executed = self.command([executable])
-        self.assertIn("[  PASSED  ] 89 tests.", executed.stdout)
+        self.assertIn("[  PASSED  ] 96 tests.", executed.stdout)
         self.assertEqual(self.command([c_executable]).stdout, "C host passed\n")
         symbols = self.command([self.nm, "--defined-only", "--demangle", runtime]).stdout
         self.assertNotIn("vela::vm::", symbols)

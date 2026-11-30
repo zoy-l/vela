@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace vela::benchmarks::production {
@@ -39,10 +40,10 @@ enum class Kind : std::uint8_t {
   AsyncChain,
   AsyncConcurrent,
   AsyncTimers,
-  Churn,
+  AsyncFailure,
 };
 
-enum class Family : std::uint8_t { Containers, Json, Async, Churn };
+enum class Family : std::uint8_t { Containers, Json, Async, Churn, Strings };
 
 struct JsonContract final {
   std::string_view input;
@@ -62,7 +63,7 @@ struct Options final {
 
 struct Case final {
   std::string_view name;
-  Kind kind;
+  std::optional<Kind> kind;
   std::int64_t size;
   std::int64_t expected;
   std::uint32_t prepare;
@@ -70,6 +71,7 @@ struct Case final {
   std::uint32_t cleanup;
   Family family;
   JsonContract json;
+  std::string_view fragment;
 };
 
 }  // namespace vela::benchmarks::production

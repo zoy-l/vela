@@ -72,6 +72,7 @@ class ExternalResource final {
   }
   void Retain() noexcept;
   void Release() noexcept;
+  [[nodiscard]] bool IsRegistered() const noexcept { return previous_link_ != nullptr; }
   [[nodiscard]] std::size_t references() const noexcept;
 
  private:

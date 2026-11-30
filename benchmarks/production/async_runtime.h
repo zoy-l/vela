@@ -69,7 +69,7 @@ class Scheduler final {
   std::uint64_t sequence_ = 0;
 };
 
-template <bool Counted>
+template <bool Counted, class Result = std::int64_t>
 class Task final {
  public:
   struct promise_type;
@@ -105,11 +105,11 @@ class Task final {
       void await_resume() const noexcept {}
     };
     [[nodiscard]] Final final_suspend() const noexcept { return {}; }
-    void return_value(std::int64_t result) noexcept { value = result; }
+    void return_value(Result result) noexcept { value = std::move(result); }
     void unhandled_exception() const noexcept { std::terminate(); }
     Scheduler<Counted>* scheduler;
     std::coroutine_handle<> continuation;
-    std::int64_t value = 0;
+    Result value{};
   };
   explicit Task(Handle handle) noexcept : handle_(handle) {}
   ~Task() {
@@ -125,9 +125,9 @@ class Task final {
   void await_suspend(std::coroutine_handle<> continuation) noexcept {
     handle_.promise().continuation = continuation;
   }
-  [[nodiscard]] std::int64_t await_resume() const noexcept { return handle_.promise().value; }
+  [[nodiscard]] Result await_resume() noexcept { return std::move(handle_.promise().value); }
   [[nodiscard]] bool IsDone() const noexcept { return handle_.done(); }
-  [[nodiscard]] std::int64_t value() const noexcept { return handle_.promise().value; }
+  [[nodiscard]] const Result& value() const noexcept { return handle_.promise().value; }
 
  private:
   Handle handle_;

@@ -19,6 +19,7 @@
 #include "benchmarks/production/containers.h"
 #include "benchmarks/production/contract.h"
 #include "benchmarks/production/json.h"
+#include "benchmarks/production/strings.h"
 #include "benchmarks/production_native/entries.h"
 
 namespace vela::benchmarks::production {
@@ -66,6 +67,8 @@ static Runner CppRunner(Family family) {
       return RunAsync;
     case Family::Churn:
       return RunChurn;
+    case Family::Strings:
+      return RunStrings;
   }
   std::unreachable();
 }

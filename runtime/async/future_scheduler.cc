@@ -268,6 +268,7 @@ void FutureScheduler::ExecuteTask(Task task) {
 }
 
 void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
+  const auto previous_boundary = std::exchange(has_microtask_boundary_, static_cast<bool>(pending));
   while ((!microtasks_.empty() || !checkpoints_.empty()) && (!pending || pending())) {
     if (!microtasks_.empty()) {
       auto task = std::move(microtasks_.front());
@@ -279,6 +280,7 @@ void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
       ExecuteTask(std::move(checkpoint));
     }
   }
+  has_microtask_boundary_ = previous_boundary;
 }
 
 FuturePumpStep FutureScheduler::PumpOne(FuturePumpMode mode, const std::function<bool()>& pending) {

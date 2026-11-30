@@ -10,13 +10,11 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
-#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/Support/Alignment.h>
 
-#include "base/execution_limits.h"
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
@@ -53,19 +51,11 @@ llvm::Value* FunctionEmitter::AllocateAuxiliary(std::size_t bytes) {
 
 llvm::Value* FunctionEmitter::HasStackBudget(llvm::Value* depth, std::uint64_t reserved_bytes) {
   using runtime::NativeMemoryLayout;
-  auto* word = builder_.getInt64Ty();
-  auto* stack_limit = builder_.CreateLoad(
-      word, ByteAddress(body_->getArg(0), kind_ == NativeEntryKind::HostLeaf
-                                              ? NativeMemoryLayout::kHostStackLimit
-                                              : NativeMemoryLayout::kExecutionStackLimit));
-  MarkInvariant(*stack_limit);
-  auto* stack_position = builder_.CreateIntrinsic(llvm::Intrinsic::frameaddress,
-                                                  {builder_.getPtrTy()}, {builder_.getInt32(0)});
-  auto* stack_available =
-      builder_.CreateICmpUGT(builder_.CreatePtrToInt(stack_position, word),
-                             builder_.CreateAdd(stack_limit, builder_.getInt64(reserved_bytes)));
-  return builder_.CreateAnd(builder_.CreateICmpULT(depth, builder_.getInt64(kMaxCallFrames)),
-                            stack_available);
+  const auto offset = kind_ == NativeEntryKind::HostLeaf ? NativeMemoryLayout::kHostStackLimit
+                                                         : NativeMemoryLayout::kExecutionStackLimit;
+  return HasNativeStackBudget(
+      builder_, {.depth = depth, .limit_address = ByteAddress(body_->getArg(0), offset)},
+      {.bytes = reserved_bytes});
 }
 
 bool FunctionEmitter::CanUseLeafEntry() const {

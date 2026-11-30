@@ -197,7 +197,7 @@ void Lowerer::RegisterBuiltinMember(const frontend::TypeDescriptor& receiver,
   if (const auto count_builtin = SnapshotCountBuiltin(builtin)) {
     EmitSnapshotArray(*count_builtin, base, function.return_type, {});
   }
-  EmitRegExpLayoutArgument(builtin, base, function.return_type, {});
+  EmitBuiltinArrayLayoutArgument(builtin, base, function.return_type, {});
   const auto result = AllocateRegister({});
   EmitBuiltinCall(builtin, result, base, {});
   Emit({.opcode = Opcode::Return, .dst = result, .location = {}});

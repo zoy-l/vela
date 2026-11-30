@@ -14,7 +14,6 @@
 #include "base/builtin.h"
 #include "base/reflection.h"
 #include "base/reflection_operation.h"
-#include "base/regexp.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/type_names.h"
@@ -331,18 +330,18 @@ Lowerer::LoweredValue Lowerer::LowerBuiltin(const frontend::Expression& expressi
   } else {
     LowerArguments(expression, static_cast<RegisterId>(base + receiver_count));
   }
-  EmitRegExpLayoutArgument(builtin, base, result_type, expression.location);
+  EmitBuiltinArrayLayoutArgument(builtin, base, result_type, expression.location);
   const auto result = AllocateRegister(expression.location);
   EmitBuiltinCall(builtin, result, base, expression.location);
   FinishNullSafe(null_jump, result, expression.location);
   return {.reg = result, .type = result_type};
 }
 
-void Lowerer::EmitRegExpLayoutArgument(Builtin builtin,
-                                       RegisterId base,
-                                       frontend::TypeDescriptor type,
-                                       frontend::SourceLocation location) {
-  if (!HasRegExpArrayLayout(builtin)) {
+void Lowerer::EmitBuiltinArrayLayoutArgument(Builtin builtin,
+                                             RegisterId base,
+                                             frontend::TypeDescriptor type,
+                                             frontend::SourceLocation location) {
+  if (!HasBuiltinResultArrayLayout(builtin)) {
     return;
   }
   type.name = frontend::NonNullableTypeName(type);

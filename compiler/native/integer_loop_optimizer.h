@@ -7,14 +7,20 @@
 #include <cstdint>
 #include <string_view>
 
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/PassManager.h>
 
 namespace llvm {
 class BasicBlock;
 class CondBrInst;
+class ExtractValueInst;
 class Function;
 class Instruction;
+class Loop;
+class Value;
+class WithOverflowInst;
 }
 
 namespace vela::compiler::native {
@@ -35,6 +41,19 @@ constexpr std::uint64_t NativePollBudget(std::uint64_t instructions) {
                   kNativeMaximumUnpolledInstructions / instructions);
 }
 
+struct CheckedUpdate final {
+  llvm::WithOverflowInst* call;
+  llvm::ExtractValueInst* value;
+  llvm::ExtractValueInst* overflow;
+  llvm::CondBrInst* branch;
+  llvm::BasicBlock* failed;
+  llvm::BasicBlock* ready;
+};
+
+[[nodiscard]] std::optional<CheckedUpdate> MatchCheckedUpdate(
+    llvm::Value* result,
+    const llvm::Loop& loop,
+    llvm::ArrayRef<llvm::Intrinsic::ID> operations);
 void MarkGuardFailure(llvm::Instruction& instruction);
 void FindGuardFailureBlocks(const llvm::Function& function,
                             llvm::SmallPtrSetImpl<const llvm::BasicBlock*>& failures);

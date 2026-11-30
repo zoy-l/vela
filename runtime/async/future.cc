@@ -5,6 +5,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/heap/intrusive_link_internal.h"
 #include "runtime/isolate/external_resources.h"
+#include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
 #include <atomic>
@@ -13,8 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,7 +39,7 @@ ExecutionStatus FutureCompletionStatus(FutureCompletionError error) noexcept {
   std::unreachable();
 }
 
-struct Future::SharedState final {
+struct alignas(std::max_align_t) Future::SharedState final {
   SharedState() = default;
   ~SharedState() {
     for (const auto& weak : runs) {
@@ -75,6 +78,98 @@ struct Future::SharedState final {
   std::shared_ptr<std::vector<::vela::runtime::Value>> retained;
   std::weak_ptr<SharedState> adopted;
 };
+
+// 普通销毁先析构状态，再释放控制块。宿主线程交接析构时，控制块和所属线程
+// 各释放一次；后到者释放整块存储。
+struct alignas(std::max_align_t) Future::StateAllocation final {
+  [[nodiscard]] SharedState* state() noexcept { return StorageAfter<SharedState>(*this); }
+
+  void Free() noexcept {
+    std::destroy_at(this);
+    ::operator delete(static_cast<void*>(this));
+  }
+
+  void ReleaseDeferred() noexcept {
+    if (released_.exchange(true, std::memory_order_acq_rel)) {
+      Free();
+    }
+  }
+
+  void Defer() noexcept { deferred_ = true; }
+  [[nodiscard]] bool IsDeferred() const noexcept { return deferred_; }
+
+ private:
+  bool deferred_ = false;
+  std::atomic_bool released_{false};
+};
+
+struct Future::StateDeleter final {
+  void operator()([[maybe_unused]] SharedState* ignored) const {
+    auto* state = allocation->state();
+    auto* owner = state->scheduler;
+    if (owner == nullptr || owner->IsOwnerThread()) {
+      std::destroy_at(state);
+      return;
+    }
+    allocation->Defer();
+    const auto destroy = [](StateAllocation* storage) {
+      std::destroy_at(storage->state());
+      storage->ReleaseDeferred();
+    };
+    // 即使关闭调度器时丢弃任务，捕获的所有权也会析构状态。
+    owner->PostMicrotask(
+        [storage = std::unique_ptr<StateAllocation, decltype(destroy)>(allocation, destroy)] {});
+  }
+
+  StateAllocation* allocation = nullptr;
+};
+
+template <class T>
+struct Future::StateAllocator final {
+  using value_type = T;
+  explicit StateAllocator(StateAllocation** output) noexcept : allocated(output) {}
+  template <class U>
+  explicit StateAllocator(const StateAllocator<U>& other) noexcept : allocated(other.allocated) {}
+
+  template <class U>
+  bool operator==([[maybe_unused]] const StateAllocator<U>& other) const noexcept {
+    return true;
+  }
+
+  T* allocate(std::size_t count) {
+    static_assert(alignof(T) <= alignof(SharedState));
+    auto* memory = ::operator new(kControlOffset + (count * sizeof(T)));
+    auto* allocation = std::construct_at(static_cast<StateAllocation*>(memory));
+    *allocated = allocation;
+    auto* state = std::construct_at(allocation->state());
+    return StorageAfter<T>(*state);
+  }
+
+  void deallocate(T* pointer, std::size_t count) {
+    auto control_bytes = std::as_writable_bytes(std::span(pointer, count));
+    void* memory = std::prev(control_bytes.data(), static_cast<std::ptrdiff_t>(kControlOffset));
+    auto* allocation = static_cast<StateAllocation*>(memory);
+    if (allocation->IsDeferred()) {
+      allocation->ReleaseDeferred();
+    } else {
+      allocation->Free();
+    }
+  }
+
+  // 创建控制块期间借用；释放按固定布局定位块头。
+  StateAllocation** allocated;
+
+ private:
+  static constexpr auto kControlOffset = sizeof(StateAllocation) + sizeof(SharedState);
+};
+
+std::shared_ptr<Future::SharedState> Future::AllocateState() {
+  StateAllocation* allocation = nullptr;
+  std::shared_ptr<SharedState> owner(nullptr, StateDeleter{},
+                                     StateAllocator<SharedState>(&allocation));
+  std::get_deleter<StateDeleter>(owner)->allocation = allocation;
+  return {std::move(owner), allocation->state()};
+}
 
 struct FutureObservation::State final
     : public std::enable_shared_from_this<FutureObservation::State> {
@@ -245,22 +340,18 @@ struct Future::Observer final {
   RootRange roots{std::nullopt};
 };
 
-Future::Future(FutureScheduler* scheduler)
-    : state_(new SharedState, [](SharedState* state) {
-        // 只有最后一个句柄在宿主线程释放时才转移销毁，捕获资源始终在所属线程析构。
-        auto* owner = state->scheduler;
-        if (owner != nullptr && !owner->IsOwnerThread()) {
-          owner->PostMicrotask([owned = std::unique_ptr<SharedState>(state)] {});
-        } else {
-          const std::unique_ptr<SharedState> owned(state);
-        }
-      }) {
+Future::Future(FutureScheduler* scheduler) : Future(scheduler, Rooting::External) {}
+
+Future::Future(FutureScheduler* scheduler, Rooting rooting)
+    : state_(AllocateState()), rooting_(rooting) {
   state_->scheduler = scheduler;
   if (scheduler != nullptr) {
     state_->creation_context = scheduler->context();
     state_->run = scheduler->run_;
     TrackRun(state_->run);
-    state_->external.Attach(scheduler->external_resources(), ExternalResourceKind::Future);
+  }
+  if (rooting_ == Rooting::External) {
+    RegisterExternal();
   }
   Retain();
 }
@@ -268,6 +359,14 @@ Future::Future(FutureScheduler* scheduler)
 Future::Future(std::shared_ptr<SharedState> state, Rooting rooting)
     : state_(std::move(state)), rooting_(rooting) {
   Retain();
+}
+
+void Future::RegisterExternal() const noexcept {
+  auto* scheduler = state_->scheduler;
+  auto& external = state_->external;
+  if (scheduler != nullptr && !external.IsRegistered()) {
+    external.Attach(scheduler->external_resources(), ExternalResourceKind::Future);
+  }
 }
 
 Future::~Future() {
@@ -336,7 +435,11 @@ Future& Future::operator=(Future&& other) noexcept {
 Future Future::Internal() const {
   return Future(state_, Rooting::Traced);
 }
+Future Future::PendingInternal(FutureScheduler& scheduler) {
+  return {&scheduler, Rooting::Traced};
+}
 Future Future::Rooted() const {
+  RegisterExternal();
   return Future(state_, Rooting::External);
 }
 
@@ -439,13 +542,15 @@ std::expected<void, ExecutionStatus> Future::Bind(FutureScheduler& scheduler, He
     return std::unexpected(ExecutionStatus::InvalidIsolate);
   }
   const auto newly_bound = state_->scheduler == nullptr;
+  state_->scheduler = &scheduler;
   if (newly_bound) {
     state_->creation_context = scheduler.context();
     state_->run = scheduler.run_;
     TrackRun(state_->run);
-    state_->external.Attach(scheduler.external_resources(), ExternalResourceKind::Future);
+    if (state_->external.references() != 0) {
+      RegisterExternal();
+    }
   }
-  state_->scheduler = &scheduler;
   if (newly_bound && state_->completion.state == FutureState::Failed &&
       state_->completion.diagnostic.origin.identity == 0) {
     state_->completion.diagnostic.origin.identity = scheduler.NewErrorIdentity();

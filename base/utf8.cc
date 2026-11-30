@@ -13,56 +13,38 @@ namespace vela {
 
 namespace {
 constexpr std::uint32_t kTwoByteFirst = 0xC2;
-constexpr std::uint32_t kTwoByteLast = 0xDF;
-constexpr std::uint32_t kTwoBytePayload = 0x1F;
-constexpr std::uint32_t kThreeByteTag = 0xE0;
-constexpr std::uint32_t kThreeByteLast = 0xEF;
-constexpr std::uint32_t kThreeBytePayload = 0x0F;
 constexpr std::uint32_t kThreeByteMinimum = 0x800;
-constexpr std::uint32_t kFourByteTag = 0xF0;
 constexpr std::uint32_t kFourByteLast = 0xF4;
-constexpr std::uint32_t kFourBytePayload = 0x07;
-constexpr std::uint32_t kContinuationPayload = 0x3F;
-constexpr unsigned kContinuationBits = 6;
 }  // namespace
 
 std::expected<Utf8Point, std::size_t> ReadUtf8Prefix(std::string_view text) noexcept {
   if (text.empty()) {
     return std::unexpected(0U);
   }
-  const auto first = static_cast<unsigned char>(text.front());
+  const auto lead = text.front();
+  const auto first = static_cast<std::uint8_t>(lead);
   if (first < kContinuationTag) {
     return Utf8Point{.value = first, .width = 1};
   }
-  std::uint32_t point = first;
-  std::size_t remaining = 0;
-  std::uint32_t minimum = 0;
-  if (first >= kTwoByteFirst && first <= kTwoByteLast) {
-    point = first & kTwoBytePayload;
-    remaining = 1;
-    minimum = kContinuationTag;
-  } else if (first >= kThreeByteTag && first <= kThreeByteLast) {
-    point = first & kThreeBytePayload;
-    remaining = 2;
-    minimum = kThreeByteMinimum;
-  } else if (first >= kFourByteTag && first <= kFourByteLast) {
-    point = first & kFourBytePayload;
-    remaining = 3;
-    minimum = kSupplementaryFirst;
-  } else {
+  if (first < kTwoByteFirst || first > kFourByteLast) {
     return std::unexpected(0U);
   }
-  if (remaining >= text.size()) {
+  const auto width = Utf8SequenceWidth(lead);
+  if (width > text.size()) {
     return std::unexpected(0U);
   }
-  const auto width = remaining + 1;
+  auto point = first & internal::Utf8LeadPayload(width);
   for (std::size_t index = 1; index < width; ++index) {
-    const auto next = static_cast<unsigned char>(text.substr(index).front());
-    if ((next & kContinuationMask) != kContinuationTag) {
+    const auto next = text[index];
+    if (!IsContinuationByte(next)) {
       return std::unexpected(index);
     }
-    point = (point << kContinuationBits) | (next & kContinuationPayload);
+    point = internal::AccumulateUtf8Payload(point, next);
   }
+  constexpr std::array kMinimumByWidth{
+      0U, 0U, kContinuationTag, kThreeByteMinimum, kSupplementaryFirst,
+  };
+  const auto minimum = kMinimumByWidth[width];
   if (point < minimum || point > kUnicodeMaximum ||
       (point >= kHighSurrogateFirst && point <= kLowSurrogateLast)) {
     return std::unexpected(0U);
@@ -81,28 +63,6 @@ std::optional<std::size_t> InvalidUtf8Offset(std::string_view text) noexcept {
   return std::nullopt;
 }
 
-Utf8Point DecodeUtf8Prefix(std::string_view text) noexcept {
-  const auto first = static_cast<unsigned char>(text.front());
-  if (first < kContinuationTag) {
-    return {.value = first, .width = 1};
-  }
-  std::size_t width = 4;
-  auto mask = kFourBytePayload;
-  if (first < kThreeByteTag) {
-    width = 2;
-    mask = kTwoBytePayload;
-  } else if (first < kFourByteTag) {
-    width = 3;
-    mask = kThreeBytePayload;
-  }
-  std::uint32_t point = first & mask;
-  for (std::size_t index = 1; index < width; ++index) {
-    point = (point << kContinuationBits) |
-            (static_cast<unsigned char>(text.substr(index).front()) & kContinuationPayload);
-  }
-  return {.value = point, .width = width};
-}
-
 std::size_t EncodeUtf8(std::uint32_t point, std::span<char> output) noexcept {
   const auto put = [&output](std::size_t index, std::uint32_t byte) {
     output.subspan(index).front() = static_cast<char>(byte);
@@ -113,11 +73,11 @@ std::size_t EncodeUtf8(std::uint32_t point, std::span<char> output) noexcept {
     put(0, kContinuationMask | (point >> kContinuationBits));
     put(1, kContinuationTag | (point & kContinuationPayload));
   } else if (point < kSupplementaryFirst) {
-    put(0, kThreeByteTag | (point >> (2 * kContinuationBits)));
+    put(0, internal::kUtf8ThreeByteLead | (point >> (2 * kContinuationBits)));
     put(1, kContinuationTag | ((point >> kContinuationBits) & kContinuationPayload));
     put(2, kContinuationTag | (point & kContinuationPayload));
   } else {
-    put(0, kFourByteTag | (point >> (3 * kContinuationBits)));
+    put(0, internal::kUtf8FourByteLead | (point >> (3 * kContinuationBits)));
     put(1, kContinuationTag | ((point >> (2 * kContinuationBits)) & kContinuationPayload));
     put(2, kContinuationTag | ((point >> kContinuationBits) & kContinuationPayload));
     put(3, kContinuationTag | (point & kContinuationPayload));

@@ -79,6 +79,25 @@ void NativeExecution::Exit() noexcept {
   current_frame_ = current_frame_->previous;
 }
 
+NativeTraceScope::NativeTraceScope(NativeExecution& execution,
+                                   std::span<NativeTraceFrame> frames,
+                                   std::span<const TracePosition> positions) noexcept
+    : execution_(&execution), count_(positions.size()) {
+  for (auto remaining = count_; remaining != 0; --remaining) {
+    const auto index = remaining - 1;
+    const auto position = positions[index];
+    auto& frame = frames[index];
+    execution.MaterializeFrame(frame, position.function);
+    frame.position.instruction = position.instruction;
+  }
+}
+
+NativeTraceScope::~NativeTraceScope() {
+  for (std::size_t index = 0; index < count_; ++index) {
+    execution_->Exit();
+  }
+}
+
 std::uint8_t NativeExecution::Recover(NativeCheckpoint& checkpoint, void* result) noexcept {
   if (NativeMaterialization::HasVirtualObjects(checkpoint)) {
     const NativeInitializationScope initialization(isolate().native_control());
@@ -157,11 +176,8 @@ ExecutionStatus NativeExecution::HandleLeafFailure(TracePosition position,
                                                    ExecutionStatus status,
                                                    std::span<const Value> roots) {
   NativeTraceFrame frame;
-  MaterializeFrame(frame, position.function);
-  frame.position.instruction = position.instruction;
-  const auto failure = HandleFailure(status, {}, roots);
-  Exit();
-  return failure;
+  const NativeTraceScope trace(*this, std::span(&frame, 1), std::span(&position, 1));
+  return HandleFailure(status, {}, roots);
 }
 
 extern "C" std::uint8_t vela_native_v1_unrooted_failure(NativeExecution* execution,

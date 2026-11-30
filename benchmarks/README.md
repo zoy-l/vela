@@ -4,8 +4,9 @@ Google Benchmark runs production JIT, AOT and shared-runtime workloads.
 `//benchmarks:vela_benchmarks` contains source execution, runtime, tooling and
 C++ comparisons. `//benchmarks:vela_aot_benchmarks` contains offline AOT,
 reloadable JIT, generic, Map-literal and escape-analysis workloads.
-`//benchmarks:vela_production_benchmarks` contains paired AOT and independent C++
-containers, typed JSON, coroutines and retained-graph workloads; it does not link the JIT/compiler.
+`//benchmarks:vela_production_benchmarks` pairs AOT with independent C++ for
+containers, typed JSON, coroutines, retained graphs and string concatenation. The benchmark
+executable links the shared runtime.
 Dependencies and versions are pinned in `DEPS`.
 
 ```powershell
@@ -33,7 +34,7 @@ targets use the same settings as the SDK; they do not override optimization loca
 
 ## Production AOT versus C++
 
-`--production-compare` checks 46 workload pairs in [production/](production/). It uses the
+`--production-compare` checks 48 workload pairs in [production/](production/). It uses the
 production AOT CLI and ordinary Release C++ optimization. Compilation, input preparation and
 warm-up are excluded; complete invocations, result consumption, C++ destruction, Vela automatic
 GC and asynchronous completion are timed. Production defaults and language semantics are unchanged.
@@ -42,8 +43,9 @@ GC and asynchronous completion are timed. Production defaults and language seman
 | --- | --- |
 | Containers (23 pairs) | Fresh filter results with natural growth and order-sensitive checksums; late/missing find/includes; object identity, struct equality and tagged numeric values; narrowed filter; empty/small/large/duplicate/dynamic/nested Map literals; NaN and signed-zero equality. C++ ordered Maps combine contiguous entries with an Abseil hash index; updating a duplicate preserves its first position. |
 | Typed JSON (11 pairs) | Shared serialized input bytes; scalar, object, 1,024-item arrays and nested generic models; field presence, unknown-field and type checks; error code/path/expected/actual and byte offset, including UTF-8 before the failure. Both use pinned yyjson syntax parsing. C++ constructs owned structs/strings/vectors; Vela uses `JSON.safeParse<T>`. Constructors run only after the complete batch validates; early/late failures have zero constructor calls. Valid outputs are fully consumed in order. |
-| Async (10 pairs) | Eager start, completed await, queued suspension/resumption, 64 then continuations, shared completion fanout at 1/100/1,000 tasks and zero-delay timers at 1/100/1,000. C++ uses standard coroutine frames, a FIFO ready queue and deadline/sequence timer heap, with no Vela Future or scheduler dependency. This is a reference executor, not a comparison to a third-party C++ async library. |
+| Async (11 pairs) | Eager start, completed await, queued suspension/resumption, 64 then continuations, shared completion fanout at 1/100/1,000 tasks, zero-delay timers at 1/100/1,000 and typed failure propagation through two async stages. C++ uses standard coroutine frames, a FIFO ready queue and deadline/sequence timer heap, with no Vela Future or scheduler dependency. |
 | Long run (2 pairs) | A ring retains 64 owned records with generation, string and 64/1,024 integers. Each call replaces one record and checks every retained slot and element. Warm-up fills the ring. The allocation pass checks the ending live-memory plateau and complete cleanup; Vela allows at most 4 KiB growth for variable-length generation strings/allocation granularity. |
+| String concatenation (1 pair) | Append 256 mixed UTF-8 fragments into one owned result. The checksum includes its byte length, code-point count and each decoded code point weighted by its position. |
 
 Throughput uses normal allocators, seven repetitions, random interleaving and a 0.2-second minimum
 by default. Each latency/allocation backend, case and repetition then runs in its own fresh process.

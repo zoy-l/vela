@@ -252,11 +252,13 @@ action("production_native_inputs") {
   testonly = true
   script = "//tools/production_benchmarks.py"
   inputs = [
+    "//compiler/test_support/async_failure.vela",
     "//tools/aot_benchmarks.py",
     "//tools/production_cases.py",
     "//tools/production_json_cases.py",
     "//tools/production_async_cases.py",
     "//tools/production_churn_cases.py",
+    "//tools/production_string_cases.py",
   ]
   outputs = [
     production_object,
@@ -300,6 +302,8 @@ executable("vela_production_benchmarks") {
     "production/aot.h",
     "production/async.cc",
     "production/async.h",
+    "production/async_failures.h",
+    "production/checksum.h",
     "production/churn.cc",
     "production/churn.h",
     "production/containers.cc",
@@ -307,6 +311,8 @@ executable("vela_production_benchmarks") {
     "production/json.cc",
     "production/json.h",
     "production/main.cc",
+    "production/strings.cc",
+    "production/strings.h",
     production_object,
   ]
   include_dirs = [ root_gen_dir ]

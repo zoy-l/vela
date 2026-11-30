@@ -1,0 +1,17 @@
+class AsyncFailure { code: int; message: string; }
+
+async func failingStage(): Future<int> {
+  await Future.microtask(() => 0);
+  throw AsyncFailure(code: 42, message: 'failed');
+}
+
+async func forwardingStage(): Future<int> {
+  return await failingStage();
+}
+
+export async func calculate(): Future<int> {
+  try { return await forwardingStage(); }
+  catch (error: AsyncFailure) {
+    return error.code == 42 && error.message == 'failed' ? 42 : 0;
+  }
+}

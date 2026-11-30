@@ -32,6 +32,7 @@
 #include "compiler/aot/native_type_optimizer.h"
 #include "compiler/aot/reachability.h"
 #include "compiler/aot/record_array_optimizer.h"
+#include "compiler/aot/string_append_optimizer.h"
 #include "compiler/frontend/builtins/sdk_modules.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/ir/ir.h"
@@ -140,6 +141,7 @@ std::expected<std::optional<std::uint32_t>, std::string> PrepareNativeProgram(
       options.placement == NativeCodePlacement::Linked &&
       options.escape == native::EscapeOptimization::Enabled) {
     PackPrivateRecordArrays(program);
+    ReusePrivateStringStorage(program);
   }
   if (main) {
     if (const auto imports = CheckStandaloneImports(program); !imports) {

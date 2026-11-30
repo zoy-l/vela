@@ -77,7 +77,7 @@ void Heap::DiscardHostConstruction(HeapObject& object) noexcept {
   const auto class_index = object.size_class;
   allocated_bytes_ -= size;
   std::destroy_at(&object);
-  ReleaseBlock({.memory = &object, .size = size, .size_class = class_index});
+  ReleaseBlockStorage(&object, {.bytes = size, .index = class_index});
 }
 
 HeapObject* Heap::FindHostObject(const NominalType& type, const void* pointer) noexcept {

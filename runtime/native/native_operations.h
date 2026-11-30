@@ -50,6 +50,9 @@ extern "C" std::uint8_t vela_native_v1_numeric_parse(std::uint32_t operation,
                                                      StringObject* source,
                                                      const NativeValue* radix,
                                                      NativeValue* result);
+extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execution,
+                                                          const StringObject* string,
+                                                          NativeArrayLayoutIndex index) noexcept;
 // 生成代码已验证 index <= length；结果始终为合法字节边界，不分配或触发 GC。
 extern "C" std::int64_t vela_native_v1_string_byte_offset(StringObject* string,
                                                           std::uint32_t index) noexcept;
@@ -93,6 +96,9 @@ extern "C" std::uint8_t vela_native_v1_concat(NativeExecution* execution,
                                               const NativeValue* left,
                                               const NativeValue* right,
                                               NativeValue* result);
+extern "C" StringObject* vela_native_v1_grow_private_string(NativeExecution* execution,
+                                                            const StringObject* prefix,
+                                                            const StringObject* suffix) noexcept;
 extern "C" std::uint8_t vela_native_v1_interpolate(NativeExecution* execution,
                                                    const NativeValue* arguments,
                                                    std::uint64_t count,

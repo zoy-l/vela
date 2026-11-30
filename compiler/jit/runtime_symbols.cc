@@ -109,6 +109,7 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeBuiltinSymbol, &runtime::vela_native_v1_builtin);
   bind(native::kDevelopmentBuiltinSymbol, &testing::vela_development_v1_builtin);
   bind(runtime::kNativeNumericParseSymbol, &runtime::vela_native_v1_numeric_parse);
+  bind(runtime::kNativeStringCodePointsSymbol, &runtime::vela_native_v1_string_code_points);
   bind(runtime::kNativeStringByteOffsetSymbol, &runtime::vela_native_v1_string_byte_offset);
   bind(runtime::kNativeStringSliceBytesSymbol, &runtime::vela_native_v1_string_slice_bytes);
   bind(runtime::kNativeStringTrimSymbol, &runtime::vela_native_v1_string_trim);

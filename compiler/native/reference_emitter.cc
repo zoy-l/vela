@@ -470,6 +470,69 @@ void FunctionEmitter::EmitAppendCodePoint(const ir::Instruction& instruction) {
         {.kind = Kind::Null, .name = frontend::kNullTypeName});
 }
 
+void FunctionEmitter::EmitPrivateStringAppend(const ir::Instruction& instruction) {
+  using runtime::NativeMemoryLayout;
+  constexpr auto header_size = sizeof(runtime::StringObject);
+  auto* prefix = Reference(instruction.lhs);
+  auto* suffix = Reference(instruction.rhs);
+  auto* length_address = ByteAddress(prefix, NativeMemoryLayout::kObjectLength);
+  const auto load_header = [&](llvm::Value* string, std::size_t offset) {
+    return LoadMemory(builder_.getInt32Ty(), ByteAddress(string, offset), MemoryRegion::HeapHeader);
+  };
+  auto* suffix_bytes = load_header(suffix, NativeMemoryLayout::kObjectLength);
+  auto& context = module_.getContext();
+  auto* entry = builder_.GetInsertBlock();
+  auto* check = llvm::BasicBlock::Create(context, "string.append.capacity", body_);
+  auto* append = llvm::BasicBlock::Create(context, "string.append.inplace", body_);
+  auto* grow = llvm::BasicBlock::Create(context, "string.append.grow", body_);
+  auto* done = llvm::BasicBlock::Create(context, "string.append.done", body_);
+  builder_.CreateCondBr(builder_.CreateIsNull(suffix_bytes), done, check);
+
+  builder_.SetInsertPoint(check);
+  auto* prefix_bytes = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);
+  auto* used = builder_.CreateZExt(prefix_bytes, builder_.getInt64Ty());
+  auto* added = builder_.CreateZExt(suffix_bytes, builder_.getInt64Ty());
+  auto* total = builder_.CreateNUWAdd(used, added);
+  auto* allocation = load_header(prefix, NativeMemoryLayout::kObjectAllocationSize);
+  auto* required = builder_.CreateNUWAdd(total, builder_.getInt64(header_size));
+  // 初始空串可共享，首次非空追加必须分配独占前缀。后续前缀没有发布给其他表达式。
+  auto* fits = builder_.CreateICmpULE(required, builder_.CreateZExt(allocation, total->getType()));
+  auto* owned = builder_.CreateIsNotNull(prefix_bytes);
+  builder_.CreateCondBr(builder_.CreateAnd(owned, fits), append, grow,
+                        llvm::MDBuilder(context).createLikelyBranchWeights());
+
+  builder_.SetInsertPoint(append);
+  auto* destination = builder_.CreateGEP(builder_.getInt8Ty(), ByteAddress(prefix, header_size), used);
+  auto* copied = builder_.CreateMemCpy(destination, llvm::Align(1), ByteAddress(suffix, header_size),
+                                       llvm::Align(1), added);
+  copied->setMetadata(llvm::LLVMContext::MD_tbaa, MemoryTag(MemoryRegion::Elements));
+  StoreMemory(builder_.CreateTrunc(total, builder_.getInt32Ty()), length_address,
+              MemoryRegion::HeapHeader);
+  auto* prefix_points = load_header(prefix, NativeMemoryLayout::kStringLength);
+  auto* suffix_points = load_header(suffix, NativeMemoryLayout::kStringLength);
+  StoreMemory(builder_.CreateNUWAdd(prefix_points, suffix_points),
+              ByteAddress(prefix, NativeMemoryLayout::kStringLength), MemoryRegion::HeapHeader);
+  builder_.CreateBr(done);
+
+  builder_.SetInsertPoint(grow);
+  PrepareInlineRuntimeCall();
+  auto* pointer = builder_.getPtrTy();
+  auto allocate = module_.getOrInsertFunction(runtime::kNativeGrowPrivateStringSymbol, pointer,
+                                               pointer, pointer, pointer);
+  MarkHeapAllocation(*llvm::cast<llvm::Function>(allocate.getCallee()));
+  auto* replacement = builder_.CreateCall(allocate, {body_->getArg(0), prefix, suffix});
+  Check(builder_.CreateIsNotNull(replacement), ExecutionStatus::OutOfMemory);
+  auto* grown = builder_.GetInsertBlock();
+  builder_.CreateBr(done);
+
+  builder_.SetInsertPoint(done);
+  auto* result = builder_.CreatePHI(pointer, 3);
+  result->addIncoming(prefix, entry);
+  result->addIncoming(prefix, append);
+  result->addIncoming(replacement, grown);
+  Store(instruction.dst, result, {.kind = Kind::String, .name = frontend::kStringTypeName});
+}
+
 std::expected<void, std::string> FunctionEmitter::EmitScalarToString(
     const ir::Instruction& instruction) {
   const auto& type = source_.value_types.at(instruction.lhs);
@@ -524,6 +587,19 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::StringIsCodePointBoundary:
       EmitStringBoundary(instruction);
       return {};
+    case Builtin::StringCodePoints: {
+      auto* string = Reference(instruction.lhs);
+      CheckReference(string);
+      auto* index = builder_.CreateTrunc(Payload(instruction.lhs + 1), builder_.getInt32Ty());
+      auto* pointer = builder_.getPtrTy();
+      auto allocate = module_.getOrInsertFunction(runtime::kNativeStringCodePointsSymbol, pointer,
+                                                   pointer, pointer, index->getType());
+      MarkHeapAllocation(*llvm::cast<llvm::Function>(allocate.getCallee()));
+      auto* array = builder_.CreateCall(allocate, {body_->getArg(0), string, index});
+      Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
+      Store(instruction.dst, array, {.kind = Kind::Array, .name = frontend::kIntArrayTypeName});
+      return {};
+    }
     case Builtin::StringByteOffsetAt: {
       auto* string = Reference(instruction.lhs);
       CheckReference(string);
@@ -938,6 +1014,9 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
       status = builder_.CreateCall(helper, {context, left, right, result_});
       break;
     }
+    case Opcode::AppendPrivateString:
+      EmitPrivateStringAppend(instruction);
+      return {};
     case Opcode::EqualString:
     case Opcode::NotEqualString: {
       auto* left = Pack(Encode(instruction.lhs), 0);

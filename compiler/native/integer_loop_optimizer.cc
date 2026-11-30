@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
@@ -70,37 +71,17 @@
 #include "runtime/value/value.h"
 
 namespace vela::compiler::native {
-namespace {
 
-constexpr auto kIntegerBits = std::numeric_limits<std::uint64_t>::digits;
-constexpr auto kArrayLengthBits = std::numeric_limits<std::uint32_t>::digits;
-constexpr auto kValueKindBits = std::numeric_limits<std::uint8_t>::digits;
-// 常见的归约只有两组受查更新，内联容纳其指令集合。
-constexpr unsigned kInlineAllowedValues = 16;
-using AllowedInstructions = llvm::SmallPtrSet<llvm::Value*, kInlineAllowedValues>;
-constexpr unsigned kInlinePollBlocks = 16;
-constexpr unsigned kInlineGuardValues = 32;
-
-struct CheckedUpdate {
-  llvm::IntrinsicInst* call;
-  llvm::ExtractValueInst* value;
-  llvm::ExtractValueInst* overflow;
-  llvm::CondBrInst* branch;
-  llvm::BasicBlock* failed;
-};
-
-std::optional<CheckedUpdate> MatchUpdate(llvm::Value* incoming, const llvm::Loop& loop) {
-  auto* value = llvm::dyn_cast<llvm::ExtractValueInst>(incoming);
+std::optional<CheckedUpdate> MatchCheckedUpdate(llvm::Value* result,
+                                                const llvm::Loop& loop,
+                                                llvm::ArrayRef<llvm::Intrinsic::ID> operations) {
+  auto* value = llvm::dyn_cast<llvm::ExtractValueInst>(result);
   if (value == nullptr || value->getNumIndices() != 1 || value->getIndices().front() != 0) {
     return std::nullopt;
   }
-  auto* call = llvm::dyn_cast<llvm::IntrinsicInst>(value->getAggregateOperand());
-  if (call == nullptr || !loop.contains(call)) {
-    return std::nullopt;
-  }
-  const auto intrinsic = call->getIntrinsicID();
-  if (intrinsic != llvm::Intrinsic::sadd_with_overflow &&
-      intrinsic != llvm::Intrinsic::ssub_with_overflow) {
+  auto* call = llvm::dyn_cast<llvm::WithOverflowInst>(value->getAggregateOperand());
+  if (call == nullptr || !std::ranges::contains(operations, call->getIntrinsicID()) ||
+      !loop.contains(call)) {
     return std::nullopt;
   }
   llvm::ExtractValueInst* overflow = nullptr;
@@ -132,7 +113,8 @@ std::optional<CheckedUpdate> MatchUpdate(llvm::Value* incoming, const llvm::Loop
     failure_edge = 1;
   }
   auto* failed = branch->getSuccessor(failure_edge);
-  if (loop.contains(failed) || !loop.contains(branch->getSuccessor(1 - failure_edge))) {
+  auto* ready = branch->getSuccessor(1 - failure_edge);
+  if (loop.contains(failed) || !loop.contains(ready)) {
     return std::nullopt;
   }
   return CheckedUpdate{
@@ -141,8 +123,25 @@ std::optional<CheckedUpdate> MatchUpdate(llvm::Value* incoming, const llvm::Loop
       .overflow = overflow,
       .branch = branch,
       .failed = failed,
+      .ready = ready,
   };
 }
+
+namespace {
+
+constexpr auto kIntegerBits = std::numeric_limits<std::uint64_t>::digits;
+constexpr auto kArrayLengthBits = std::numeric_limits<std::uint32_t>::digits;
+constexpr auto kValueKindBits = std::numeric_limits<std::uint8_t>::digits;
+// 常见的归约只有两组受查更新，内联容纳其指令集合。
+constexpr unsigned kInlineAllowedValues = 16;
+using AllowedInstructions = llvm::SmallPtrSet<llvm::Value*, kInlineAllowedValues>;
+constexpr unsigned kInlinePollBlocks = 16;
+constexpr unsigned kInlineGuardValues = 32;
+
+constexpr std::array<llvm::Intrinsic::ID, 2> kAdditiveUpdates{
+    llvm::Intrinsic::sadd_with_overflow,
+    llvm::Intrinsic::ssub_with_overflow,
+};
 
 struct CountedLoop {
   llvm::Loop* loop;
@@ -217,7 +216,7 @@ std::optional<CountedLoop> MatchLoopExit(llvm::Loop& loop,
     return std::nullopt;
   }
   auto* incoming = index->getIncomingValueForBlock(loop.getLoopLatch());
-  const auto step = MatchUpdate(incoming, loop);
+  const auto step = MatchCheckedUpdate(incoming, loop, kAdditiveUpdates);
   auto* plain = llvm::dyn_cast<llvm::BinaryOperator>(incoming);
   // 前一轮范围分析或 LLVM 已将受查步进化简为 NSW。保留这一证明，使内联后
   // 才出现的归约和有界安全点仍可被后续 pass 识别；普通回绕加减不能作此推导。
@@ -595,17 +594,60 @@ void ProjectStableHeaderLoads(const llvm::Loop& loop,
   }
 }
 
+llvm::LoadInst* ArrayLengthLoad(llvm::Value* value) {
+  auto* widened = llvm::dyn_cast<llvm::ZExtInst>(value);
+  if (widened == nullptr) {
+    return nullptr;
+  }
+  auto* length = llvm::dyn_cast<llvm::LoadInst>(widened->getOperand(0));
+  if (length == nullptr || !length->isSimple() ||
+      !length->getType()->isIntegerTy(kArrayLengthBits) ||
+      !HasStorageTag(*length, MemoryRegion::HeapHeader)) {
+    return nullptr;
+  }
+  return length;
+}
+
+llvm::Value* ArrayLengthOwner(llvm::LoadInst& length) {
+  std::int64_t offset = 0;
+  auto* owner = llvm::GetPointerBaseWithConstantOffset(length.getPointerOperand(), offset,
+                                                       length.getDataLayout());
+  return std::cmp_equal(offset, runtime::NativeMemoryLayout::kObjectLength) ? owner : nullptr;
+}
+
+void CollectHeaderConditionReads(llvm::Loop& loop,
+                                 const BoundedRegion& region,
+                                 llvm::AAResults& aliases,
+                                 llvm::SmallPtrSetImpl<llvm::Value*>& copied) {
+  // 轮询慢路可能改写长度。必须由成功片段的别名证明保护入口重新读取。
+  const bool has_guards = !region.guards.empty();
+  const GuardEqualities no_equalities;
+  for (auto& instruction : *loop.getHeader()) {
+    auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(&instruction);
+    if (comparison == nullptr) {
+      continue;
+    }
+    for (auto* operand : comparison->operand_values()) {
+      if (!has_guards) {
+        auto* length = ArrayLengthLoad(operand);
+        if (length == nullptr || ArrayLengthOwner(*length) == nullptr) {
+          continue;
+        }
+      }
+      CanCopyCondition(operand, loop, copied, region.projections, [&](auto& load) {
+        return CanCopyGuardLoad(load, region, no_equalities, aliases, GuardLoadMode::Stable);
+      });
+    }
+  }
+}
+
 bool CanMoveGuards(llvm::Loop& loop,
                    BoundedRegion& region,
                    llvm::AAResults& aliases,
                    llvm::DominatorTree& dominators,
                    llvm::SmallPtrSetImpl<llvm::Value*>& copied) {
   ProjectStableHeaderLoads(loop, region, aliases);
-  const GuardEqualities no_equalities;
   auto& guards = region.guards;
-  if (guards.empty()) {
-    return true;
-  }
   // 冷查找可在后续参数检查前重新汇入；完整 CFG 的支配关系会包含这条已排除的边。
   // 按成功片段的支配关系排序，互不支配的条件分支仍不能合并为入口守卫链。
   const llvm::SmallPtrSet<llvm::BasicBlock*, kInlinePollBlocks> blocks(region.blocks.begin(),
@@ -639,17 +681,7 @@ bool CanMoveGuards(llvm::Loop& loop,
       })) {
     return false;
   }
-  // 冷 binder 可改变数组长度，成功片段内则没有这类写入。只在同一
-  // 别名证明成立时，允许片段入口重新读取原 header 的计数上界。
-  for (auto& instruction : *loop.getHeader()) {
-    if (auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(&instruction)) {
-      for (auto* operand : comparison->operand_values()) {
-        CanCopyCondition(operand, loop, copied, region.projections, [&](auto& load) {
-          return CanCopyGuardLoad(load, region, no_equalities, aliases, GuardLoadMode::Stable);
-        });
-      }
-    }
-  }
+  CollectHeaderConditionReads(loop, region, aliases, copied);
   return true;
 }
 
@@ -719,7 +751,7 @@ llvm::Value* BoundedTripCount(llvm::Loop& loop,
   if (maximum != 0 && maximum <= limit) {
     return guard.getTrue();
   }
-  if (!counted) {
+  if (!counted || !loop.isLoopInvariant(counted->bound)) {
     // 循环旋转和首轮剥离会把比较化简为 next == bound。只使用 SCEV 已证明的
     // 回边次数上界；算术失败可更早退出。比较 backedges < limit 避免加一回绕。
     const auto* backedges = evolution.getSymbolicMaxBackedgeTakenCount(&loop);
@@ -832,32 +864,11 @@ std::optional<unsigned> RecheckedHeaderEdge(llvm::CondBrInst& branch,
 
 using RecheckedBounds = llvm::DenseMap<llvm::CondBrInst*, unsigned>;
 
-llvm::LoadInst* ArrayLengthLoad(llvm::Value* value) {
-  auto* widened = llvm::dyn_cast<llvm::ZExtInst>(value);
-  if (widened == nullptr) {
-    return nullptr;
-  }
-  auto* length = llvm::dyn_cast<llvm::LoadInst>(widened->getOperand(0));
-  if (length == nullptr || !length->isSimple() ||
-      !length->getType()->isIntegerTy(kArrayLengthBits) ||
-      !HasStorageTag(*length, MemoryRegion::HeapHeader)) {
-    return nullptr;
-  }
-  return length;
-}
-
 struct StripMinePlan final {
   CountedLoop counted;
   RecheckedBounds rechecked;
   llvm::LoadInst* array_length = nullptr;
 };
-
-llvm::Value* ArrayLengthOwner(llvm::LoadInst& length) {
-  std::int64_t offset = 0;
-  auto* owner = llvm::GetPointerBaseWithConstantOffset(length.getPointerOperand(), offset,
-                                                       length.getDataLayout());
-  return std::cmp_equal(offset, runtime::NativeMemoryLayout::kObjectLength) ? owner : nullptr;
-}
 
 std::optional<unsigned> CheckedArrayIndexEdge(llvm::CondBrInst& branch,
                                               const CountedLoop& counted,
@@ -1455,7 +1466,8 @@ std::optional<Reduction> MatchReduction(const CountedLoop& counted,
   if (accumulator == nullptr) {
     return std::nullopt;
   }
-  const auto update = MatchUpdate(accumulator->getIncomingValueForBlock(loop.getLoopLatch()), loop);
+  const auto update = MatchCheckedUpdate(accumulator->getIncomingValueForBlock(loop.getLoopLatch()),
+                                         loop, kAdditiveUpdates);
   if (!update || !dominators.dominates(counted.condition->getParent(), update->call->getParent())) {
     return std::nullopt;
   }
@@ -1554,7 +1566,8 @@ class BoundedReductionPass : public llvm::PassInfoMixin<BoundedReductionPass> {
         if (&phi == counted->index || !phi.getType()->isIntegerTy(kIntegerBits)) {
           continue;
         }
-        const auto update = MatchUpdate(phi.getIncomingValueForBlock(loop->getLoopLatch()), *loop);
+        const auto update = MatchCheckedUpdate(phi.getIncomingValueForBlock(loop->getLoopLatch()),
+                                               *loop, kAdditiveUpdates);
         const llvm::BasicBlockEdge continuing(
             counted->condition->getParent(),
             counted->condition->getSuccessor(1 - counted->exit_edge));
@@ -1776,7 +1789,7 @@ std::optional<FieldReduction> MatchFieldReduction(const CountedLoop& counted,
   }
   auto* load = accesses->load;
   auto* store = accesses->store;
-  const auto update = MatchUpdate(store->getValueOperand(), loop);
+  const auto update = MatchCheckedUpdate(store->getValueOperand(), loop, kAdditiveUpdates);
   if (!update || !update->failed->phis().empty() ||
       !dominators.dominates(store, counted.increment) ||
       !dominators.dominates(counted.condition->getParent(), load->getParent())) {

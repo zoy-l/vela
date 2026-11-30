@@ -299,12 +299,15 @@ An array literal may use its expected element type, including null elements.
 
 Non-null checks promote local variables and parameters on applicable paths.
 The analysis understands `== null`, `!= null`, operand reversal, logical
-negation, short-circuit `&&`/`||`, and guard returns. Local `let` and `const`
-initializers follow the same rule as later assignments: a statically non-null
-value establishes a non-null fact; a nullable or dynamic value cannot prove it.
-An assignment replaces the previous fact. Calls that may modify a captured mutable
-local invalidate its fact. Promotion does not change the declared type, so an
-`int?` local can still be assigned null and can still use `??`.
+negation, short-circuit `&&`/`||`, and guard returns. A statically non-null
+initializer or assignment establishes a flow fact, and each assignment
+replaces the previous fact. The declared type stays the same, so an `int?`
+local still accepts null and supports `??`.
+
+Facts for captured locals survive calls and suspension when the binding has no
+assignments. Assignments anywhere in the lexical scope invalidate the facts at
+those boundaries. Mutable captures share storage, so an assignment in the owning
+function can affect an asynchronous closure before it resumes.
 Branches intersect facts at joins. Loops and switches conservatively discard
 facts for locals they may write. Loop backedges and continue paths cannot
 reuse a fact that a previous iteration could invalidate.
@@ -326,6 +329,8 @@ under the [string-context rules](strings.md).
 Conditional expressions check each arm with its condition's facts and merge
 only facts shared by both arms. A write in one arm does not affect checking
 the other arm; for example, `value != null ? value.length : 0` is valid.
+A `T` arm and a `null` arm infer `T?`. An expected type can also provide a common
+supertype for both arms, such as `Widget?` for `null` and a `Text` widget.
 
 Fields and indexed elements are not promoted because another operation may
 change their contents. For a non-null value, copy the value to a local and check
@@ -343,13 +348,13 @@ let value: int? = null;
 const result: int = value ?? 42; // result is 42; value remains null.
 ```
 
-Null comparisons are allowed for value types. Equality of nullable values
-requires the same underlying type; null equals only null. Non-null strings
-compare by contents, primitives by their existing typed equality, and class
-objects, `Map<K, V>`, and `Set<T>` by identity. Array and builder equality remain
-undefined except for comparison with null.
+Null comparisons are allowed for value types. Null equals only null. Equality
+allows matching underlying types, plus class and interface types where one is a
+subtype of the other. Non-null strings compare by contents, primitives by their
+typed equality, and objects, arrays, maps, and sets by identity. String
+builders and functions support comparison with null.
 
-Statically typed Map/Set `==` and `!=` require matching collection kinds and type arguments;
+Statically typed array, Map, and Set `==` and `!=` require matching collection kinds and type arguments;
 either operand may be nullable. Separately created collections remain unequal
 even when their contents match. Mutating a collection does not change its identity.
 JIT and AOT compare statically typed collection pointers directly, including
@@ -399,6 +404,10 @@ syntax and type errors. Import resolution failures point to the importing
 string literal. In-memory multi-source compilation uses `<source:1>`,
 `<source:2>`, etc. Single unnamed sources retain line/column without a path.
 The CLI renders `path:line:column: error: message`.
+
+An argument type error points to its value, including for named arguments, and
+reports its actual type, parameter name, and required type. A failed call does
+not produce further type errors from expressions that depend on its result.
 
 Duplicate declarations point to the repeated declaration token; duplicate
 enum members retain their individual location. Unterminated block comments
@@ -1231,10 +1240,12 @@ not imply its complement on false: `value != null && value > 0` proves non-null
 only when true. Negative type tests narrow only when the remaining type can be
 represented.
 
-Assignment can refine a local to the assigned subtype. Reassignment invalidates
-dependent condition aliases; calls and `await` invalidate facts about mutable
-captures. Proofs do not cross closure bodies or acquire guarantees from virtual
-implementations that an override could change.
+An initializer supplies the type of an unannotated local. Access to members of a
+more specific nominal type requires a type test or cast. Reassignment
+invalidates dependent condition aliases. Proofs belong to the function body
+that establishes them. Virtual dispatch uses the declared method contract.
+See [nullable types](language_basics.md#nullable-types) for the effects of
+assignments, calls and suspension on flow facts.
 
 ## Generic calls and shared constraints
 
@@ -5696,7 +5707,9 @@ JSON reporter 按行输出完整 JSON 对象，stdout 只承载报告事件，�
 
 错误事件包含阶段、错误类别、说明、源码位置、原始栈和可用的 matcher 差异。`testDone` 表示该测试的执行阶段结束，不能阻止迟到的 `error` 更新其最终状态。`done` 是会话最终判定，计数使用最终状态，不能继续沿用第一次完成时的通过计数。
 
-`compact` 提供交互式进度，`expanded` 逐项输出结果，非交互终端不输出依赖光标移动的控制序列。并发 suite 的事件交错是正常行为；各 suite 内的生命周期顺序必须保持，显示名称始终附带可定位的文件身份。
+`compact` 提供交互式进度，`expanded` 逐项输出结果，非交互终端不输出依赖光标移动的控制序列。
+常规结果显示完整测试名（包含所属分组），不重复添加文件路径；失败诊断保留源码文件、行号和列号。
+`--list` 和 JSON 事件提供文件身份与源码位置。并发 suite 的事件交错是正常行为；各 suite 内的生命周期顺序必须保持。
 
 LSP 补全、悬停、文档、导入链接与格式化消费真实 SDK 声明，不维护测试专用语法解析器。测试发现的权威结果来自注册执行，不能通过搜索 `test(` 文本来声称完整发现动态注册测试。VS Code 测试面板的独立 UI 集成属于后续工作，本次交付必须提供它可消费的列表和机器报告。
 
@@ -8136,7 +8149,7 @@ by library compilation and package probes. AOT library manifests expose `sources
 systems can track the complete imported source graph with depfiles.
 
 For UI hosts, select `Materialization::Eager`, `NativeCodeTier::Baseline`, and
-`NativeOptimization::Baseline` in `DevelopmentOptions::compilation`. Every entry is linked before
+`NativeOptimization::Baseline` in `jit::CompileOptions` (or `DevelopmentOptions::compilation`). Every entry is linked before
 the candidate returns, so input and drawing do not trigger compilation. Prepare hot-reload candidates
 on a background thread and publish them on the Isolate thread when ready. `Materialization::OnDemand`
 instead defers compilation until each function's first call and can block that caller. Both modes
@@ -8145,6 +8158,32 @@ The baseline policy performs local SSA simplification and
 light machine-code optimization to bound stack spills. `NativeOptimization::None` controls both
 IR and machine-code optimization; `NativeOptimization::Release` retains the O3 pipeline.
 These choices are independent of the host's Debug/Release build.
+
+The optional final callback argument to `jit::CompileFile`, `jit::CompileSource`,
+`jit::CompileModules`, and `DevelopmentSession::Prepare` receives `frontend::SourceProgress`.
+Each `File` event reports a path,
+completed count, and total. Counts cover user-module binding after dependency discovery, exclude
+built-in SDK modules, and do not estimate total JIT time. A subsequent `Loading` event marks whole-program
+processing. Callbacks run synchronously on the requesting thread, including external compilation;
+paths are borrowed for the callback, which must not reenter compilation. Without a callback, the
+compiler library remains silent. Initial `run`, `debug`, and `dev` compilation writes
+`[12/40 · 30%] src/player.vela` to stderr, followed only by loading. Terminals update one line and clear
+it on completion or failure; redirected output uses plain text lines.
+
+Hosts sharing a program across Isolates can own one `CreateSources` source session and compiler,
+then pass the immutable candidate from `SourceSession::Prepare` to
+`Compiler::CompileSource(snapshot, options, reuse)`. The snapshot must come from a source session
+created by that compiler; version identity and compilation options must match the reuse cache.
+Commit the source candidate after successful compilation and distribute the returned
+`shared_ptr<const NativeImage>` through each Isolate's `NativeDispatch::Prepare/Publish`.
+Publish on the owning thread between entry calls or at a safepoint, never on the compilation thread.
+Images are complete snapshots: initial loading may join the current positive revision, and later
+publication must advance strictly. Consumers may skip unpublished revisions while still validating
+their own baseline, type contracts, migrations, and retained specializations. Code and read-only
+descriptions are shared; globals, managed constants, and binding slots remain independent.
+Reachable program states, closures, and executions retain older images. Static AOT image bytes may
+be borrowed by reference if they outlive all instances, closures, and executions; no dynamic
+reference-counted wrapper is required.
 
 `Compiler::CreateExternal({executable, cache})` starts the SDK's `vela compile-server` process.
 Use the compiler's public `CreateFiles` API and pass the compiler to the four-argument
@@ -8605,9 +8644,13 @@ python -m tools.vl bindgen --verify-manifest generated/app.bindings.json
 ```
 
 GN 集成使用 [`vela_native_bindings`](../../build/native_bindings.gni)：调用方提供 `config`、
-四个 `outputs`（Vela、C++ 头/源和清单）、`depfile`，以及配置生成和依赖绑定的 `deps`。
-配置的输出目录必须与 GN 声明一致；生成的 C++ 源文件进入宿主目标，目标依赖生成动作及
+全部 `outputs`（Vela、C++ 头、每个 C++ 源和清单）、`depfile`，以及配置生成和依赖绑定的 `deps`。
+配置的输出目录与分片数必须和 GN 声明一致。生成的 C++ 源文件进入宿主目标，目标依赖生成动作及
 `//runtime`。完整配置示例见[生产测试绑定目标](../../compiler/bindgen/BUILD.gn)。
+
+大型模块可用 `cpp_shards` 指定 C++ 翻译单元数量，默认生成一个。生成器按成员数将完整类型
+分配给各分片。分片零保留原始文件名，后续分片以 `_1.cc` 起连续编号。宿主编译并链接所有分片，
+并通过同一个 `Register` 入口按类型顺序登记整个模块。
 
 ## 4. 统一绑定描述与生成产物
 
@@ -8631,7 +8674,7 @@ C++ 类型声明使用 Clang 的声明和类型打印能力生成；Vela 输出�
 | --- | --- |
 | `app.vela` | 前端、JIT/AOT、LSP、doc、fmt、REPL；可独立静态检查的公开接口 |
 | `app_bindings.h` | 声明显式的模块注册函数；业务宿主负责调用 |
-| `app_bindings.cc` | 编译进宿主的适配入口、所有权编码、类型描述与注册实现 |
+| `app_bindings.cc`、`app_bindings_1.cc` 等 | 编译进宿主的适配入口、所有权编码与类型描述。首个源文件实现模块注册 |
 | `app.bindings.json` | 构建阶段的版本、目标、输入摘要、生成代次和各产物摘要；不是运行时类型表 |
 | `app.d` | 宿主构建系统的增量依赖 |
 

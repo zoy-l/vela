@@ -413,10 +413,10 @@ class Lowerer final {
                       RegisterId value,
                       frontend::SourceLocation location);
   void LowerBuiltinDefaults(Builtin builtin, RegisterId base, frontend::SourceLocation location);
-  void EmitRegExpLayoutArgument(Builtin builtin,
-                                RegisterId base,
-                                frontend::TypeDescriptor type,
-                                frontend::SourceLocation location);
+  void EmitBuiltinArrayLayoutArgument(Builtin builtin,
+                                      RegisterId base,
+                                      frontend::TypeDescriptor type,
+                                      frontend::SourceLocation location);
   LoweredValue LowerAsyncCall(const frontend::Expression& expression);
   void LowerAsyncArguments(const frontend::Expression& expression,
                            AsyncOperation operation,

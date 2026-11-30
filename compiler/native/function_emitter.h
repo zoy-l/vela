@@ -359,6 +359,7 @@ class FunctionEmitter final {
   void EmitStringCodePointAt(const ir::Instruction& instruction);
   void EmitStringBoundary(const ir::Instruction& instruction);
   void EmitAppendCodePoint(const ir::Instruction& instruction);
+  void EmitPrivateStringAppend(const ir::Instruction& instruction);
   void EmitMapBuiltin(const ir::Instruction& instruction, Builtin builtin);
   void EmitLocatedMapBuiltin(const ir::Instruction& instruction, Builtin builtin, llvm::Value* map);
   std::expected<void, std::string> EmitBuiltin(const ir::Instruction& instruction);

@@ -15,9 +15,11 @@
 #include <span>
 #include <utility>
 
+#include "base/utf8.h"
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/field_storage.h"
+#include "runtime/strings/string.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -74,12 +76,39 @@ std::expected<const ArrayLayout*, ArrayAccessError> Heap::ValueLayout(const Heap
 }
 
 HeapObject* Heap::AllocateArray(const ArrayLayout& layout, std::size_t length) noexcept {
-  return AllocateArrayStorage(layout, length, {});
+  return AllocateArrayStorage(layout, length, [&](HeapObject& array, std::span<std::byte> storage) {
+    if (layout.element.kind == ValueKind::Integer && !layout.HasTaggedElements()) {
+      internal::ArrayBuffer(array).integer_range = internal::IntegerArrayRange::Nonnegative31;
+    }
+    if (layout.record_fields != 0 || layout.value_layout != nullptr) {
+      std::uninitialized_value_construct_n(storage.data(), storage.size());
+    } else {
+      VisitElementStorage(layout, storage, [](auto elements) {
+        std::uninitialized_value_construct_n(elements.data(), elements.size());
+      });
+    }
+  });
 }
 
+HeapObject* Heap::AllocateCodePoints(const ArrayLayout& layout, const StringObject& string) noexcept {
+  assert(layout.element.kind == ValueKind::Integer && !layout.HasTaggedElements() &&
+         layout.record_fields == 0 && layout.value_layout == nullptr);
+  static_assert(kUnicodeMaximum <= internal::kNonnegative31Mask);
+  const auto initialize = [&](HeapObject& array, std::span<std::byte> storage) {
+    const auto points = ElementSlots<std::int64_t>(storage);
+    std::size_t index = 0;
+    ForEachUtf8CodePoint(string.value(), [&](std::uint32_t point) {
+      std::construct_at(&points[index++], static_cast<std::int64_t>(point));
+    });
+    internal::ArrayBuffer(array).integer_range = internal::IntegerArrayRange::Nonnegative31;
+  };
+  return AllocateArrayStorage(layout, string.length(), initialize);
+}
+
+template <class Initialize>
 HeapObject* Heap::AllocateArrayStorage(const ArrayLayout& layout,
                                        std::size_t length,
-                                       std::span<const std::byte> contents) noexcept {
+                                       const Initialize& initialize) noexcept {
   const auto element_size = layout.element_size();
   if (element_size == 0 || length > std::numeric_limits<std::uint32_t>::max() ||
       length > std::numeric_limits<std::size_t>::max() / element_size) {
@@ -111,22 +140,8 @@ HeapObject* Heap::AllocateArrayStorage(const ArrayLayout& layout,
   auto& buffer = *std::construct_at(&internal::ArrayBuffer(*object));
   buffer.capacity = inline_capacity == 0 ? object->length : inline_capacity;
   buffer.data = inline_capacity == 0 ? memory : internal::InlineArrayData(buffer);
-  if (contents.empty() && layout.element.kind == ValueKind::Integer &&
-      !layout.HasTaggedElements()) {
-    buffer.integer_range = internal::IntegerArrayRange::Nonnegative31;
-  }
-  const auto storage = internal::ElementBytes(*object, layout, length);
-  if (contents.empty()) {
-    if (layout.record_fields != 0 || layout.value_layout != nullptr) {
-      std::uninitialized_value_construct_n(storage.data(), storage.size());
-    } else {
-      VisitElementStorage(layout, storage, [](auto elements) {
-        std::uninitialized_value_construct_n(elements.data(), elements.size());
-      });
-    }
-  } else {
-    std::memcpy(storage.data(), contents.data(), contents.size());
-  }
+  // 初始化必须完整且不分配，GC 只能观察已经填充的数组。
+  initialize(*object, internal::ElementBytes(*object, layout, length));
   Publish(*object, allocation);
   return object;
 }
@@ -473,11 +488,16 @@ std::expected<HeapObject*, ArrayAccessError> Heap::SliceArray(HeapObject& array,
   const auto input = internal::ElementBytes(array, layout, array.length)
                          .subspan(static_cast<std::size_t>(start) * element_size,
                                   static_cast<std::size_t>(end - start) * element_size);
-  auto* copy = AllocateArrayStorage(layout, end - start, input);
+  const auto initialize = [&](HeapObject& target, std::span<std::byte> storage) {
+    if (!input.empty()) {
+      std::memcpy(storage.data(), input.data(), input.size());
+    }
+    internal::ArrayBuffer(target).integer_range = internal::ArrayBuffer(array).integer_range;
+  };
+  auto* copy = AllocateArrayStorage(layout, end - start, initialize);
   if (copy == nullptr) {
     return std::unexpected(ArrayAccessError::OutOfMemory);
   }
-  internal::ArrayBuffer(*copy).integer_range = internal::ArrayBuffer(array).integer_range;
   return copy;
 }
 

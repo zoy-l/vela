@@ -72,7 +72,7 @@ std::expected<Value, ExecutionStatus> ExecuteNativeRegExp(NativeExecution& execu
                                                           Builtin builtin,
                                                           std::span<const Value> arguments) {
   const ArrayLayout* layout = nullptr;
-  if (HasRegExpArrayLayout(builtin)) {
+  if (HasBuiltinResultArrayLayout(builtin)) {
     const auto index = static_cast<std::size_t>(arguments.back().AsInteger());
     layout = execution.instance().layouts().arrays.at(index);
   }
@@ -230,6 +230,13 @@ extern "C" std::int64_t vela_native_v1_string_byte_offset(StringObject* string,
   return static_cast<std::int64_t>(string->ByteOffset(index));
 }
 
+extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execution,
+                                                          const StringObject* string,
+                                                          NativeArrayLayoutIndex index) noexcept {
+  const auto* layout = execution->instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
+  return execution->isolate().heap().AllocateCodePoints(*layout, *string);
+}
+
 extern "C" std::uint8_t vela_native_v1_string_slice_bytes(NativeExecution* execution,
                                                           StringObject* string,
                                                           std::int64_t start,
@@ -326,6 +333,12 @@ extern "C" std::uint8_t vela_native_v1_concat(NativeExecution* execution,
   return StoreNativeResult(result,
                            ConcatenateValues(execution->isolate().heap(), DecodeNativeValue(*left),
                                              DecodeNativeValue(*right)));
+}
+
+extern "C" StringObject* vela_native_v1_grow_private_string(NativeExecution* execution,
+                                                            const StringObject* prefix,
+                                                            const StringObject* suffix) noexcept {
+  return execution->isolate().heap().GrowPrivateString(*prefix, *suffix);
 }
 
 extern "C" std::uint8_t vela_native_v1_interpolate(NativeExecution* execution,

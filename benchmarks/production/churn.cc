@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -59,7 +58,7 @@ class ChurnReference final {
   }
 
  private:
-  using String = std::basic_string<char, std::char_traits<char>, Allocator<char, Counted>>;
+  using String = CountedString<Counted>;
   struct Record final {
     std::int64_t generation;
     String text;
@@ -80,19 +79,7 @@ class ChurnReference final {
 };
 
 void RunChurn(benchmark::State& state, const Case& problem, const Options& options) {
-  if (options.measurement == Measurement::Allocations) {
-    AllocationLedger ledger;
-    const AllocationScope scope(ledger);
-    ChurnReference<true> reference(problem);
-    RunReference<Measurement::Allocations>(state, problem, reference, options);
-  } else {
-    ChurnReference<false> reference(problem);
-    if (options.measurement == Measurement::Latency) {
-      RunReference<Measurement::Latency>(state, problem, reference, options);
-    } else {
-      RunReference<Measurement::Throughput>(state, problem, reference, options);
-    }
-  }
+  MeasureReference<ChurnReference>(state, problem, options);
 }
 
 }  // namespace vela::benchmarks::production

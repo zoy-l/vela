@@ -1,6 +1,10 @@
 """Eager async workloads for the production scheduler comparison."""
 
-DECLARATIONS = """
+from tools.config import ROOT
+from tools.production_cases import make_case
+
+
+DECLARATIONS = (ROOT / 'compiler/test_support/async_failure.vela').read_text(encoding='utf-8') + """
 async func productionTask(input: Future<int>): Future<int> {
   const live = [40, 2];
   return await input + live[0] + live[1];
@@ -11,8 +15,8 @@ async func productionTask(input: Future<int>): Future<int> {
 def async_cases() -> list[dict]:
     records = []
     def add(name, kind, size, expected, body):
-        records.append(dict(name='async/' + name, kind=kind, size=size, expected=expected,
-                            setup='', body=body, asynchronous=True))
+        records.append(make_case('async/' + name, size, expected,
+                                 kind=kind, body=body, asynchronous=True))
     add('no_await', 'AsyncNoAwait', 1, 42, 'return 42;')
     add('completed_await', 'AsyncCompleted', 1, 42, 'return await Future.value(42);')
     add('suspend_resume', 'AsyncSuspend', 1, 42, 'return await Future.microtask(() => 42);')
@@ -29,4 +33,6 @@ def async_cases() -> list[dict]:
         add(f'timers/{count}', 'AsyncTimers', count, count,
             f'let total = 0; for (let i = 0; i < {count}; i++) {{ '
             'Timer.after(0, (): void => { total++; }); } await sleep(0); return total;')
+    records.append(make_case('async/failure/propagate', 1, 42, kind='AsyncFailure',
+                             entry_name='calculate', asynchronous=True))
     return records

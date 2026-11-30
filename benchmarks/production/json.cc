@@ -100,7 +100,7 @@ class JsonReference final {
     return total;
   }
 
-  using String = std::basic_string<char, std::char_traits<char>, Allocator<char, Counted>>;
+  using String = CountedString<Counted>;
   struct Item final {
     std::int64_t value;
     String text;
@@ -242,19 +242,7 @@ class JsonReference final {
 };
 
 void RunJson(benchmark::State& state, const Case& problem, const Options& options) {
-  if (options.measurement == Measurement::Allocations) {
-    AllocationLedger ledger;
-    const AllocationScope scope(ledger);
-    JsonReference<true> reference(problem);
-    RunReference<Measurement::Allocations>(state, problem, reference, options);
-  } else {
-    JsonReference<false> reference(problem);
-    if (options.measurement == Measurement::Latency) {
-      RunReference<Measurement::Latency>(state, problem, reference, options);
-    } else {
-      RunReference<Measurement::Throughput>(state, problem, reference, options);
-    }
-  }
+  MeasureReference<JsonReference>(state, problem, options);
 }
 
 }  // namespace vela::benchmarks::production

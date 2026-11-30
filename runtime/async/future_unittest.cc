@@ -518,17 +518,24 @@ TEST(FutureTest, DroppingNonfinalHostHandleDoesNotPostAnEmptyEvent) {
 }
 
 TEST(FutureTest, FinalHostHandleDestroysPendingCallbacksOnOwnerThread) {
-  FutureScheduler scheduler;
-  std::thread::id destroyed_on;
-  auto resource = std::make_shared<test::DestructionThread>(destroyed_on);
-  Future future(&scheduler);
-  future.ObserveResult([resource](const FutureResult&) {});
-  resource.reset();
-  std::thread host([owned = std::move(future)] {});
-  host.join();
-  EXPECT_EQ(destroyed_on, std::thread::id{});
-  ASSERT_EQ(scheduler.PumpOne(), FuturePumpStep::Executed);
-  EXPECT_EQ(destroyed_on, std::this_thread::get_id());
+  for (const bool tracked : {false, true}) {
+    SCOPED_TRACE(tracked);
+    FutureScheduler scheduler;
+    std::optional<FutureRunScope> run;
+    if (tracked) {
+      run.emplace(scheduler);
+    }
+    std::thread::id destroyed_on;
+    auto resource = std::make_shared<test::DestructionThread>(destroyed_on);
+    Future future(&scheduler);
+    future.ObserveResult([resource](const FutureResult&) {});
+    resource.reset();
+    std::thread host([owned = std::move(future)] {});
+    host.join();
+    EXPECT_EQ(destroyed_on, std::thread::id{});
+    ASSERT_EQ(scheduler.PumpOne(), FuturePumpStep::Executed);
+    EXPECT_EQ(destroyed_on, std::this_thread::get_id());
+  }
 }
 
 TEST(FutureTest, PostedSelfAdoptionFailsOnOwnerThreadWithTheSameReason) {

@@ -24,6 +24,7 @@ inline constexpr std::string_view kNativeAsyncErrorSymbol = "vela_native_v1_asyn
 inline constexpr std::string_view kNativeAsyncReturnSymbol = "vela_native_v1_async_return";
 inline constexpr std::string_view kNativeBuiltinSymbol = "vela_native_v1_builtin";
 inline constexpr std::string_view kNativeNumericParseSymbol = "vela_native_v1_numeric_parse";
+inline constexpr std::string_view kNativeStringCodePointsSymbol = "vela_native_v1_string_code_points";
 inline constexpr std::string_view kNativeStringByteOffsetSymbol =
     "vela_native_v1_string_byte_offset";
 inline constexpr std::string_view kNativeStringSliceBytesSymbol =
@@ -37,6 +38,8 @@ inline constexpr std::string_view kNativeCallVirtualV1Symbol = "vela_native_v1_c
 inline constexpr std::string_view kNativeCatchSymbol = "vela_native_v1_catch";
 inline constexpr std::string_view kNativeCompareStringsSymbol = "vela_native_v2_compare_strings";
 inline constexpr std::string_view kNativeConcatSymbol = "vela_native_v1_concat";
+inline constexpr std::string_view kNativeGrowPrivateStringSymbol =
+    "vela_native_v1_grow_private_string";
 inline constexpr std::string_view kNativeEqualSymbol = "vela_native_v1_equal";
 inline constexpr std::string_view kNativeExceptionValueSymbol = "vela_native_v1_exception_value";
 inline constexpr std::string_view kNativeFailureSymbol = "vela_native_v1_failure";
@@ -63,6 +66,7 @@ inline constexpr std::string_view kNativeSleepSymbol = "vela_native_v1_sleep";
 inline constexpr std::string_view kNativeSuspendSymbol = "vela_native_v1_suspend";
 inline constexpr std::string_view kNativeScalarAwaitReturnSymbol =
     "vela_native_v1_scalar_await_return";
+inline constexpr std::string_view kNativeFoldedAsyncSymbol = "vela_native_v1_folded_async";
 inline constexpr std::string_view kNativeThrowSymbol = "vela_native_v1_throw";
 inline constexpr std::string_view kNativeTypeTestSymbol = "vela_native_v1_type_test";
 inline constexpr std::string_view kNativeWriteBarrierSymbol = "vela_native_v1_write_barrier";

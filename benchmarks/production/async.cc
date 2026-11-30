@@ -1,4 +1,5 @@
 #include "benchmarks/production/async.h"
+#include "benchmarks/production/async_failures.h"
 #include "benchmarks/production/async_runtime.h"
 
 #include <cstddef>
@@ -85,19 +86,23 @@ class AsyncReference final {
   explicit AsyncReference(const Case& problem) : problem_(problem) {}
   std::int64_t Run() {
     Scheduler<Counted> scheduler;
-    if (problem_.kind == Kind::AsyncNoAwait) {
+    const auto kind = problem_.kind;
+    if (kind == Kind::AsyncFailure) {
+      return Single(scheduler, FailureFlow(&scheduler));
+    }
+    if (kind == Kind::AsyncNoAwait) {
       return Single(scheduler, Immediate(&scheduler, kSuccess));
     }
-    if (problem_.kind == Kind::AsyncCompleted) {
+    if (kind == Kind::AsyncCompleted) {
       return Single(scheduler, Completed(&scheduler));
     }
-    if (problem_.kind == Kind::AsyncSuspend) {
+    if (kind == Kind::AsyncSuspend) {
       return Single(scheduler, Suspended(&scheduler));
     }
     std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
     const auto count = static_cast<std::size_t>(problem_.size);
     tasks.reserve(count + 1);
-    if (problem_.kind == Kind::AsyncChain) {
+    if (kind == Kind::AsyncChain) {
       tasks.push_back(Immediate(&scheduler, 0));
       for (std::size_t index = 0; index < count; ++index) {
         tasks.push_back(Then(&scheduler, &tasks.back()));
@@ -105,7 +110,7 @@ class AsyncReference final {
       scheduler.Drain();
       return tasks.back().IsDone() ? tasks.back().value() : -1;
     }
-    if (problem_.kind == Kind::AsyncConcurrent) {
+    if (kind == Kind::AsyncConcurrent) {
       Event<Counted> event;
       for (std::size_t index = 0; index < count; ++index) {
         tasks.push_back(WaitEvent(&scheduler, &event));
@@ -131,19 +136,7 @@ class AsyncReference final {
 };
 
 void RunAsync(benchmark::State& state, const Case& problem, const Options& options) {
-  if (options.measurement == Measurement::Allocations) {
-    AllocationLedger ledger;
-    const AllocationScope scope(ledger);
-    AsyncReference<true> reference(problem);
-    RunReference<Measurement::Allocations>(state, problem, reference, options);
-  } else {
-    AsyncReference<false> reference(problem);
-    if (options.measurement == Measurement::Latency) {
-      RunReference<Measurement::Latency>(state, problem, reference, options);
-    } else {
-      RunReference<Measurement::Throughput>(state, problem, reference, options);
-    }
-  }
+  MeasureReference<AsyncReference>(state, problem, options);
 }
 
 }  // namespace vela::benchmarks::production

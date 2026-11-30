@@ -28,6 +28,7 @@ struct NativeMemoryLayout final {
   static constexpr auto kValuePayload = offsetof(Value, payload_);
   static constexpr auto kValueKind = offsetof(Value, kind_);
   static constexpr auto kObjectLength = offsetof(HeapObject, length);
+  static constexpr auto kObjectAllocationSize = offsetof(HeapObject, allocation_size);
   static constexpr auto kStringLength = offsetof(HeapObject, auxiliary_length);
   static constexpr auto kObjectFieldCount = offsetof(HeapObject, auxiliary_length);
   static constexpr auto kObjectNativePayload = offsetof(HeapObject, type_metadata);

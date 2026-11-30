@@ -177,6 +177,11 @@ enum class Builtin : std::uint8_t {
   }
 }
 
+[[nodiscard]] constexpr bool HasBuiltinResultArrayLayout(Builtin builtin) noexcept {
+  return builtin == Builtin::StringCodePoints || builtin == Builtin::RegExpAllMatches ||
+         builtin == Builtin::RegExpMatchGroupNames || builtin == Builtin::RegExpMatchGroups;
+}
+
 [[nodiscard]] constexpr std::size_t BuiltinArity(Builtin builtin) noexcept {
   switch (builtin) {
     case Builtin::NewMutableString:
