@@ -19,6 +19,7 @@
 namespace vela::runtime {
 
 struct HeapObject;
+struct NativeFoldedAsyncPlan;
 
 inline constexpr std::uint32_t kNoNativeIndex = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint32_t kNativeOptionalParameter = 1;
@@ -225,6 +226,8 @@ struct NativeFunctionDescription final {
   std::uint32_t scalar_capture = kNoNativeIndex;
   FunctionIdentity identity;
   const NativeFunctionDependencies* dependencies = nullptr;
+  // 仅供直接消费完成值的调用者使用；普通入口仍交付独立 Future。
+  const NativeFoldedAsyncPlan* awaited = nullptr;
 
   [[nodiscard]] bool HasDefaults() const noexcept {
     return std::ranges::any_of(parameters.values(), &NativeCallParameter::HasDefault);

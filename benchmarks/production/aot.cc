@@ -21,6 +21,7 @@
 #include "runtime/isolate/host_data.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_await.h"
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_context.h"
 #include "runtime/native/native_execution.h"
@@ -45,29 +46,18 @@ static void DrainReady(runtime::Isolate& isolate) {
 }
 
 static std::expected<runtime::Value, ExecutionStatus> Complete(
-    runtime::Isolate& isolate,
+    runtime::NativeExecution& execution,
     std::expected<runtime::Value, ExecutionStatus> value) {
   if (!value) {
     return value;
   }
-  runtime::RootRange root(isolate.heap(), &*value, 1);
-  auto* future = value->IsObject() ? runtime::Heap::GetFuture(*value->AsObject()) : nullptr;
-  if (future == nullptr) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  auto& scheduler = isolate.scheduler();
-  if (scheduler.PumpUntil(*future) == runtime::FuturePumpResult::Idle ||
-      future->state() != runtime::FutureState::Succeeded) {
-    return std::unexpected(ExecutionStatus::NativeFailure);
-  }
-  return future->result().value;
+  return runtime::AwaitNativeFuture(execution, *value);
 }
 
-static std::expected<runtime::Value, ExecutionStatus> Invoke(runtime::Isolate& isolate,
-                                                             runtime::NativeExecution& execution,
+static std::expected<runtime::Value, ExecutionStatus> Invoke(runtime::NativeExecution& execution,
                                                              const Case& problem) {
   auto value = runtime::InvokeNativeTarget(execution, problem.function, {});
-  return problem.completion == Completion::Future ? Complete(isolate, value) : value;
+  return problem.completion == Completion::Future ? Complete(execution, value) : value;
 }
 
 static void ReportAotAllocations(benchmark::State& state,
@@ -96,7 +86,7 @@ static void ReportAotAllocations(benchmark::State& state,
     }
     auto cleaned = runtime::InvokeNativeTarget(execution, problem.cleanup, {});
     if (problem.cleanup_completion == Completion::Future) {
-      cleaned = Complete(isolate, cleaned);
+      cleaned = Complete(execution, cleaned);
     }
     if (!cleaned) {
       state.SkipWithError("AOT cleanup failed");
@@ -131,7 +121,7 @@ static void FinishAotSoak(benchmark::State& state,
   soak.Report(state);
   auto cleaned = runtime::InvokeNativeTarget(execution, problem.cleanup, {});
   if (problem.cleanup_completion == Completion::Future) {
-    cleaned = Complete(isolate, cleaned);
+    cleaned = Complete(execution, cleaned);
   }
   if (!cleaned) {
     state.SkipWithError("AOT soak cleanup failed");
@@ -172,7 +162,7 @@ static std::expected<HeapBaselines, std::string> PrepareAot(runtime::Isolate& is
   const auto empty_baseline = heap.allocated_bytes();
   const auto warmups = WarmupCount(problem);
   for (std::size_t warmup = 0; warmup < warmups; ++warmup) {
-    const auto warm = Invoke(isolate, execution, problem);
+    const auto warm = Invoke(execution, problem);
     if (!warm || !warm->IsInteger() || warm->AsInteger() != problem.expected) {
       return std::unexpected("AOT warm-up checksum mismatch");
     }
@@ -230,7 +220,7 @@ static void MeasureAot(benchmark::State& state, const Case& problem, const Optio
     if constexpr (Mode == Measurement::Latency || Mode == Measurement::Soak) {
       started = LatencySamples::Clock::now();
     }
-    auto value = Invoke(isolate, execution, problem);
+    auto value = Invoke(execution, problem);
     if (!value || !value->IsInteger() || value->AsInteger() != problem.expected) {
       state.SkipWithError("AOT checksum mismatch");
       return;

@@ -380,7 +380,7 @@ TEST(NativeHostTest, RepeatedScalarValueAwaitAllocatesOnlyTheResultFuture) {
 
 TEST(NativeHostTest, ScalarTailAwaitKeepsMicrotaskOrderRootsAndPendingRequests) {
   for (const auto mode : kAsyncControlProbes) {
-    SCOPED_TRACE(mode);
+    SCOPED_TRACE(static_cast<int>(mode));
     Isolate isolate(1);
     RegisterComposition(isolate);
     Value value;

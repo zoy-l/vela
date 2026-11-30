@@ -35,6 +35,7 @@ class ProcessEntry final {
   [[nodiscard]] int Finish(Value value, const TypeConstraint* result_type);
 
  private:
+  [[nodiscard]] int FinishValue(Value value, const TypeConstraint* result_type);
   Isolate* isolate_;
   std::ostream* errors_;
   FutureRunScope run_;

@@ -28,6 +28,9 @@ struct ExecutionResult final {
 [[nodiscard]] ExecutionResult ExecuteNativeFunction(NativeInstance& instance,
                                                     std::uint32_t function,
                                                     std::span<const Value> arguments = {});
+// 进程驱动只消费入口结果；可观察的挂起任务仍交回给驱动的 pump。
+[[nodiscard]] ExecutionResult ExecuteNativeFunctionForAwait(NativeInstance& instance,
+                                                            std::uint32_t function);
 [[nodiscard]] ExecutionResult ExecuteNativeCallable(NativeInstance& instance,
                                                     Value callable,
                                                     std::span<const Value> arguments = {});

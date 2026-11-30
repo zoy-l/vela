@@ -309,6 +309,7 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           pointer_, pointer_, pointer_, pointer_, wide_,    word_,
           word_,    word_,    word_,    word_,    word_,    function_identity_,
           pointer_,
+          pointer_,
       }),
       std::array{
           offsetof(NativeFunctionDescription, name),
@@ -330,6 +331,7 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           offsetof(NativeFunctionDescription, scalar_capture),
           offsetof(NativeFunctionDescription, identity),
           offsetof(NativeFunctionDescription, dependencies),
+          offsetof(NativeFunctionDescription, awaited),
       });
   construction_ = RecordType<NativeConstructionDescription>(
       "vela.construction", std::to_array<llvm::Type*>({wide_, table_}),
@@ -718,6 +720,8 @@ llvm::Constant* ImageEmitter::Functions(std::span<const NativeFunctionDescriptio
             Word(function.scalar_capture),
             Identity(function.identity),
             Dependencies(function.dependencies),
+            entries.awaited[index] == nullptr ? llvm::Constant::getNullValue(pointer_)
+                                              : entries.awaited[index],
         }));
   }
   return Table(function_, constants);

@@ -509,6 +509,14 @@ class BenchmarkReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
             aot_comparison_report({"benchmarks": rows}, names, 1)
 
+    def test_aot_report_pairs_representative_cases_within_their_suite(self) -> None:
+        rows = ported_aot_samples()
+        for row in rows:
+            row["name"] = row["name"].replace("/queen/", "/representative/json_roundtrip/")
+        names = [row["name"] for row in rows]
+        self.assertIn("| representative/json_roundtrip | 8 | 20.000 | 10.000 | - | 2.000 |",
+                      aot_comparison_report({"benchmarks": rows}, names, 1))
+
     def test_uses_wall_time_medians_and_separates_cold_compilation_and_memory(self) -> None:
         rows = []
         for backend, values in zip(BACKENDS, ((1, 3, 2), (8, 10, 12))):

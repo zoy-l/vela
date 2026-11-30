@@ -244,6 +244,7 @@ class NativeExecution final {
   [[nodiscard]] NativeContext& context() noexcept { return context_; }
   [[nodiscard]] std::uintptr_t stack_limit() const noexcept { return stack_limit_; }
   [[nodiscard]] std::uint8_t GrowStack(NativeStackContinuation entry, void* argument) noexcept;
+  [[nodiscard]] const NativeControlState& control_state() const noexcept { return *control_state_; }
   [[nodiscard]] const NativeTraceFrame* current_frame() const noexcept { return current_frame_; }
   [[nodiscard]] std::size_t frame_count() const noexcept { return frame_count_; }
   [[nodiscard]] std::uint32_t* current_instruction() noexcept {

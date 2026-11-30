@@ -57,7 +57,7 @@
 #include "compiler/ir/ir.h"
 #include "compiler/native/array_analysis.h"
 #include "compiler/native/array_reduction_optimizer.h"
-#include "compiler/native/async_failure_optimizer.h"
+#include "compiler/native/async_schedule_optimizer.h"
 #include "compiler/native/borrow_analysis.h"
 #include "compiler/native/call_loop_optimizer.h"
 #include "compiler/native/call_targets.h"
@@ -1213,6 +1213,7 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
   std::vector<llvm::Function*> reflection_entries;
   std::vector<llvm::Function*> host_entries;
   std::vector<llvm::Function*> callbacks;
+  std::vector<llvm::Constant*> awaited;
   const auto count = generated.size();
   if (output.optimization == NativeOptimization::Release &&
       IsClosedLinkedProgram(program.native_mode, placement)) {
@@ -1223,6 +1224,7 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
   reflection_entries.reserve(count);
   host_entries.reserve(count);
   callbacks.reserve(count);
+  awaited.reserve(count);
   const auto reflected = ReflectedFunctions(program, placement);
   for (std::size_t index = 0; index < count; ++index) {
     const auto& function = generated[index];
@@ -1233,6 +1235,7 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
     reflection_entries.push_back(reflected[index] != 0 ? function.reflection_entry : nullptr);
     host_entries.push_back(function.host_entry_selector);
     callbacks.push_back(function.integer_callback);
+    awaited.push_back(function.has_linear_async_plan ? function.folded_async_plan : nullptr);
   }
   auto description = DescribeNativeImage(program);
   RequireReflectionReceiverLayouts(program, optimized, debugging, tier, *description);
@@ -1255,6 +1258,7 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
                                              .reflection = reflection_entries,
                                              .host = host_entries,
                                              .integer_callbacks = callbacks,
+                                             .awaited = awaited,
                                          },
                                          module_name);
     if (!emitted) {
@@ -1462,6 +1466,13 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
     host_plan = DeclareHostEntries(module, program, *declarations);
   }
   DeclareRangeSpecializations(module, program, closed_access, *declarations);
+  const auto fold_async = optimization == NativeOptimization::Release &&
+                          IsClosedLinkedProgram(program.native_mode, placement) &&
+                          debugging == NativeDebugging::Safepoints &&
+                          escape == EscapeOptimization::Enabled;
+  if (fold_async) {
+    PlanFoldedAsync(module, program, field_targets, *declarations);
+  }
   const auto& generated = declarations->baseline;
   const auto& optimized = declarations->optimized;
   const auto emitted_image =
@@ -1495,10 +1506,8 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
     PlanRecursiveExpansion(output, program, index, *emitted, *declarations, placement, tier);
   }
   output.function_metrics = std::move(metrics);
-  if (optimization == NativeOptimization::Release &&
-      IsClosedLinkedProgram(program.native_mode, placement) &&
-      debugging == NativeDebugging::Safepoints && escape == EscapeOptimization::Enabled) {
-    FoldAsyncFailureRecovery(module, program, field_targets, *declarations);
+  if (fold_async) {
+    EmitFoldedAsyncEntries(module, *declarations);
   }
   if (!host_plan.needed.empty()) {
     FinalizeHostEntries(module, program, host_plan, declarations->optimized);

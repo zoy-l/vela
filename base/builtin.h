@@ -202,6 +202,9 @@ enum class Builtin : std::uint8_t {
   ReactiveListSortDefault,
   ReactiveListCommitReorder,
   ReactiveListCheckWrite,
+  JsonStringifyIntegerRecords,
+  JsonPrivateParse,
+  JsonPrivateRead,
   Count,
 };
 
@@ -233,6 +236,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::DynamicArrayCallback:
     case Builtin::DynamicArrayOutput:
     case Builtin::JsonParse:
+    case Builtin::JsonPrivateParse:
     case Builtin::JsonStringify:
     case Builtin::DynamicNegate:
     case Builtin::DynamicPlaceRead:
@@ -291,6 +295,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::ReflectionTypeInfo:
     case Builtin::ArrayJoin:
     case Builtin::DynamicIndexRead:
+    case Builtin::JsonPrivateRead:
     case Builtin::DynamicMemberGet:
     case Builtin::DynamicIndexPlace:
     case Builtin::DynamicMemberPlace:
@@ -358,6 +363,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::ReactiveWatch:
     case Builtin::StringSliceBytes:
     case Builtin::JsonTypedParse:
+    case Builtin::JsonStringifyIntegerRecords:
     case Builtin::DynamicBinary:
     case Builtin::DynamicCall:
     case Builtin::DynamicMemberSet:

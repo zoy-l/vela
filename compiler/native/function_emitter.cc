@@ -958,6 +958,7 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   deferred_roots_ = CanDeferRoots();
   EmitFrameEntry();
   BindFrameStorage();
+  InitializeJsonView();
   InitializeErasedRoots();
   InitializeCheckpoint();
   CacheImports();

@@ -3,19 +3,28 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <limits>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 
 #include "base/execution_status.h"
 #include "base/json.h"
+#include "base/utf8.h"
+#include "runtime/heap/array_storage.h"
+#include "runtime/heap/element_storage.h"
 #include "runtime/heap/heap.h"
+#include "runtime/heap/native_buffer.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
@@ -24,6 +33,62 @@
 #include "vela/types.h"
 
 namespace vela::runtime {
+
+std::expected<Value, ExecutionStatus> EncodeJsonIntegerRecords(Heap& heap,
+                                                               const HeapObject& integers,
+                                                               std::string_view prefix,
+                                                               std::string_view suffix) {
+  const auto& layout = *Heap::ArrayTypeOf(integers);
+  const auto items = ElementSlots<std::int64_t>(
+      internal::ElementBytes(integers, layout, *Heap::ArrayLength(integers)));
+  constexpr auto kIntegerBytes =
+      static_cast<std::size_t>(std::numeric_limits<std::int64_t>::digits10) + 2;
+  const auto fixed_bytes = prefix.size() + suffix.size() + 1;
+  if (items.size() > (kMaximumStringLength - 1) / (fixed_bytes + 1)) {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  const auto maximum = fixed_bytes + kIntegerBytes;
+  const auto bound = items.size() <= (kMaximumStringLength - 1) / maximum
+                         ? (items.size() * maximum) + 1
+                         : kMaximumStringLength;
+  constexpr std::size_t kInlineBytes = 256;
+  NativeBuffer<char, kInlineBytes> buffer(heap, std::max(bound, std::size_t{2}));
+  if (!buffer.IsAllocated()) {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  auto remaining = buffer.values();
+  char delimiter = '[';
+  for (const auto integer : items) {
+    if (remaining.size() <= fixed_bytes + 1) {
+      return std::unexpected(ExecutionStatus::OutOfMemory);
+    }
+    remaining.front() = delimiter;
+    delimiter = ',';
+    std::ranges::copy(prefix, remaining.subspan(1).begin());
+    remaining = remaining.subspan(prefix.size() + 1);
+    const auto digits = remaining.first(remaining.size() - suffix.size() - 1);
+    const auto formatted = std::to_chars(digits.data(), std::to_address(digits.end()), integer);
+    if (formatted.ec != std::errc{}) {
+      return std::unexpected(ExecutionStatus::OutOfMemory);
+    }
+    remaining = remaining.subspan(static_cast<std::size_t>(formatted.ptr - digits.data()));
+    std::ranges::copy(suffix, remaining.begin());
+    remaining = remaining.subspan(suffix.size());
+  }
+  if (items.empty()) {
+    remaining.front() = '[';
+    remaining = remaining.subspan(1);
+  }
+  remaining.front() = ']';
+  const auto length = buffer.values().size() - remaining.size() + 1;
+  const auto extra_utf8 = prefix.size() + suffix.size() - Utf8Length(prefix) - Utf8Length(suffix);
+  auto* output =
+      heap.AllocateString({buffer.values().data(), length}, length - (extra_utf8 * items.size()));
+  if (output == nullptr) {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  return Value::String(output);
+}
 
 enum class JsonFrameKind : std::uint8_t { Array, Map, Conversion };
 

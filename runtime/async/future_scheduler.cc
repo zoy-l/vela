@@ -75,8 +75,10 @@ void FutureScheduler::Shutdown() {
   completion_endpoints_.clear();
   ReceiveMessages();
   host_events_.clear();
+  first_microtask_.reset();
   microtasks_.clear();
   checkpoints_.clear();
+  observed_error_checkpoints_ = 0;
   while (!events_.empty()) {
     const auto event = RemoveEvent(0);
     Timer::Close(*event.state);
@@ -119,7 +121,7 @@ void FutureScheduler::CloseRun(FutureTaskRun& run) {
   };
   std::erase_if(host_events_, retire);
   std::erase_if(microtasks_, retire);
-  std::erase_if(checkpoints_, retire);
+  std::erase_if(checkpoints_, [&](Checkpoint& checkpoint) { return retire(checkpoint.task); });
   std::vector<std::shared_ptr<Timer::State>> timers;
   for (const auto& event : events_) {
     if (event.state->run.get() == &run) {
@@ -158,15 +160,36 @@ void FutureScheduler::RemoveSuspendedFrame(std::size_t saved_bytes) noexcept {
 }
 
 void FutureScheduler::PostMicrotask(absl::AnyInvocable<void()> task) {
-  PostInRun(std::move(task), IsOwnerThread() ? run_ : nullptr);
+  if (IsOwnerThread()) {
+    PostMicrotaskOnOwner(std::move(task));
+    return;
+  }
+  PostInRun(std::move(task), nullptr);
+}
+
+void FutureScheduler::PostObservedErrorCheckpoints(std::uint32_t count) {
+  if (run_ == nullptr) [[likely]] {
+    observed_error_checkpoints_ += count;
+    return;
+  }
+  if (!run_->closed) {
+    PostErrorCheckpoint({.context = {}, .run = run_, .action = {}});
+    checkpoints_.back().count = count;
+  }
+}
+
+void FutureScheduler::PostErrorCheckpoint(Task task) {
+  if (observed_error_checkpoints_ != 0) {
+    checkpoints_.push_back({.task = {}, .count = std::exchange(observed_error_checkpoints_, 0)});
+  }
+  checkpoints_.push_back({.task = std::move(task)});
 }
 
 void FutureScheduler::PostInRun(absl::AnyInvocable<void()> task,
                                 std::shared_ptr<FutureTaskRun> run) {
   if (IsOwnerThread()) {
     if (run == nullptr || !run->closed) {
-      microtasks_.push_back(
-          {.context = context_, .run = std::move(run), .action = std::move(task)});
+      microtasks_.emplace_back(context_, std::move(run), std::move(task));
     }
     return;
   }
@@ -268,12 +291,17 @@ void FutureScheduler::ExecuteTask(Task task) {
   if (task.run != nullptr && task.run->closed) {
     return;
   }
-  const auto* task_run = task.run.get();
-  auto previous = std::exchange(run_, std::move(task.run));
   std::optional<ReactiveTaskScope> reactive_scope;
   if (reactivity_ != nullptr) {
     reactive_scope.emplace(*reactivity_);
   }
+  if (task.run == nullptr && run_ == nullptr && !task.context && !context_) {
+    task.action();
+    context_.reset();
+    return;
+  }
+  const auto* task_run = task.run.get();
+  auto previous = std::exchange(run_, std::move(task.run));
   const ExecutionContextScope scope(*this, task.context);
   task.action();
   // 回调可关闭当前运行并恢复其外层；不能再把已关闭的归属写回调度器。
@@ -287,20 +315,43 @@ bool FutureScheduler::HasReactiveWork() const noexcept {
   return graph != nullptr && graph->HasPending();
 }
 
+void FutureScheduler::DrainCheckpoint(const std::function<bool()>& pending) {
+  if (checkpoints_.empty()) {
+    // 空动作无需创建任务上下文。逐任务 pump 仍消耗每个原检查点。
+    if (pending && observed_error_checkpoints_ != 0) {
+      --observed_error_checkpoints_;
+    } else {
+      observed_error_checkpoints_ = 0;
+    }
+    return;
+  }
+  auto& checkpoint = checkpoints_.front();
+  if (!checkpoint.task.action) {
+    if (!pending || --checkpoint.count == 0) {
+      checkpoints_.pop_front();
+    }
+    return;
+  }
+  auto task = std::move(checkpoint.task);
+  checkpoints_.pop_front();
+  ExecuteTask(std::move(task));
+}
+
 void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
   const auto previous_boundary = std::exchange(has_microtask_boundary_, static_cast<bool>(pending));
-  while ((!microtasks_.empty() || !checkpoints_.empty() || HasReactiveWork()) &&
-         (!pending || pending())) {
-    if (!microtasks_.empty()) {
+  while ((HasMicrotasks() || HasCheckpoint() || HasReactiveWork()) && (!pending || pending())) {
+    if (first_microtask_) {
+      auto action = std::move(*first_microtask_);
+      first_microtask_.reset();
+      ExecuteTask({.context = {}, .run = {}, .action = std::move(action)});
+    } else if (!microtasks_.empty()) {
       auto task = std::move(microtasks_.front());
       microtasks_.pop_front();
       ExecuteTask(std::move(task));
     } else if (HasReactiveWork()) {
       reactivity_->graph()->DeliverWave();
     } else {
-      auto checkpoint = std::move(checkpoints_.front());
-      checkpoints_.pop_front();
-      ExecuteTask(std::move(checkpoint));
+      DrainCheckpoint(pending);
     }
   }
   has_microtask_boundary_ = previous_boundary;
@@ -317,7 +368,7 @@ FuturePumpStep FutureScheduler::PumpOne(FuturePumpMode mode, const std::function
     if (pending && !pending()) {
       return FuturePumpStep::Idle;
     }
-    if (!microtasks_.empty() || !checkpoints_.empty() || HasReactiveWork()) {
+    if (HasMicrotasks() || HasCheckpoint() || HasReactiveWork()) {
       DrainMicrotasks(pending);
       return FuturePumpStep::Executed;
     }
@@ -437,7 +488,10 @@ bool FutureScheduler::CanSchedule(std::chrono::milliseconds duration) noexcept {
 
 FuturePumpResult FutureScheduler::PumpUntil(Future& root, FuturePumpMode mode) {
   while (root.is_pending()) {
-    if (PumpOne(mode) == FuturePumpStep::Idle) {
+    if (HasMicrotasks()) {
+      const ExternalResource execution(external_resources_, ExternalResourceKind::Execution);
+      [[clang::always_inline]] DrainMicrotasks({});
+    } else if (PumpOne(mode) == FuturePumpStep::Idle) {
       return FuturePumpResult::Idle;
     }
   }

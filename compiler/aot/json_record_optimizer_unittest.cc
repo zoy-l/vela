@@ -1,0 +1,83 @@
+#include <algorithm>
+#include <string>
+#include <string_view>
+
+#include <gtest/gtest.h>
+
+#include "base/builtin.h"
+#include "compiler/aot/native_compiler.h"
+#include "compiler/frontend/diagnostic.h"
+#include "compiler/ir/analysis.h"
+#include "compiler/ir/ir.h"
+#include "compiler/test_support/preparation_test_support.h"
+#include "runtime/native/native_json_view.h"
+
+namespace vela::compiler::aot {
+namespace {
+
+constexpr std::string_view kBuildRecords = R"(
+  const records: Map<string, dynamic>[] = [];
+  for (let index = 0; index < values.length; index++) {
+    const record = Map<string, dynamic>();
+    record.set('count', values[index]);
+    const detail: dynamic[] = [null, '中\n😀', 1.25];
+    record.set('detail', detail);
+    records.push(record);
+  }
+)";
+
+bool HasBuiltin(const ir::Program& program, Builtin builtin) {
+  return std::ranges::any_of(program.functions, [builtin](const ir::Function& function) {
+    return std::ranges::any_of(function.instructions, [builtin](const auto& instruction) {
+      return ir::IsBuiltinCall(instruction, builtin);
+    });
+  });
+}
+
+TEST(PrivateJsonRecordsTest, CompilesIndexedReadsAndReleasesTheirFrameStorage) {
+  const auto source =
+      "export func read(values: int[], index: int): int {" + std::string(kBuildRecords) + R"(
+  const parsed: dynamic[] = JSON.parse(JSON.stringify(records));
+  const row = parsed[index];
+  const detail: dynamic[] = row.get('detail');
+  const text: string = detail[1];
+  const count: int = row.get('count');
+  return text == '中\n😀' && detail[0] == null && detail[2] == 1.25 ? count + text.length : 0;
+}
+)";
+  const auto prepared = ir::test::Prepare(source);
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"read"}, .preserve_ir = true});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonStringifyIntegerRecords));
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonPrivateRead));
+  EXPECT_NE(artifact->llvm_ir.find(runtime::kNativeJsonReleaseSymbol), std::string::npos);
+}
+
+TEST(PrivateJsonRecordsTest, KeepsEscapingDocumentsAndRecordsInManagedStorage) {
+  const auto source = "export func parse(values: int[]): dynamic {" + std::string(kBuildRecords) +
+                      R"(
+  return JSON.parse(JSON.stringify(records));
+}
+export func observe(values: int[]): string {
+)" + std::string(kBuildRecords) +
+                      R"(
+  records[0].set('count', 42);
+  return JSON.stringify(records);
+}
+)";
+  const auto prepared = ir::test::Prepare(source);
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"parse", "observe"}});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_FALSE(HasBuiltin(artifact->program, Builtin::JsonPrivateParse));
+  const auto& functions = artifact->program.functions;
+  const auto observed = std::ranges::find(functions, "observe", &ir::Function::name);
+  ASSERT_NE(observed, functions.end());
+  EXPECT_FALSE(std::ranges::any_of(observed->instructions, [](const auto& instruction) {
+    return ir::IsBuiltinCall(instruction, Builtin::JsonStringifyIntegerRecords);
+  }));
+}
+
+}  // namespace
+}  // namespace vela::compiler::aot

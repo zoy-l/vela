@@ -38,6 +38,9 @@ Future RootFutureValue(Isolate& isolate, Value value) {
 }
 
 std::expected<Value, ExecutionStatus> AllocateFutureValue(Isolate& isolate, Value value) {
+  if (value.IsInteger()) {
+    return AllocatedValue(isolate.heap().AllocateIntegerFuture(value.AsInteger()));
+  }
   return AllocatedValue(isolate.heap().AllocateFuture(RootFutureValue(isolate, value)));
 }
 

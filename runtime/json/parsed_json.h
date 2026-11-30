@@ -17,7 +17,8 @@ namespace vela::runtime {
 
 [[nodiscard]] std::expected<JsonDocument, JsonRuntimeError> ReadJSONDocument(
     std::string_view source,
-    Heap& heap);
+    Heap& heap,
+    yyjson_read_flag flags = YYJSON_READ_NUMBER_AS_RAW);
 [[nodiscard]] std::expected<Value, JsonRuntimeError> ReadJSONNumber(std::string_view token);
 
 // 会话独占解析 arena 和索引；所有 view 借用本对象，结束时一起释放，不进入托管结果图。

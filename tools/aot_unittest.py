@@ -13,7 +13,8 @@ from tools.config import ROOT, executable_name, toolchain_tools
 from tools.test_support import (CommandTestCase, NATIVE_TEST_INCLUDES, compile_native_c_object,
                                 compile_native_host, native_command, native_test_libraries)
 from tools.aot_async_fixture import HOST_TESTS as ASYNC_COMPOSITION_TESTS, SOURCE as ASYNC_COMPOSITION_SOURCE
-from tools.aot_async_failure_fixture import (HOST_TESTS as ASYNC_FAILURE_TESTS,
+from tools.aot_async_failure_fixture import (EXPORTS as ASYNC_FAILURE_EXPORTS,
+                                            HOST_TESTS as ASYNC_FAILURE_TESTS,
                                             SOURCE as ASYNC_FAILURE_SOURCE)
 from tools.aot_api_fixture import HOST_TESTS as PUBLIC_API_TESTS, SOURCE as PUBLIC_API_SOURCE
 from tools.aot_memory_fixture import HOST_TESTS as MEMORY_TESTS, SOURCE as MEMORY_SOURCE
@@ -93,9 +94,9 @@ extern "C" const NativeImage* CALLABLE_IMAGE() noexcept;
 extern "C" const NativeImage* ASYNC_IMAGE() noexcept;
 extern "C" const NativeImage* ASYNC_HOST_IMAGE() noexcept;
 
-Entry ImageEntry(const NativeImage& image) {
+Entry ImageEntry(const NativeImage& image, std::string_view name = "calculate") {
   for (const auto& function : image.functions.values()) {
-    if (function.name.text() == "calculate") { return function.entry; }
+    if (function.name.text() == name) { return function.entry; }
   }
   return nullptr;
 }
@@ -891,6 +892,7 @@ class NativeObjectTest(CommandTestCase):
         exports = ["calculate", *{
             "callable_entry": ["globalCounter", "readGlobal", "retainCycle"],
             "async_entry": ["readTrace"],
+            "async_failure_entry": list(ASYNC_FAILURE_EXPORTS.values()),
             "class_entry": ["createGraph", "createLink", "borrowedRecursion"],
             "callback_entry": ["savedCallbacks"],
             "global_leaf_entry": ["repair"],
@@ -1683,7 +1685,7 @@ export async func calculate(): Future<int> {
         compile_native_host(self, [], c_executable, [c_object, *objects, runtime], [],
                             cwd=self.directory)
         executed = self.command([executable])
-        self.assertIn("[  PASSED  ] 96 tests.", executed.stdout)
+        self.assertIn("[  PASSED  ] 99 tests.", executed.stdout)
         self.assertEqual(self.command([c_executable]).stdout, "C host passed\n")
         symbols = self.command([self.nm, "--defined-only", "--demangle", runtime]).stdout
         self.assertNotIn("vela::vm::", symbols)

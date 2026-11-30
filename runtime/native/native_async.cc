@@ -26,6 +26,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_await.h"
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_image.h"
@@ -74,12 +75,16 @@ FutureDiagnostic CompletionDiagnostic(NativeExecution& execution,
              : FutureDiagnostic{};
 }
 
+const TypeConstraint& AsyncResultType(const NativeExecution& execution, std::uint32_t function) {
+  const auto& instance = execution.instance();
+  const auto type = instance.image().function(function).result_type;
+  return instance.layouts().types[type];
+}
+
 std::expected<Value, ExecutionStatus> BindResult(NativeExecution& execution,
                                                  std::uint32_t function,
                                                  Value value) {
-  const auto& instance = execution.instance();
-  const auto type = instance.image().function(function).result_type;
-  return BindValueType(value, instance.layouts().types[type]);
+  return BindValueType(value, AsyncResultType(execution, function));
 }
 
 std::expected<Value, ExecutionStatus> AllocateSuspensionResult(NativeExecution& execution,
@@ -267,30 +272,49 @@ class ScalarAwaitReturn final {
 
 class FoldedAsyncFrame final {
  public:
-  enum class Progress : std::uint8_t { Pending, Completed };
-  struct Destroy final {
-    void operator()(FoldedAsyncFrame* frame) const noexcept { std::destroy_at(frame); }
-  };
-  using Owned = std::unique_ptr<FoldedAsyncFrame, Destroy>;
-
-  FoldedAsyncFrame(NativeExecution& execution, const NativeFoldedAsyncPlan& plan, Value output)
+  FoldedAsyncFrame(NativeExecution& execution,
+                   const NativeFoldedAsyncPlan& plan,
+                   Value output,
+                   std::size_t next_step)
       : isolate_(&execution.isolate()),
         plan_(&plan),
         references_{execution.instance().state().front(), output},
+        step_(next_step),
         roots_(isolate_->heap(), references_.data(), references_.size(), std::nullopt),
         registration_(isolate_->scheduler(), sizeof(FoldedAsyncFrame)) {}
 
-  static void Enqueue(Owned frame) {
-    auto& scheduler = frame->isolate_->scheduler();
-    scheduler.PostMicrotask([frame = std::move(frame)] mutable {
-      if (frame->Advance() == Progress::Pending) {
-        Enqueue(std::move(frame));
-      }
-    });
+  void Start() {
+    ++owners_;
+    const std::unique_ptr<FoldedAsyncFrame, ReleaseStep> startup(this);
+    Enqueue(step_ == 0 ? plan_->initial : plan_->steps.values()[step_ - 1].queued);
   }
 
  private:
-  Progress Advance() {
+  struct ReleaseStep final {
+    void operator()(FoldedAsyncFrame* frame) const noexcept {
+      if (--frame->owners_ == 0) {
+        std::destroy_at(frame);
+      }
+    }
+  };
+
+  void Enqueue(NativeFoldedQueueEffect queued) {
+    auto& scheduler = isolate_->scheduler();
+    for (std::uint32_t count = 0; count < queued.microtasks; ++count) {
+      ++owners_;
+      scheduler.PostMicrotaskOnOwner(
+          [frame = std::unique_ptr<FoldedAsyncFrame, ReleaseStep>(this)] { frame->Advance(); });
+    }
+    if (queued.checkpoints != 0) {
+      scheduler.PostObservedErrorCheckpoints(queued.checkpoints);
+    }
+  }
+
+  void Advance() {
+    const auto steps = plan_->steps.values();
+    if (step_ == steps.size()) {
+      return;
+    }
     auto& scheduler = isolate_->scheduler();
     const auto& control = isolate_->native_control().state();
     const auto limit = CurrentNativeStackLimit(control);
@@ -302,27 +326,36 @@ class FoldedAsyncFrame final {
     }
     const auto* requests = control.requests;
     while (true) {
-      if ((requests->load(std::memory_order_relaxed) != 0 ||
+      const auto& step = steps[step_++];
+      const auto final_step = step_ == steps.size();
+      if (step.trace.size != 0 &&
+          (requests->load(std::memory_order_relaxed) != 0 ||
            stack_status != ExecutionStatus::Returned) &&
-          ObserveStep(stack_status) != ExecutionStatus::Returned) {
-        return Progress::Completed;
+          ObserveStep(stack_status, step.trace.values()) != ExecutionStatus::Returned) {
+        step_ = steps.size();
+        return;
       }
-      if (++step_ == plan_->steps.size) {
-        std::ignore = future().Complete(Value::Integer(plan_->value));
-        return Progress::Completed;
+      if (final_step) {
+        std::ignore = future().CompleteIntegerOnOwner(plan_->value);
+        if (step.queued.checkpoints != 0) {
+          scheduler.PostObservedErrorCheckpoints(step.queued.checkpoints);
+        }
+        return;
       }
-      if (!scheduler.CanContinueMicrotask()) {
-        return Progress::Pending;
+      if (step.queued.microtasks != 1 || step.queued.checkpoints != 0 ||
+          !scheduler.CanContinueMicrotask()) {
+        Enqueue(step.queued);
+        return;
       }
     }
   }
 
-  [[clang::noinline]] ExecutionStatus ObserveStep(ExecutionStatus stack_status) {
+  [[clang::noinline]] ExecutionStatus ObserveStep(ExecutionStatus stack_status,
+                                                  std::span<const TracePosition> trace) {
     auto instance = NativeInstance::Borrow(*references_[0].AsObject());
     NativeExecution execution(instance);
     auto& output = future();
     const ExecutionContextScope context(isolate_->scheduler(), output.creation_context());
-    const auto trace = plan_->steps.values()[step_].values();
     const bool stack_available = stack_status == ExecutionStatus::Returned;
     std::array<NativeTraceFrame, kNativeFoldedAsyncTraceCapacity> frames;
     const NativeTraceScope scope(execution, frames, stack_available ? trace.first(1) : trace);
@@ -331,7 +364,9 @@ class FoldedAsyncFrame final {
     if (status != ExecutionStatus::Returned) {
       PublishResumeFailure(execution, output, status);
     }
-    return status;
+    return status == ExecutionStatus::Returned && output.IsRunClosed()
+               ? ExecutionStatus::ExecutionStopped
+               : status;
   }
 
   [[nodiscard]] Future& future() const noexcept {
@@ -342,6 +377,7 @@ class FoldedAsyncFrame final {
   const NativeFoldedAsyncPlan* plan_;
   std::array<Value, 2> references_;
   std::size_t step_ = 0;
+  std::size_t owners_ = 0;
   RootRange roots_;
   SuspendedFrameRegistration registration_;
 };
@@ -402,15 +438,33 @@ extern "C" std::uint8_t vela_native_v1_sleep(NativeExecution* execution,
   return StoreNativeResult(result, AllocateSleepFuture(execution->isolate(), milliseconds));
 }
 
+[[clang::noinline]] static std::uint8_t ReturnAsyncValue(NativeExecution& execution,
+                                                        const TypeConstraint& type,
+                                                        const NativeValue& payload,
+                                                        NativeValue* result) {
+  const auto value = DecodeNativeValue(payload);
+  auto* nested = AsFuture(value);
+  const auto future = nested != nullptr ? std::expected<Value, ExecutionStatus>(value)
+                                        : AllocateFutureValue(execution.isolate(), value);
+  return StoreNativeResult(result, future ? BindValueType(*future, type) : future);
+}
+
 extern "C" std::uint8_t vela_native_v1_async_return(NativeExecution* execution,
                                                     std::uint32_t function,
                                                     const NativeValue* payload,
                                                     NativeValue* result) {
-  const auto value = DecodeNativeValue(*payload);
-  auto* nested = AsFuture(value);
-  const auto future = nested != nullptr ? std::expected<Value, ExecutionStatus>(value)
-                                        : AllocateFutureValue(execution->isolate(), value);
-  return StoreNativeResult(result, future ? BindResult(*execution, function, *future) : future);
+  const auto& type = AsyncResultType(*execution, function);
+  if (payload->kind != NativeValueKind::Integer || type.signature == nullptr ||
+      type.kind != ValueKind::Object || type.object_kind != ObjectKind::Future) [[unlikely]] {
+    return ReturnAsyncValue(*execution, type, *payload, result);
+  }
+  auto* object = execution->isolate().heap().AllocateIntegerFuture(
+      std::bit_cast<std::int64_t>(payload->payload), type.signature);
+  if (object == nullptr) [[unlikely]] {
+    return ToNativeStatus(ExecutionStatus::OutOfMemory);
+  }
+  *result = EncodeNativeValue(Value::Object(object));
+  return ToNativeStatus(ExecutionStatus::Returned);
 }
 
 extern "C" std::uint8_t vela_native_v1_async_call(NativeExecution* execution,
@@ -498,29 +552,50 @@ extern "C" std::uint8_t vela_native_v1_scalar_await_return(NativeExecution* exec
   return StoreNativeResult(result, output);
 }
 
+std::expected<Value, ExecutionStatus> MaterializeFoldedAsync(NativeExecution& execution,
+                                                             const NativeFoldedAsyncPlan& plan,
+                                                             std::size_t next_step) {
+  auto& isolate = execution.isolate();
+  const auto* signature = AsyncResultType(execution, plan.function).signature;
+  auto* object =
+      isolate.heap().AllocateIntegerFuture(std::nullopt, signature, sizeof(FoldedAsyncFrame));
+  if (object == nullptr) {
+    const auto trace = plan.steps.values().back().trace.values();
+    return std::unexpected(execution.HandleLeafFailure(trace.front(), ExecutionStatus::OutOfMemory,
+                                                        {}));
+  }
+  const auto output = Value::Object(object);
+  auto* state = Heap::GetFuture(*object);
+  // 队列销毁激活；激活持有结果对象和镜像根，根覆盖尾部存储的借用期。
+  auto* frame =
+      std::construct_at(StorageAfter<FoldedAsyncFrame>(*state), execution, plan, output, next_step);
+  frame->Start();
+  return output;
+}
+
+std::expected<Value, ExecutionStatus> internal::FinishNativeFuture(NativeExecution& execution,
+                                                                   Value value,
+                                                                   Future& future) {
+  auto& isolate = execution.isolate();
+  const RootRange root(isolate.heap(), &value, 1, std::nullopt);
+  future.MarkObserved();
+  if (isolate.scheduler().PumpUntil(future) == FuturePumpResult::Idle) {
+    return std::unexpected(ExecutionStatus::AsyncIdle);
+  }
+  if (const auto completed = future.succeeded_value()) {
+    return *completed;
+  }
+  return std::unexpected(execution.RestoreFutureError(future.result()));
+}
+
 extern "C" std::uint8_t vela_native_v1_folded_async(NativeExecution* execution,
                                                     const NativeFoldedAsyncPlan* plan,
                                                     HeapObject** result) {
-  auto& isolate = execution->isolate();
-  auto future = Future::PendingInternal(isolate.scheduler());
-  const auto allocated =
-      AllocatedValue(isolate.heap().AllocateFuture(std::move(future), sizeof(FoldedAsyncFrame)));
-  if (!allocated) {
-    return ToNativeStatus(execution->HandleLeafFailure(plan->steps.values().back().values().front(),
-                                                       allocated.error(), {}));
+  const auto pending = MaterializeFoldedAsync(*execution, *plan, 0);
+  if (!pending) {
+    return ToNativeStatus(pending.error());
   }
-  const auto bound = BindResult(*execution, plan->function, *allocated);
-  if (!bound) {
-    return ToNativeStatus(bound.error());
-  }
-  const auto output = *bound;
-  auto* object = output.AsObject();
-  auto* state = Heap::GetFuture(*object);
-  // 队列销毁激活；激活持有结果对象和镜像根，根覆盖尾部存储的借用期。
-  FoldedAsyncFrame::Owned frame(
-      std::construct_at(StorageAfter<FoldedAsyncFrame>(*state), *execution, *plan, output));
-  FoldedAsyncFrame::Enqueue(std::move(frame));
-  *result = object;
+  *result = pending->AsObject();
   return ToNativeStatus(ExecutionStatus::Returned);
 }
 

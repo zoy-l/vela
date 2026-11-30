@@ -26,6 +26,7 @@
 
 #include "base/fingerprint.h"
 #include "base/native_program_mode.h"
+#include "compiler/aot/json_record_optimizer.h"
 #include "compiler/aot/native_call_optimizer.h"
 #include "compiler/aot/native_export_emitter.h"
 #include "compiler/aot/native_reflection_optimizer.h"
@@ -134,12 +135,16 @@ std::expected<std::optional<std::uint32_t>, std::string> PrepareNativeProgram(
   ElideNativeResultBindings(program);
   DevirtualizeNativeCalls(program);
   BindNativeReflectedMembers(program);
-  // 去虚拟化和反射绑定已收窄真实调用边；发布前按最终 IR 重新裁剪，
-  // 不让初始 selector 闭包继续保留不再可调用的函数体与原生入口。
+  const auto optimize_private_values = options.optimization == NativeOptimization::Release &&
+                                       options.placement == NativeCodePlacement::Linked &&
+                                       options.escape == native::EscapeOptimization::Enabled;
+  if (optimize_private_values) {
+    PackPrivateJsonRecords(program);
+    BorrowPrivateJsonReads(program);
+  }
+  // 按改写后的调用边重新裁剪，去掉失去调用者的 selector、JSON 内建包装和原生入口。
   PruneNativeProgram(program, main);
-  if (options.optimization == NativeOptimization::Release &&
-      options.placement == NativeCodePlacement::Linked &&
-      options.escape == native::EscapeOptimization::Enabled) {
+  if (optimize_private_values) {
     PackPrivateRecordArrays(program);
     ReusePrivateStringStorage(program);
   }

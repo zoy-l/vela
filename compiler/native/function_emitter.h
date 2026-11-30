@@ -66,6 +66,10 @@ struct GeneratedFunction final {
   llvm::Function* host_entry = nullptr;
   llvm::Function* host_wide_entry = nullptr;
   llvm::Function* host_entry_selector = nullptr;
+  llvm::Constant* folded_async_plan = nullptr;
+  // 未挂起的结果只供直接等待的宿主调用使用，无需改写普通 Future 入口。
+  std::size_t folded_async_depth = 0;
+  bool has_linear_async_plan = false;
   bool budgeted_recursion = false;
   runtime::NativeFunction::Intrinsic math_intrinsic = runtime::NativeFunction::Intrinsic::None;
   std::optional<runtime::NativeInlineScalarOperand> inline_scalar;
@@ -435,6 +439,12 @@ class FunctionEmitter final {
   template <typename Address>
   void BindFrameSlots(const Address& address);
   std::size_t PlanAuxiliaryStorage();
+  std::size_t PlanJsonViewStorage();
+  void InitializeJsonView();
+  void CheckInlinedJsonCallDepth();
+  void EmitJsonViewParse(const ir::Instruction& instruction);
+  void EmitJsonViewRead(const ir::Instruction& instruction);
+  llvm::Value* EmitJsonScalarEqual(llvm::Value* node, llvm::Value* tag, ir::RegisterId other);
   [[nodiscard]] bool CanUseLeafEntry() const;
   [[nodiscard]] bool CanUseSynchronousStackFrame() const;
   [[nodiscard]] bool CanDeferRoots() const;
@@ -548,6 +558,8 @@ class FunctionEmitter final {
   std::optional<unsigned> leaf_result_field_;
   std::optional<unsigned> auxiliary_field_;
   llvm::Value* auxiliary_storage_ = nullptr;
+  llvm::Value* json_view_ = nullptr;
+  std::size_t json_view_bytes_ = 0;
   std::size_t auxiliary_offset_ = 0;
   std::optional<std::size_t> auxiliary_bytes_;
   std::uint64_t frame_bytes_ = 0;

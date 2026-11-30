@@ -12,17 +12,17 @@
 namespace vela::compiler::native {
 namespace {
 
-TEST(AsyncFailureOptimizerTest, FoldsPrivateFailuresWithTheirFullQueuePlan) {
+TEST(AsyncScheduleOptimizerTest, FoldsPrivateFailuresWithTheirFullQueuePlan) {
   const auto prepared = ir::test::Prepare(test::kAsyncFailureSource);
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   const auto artifact =
       aot::Compile(prepared.program, {.exports = {"calculate"}, .preserve_ir = true});
   ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
   EXPECT_NE(artifact->llvm_ir.find(runtime::kNativeFoldedAsyncSymbol), std::string::npos);
-  EXPECT_NE(artifact->llvm_ir.find("async.failure.plan"), std::string::npos);
+  EXPECT_NE(artifact->llvm_ir.find("async.schedule.plan"), std::string::npos);
 }
 
-TEST(AsyncFailureOptimizerTest, RetainsEffectsCapturesGeneralPayloadsAndUntypedHandlers) {
+TEST(AsyncScheduleOptimizerTest, RetainsEffectsCapturesGeneralPayloadsAndUntypedHandlers) {
   for (const auto* body : {
            "let effect = 0; export async func probe(): Future<int> { "
            "try { await forwardingStage(); return 0; } "

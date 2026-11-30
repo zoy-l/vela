@@ -376,6 +376,44 @@ TEST(FutureTest, BindingSchedulesUnboundNativeCompletion) {
   EXPECT_EQ(observed.AsInteger(), kExpectedValue);
 }
 
+TEST(FutureTest, ManagedIntegerFutureSharesCompletionAfterWrapperCollection) {
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  auto& scheduler = isolate.scheduler();
+  auto* object = heap.AllocateIntegerFuture(std::nullopt);
+  ASSERT_NE(object, nullptr);
+  auto& future = *Heap::GetFuture(*object);
+  auto host = future.Rooted();
+  Value observed;
+  host.ObserveResult([&](const FutureResult& result) { observed = result.value; });
+  ASSERT_TRUE(future.CompleteIntegerOnOwner(kExpectedValue));
+  EXPECT_TRUE(observed.IsNull());
+
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 0);
+  ASSERT_EQ(scheduler.PumpOne(), FuturePumpStep::Executed);
+  ASSERT_TRUE(observed.IsInteger());
+  EXPECT_EQ(observed.AsInteger(), kExpectedValue);
+  const auto result = host.succeeded_value();
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->AsInteger(), kExpectedValue);
+}
+
+TEST(FutureTest, ManagedIntegerFutureKeepsObservationWhenFailureNeedsSharedState) {
+  Isolate isolate;
+  auto& scheduler = isolate.scheduler();
+  int unhandled = 0;
+  scheduler.SetUnhandledErrorHandler([&](const Future&, Value) { ++unhandled; });
+  auto* object = isolate.heap().AllocateIntegerFuture(std::nullopt);
+  ASSERT_NE(object, nullptr);
+  auto& future = *Heap::GetFuture(*object);
+  future.MarkObserved();
+  ASSERT_TRUE(future.CompleteError(Value::Integer(kErrorValue)));
+  EXPECT_EQ(future.state(), FutureState::Failed);
+  EXPECT_EQ(scheduler.PumpOne(), FuturePumpStep::Idle);
+  EXPECT_EQ(unhandled, 0);
+}
+
 TEST(FutureTest, ObserversBorrowOneCompletion) {
   Isolate isolate(1);
   auto& heap = isolate.heap();

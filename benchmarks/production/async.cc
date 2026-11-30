@@ -21,21 +21,46 @@ static Task<Counted> Immediate([[maybe_unused]] Scheduler<Counted>* scheduler, s
 }
 
 template <bool Counted>
-static Task<Counted> Completed(Scheduler<Counted>* scheduler) {
-  co_return co_await Immediate(scheduler, kSuccess);
+static Task<Counted> NoAwait(Scheduler<Counted>* scheduler, [[maybe_unused]] std::size_t count) {
+  return Immediate(scheduler, kSuccess);
 }
 
 template <bool Counted>
-static Task<Counted> Suspended(Scheduler<Counted>* scheduler) {
+static Task<Counted> Completed(Scheduler<Counted>* scheduler, [[maybe_unused]] std::size_t count) {
+  auto ready = Immediate(scheduler, kSuccess);
+  co_return co_await ready.AwaitQueued();
+}
+
+template <bool Counted>
+static Task<Counted> Microtask(Scheduler<Counted>* scheduler) {
   co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
   co_return kSuccess;
 }
 
 template <bool Counted>
+static Task<Counted> Suspended(Scheduler<Counted>* scheduler, [[maybe_unused]] std::size_t count) {
+  auto pending = Microtask(scheduler);
+  co_return co_await pending.AwaitQueued();
+}
+
+template <bool Counted>
 static Task<Counted> Then(Scheduler<Counted>* scheduler, Task<Counted>* previous) {
-  const auto value = co_await *previous;
+  const auto value = co_await previous->AwaitQueued();
+  const auto next = value + 1;
+  // then 的回调计算和返回值转发分别入队。
   co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
-  co_return value + 1;
+  co_return next;
+}
+
+template <bool Counted>
+static Task<Counted> ThenChain(Scheduler<Counted>* scheduler, std::size_t count) {
+  std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
+  tasks.reserve(count + 1);
+  tasks.push_back(Immediate(scheduler, 0));
+  for (std::size_t index = 0; index < count; ++index) {
+    tasks.push_back(Then(scheduler, &tasks.back()));
+  }
+  co_return co_await tasks.back().AwaitQueued();
 }
 
 template <bool Counted>
@@ -96,14 +121,22 @@ static Task<Counted> Gather([[maybe_unused]] Scheduler<Counted>* scheduler,
 template <bool Counted>
 class AsyncReference final {
  public:
-  explicit AsyncReference(const Case& problem) : problem_(problem) {}
+  explicit AsyncReference(const Case& problem)
+      : problem_(problem), entry_(FindEntry(problem.kind)) {
+    benchmark::DoNotOptimize(entry_);
+  }
   std::int64_t Run() {
-    Scheduler<Counted> scheduler;
-    switch (problem_.kind) {
+    auto& scheduler = scheduler_;
+    const auto count = static_cast<std::size_t>(problem_.size);
+    if (entry_ != nullptr) {
+      return Single(scheduler, entry_(&scheduler, count));
+    }
+    const auto kind = problem_.kind;
+    switch (kind) {
       case Kind::AsyncFailure:
       case Kind::AsyncRecover:
       case Kind::AsyncFinally:
-        return Single(scheduler, FailureFlow(&scheduler, problem_.kind));
+        return Single(scheduler, FailureFlow(&scheduler, kind));
       case Kind::AsyncWaitFailure:
         return Single(scheduler, WaitFailureCleanup(&scheduler));
       case Kind::AsyncCancelToken:
@@ -117,27 +150,9 @@ class AsyncReference final {
       default:
         break;
     }
-    if (problem_.kind == Kind::AsyncNoAwait) {
-      return Single(scheduler, Immediate(&scheduler, kSuccess));
-    }
-    if (problem_.kind == Kind::AsyncCompleted) {
-      return Single(scheduler, Completed(&scheduler));
-    }
-    if (problem_.kind == Kind::AsyncSuspend) {
-      return Single(scheduler, Suspended(&scheduler));
-    }
     std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
-    const auto count = static_cast<std::size_t>(problem_.size);
     tasks.reserve(count + 1);
-    if (problem_.kind == Kind::AsyncChain) {
-      tasks.push_back(Immediate(&scheduler, 0));
-      for (std::size_t index = 0; index < count; ++index) {
-        tasks.push_back(Then(&scheduler, &tasks.back()));
-      }
-      scheduler.Drain();
-      return tasks.back().IsDone() ? tasks.back().value() : -1;
-    }
-    if (problem_.kind == Kind::AsyncConcurrent) {
+    if (kind == Kind::AsyncConcurrent) {
       Event<Counted> event;
       for (std::size_t index = 0; index < count; ++index) {
         tasks.push_back(WaitEvent(&scheduler, &event));
@@ -161,12 +176,31 @@ class AsyncReference final {
   }
 
  private:
+  using Entry = Task<Counted> (*)(Scheduler<Counted>*, std::size_t);
+
+  static Entry FindEntry(Kind kind) {
+    switch (kind) {
+      case Kind::AsyncNoAwait:
+        return &NoAwait<Counted>;
+      case Kind::AsyncCompleted:
+        return &Completed<Counted>;
+      case Kind::AsyncSuspend:
+        return &Suspended<Counted>;
+      case Kind::AsyncChain:
+        return &ThenChain<Counted>;
+      default:
+        return nullptr;
+    }
+  }
+
   static std::int64_t Single(Scheduler<Counted>& scheduler, Task<Counted> task) {
     scheduler.Drain();
     return task.IsDone() ? task.value() : -1;
   }
   Case problem_;
   DeadlineProbe probe_;
+  Entry entry_;
+  Scheduler<Counted> scheduler_;
 };
 
 void RunAsync(benchmark::State& state, const Case& problem, const Options& options) {

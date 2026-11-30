@@ -88,6 +88,32 @@ TEST_P(JsonProgramTest, RestoresImageInFreshIsolate) {
 INSTANTIATE_TEST_SUITE_P(ProductionContracts,
                          JsonProgramTest,
                          testing::Values(
+                             R"(func read(values: int[], index: int): int {
+  const records: Map<string, dynamic>[] = [];
+  for (let i = 0; i < values.length; i++) {
+    const row = Map<string, dynamic>();
+    row.set('value', values[i]);
+    const details: dynamic[] = [null, '中\n😀', 1.25];
+    row.set('details', details);
+    records.push(row);
+  }
+  const encoded = JSON.stringify(records);
+  const items: dynamic[] = JSON.parse(encoded);
+  const row = items[index];
+  const value: int = row.get('value');
+  const details: dynamic[] = row.get('details');
+  const text: string = details[1];
+  const missing = row.get('missing');
+  return value == values[index] && text == '中\n😀' && text.length == 3 &&
+    details[0] == null && details[2] == 1.25 && missing == null ? 21 : 0;
+}
+func main(): int {
+  const values = [-9223372036854775808, 9223372036854775807];
+  try { read(values, -1); return 0; } catch (error: Error) {
+    if (error.code != 'IndexOutOfBounds') { return 0; }
+  }
+  return read(values, 0) + read(values, 1);
+})",
                              R"(func main(): int {
   const n: int = JSON.parse('42');
   const a: dynamic[] = JSON.parse('[1,"Vela",true,null,1.0]');

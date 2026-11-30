@@ -19,6 +19,7 @@
 #include "runtime/dynamic/dynamic_value.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/json/json.h"
 #include "runtime/library/builtins.h"
 #include "runtime/library/date.h"
 #include "runtime/library/numeric_parse.h"
@@ -404,6 +405,11 @@ extern "C" std::uint8_t vela_native_v1_builtin(NativeExecution* execution,
   }
   if (builtin == Builtin::JsonParse || builtin == Builtin::JsonStringify) {
     return StoreNativeResult(result, ExecuteNativeJson(*execution, builtin, decoded.front()));
+  }
+  if (builtin == Builtin::JsonStringifyIntegerRecords) {
+    return StoreNativeResult(result, EncodeJsonIntegerRecords(heap, *decoded.front().AsObject(),
+                                                              decoded[1].AsString()->value(),
+                                                              decoded[2].AsString()->value()));
   }
   if (builtin == Builtin::JsonTypedParse || builtin == Builtin::JsonSafeParse) {
     return StoreNativeResult(result, ExecuteNativeTypedJSON(*execution, builtin, decoded));

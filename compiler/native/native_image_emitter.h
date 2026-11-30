@@ -27,6 +27,7 @@ struct NativeImageEntries final {
   std::span<llvm::Function* const> reflection;
   std::span<llvm::Function* const> host;
   std::span<llvm::Function* const> integer_callbacks;
+  std::span<llvm::Constant* const> awaited;
 };
 
 std::expected<EmittedNativeImage, std::string> EmitNativeImage(

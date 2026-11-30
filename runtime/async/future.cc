@@ -5,6 +5,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/heap/intrusive_link_internal.h"
 #include "runtime/isolate/external_resources.h"
+#include "runtime/isolate/isolate.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -318,7 +319,7 @@ void FutureScheduler::CloseRunFutures(FutureTaskRun& run) {
 }
 
 bool FutureRunScope::IsOwnerOf(const Future& future) const noexcept {
-  return future.state_->run == run_;
+  return future.state_ != nullptr && future.state_->run == run_;
 }
 
 // 微任务独占监听器：回调、稳定根及结果句柄共用一次分配，取消排队也能立即释放根。
@@ -343,7 +344,12 @@ struct Future::Observer final {
 Future::Future(FutureScheduler* scheduler) : Future(scheduler, Rooting::External) {}
 
 Future::Future(FutureScheduler* scheduler, Rooting rooting)
-    : state_(AllocateState()), rooting_(rooting) {
+    : rooting_(rooting) {
+  InitializeShared(scheduler);
+}
+
+void Future::InitializeShared(FutureScheduler* scheduler) {
+  state_ = AllocateState();
   state_->scheduler = scheduler;
   if (scheduler != nullptr) {
     state_->creation_context = scheduler->context();
@@ -354,6 +360,43 @@ Future::Future(FutureScheduler* scheduler, Rooting rooting)
     RegisterExternal();
   }
   Retain();
+}
+
+void Future::InitializeManagedShared(Isolate& isolate, std::optional<std::int64_t> value) {
+  local_isolate_ = nullptr;
+  rooting_ = Rooting::Traced;
+  InitializeShared(&isolate.scheduler());
+  AttachHeap(isolate.heap());
+  if (value) {
+    SetSharedInteger(*value);
+  }
+}
+
+void Future::SetSharedInteger(std::int64_t value) const noexcept {
+  auto& shared = *state_;
+  shared.completion.value = ::vela::runtime::Value::Integer(value);
+  shared.completion.state = FutureState::Succeeded;
+  shared.error_observation = SharedState::ErrorObservation::Observed;
+  shared.completion_requested.store(true, std::memory_order_relaxed);
+}
+
+const std::shared_ptr<Future::SharedState>& Future::ShareState() const {
+  if (local_isolate_ != nullptr) {
+    auto& isolate = *local_isolate_;
+    state_ = AllocateState();
+    state_->scheduler = &isolate.scheduler();
+    state_->heap = &isolate.heap();
+    state_->root.Attach(isolate.heap());
+    if (rooting_ == Rooting::LocalSucceeded) {
+      SetSharedInteger(local_integer_);
+    } else if (rooting_ == Rooting::LocalObserved) {
+      state_->error_observation = SharedState::ErrorObservation::Observed;
+    }
+    // 本地 Future 建立时没有任务归属和执行上下文，首次共享保留该归属。
+    rooting_ = Rooting::Traced;
+    local_isolate_ = nullptr;
+  }
+  return state_;
 }
 
 Future::Future(std::shared_ptr<SharedState> state, Rooting rooting)
@@ -367,10 +410,6 @@ void Future::RegisterExternal() const noexcept {
   if (scheduler != nullptr && !external.IsRegistered()) {
     external.Attach(scheduler->external_resources(), ExternalResourceKind::Future);
   }
-}
-
-Future::~Future() {
-  Release();
 }
 
 void Future::Release() noexcept {
@@ -408,12 +447,15 @@ void Future::Retain() noexcept {
   }
 }
 
-Future::Future(const Future& other) : Future(other.state_, other.rooting_) {}
+Future::Future(const Future& other) : state_(other.ShareState()), rooting_(other.rooting_) {
+  Retain();
+}
 
 Future& Future::operator=(const Future& other) {
   if (this != &other) {
     Release();
-    state_ = other.state_;
+    local_isolate_ = nullptr;
+    state_ = other.ShareState();
     rooting_ = other.rooting_;
     Retain();
   }
@@ -421,30 +463,43 @@ Future& Future::operator=(const Future& other) {
 }
 
 Future::Future(Future&& other) noexcept
-    : state_(std::move(other.state_)), rooting_(other.rooting_) {}
+    : state_(std::move(other.state_)),
+      local_isolate_(std::exchange(other.local_isolate_, nullptr)),
+      local_integer_(other.local_integer_),
+      rooting_(other.rooting_) {}
 
 Future& Future::operator=(Future&& other) noexcept {
   if (this != &other) {
     Release();
     state_ = std::move(other.state_);
+    local_isolate_ = std::exchange(other.local_isolate_, nullptr);
+    local_integer_ = other.local_integer_;
     rooting_ = other.rooting_;
   }
   return *this;
 }
 
-Future Future::Internal() const {
-  return Future(state_, Rooting::Traced);
+Future Future::Internal() const& {
+  return Future(ShareState(), Rooting::Traced);
+}
+Future Future::Internal() && noexcept {
+  if (local_isolate_ == nullptr) {
+    Unroot();
+    rooting_ = Rooting::Traced;
+  }
+  return std::move(*this);
 }
 Future Future::PendingInternal(FutureScheduler& scheduler) {
   return {&scheduler, Rooting::Traced};
 }
 Future Future::Rooted() const {
+  const auto& state = ShareState();
   RegisterExternal();
-  return Future(state_, Rooting::External);
+  return Future(state, Rooting::External);
 }
 
 Future Future::Retained() const {
-  return Future(state_, Rooting::Retained);
+  return Future(ShareState(), Rooting::Retained);
 }
 
 void Future::TrackRun(const std::shared_ptr<FutureTaskRun>& run) const {
@@ -454,8 +509,9 @@ void Future::TrackRun(const std::shared_ptr<FutureTaskRun>& run) const {
 }
 
 void Future::KeepAlive(std::shared_ptr<std::vector<::vela::runtime::Value>> references) {
-  state_->retained = std::move(references);
-  if (auto* heap = state_->heap; heap != nullptr) {
+  auto& state = *ShareState();
+  state.retained = std::move(references);
+  if (auto* heap = state.heap; heap != nullptr) {
     heap->WriteRootBarrier(*this);
   }
 }
@@ -496,7 +552,9 @@ Future Future::Error(::vela::runtime::Value error, FutureScheduler* scheduler) {
 }
 
 void Future::Trace(Heap& heap) const noexcept {
-  TraceState(*state_, heap);
+  if (state_ != nullptr) {
+    TraceState(*state_, heap);
+  }
 }
 
 void Future::TraceState(const SharedState& initial, Heap& heap) noexcept {
@@ -524,6 +582,10 @@ void Future::TraceState(const SharedState& initial, Heap& heap) noexcept {
 }
 
 void Future::AttachHeap(Heap& heap) {
+  if (local_isolate_ != nullptr) {
+    assert(&local_isolate_->heap() == &heap);
+    return;
+  }
   if (state_->heap == nullptr) {
     state_->heap = &heap;
     state_->root.Attach(heap);
@@ -532,11 +594,19 @@ void Future::AttachHeap(Heap& heap) {
 }
 
 Heap& Future::heap() const noexcept {
+  if (local_isolate_ != nullptr) {
+    return local_isolate_->heap();
+  }
   assert(state_->heap != nullptr);
   return *state_->heap;
 }
 
 std::expected<void, ExecutionStatus> Future::Bind(FutureScheduler& scheduler, Heap& heap) {
+  if (local_isolate_ != nullptr) {
+    return &scheduler == &local_isolate_->scheduler() && &heap == &local_isolate_->heap()
+               ? std::expected<void, ExecutionStatus>()
+               : std::unexpected(ExecutionStatus::InvalidIsolate);
+  }
   if ((state_->scheduler != nullptr && state_->scheduler != &scheduler) ||
       (state_->heap != nullptr && state_->heap != &heap)) {
     return std::unexpected(ExecutionStatus::InvalidIsolate);
@@ -572,34 +642,48 @@ Future Future::Sleep(std::chrono::milliseconds delay, FutureScheduler& scheduler
 }
 
 FutureState Future::state() const noexcept {
+  if (local_isolate_ != nullptr) {
+    return rooting_ == Rooting::LocalSucceeded ? FutureState::Succeeded : FutureState::Pending;
+  }
   return state_->completion.state;
 }
 
+std::optional<Value> Future::SharedSucceededValue() const noexcept {
+  const auto& result = state_->completion;
+  return result.state == FutureState::Succeeded ? std::optional(result.value) : std::nullopt;
+}
+
 const FutureResult& Future::result() const noexcept {
-  return state_->completion;
+  return ShareState()->completion;
 }
 
 bool Future::IsCompleted() const noexcept {
-  return state_->completion_requested;
+  return local_isolate_ != nullptr ? rooting_ == Rooting::LocalSucceeded
+                                   : state_->completion_requested.load();
 }
 
 std::optional<FutureDiagnostic> Future::error_diagnostic() const {
-  return state_->completion.state == FutureState::Failed
+  return state() == FutureState::Failed
              ? std::optional(state_->completion.diagnostic)
              : std::nullopt;
 }
 
 void Future::MarkObserved() const noexcept {
-  state_->error_observation = SharedState::ErrorObservation::Observed;
+  if (rooting_ == Rooting::LocalPending) {
+    rooting_ = Rooting::LocalObserved;
+  } else if (state_ != nullptr) {
+    state_->error_observation = SharedState::ErrorObservation::Observed;
+  }
 }
 
 void Future::ObserveResult(absl::AnyInvocable<void(const FutureResult&)> callback,
                            std::shared_ptr<std::vector<::vela::runtime::Value>> references) const {
-  if (auto* heap = state_->heap; heap != nullptr && references != nullptr) {
+  auto& state = *ShareState();
+  if (auto* heap = state.heap; heap != nullptr && references != nullptr) {
     heap->WriteRootBarrier(*references);
   }
-  const auto context = state_->scheduler != nullptr ? state_->scheduler->context() : std::nullopt;
-  const auto run = state_->scheduler != nullptr ? state_->scheduler->run_ : nullptr;
+  const auto context = state.scheduler != nullptr ? state.scheduler->context() : std::nullopt;
+  const auto run = state.scheduler != nullptr ? state.scheduler->run_ : nullptr;
   if (run != nullptr) {
     if (run->closed) {
       return;
@@ -607,8 +691,8 @@ void Future::ObserveResult(absl::AnyInvocable<void(const FutureResult&)> callbac
     TrackRun(run);
   }
   MarkObserved();
-  if (state_->completion.state == FutureState::Pending) {
-    state_->waiters.push_back({
+  if (state.completion.state == FutureState::Pending) {
+    state.waiters.push_back({
         .callback = std::move(callback),
         .references = std::move(references),
         .context = context,
@@ -622,7 +706,7 @@ void Future::ObserveResult(absl::AnyInvocable<void(const FutureResult&)> callbac
 
 std::expected<FutureObservation, ExecutionStatus> Future::SubscribeResult(
     absl::AnyInvocable<void(const FutureResult&)> callback) const {
-  auto& scheduler = *state_->scheduler;
+  auto& scheduler = *ShareState()->scheduler;
   assert(scheduler.IsOwnerThread());
   HostMemory memory(heap(), sizeof(FutureObservation::State));
   if (!memory.IsReserved()) {
@@ -672,12 +756,41 @@ std::expected<void, FutureCompletionError> Future::Complete(::vela::runtime::Val
   return Settle({.state = FutureState::Succeeded, .value = value, .diagnostic = {}});
 }
 
+std::expected<void, FutureCompletionError> Future::CompleteIntegerOnOwner(std::int64_t value) {
+  if (local_isolate_ != nullptr) {
+    if (rooting_ == Rooting::LocalSucceeded) {
+      return std::unexpected(FutureCompletionError::AlreadyCompleted);
+    }
+    local_integer_ = value;
+    rooting_ = Rooting::LocalSucceeded;
+    return {};
+  }
+  assert(state_->scheduler == nullptr || state_->scheduler->IsOwnerThread());
+  auto& state = *state_;
+  if (state.completion_requested.exchange(true, std::memory_order_acq_rel)) {
+    return std::unexpected(FutureCompletionError::AlreadyCompleted);
+  }
+  const auto result = ::vela::runtime::Value::Integer(value);
+  if (!state.waiters.empty() || state.retained != nullptr) {
+    Publish({.state = FutureState::Succeeded, .value = result, .diagnostic = {}});
+    return {};
+  }
+  state.completion.value = result;
+  state.completion.state = FutureState::Succeeded;
+  MarkObserved();
+  return {};
+}
+
 std::expected<void, FutureCompletionError> Future::CompleteError(::vela::runtime::Value error) {
   return CompleteError(error, {});
 }
 
 std::optional<ExecutionContext> Future::creation_context() const noexcept {
-  return state_->creation_context;
+  return local_isolate_ != nullptr ? std::nullopt : state_->creation_context;
+}
+
+bool Future::IsRunClosed() const noexcept {
+  return state_ != nullptr && state_->run != nullptr && state_->run->closed;
 }
 
 std::expected<void, FutureCompletionError> Future::CompleteError(::vela::runtime::Value error,
@@ -688,9 +801,10 @@ std::expected<void, FutureCompletionError> Future::CompleteError(::vela::runtime
 
 std::expected<void, FutureCompletionError> Future::Settle(FutureResult result) {
   assert(result.state != FutureState::Pending);
+  const auto& state = *ShareState();
   if (result.state == FutureState::Succeeded) {
     const auto value = result.value;
-    if ((state_->scheduler == nullptr || state_->scheduler->IsOwnerThread()) && value.IsObject()) {
+    if ((state.scheduler == nullptr || state.scheduler->IsOwnerThread()) && value.IsObject()) {
       if (const auto* source = Heap::GetFuture(*value.AsObject())) {
         return Adopt(*source);
       }
@@ -699,14 +813,14 @@ std::expected<void, FutureCompletionError> Future::Settle(FutureResult result) {
   }
   auto& diagnostic = result.diagnostic;
   if (!diagnostic.origin.captured) {
-    auto* scheduler = state_->scheduler;
+    auto* scheduler = state.scheduler;
     diagnostic.origin.context = scheduler != nullptr && scheduler->IsOwnerThread()
                                     ? scheduler->context()
-                                    : state_->creation_context;
+                                    : state.creation_context;
     diagnostic.origin.captured = true;
   }
-  if (diagnostic.origin.identity == 0 && state_->scheduler != nullptr) {
-    diagnostic.origin.identity = state_->scheduler->NewErrorIdentity();
+  if (diagnostic.origin.identity == 0 && state.scheduler != nullptr) {
+    diagnostic.origin.identity = state.scheduler->NewErrorIdentity();
   }
   return RequestCompletion(std::move(result));
 }
@@ -790,18 +904,21 @@ std::expected<void, FutureCompletionError> Future::Adopt(const Future& source) {
 }
 
 std::expected<void, FutureCompletionError> Future::CheckAdoption(const Future& source) const {
-  if ((state_->scheduler != nullptr && source.state_->scheduler != nullptr &&
-       state_->scheduler != source.state_->scheduler) ||
-      (state_->heap != nullptr && source.state_->heap != nullptr &&
-       state_->heap != source.state_->heap)) {
+  const auto& target = *ShareState();
+  auto* source_isolate = source.local_isolate_;
+  const auto* source_scheduler = source_isolate != nullptr ? &source_isolate->scheduler()
+                                                           : source.state_->scheduler;
+  const auto* source_heap = source_isolate != nullptr ? &source_isolate->heap() : source.state_->heap;
+  if ((target.scheduler != nullptr && source_scheduler != nullptr &&
+       target.scheduler != source_scheduler) ||
+      (target.heap != nullptr && source_heap != nullptr && target.heap != source_heap)) {
     return std::unexpected(FutureCompletionError::DifferentIsolate);
   }
-  auto dependency = source.state_;
-  while (dependency != nullptr) {
+  for (auto dependency = source.ShareState(); dependency != nullptr;
+       dependency = dependency->adopted.lock()) {
     if (state_ == dependency) {
       return std::unexpected(FutureCompletionError::SelfAdoption);
     }
-    dependency = dependency->adopted.lock();
   }
   return {};
 }
@@ -814,7 +931,7 @@ void Future::Follow(const Future& source) {
 }
 
 void Future::QueueUnhandledError() const {
-  state_->scheduler->checkpoints_.push_back({
+  state_->scheduler->PostErrorCheckpoint({
       .context = state_->creation_context,
       .run = state_->run,
       .action = [self = Retained()] { self.ReportUnhandledError(); },

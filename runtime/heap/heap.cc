@@ -184,22 +184,37 @@ void Heap::ReleaseExternalStorage(void* storage, std::size_t bytes) noexcept {
   ReleaseBlockStorage(storage, SelectBlockClass(bytes));
 }
 
-HeapObject* Heap::AllocateFuture(Future future, std::size_t tail_bytes) noexcept {
-  return AllocateFutureObject(ObjectKind::Future, std::move(future), tail_bytes);
+HeapObject* Heap::AllocateFuture(Future future) noexcept {
+  return AllocateFutureObject(ObjectKind::Future, std::move(future));
 }
 
-HeapObject* Heap::AllocateFutureObject(ObjectKind kind,
-                                       Future future,
-                                       std::size_t tail_bytes) noexcept {
-  future.AttachHeap(*this);
+HeapObject* Heap::AllocateIntegerFuture(std::optional<std::int64_t> value,
+                                        const TypeSignature* signature,
+                                        std::size_t tail_bytes) noexcept {
+  assert(isolate_ != nullptr);
   const auto bytes = sizeof(HeapObject) + sizeof(Future) + tail_bytes;
-  return AllocateObject(kind, bytes, [&future](HeapObject& object) {
-    std::construct_at(StorageAfter<Future>(object), future.Internal());
-  });
+  MaybeCollect(bytes);
+  const auto block = SelectBlockClass(bytes);
+  Allocation allocation;
+  [[clang::always_inline]] allocation = AllocateBlock(block);
+  if (allocation.memory == nullptr) [[unlikely]] {
+    return nullptr;
+  }
+  auto* object = std::construct_at(static_cast<HeapObject*>(allocation.memory));
+  object->kind = ObjectKind::Future;
+  auto& isolate = *isolate_;
+  ::new (StorageAfter<Future>(*object)) Future(isolate, isolate.scheduler(), value);
+  object->SetTypeMetadata(signature);
+  [[clang::always_inline]] Publish(*object, allocation);
+  return object;
 }
 
-Future* Heap::GetFuture(HeapObject& object) noexcept {
-  return object.kind == ObjectKind::Future ? StorageAfter<Future>(object) : nullptr;
+HeapObject* Heap::AllocateFutureObject(ObjectKind kind, Future&& future) noexcept {
+  future.AttachHeap(*this);
+  constexpr auto bytes = sizeof(HeapObject) + sizeof(Future);
+  return AllocateObject(kind, bytes, [&future](HeapObject& object) {
+    std::construct_at(StorageAfter<Future>(object), std::move(future).Internal());
+  });
 }
 
 HeapObject* Heap::AllocateCompleter(Future future) noexcept {
@@ -452,6 +467,10 @@ void Heap::TraceMarkedObject(HeapObject& object) noexcept {
       return;
     }
   } else if (IsLeafObject(object.kind)) {
+    return;
+  } else if (object.kind == ObjectKind::Future &&
+             StorageAfter<Future>(object)->local_isolate_ != nullptr) {
+    // 此载荷只含整数或未发布的结果；原生激活拥有它自己的根。
     return;
   }
   object.gray_next = gray_;

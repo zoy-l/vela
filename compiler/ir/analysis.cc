@@ -784,6 +784,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
           // 只有类型或范围错误的失败封套可能分配。
           return {.may_fail = true};
         case Builtin::MapGet:
+        case Builtin::JsonPrivateRead:
         case Builtin::CollectionHas:
         case Builtin::ArrayIncludes:
         case Builtin::CollectionSize:

@@ -245,14 +245,15 @@ class Decoder final {
 }  // namespace
 
 std::expected<JsonDocument, JsonRuntimeError> ReadJSONDocument(std::string_view source,
-                                                               Heap& heap) {
+                                                               Heap& heap,
+                                                               yyjson_read_flag flags) {
   const yyjson_alc allocator{
       .malloc = Allocate,
       .realloc = Reallocate,
       .free = Free,
       .ctx = &heap,
   };
-  auto document = JsonDocument::Parse(source, YYJSON_READ_NUMBER_AS_RAW, &allocator);
+  auto document = JsonDocument::Parse(source, flags, &allocator);
   if (!document) {
     const auto& error = document.error();
     return std::unexpected(JsonRuntimeError{

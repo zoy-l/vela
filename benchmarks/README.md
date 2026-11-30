@@ -61,6 +61,10 @@ Nonzero timer cases also report callback count and mean/maximum lateness relativ
 deadline. A benchmark-only probe takes the target immediately before scheduling and arrival at
 callback entry. These observations do not impose a real-time guarantee or change runtime policy.
 
+The async comparison reuses an initialized scheduler on each backend. The AOT entry returns a
+Future and the C++ entry returns an owning coroutine handle. The timed loop drives the ready
+queue through completion and checks the result.
+
 Throughput uses normal allocators, seven repetitions, random interleaving and a 0.2-second minimum
 by default. Each latency/allocation backend, case and repetition then runs in its own fresh process.
 Latency uses 2,048 invocations; allocation accounting uses 256. Long-run profiles use 100,000

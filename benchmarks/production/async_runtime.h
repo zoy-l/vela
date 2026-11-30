@@ -152,6 +152,19 @@ class Task final {
     handle_.promise().continuation = continuation;
   }
   [[nodiscard]] Result await_resume() noexcept { return std::move(handle_.promise().value); }
+  struct QueuedAwait final {
+    Task& task;
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> continuation) const {
+      if (task.IsDone()) {
+        task.handle_.promise().scheduler->Post(continuation);
+      } else {
+        task.await_suspend(continuation);
+      }
+    }
+    [[nodiscard]] Result await_resume() const noexcept { return task.await_resume(); }
+  };
+  [[nodiscard]] QueuedAwait AwaitQueued() & noexcept { return {*this}; }
   [[nodiscard]] bool IsDone() const noexcept { return handle_.done(); }
   [[nodiscard]] const Result& value() const noexcept { return handle_.promise().value; }
 

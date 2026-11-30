@@ -628,6 +628,18 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
                    instruction.dst);
       return {};
     }
+    case Builtin::JsonStringifyIntegerRecords:
+      if (instruction.immediate != 0) {
+        CheckInlinedJsonCallDepth();
+      }
+      EmitRuntimeBuiltin(instruction);
+      return {};
+    case Builtin::JsonPrivateParse:
+      EmitJsonViewParse(instruction);
+      return {};
+    case Builtin::JsonPrivateRead:
+      EmitJsonViewRead(instruction);
+      return {};
     case Builtin::ArrayLength:
     case Builtin::ArrayCapacity:
     case Builtin::ArrayMutation:

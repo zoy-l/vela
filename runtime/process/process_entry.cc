@@ -76,7 +76,7 @@ int RunProcessEntry(NativeInstance& instance,
                     std::ostream& errors,
                     ProcessStopDiagnostic stop_diagnostic) {
   ProcessEntry process(instance.isolate(), errors);
-  const auto result = ExecuteNativeFunction(instance, function);
+  const auto result = ExecuteNativeFunctionForAwait(instance, function);
   if (!result.Succeeded()) {
     if (result.status != ExecutionStatus::ExecutionStopped ||
         stop_diagnostic == ProcessStopDiagnostic::Report) {
@@ -114,6 +114,10 @@ ProcessEntry::~ProcessEntry() {
 }
 
 int ProcessEntry::Finish(Value value, const TypeConstraint* result_type) {
+  if (value.IsInteger()) {
+    run_.Close();
+    return FinishValue(value, result_type);
+  }
   auto& scheduler = isolate_->scheduler();
   auto root = RootFutureValue(*isolate_, value);
   root.MarkObserved();
@@ -132,19 +136,23 @@ int ProcessEntry::Finish(Value value, const TypeConstraint* result_type) {
     static_cast<void>(scheduler.PumpOne(FuturePumpMode::WaitForCompletion, pending));
   }
   run_.Close();
-  if (control.IsStopRequested()) {
-    return 0;
-  }
-  if (root.state() == FutureState::Failed) {
+  if (root.state() == FutureState::Failed && !control.IsStopRequested()) {
     WriteAsyncFailure(*errors_, root, "async main failed");
     return kProgramFailureExitCode;
+  }
+  return FinishValue(root.result().value, result_type);
+}
+
+int ProcessEntry::FinishValue(Value value, const TypeConstraint* result_type) {
+  if (isolate_->native_control().IsStopRequested()) {
+    return 0;
   }
   if (background_failed_) {
     return kProgramFailureExitCode;
   }
   auto& output = isolate_->output();
   if (result_type != nullptr) {
-    WriteValue(output, root.result().value);
+    WriteValue(output, value);
     output << '\n';
   }
   output.flush();

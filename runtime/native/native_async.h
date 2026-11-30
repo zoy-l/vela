@@ -24,11 +24,29 @@ using NativeResumeEntry = std::uint8_t (*)(NativeExecution*, NativeResumeState*)
 
 inline constexpr std::size_t kNativeFoldedAsyncTraceCapacity = 16;
 
+struct NativeFoldedQueueEffect final {
+  std::uint32_t microtasks = 0;
+  std::uint32_t checkpoints = 0;
+};
+
+struct NativeFoldedAsyncStep final {
+  NativeTable<TracePosition> trace;
+  NativeFoldedQueueEffect queued;
+};
+
 struct NativeFoldedAsyncPlan final {
-  NativeTable<NativeTable<TracePosition>> steps;
+  NativeTable<NativeFoldedAsyncStep> steps;
   std::int64_t value = 0;
   std::uint32_t function = 0;
+  NativeFoldedQueueEffect initial;
+  std::uint32_t maximum_depth = 0;
 };
+
+// 调用方已执行纯入口与前序私有微任务，恢复从下一仍可观察的队列位置开始。
+[[nodiscard]] std::expected<Value, ExecutionStatus> MaterializeFoldedAsync(
+    NativeExecution& execution,
+    const NativeFoldedAsyncPlan& plan,
+    std::size_t next_step);
 
 extern "C" std::uint8_t vela_native_v1_folded_async(NativeExecution* execution,
                                                     const NativeFoldedAsyncPlan* plan,

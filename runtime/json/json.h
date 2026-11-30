@@ -18,6 +18,12 @@ namespace vela::runtime {
 
 class Isolate;
 
+[[nodiscard]] std::expected<Value, ExecutionStatus> EncodeJsonIntegerRecords(
+    Heap& heap,
+    const HeapObject& integers,
+    std::string_view prefix,
+    std::string_view suffix);
+
 struct JsonRuntimeError final {
   ExecutionStatus status = ExecutionStatus::JsonDecodeError;
   std::size_t offset = 0;

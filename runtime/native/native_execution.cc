@@ -10,6 +10,7 @@
 #include "runtime/isolate/external_resources.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_await.h"
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_dispatch.h"
@@ -89,6 +90,17 @@ ExecutionResult Complete(NativeExecution& execution, std::expected<Value, Execut
                                                                std::span<const Value> arguments) {
   NativeExecution execution(instance);
   return Complete(execution, InvokeNativeFunction(execution, function, arguments));
+}
+
+ExecutionResult ExecuteNativeFunctionForAwait(NativeInstance& instance, std::uint32_t function) {
+  NativeExecution execution(instance);
+  const auto functions = instance.image().functions.values();
+  if (function < functions.size()) {
+    if (const auto awaited = internal::TryInvokeAwaitedAsync(execution, functions[function])) {
+      return Complete(execution, *awaited);
+    }
+  }
+  return Complete(execution, InvokeNativeFunction(execution, function));
 }
 
 ExecutionResult ExecuteNativeCallable(NativeInstance& instance,

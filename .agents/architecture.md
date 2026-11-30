@@ -469,17 +469,28 @@ reentrant parent frames, stack bounds, argument roots, result conversion and err
 host version handles root closed as well as reloadable programs and block stopping until released;
 internal closed async activations continue to rely on their managed object graph.
 
-Release closed linked code may fold bounded, constant async failure recovery whose intermediate
-futures and exception payloads remain private. The proof retains each FIFO microtask boundary,
-typed catch and source trace, and excludes captures, state access, overlapping pending tasks and
-general error handlers. The ordinary entry handles pending entry requests and insufficient logical
-depth. Folded continuations retain their instance and result through exact roots, process control
-requests at queue boundaries and honor the pump caller's per-task stopping condition. Future state
-and its shared ownership control block share one allocation. Final host-thread release transfers
+Release closed linked code may fold bounded async computation whose intermediate Futures,
+exception payloads and mutable captures remain private. The compiler evaluates typed
+continuations, recovery, completion callbacks and eager wait failure in FIFO order. It records when
+each callback, resume and observed-error checkpoint enters the queue, including cleanup for a success arriving
+after the first failure. The ordinary entry handles pending entry requests and insufficient logical
+depth. Folded continuations retain their instance and result through exact roots, preserve source
+positions for control requests and honor the pump caller's per-task stopping condition. Queue
+entries retain the activation until execution or cancellation. A heap Future for an integer result
+stores simple owner-thread state inline when it has no run or execution context. A shared handle,
+observer or full completion record promotes that state without changing the Future's identity or
+observation status. Shared Future state and its ownership control block share one allocation.
+Final host-thread release transfers
 state destruction to the scheduler owner before releasing that allocation. Folded activations
 occupy tail storage in their managed result object. Queued work owns their destruction and the
 activation's roots keep the result allocation and program live until then. A Future first
 registers as an external resource when the owner publishes it as a host handle.
+
+An entry caller that consumes only completion may execute an error-free linear async schedule
+with an empty queue. The descriptor retains the logical stack budget and every queue boundary.
+The caller checks control requests at each boundary and materializes the remaining continuation
+when a request needs observation. Existing queued work uses the ordinary Future entry and FIFO
+pump. Ordinary calls publish distinct Future objects with their canonical payload types.
 
 The execution registers its exception root when it publishes an exception envelope, and releases
 that root when ownership transfers to a catch handler, execution aborts, or the execution ends.

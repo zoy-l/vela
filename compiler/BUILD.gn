@@ -403,8 +403,8 @@ source_set("native") {
     "native/array_reduction_optimizer.cc",
     "native/array_reduction_optimizer.h",
     "native/async_emitter.cc",
-    "native/async_failure_optimizer.cc",
-    "native/async_failure_optimizer.h",
+    "native/async_schedule_optimizer.cc",
+    "native/async_schedule_optimizer.h",
     "native/borrow_analysis.cc",
     "native/borrow_analysis.h",
     "native/byte_emitter.cc",
@@ -446,6 +446,7 @@ source_set("native") {
     "native/integer_range_analysis.h",
     "native/invariant_call_optimizer.cc",
     "native/invariant_call_optimizer.h",
+    "native/json_view_emitter.cc",
     "native/local_ssa.cc",
     "native/local_ssa.h",
     "native/loop_cloning.cc",
@@ -498,6 +499,7 @@ source_set("native") {
     ":host_type_contract",
     "//runtime:native_build_identity",
     "//runtime:runtime_helpers_bitcode",
+    "//third_party:yyjson",
   ]
 }
 
@@ -781,6 +783,9 @@ executable("vela_jit_tests") {
 
 source_set("aot") {
   sources = [
+    "aot/json_record_optimizer.cc",
+    "aot/json_record_optimizer.h",
+    "aot/json_view_optimizer.cc",
     "aot/native_call_optimizer.cc",
     "aot/native_call_optimizer.h",
     "aot/native_compiler.cc",
@@ -800,6 +805,7 @@ source_set("aot") {
   ]
   public_deps = [ ":native" ]
   deps = [
+    "//base:json",
     "//runtime",
     "//third_party:llvm",
   ]
@@ -841,6 +847,7 @@ executable("vela_aot_tests") {
   testonly = true
   include_dirs = [ root_gen_dir ]
   sources = [
+    "aot/json_record_optimizer_unittest.cc",
     "aot/native_compiler_unittest.cc",
     "aot/reachability_unittest.cc",
     "aot/record_array_optimizer_unittest.cc",
@@ -849,7 +856,7 @@ executable("vela_aot_tests") {
     "native/array_analysis_unittest.cc",
     "native/array_capacity_analysis_unittest.cc",
     "native/array_reduction_optimizer_unittest.cc",
-    "native/async_failure_optimizer_unittest.cc",
+    "native/async_schedule_optimizer_unittest.cc",
     "native/call_loop_optimizer_unittest.cc",
     "native/call_targets_unittest.cc",
     "native/closed_array_analysis_unittest.cc",

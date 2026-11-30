@@ -33,6 +33,7 @@ namespace vela::runtime {
 class FutureScheduler;
 class Completer;
 class Heap;
+class Isolate;
 class RootRange;
 class FutureCompletionEndpoint;
 class FutureObservation;
@@ -107,13 +108,18 @@ class Future final {
 
  public:
   explicit Future(FutureScheduler* scheduler = nullptr);
-  ~Future();
+  ~Future() {
+    if (state_ != nullptr) {
+      Release();
+    }
+  }
   Future(const Future& other);
   Future& operator=(const Future& other);
   Future(Future&& other) noexcept;
   Future& operator=(Future&& other) noexcept;
   // 堆对象与挂起回调使用内部句柄；它们的值由可达的 Future 对象精确追踪。
-  [[nodiscard]] Future Internal() const;
+  [[nodiscard]] Future Internal() const&;
+  [[nodiscard]] Future Internal() && noexcept;
   [[nodiscard]] static Future PendingInternal(FutureScheduler& scheduler);
   // 由所属线程把脚本状态发布为宿主句柄；发布后的句柄可由宿主线程复制和释放。
   [[nodiscard]] Future Rooted() const;
@@ -140,7 +146,17 @@ class Future final {
   };
   [[nodiscard]] static Future Sleep(std::chrono::milliseconds delay, FutureScheduler& scheduler);
   [[nodiscard]] FutureState state() const noexcept;
+  [[nodiscard]] std::optional<::vela::runtime::Value> succeeded_value() const noexcept {
+    if (local_isolate_ != nullptr) {
+      if (rooting_ == Rooting::LocalSucceeded) {
+        return ::vela::runtime::Value::Integer(local_integer_);
+      }
+      return std::nullopt;
+    }
+    return SharedSucceededValue();
+  }
   [[nodiscard]] std::optional<ExecutionContext> creation_context() const noexcept;
+  [[nodiscard]] bool IsRunClosed() const noexcept;
   // 借用当前完成记录；所属线程使用，Future 的句柄覆盖借用期。
   [[nodiscard]] const FutureResult& result() const noexcept;
   [[nodiscard]] bool is_pending() const noexcept { return state() == FutureState::Pending; }
@@ -157,6 +173,9 @@ class Future final {
   // 所属线程同步检查 adoption；跨线程返回投递是否成功，adoption 失败发布为 Future 错误。
   // 跨线程传入的堆值必须属于该 Isolate，且在所属线程接收前持续保根。
   [[nodiscard]] std::expected<void, FutureCompletionError> Complete(::vela::runtime::Value value);
+  // 调度器内部的整数完成点已在所属线程，无需检查宿主投递和 Future adoption。
+  [[nodiscard]] std::expected<void, FutureCompletionError> CompleteIntegerOnOwner(
+      std::int64_t value);
   [[nodiscard]] std::expected<void, FutureCompletionError> CompleteError(
       ::vela::runtime::Value error);
   [[nodiscard]] std::expected<void, FutureCompletionError> CompleteError(
@@ -175,9 +194,23 @@ class Future final {
 
  private:
   static void TraceState(const SharedState& initial, Heap& heap) noexcept;
-  enum class Rooting : std::uint8_t { External, Traced, Retained };
+  enum class Rooting : std::uint8_t {
+    External,
+    Traced,
+    Retained,
+    LocalPending,
+    LocalObserved,
+    LocalSucceeded,
+  };
   Future(FutureScheduler* scheduler, Rooting rooting);
+  // 此构造只用于所属堆中的 Future 载荷。无任务归属和上下文时延迟共享状态分配。
+  Future(Isolate& isolate, FutureScheduler& scheduler, std::optional<std::int64_t> value);
   [[nodiscard]] static std::shared_ptr<SharedState> AllocateState();
+  void InitializeShared(FutureScheduler* scheduler);
+  void InitializeManagedShared(Isolate& isolate, std::optional<std::int64_t> value);
+  void SetSharedInteger(std::int64_t value) const noexcept;
+  [[nodiscard]] const std::shared_ptr<SharedState>& ShareState() const;
+  [[nodiscard]] std::optional<::vela::runtime::Value> SharedSucceededValue() const noexcept;
   void RegisterExternal() const noexcept;
   void Retain() noexcept;
   void Unroot() noexcept;
@@ -196,14 +229,17 @@ class Future final {
   void Follow(const Future& source);
   void Release() noexcept;
   friend class Completer;
+  friend class Heap;
   friend class FutureScheduler;
   friend class FutureCompletionEndpoint;
   friend class FutureObservation;
   friend struct FutureTaskRun;
   friend class FutureRunScope;
   [[nodiscard]] Heap& heap() const noexcept;
-  std::shared_ptr<SharedState> state_;
-  Rooting rooting_ = Rooting::External;
+  mutable std::shared_ptr<SharedState> state_;
+  mutable Isolate* local_isolate_ = nullptr;
+  std::int64_t local_integer_ = 0;
+  mutable Rooting rooting_ = Rooting::External;
 };
 
 // 一次主程序的任务归属；关闭后只释放捕获资源，不恢复脚本续延。
@@ -357,9 +393,22 @@ class FutureScheduler final {
   FutureScheduler& operator=(FutureScheduler&&) = delete;
 
   void PostMicrotask(absl::AnyInvocable<void()> task);
+  template <class Action>
+  void PostMicrotaskOnOwner(Action&& action) {
+    if (run_ == nullptr && !context_ && !HasMicrotasks()) {
+      first_microtask_.emplace(std::forward<Action>(action));
+    } else if (run_ == nullptr || !run_->closed) {
+      microtasks_.emplace_back(context_, run_, std::forward<Action>(action));
+    }
+  }
+  // 已被私有观察者消费的错误仍保留一个 pump checkpoint 槽。
+  void PostObservedErrorCheckpoints(std::uint32_t count);
   // 仅所属线程在当前微任务内使用；排队续延及调用者的逐任务边界都具有优先权。
   [[nodiscard]] bool CanContinueMicrotask() const noexcept {
-    return microtasks_.empty() && !has_microtask_boundary_ && (run_ == nullptr || !run_->closed);
+    return !HasMicrotasks() && !has_microtask_boundary_ && (run_ == nullptr || !run_->closed);
+  }
+  [[nodiscard]] bool CanDrainPrivateMicrotasks() const noexcept {
+    return CanContinueMicrotask() && !HasCheckpoint() && !HasReactiveWork();
   }
   [[nodiscard]] std::optional<ExecutionContext> context() const noexcept { return context_; }
   void SetExecutionContext(std::optional<ExecutionContext> context) noexcept { context_ = context; }
@@ -423,6 +472,9 @@ class FutureScheduler final {
 
   [[nodiscard]] bool HasReactiveWork() const noexcept;
   void DrainMicrotasks(const std::function<bool()>& pending);
+  [[nodiscard]] bool HasMicrotasks() const noexcept {
+    return first_microtask_ || !microtasks_.empty();
+  }
   [[nodiscard]] Timer ScheduleTimer(std::chrono::milliseconds delay,
                                     std::chrono::milliseconds interval,
                                     std::function<void()> callback);
@@ -447,16 +499,28 @@ class FutureScheduler final {
     std::shared_ptr<FutureTaskRun> run;
     absl::AnyInvocable<void()> action;
   };
+  struct Checkpoint final {
+    Task task;
+    std::size_t count = 1;
+  };
   void ExecuteTask(Task task);
+  void PostErrorCheckpoint(Task task);
+  void DrainCheckpoint(const std::function<bool()>& pending);
+  [[nodiscard]] bool HasCheckpoint() const noexcept {
+    return !checkpoints_.empty() || observed_error_checkpoints_ != 0;
+  }
   std::deque<Task> host_events_;
   std::shared_ptr<std::counting_semaphore<>> wakeup_ =
       std::make_shared<std::counting_semaphore<>>(0);
   std::atomic_size_t host_sources_{0};
   std::size_t suspended_frames_ = 0;
   std::size_t saved_state_bytes_ = 0;
+  // 无运行归属的队首任务内联保存，后续任务依旧按 FIFO 进入队列。
+  std::optional<absl::AnyInvocable<void()>> first_microtask_;
   std::deque<Task> microtasks_;
   bool has_microtask_boundary_ = false;
-  std::deque<Task> checkpoints_;
+  std::deque<Checkpoint> checkpoints_;
+  std::size_t observed_error_checkpoints_ = 0;
   std::vector<Event> events_;
   std::uint64_t next_sequence_ = 0;
   ErrorCallback unhandled_error_handler_;
@@ -465,5 +529,16 @@ class FutureScheduler final {
   std::shared_ptr<FutureTaskRun> run_;
   std::atomic_uint64_t next_error_identity_{1};
 };
+
+inline Future::Future(Isolate& isolate,
+                      FutureScheduler& scheduler,
+                      std::optional<std::int64_t> value)
+    : local_isolate_(&isolate),
+      local_integer_(value.value_or(0)),
+      rooting_(value ? Rooting::LocalSucceeded : Rooting::LocalPending) {
+  if (scheduler.run_ != nullptr || scheduler.context_) [[unlikely]] {
+    InitializeManagedShared(isolate, value);
+  }
+}
 
 }  // namespace vela::runtime

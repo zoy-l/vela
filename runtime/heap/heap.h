@@ -235,9 +235,14 @@ class Heap final {
   [[nodiscard]] static std::uint32_t NativeFunctionIndex(const HeapObject& callable) noexcept {
     return callable.length;
   }
-  // 尾部存储只由持有 Future 根的原生激活借用和析构。
-  [[nodiscard]] HeapObject* AllocateFuture(Future future, std::size_t tail_bytes = 0) noexcept;
-  [[nodiscard]] static Future* GetFuture(HeapObject& object) noexcept;
+  [[nodiscard]] HeapObject* AllocateFuture(Future future) noexcept;
+  // 没有 value 表示等待原生激活发布整数结果。尾部存储由该激活持根并析构。
+  [[nodiscard]] HeapObject* AllocateIntegerFuture(std::optional<std::int64_t> value,
+                                                  const TypeSignature* signature = nullptr,
+                                                  std::size_t tail_bytes = 0) noexcept;
+  [[nodiscard]] static Future* GetFuture(HeapObject& object) noexcept {
+    return object.kind == ObjectKind::Future ? StorageAfter<Future>(object) : nullptr;
+  }
   [[nodiscard]] HeapObject* AllocateCompleter(Future future) noexcept;
   [[nodiscard]] static Future* GetCompleter(HeapObject& object) noexcept;
   [[nodiscard]] HeapObject* AllocateTimer(Timer timer) noexcept;
@@ -597,9 +602,7 @@ class Heap final {
                                            const Initialize& initialize) noexcept;
   template <class T>
   [[nodiscard]] HeapObject* AllocateNativeObject(ObjectKind kind, T payload) noexcept;
-  [[nodiscard]] HeapObject* AllocateFutureObject(ObjectKind kind,
-                                                 Future future,
-                                                 std::size_t tail_bytes = 0) noexcept;
+  [[nodiscard]] HeapObject* AllocateFutureObject(ObjectKind kind, Future&& future) noexcept;
   template <ObjectKind kind, class T>
   [[nodiscard]] static T* NativeOf(const HeapObject& object) noexcept {
     return object.kind == kind ? static_cast<T*>(object.native_payload()) : nullptr;
@@ -757,7 +760,7 @@ class InstanceMigration final {
   RootRange field_roots_;
 };
 
-// 初始化不得分配或失败；对象的引用及有效长度全部就绪后才发布给 GC。
+// 初始化不得触发 GC 或失败；对象的引用及有效长度全部就绪后才发布给 GC。
 template <class Initialize>
 HeapObject* Heap::AllocateObject(ObjectKind kind,
                                  std::size_t size,
