@@ -109,8 +109,11 @@ std::expected<void, ExecutionStatus> ReactiveList::Observe(Isolate& isolate, Hea
   const auto retained = Value::Object(&list);
   const RootRange root(isolate.heap(), &retained, 1, std::nullopt);
   const auto stamp = context.ObserveSource(list, {});
-  return stamp ? RecordReactiveRead(isolate, list, {}, *stamp, ReactiveDependencyKind::List)
-               : std::unexpected(stamp.error());
+  if (!stamp) {
+    return std::unexpected(stamp.error());
+  }
+  const auto recorded = RecordReactiveRead(isolate, list, **stamp, ReactiveDependencyKind::List);
+  return recorded ? std::expected<void, ExecutionStatus>{} : std::unexpected(recorded.error());
 }
 
 std::expected<std::uint32_t, ExecutionStatus> ReactiveList::Length(Isolate& isolate,

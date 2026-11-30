@@ -1,4 +1,4 @@
-"""Check native query build flags and Ninja dependency ownership."""
+"""Check native runtime helper build flags and Ninja dependency ownership."""
 
 from __future__ import annotations
 
@@ -9,14 +9,14 @@ import subprocess
 import tempfile
 import unittest
 
-from tools.native_query_bitcode import bitcode_command, dependency_paths
+from tools.native_runtime_bitcode import bitcode_command, dependency_paths
 
 
 def quoted(arguments: list[str]) -> str:
     return subprocess.list2cmdline(arguments) if os.name == "nt" else shlex.join(arguments)
 
 
-class NativeQueryBitcodeTest(unittest.TestCase):
+class NativeRuntimeBitcodeTest(unittest.TestCase):
     def test_clang_cl_keeps_runtime_abi_and_isa_flags(self) -> None:
         directory = Path(tempfile.gettempdir()) / "Vela query flags"
         compiler = (directory / "clang-cl.exe").resolve()

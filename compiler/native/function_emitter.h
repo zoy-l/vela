@@ -49,6 +49,7 @@ inline constexpr std::uint8_t kNativeLeafRetry = 255;
 struct GeneratedFunction final {
   llvm::Function* body = nullptr;
   llvm::Function* entry = nullptr;
+  llvm::Function* nullary_entry = nullptr;
   llvm::Function* reflection_entry = nullptr;
   llvm::Function* scalar_field_body = nullptr;
   llvm::Function* integer_callback = nullptr;
@@ -439,6 +440,7 @@ class FunctionEmitter final {
   [[nodiscard]] bool CanDelayRootRegistration() const;
   [[nodiscard]] bool CanExecuteWithoutCollection(std::size_t index) const;
   void BindFrameStorage();
+  llvm::Value* HasStackCapacity(std::uint64_t reserved_bytes);
   llvm::Value* HasStackBudget(llvm::Value* depth, std::uint64_t reserved_bytes = 0);
   void EmitFrameEntry();
   void EmitTraceFrame(llvm::Value* frame, Builder& cleanup, llvm::Value* depth);
@@ -499,6 +501,8 @@ class FunctionEmitter final {
   llvm::Value* host_trace_active_ = nullptr;
   llvm::Value* borrowed_caller_position_ = nullptr;
   llvm::Value* entry_depth_ = nullptr;
+  llvm::Value* entry_stack_limit_ = nullptr;
+  llvm::Value* entry_stack_position_ = nullptr;
   llvm::Value* global_owner_ = nullptr;
   llvm::Value* global_values_ = nullptr;
   llvm::Value* global_states_ = nullptr;

@@ -10,9 +10,7 @@
 #include <mutex>
 #include <semaphore>
 
-#ifdef _WIN32
 #include <bit>
-#endif
 
 #include <absl/functional/any_invocable.h>
 
@@ -35,18 +33,17 @@ struct NativeControlState final {
   std::uint64_t initializations = 0;
   std::uint64_t reactive_scopes = 0;
   std::uintptr_t callback_stack_limit = kUnknownStackLimit;
-#ifdef _WIN32
-  std::uintptr_t thread_stack_size = 0;
-#endif
+  std::uintptr_t cached_stack_bytes = 0;
+  mutable NativeStackPool stack_pool{*this};
 };
 
 inline constexpr std::size_t kNativeControlCacheLineBytes = 64;
 
 // 请求字和热控制字段共处同一缓存行，避免依赖宿主栈帧的物理布局。
 struct alignas(kNativeControlCacheLineBytes) NativeSafepointQueue final {
-  NativeControlState control;
   // 各请求来源独占一个位；慢路径用 acquire 消费已发布的数据。
   std::atomic<std::uint8_t> requests{0};
+  NativeControlState control;
   std::mutex mutex;
   std::deque<absl::AnyInvocable<void()>> actions;
   bool closed = false;
@@ -56,15 +53,13 @@ struct alignas(kNativeControlCacheLineBytes) NativeSafepointQueue final {
 [[nodiscard]] inline std::uintptr_t CachedNativeStackLimit(
     const NativeControlState& control) noexcept {
   const auto limit = control.callback_stack_limit;
-#ifdef _WIN32
-  // 普通线程栈覆盖 Isolate 的寿命。切到其他栈时查询当前边界。
+  // 普通线程栈覆盖 Isolate 的寿命；独立段只在借用期间发布到当前缓存。
   std::byte stack_slot{};
   const auto position = std::bit_cast<std::uintptr_t>(&stack_slot);
   const auto lower = limit - kNativeStackReserveBytes;
-  if (position - lower >= control.thread_stack_size) [[unlikely]] {
+  if (position - lower >= control.cached_stack_bytes) [[unlikely]] {
     return NativeControlState::kUnknownStackLimit;
   }
-#endif
   return limit;
 }
 

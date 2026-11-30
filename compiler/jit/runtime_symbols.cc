@@ -23,6 +23,8 @@
 #include "runtime/native/native_deoptimization.h"
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_operations.h"
+#include "runtime/reactivity/native_fields.h"
+#include "runtime/reactivity/native_update.h"
 
 #ifdef _WIN32
 // CRT 固定使用 __chkstk；C++ 声明别名保留该链接身份。
@@ -57,8 +59,16 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind("__chkstk", &VelaStackProbe);
 #endif
   bind(runtime::kNativeSafepointSymbol, &runtime::vela_native_v3_safepoint);
+  bind(runtime::kNativeReadComputedSymbol, &runtime::vela_native_v1_read_computed);
+  bind(runtime::kNativeReadComputedFieldSymbol, &runtime::vela_native_v1_read_computed_field);
+  bind(runtime::kNativeReadSignalFieldSymbol, &runtime::vela_native_v1_read_signal_field);
+  bind(runtime::kNativeWriteSignalFieldSymbol, &runtime::vela_native_v1_write_signal_field);
+  bind(runtime::kNativeUpdateClosureSymbol, &runtime::vela_native_v1_update_closure);
   bind(runtime::kNativeCanOptimizeSymbol, &runtime::vela_native_v4_can_optimize);
   bind(runtime::kNativeRecoverSymbol, &runtime::vela_native_v4_recover);
+  bind(runtime::kNativeGrowStackSymbol, &runtime::vela_native_v1_grow_stack);
+  bind(runtime::kNativeGrowHostStackSymbol, &runtime::vela_native_v1_grow_host_stack);
+  bind(runtime::kNativeGrowCallbackStackSymbol, &runtime::vela_native_v1_grow_callback_stack);
   bind(runtime::kNativeFrameStorageSymbol, &runtime::vela_native_v1_frame_storage);
   bind(runtime::kNativeFrameReleaseSymbol, &runtime::vela_native_v1_frame_release);
   bind(runtime::kNativeRootsEnterSymbol, &runtime::vela_native_v1_roots_enter);
@@ -81,6 +91,9 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeResumeReturnSymbol, &runtime::vela_native_v1_resume_return);
   bind(runtime::kNativeResumeOutcomeSymbol, &runtime::vela_native_v1_resume_outcome);
   bind(runtime::kNativeCallIndirectSymbol, &runtime::vela_native_v1_call_indirect);
+  bind(runtime::kNativeCallNullarySymbol, &runtime::vela_native_v1_call_nullary);
+  bind(runtime::kNativeCallDispatchedNullarySymbol,
+       &runtime::vela_native_v1_call_dispatched_nullary);
   bind(runtime::kNativeCallVirtualV1Symbol, &runtime::vela_native_v1_call_virtual);
   bind(runtime::kNativeCallDeclarationSymbol, &runtime::vela_native_v3_call_declaration);
   bind(runtime::kNativeCallVirtualV3Symbol, &runtime::vela_native_v3_call_virtual);

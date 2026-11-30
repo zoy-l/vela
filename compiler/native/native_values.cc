@@ -368,6 +368,39 @@ llvm::ConstantInt* Status(Builder& builder, ExecutionStatus status) {
   return builder.getInt8(static_cast<std::uint8_t>(status));
 }
 
+llvm::Type* NativeWideResultType(const llvm::Module& module) {
+  auto& context = module.getContext();
+  const auto& target = module.getTargetTriple();
+  if (target.isOSWindows() && target.getArch() == llvm::Triple::x86_64) {
+    return llvm::FixedVectorType::get(llvm::Type::getInt64Ty(context), 2);
+  }
+  return llvm::Type::getInt128Ty(context);
+}
+
+llvm::Value* EncodeNullaryResult(Builder& builder, llvm::Value* record, llvm::Value* status) {
+  auto* metadata = builder.CreateOr(
+      builder.CreateZExt(builder.CreateExtractValue(record, 1), builder.getInt64Ty()),
+      builder.CreateShl(builder.CreateZExt(status, builder.getInt64Ty()),
+                        runtime::kNativeNullaryKindBits));
+  auto* packed = builder.CreateOr(
+      builder.CreateZExt(builder.CreateExtractValue(record, 0), builder.getInt128Ty()),
+      builder.CreateShl(builder.CreateZExt(metadata, builder.getInt128Ty()),
+                        runtime::kNativeNullaryPayloadBits));
+  return builder.CreateBitCast(packed,
+                               NativeWideResultType(*builder.GetInsertBlock()->getModule()));
+}
+
+namespace {
+void ReturnWrapperFailure(Builder& builder, llvm::Function& function, llvm::Value* status) {
+  builder.CreateRet(function.getReturnType()->isIntegerTy(8)
+                        ? status
+                        : EncodeNullaryResult(
+                              builder,
+                              llvm::Constant::getNullValue(NativeRecordType(builder.getContext())),
+                              status));
+}
+}  // namespace
+
 void ReturnOnFailure(Builder& builder, llvm::Function& function, llvm::Value* status) {
   auto& context = function.getContext();
   auto* returned = llvm::BasicBlock::Create(context, "returned", &function);
@@ -375,7 +408,7 @@ void ReturnOnFailure(Builder& builder, llvm::Function& function, llvm::Value* st
   builder.CreateCondBr(builder.CreateICmpEQ(status, Status(builder, ExecutionStatus::Returned)),
                        returned, failed);
   Builder failure(failed);
-  failure.CreateRet(status);
+  ReturnWrapperFailure(failure, function, status);
   builder.SetInsertPoint(returned);
 }
 
@@ -520,7 +553,7 @@ void EmitExecutionBoundary(Builder& builder) {
   builder.CreateCondBr(builder.CreateIsNotNull(execution), valid, invalid,
                        llvm::MDBuilder(context).createLikelyBranchWeights());
   builder.SetInsertPoint(invalid);
-  builder.CreateRet(Status(builder, ExecutionStatus::InvalidIsolate));
+  ReturnWrapperFailure(builder, *function, Status(builder, ExecutionStatus::InvalidIsolate));
   builder.SetInsertPoint(valid);
   auto address = [&](std::size_t offset) {
     return builder.CreateConstGEP1_64(builder.getInt8Ty(), execution, offset);
@@ -784,11 +817,20 @@ void ReturnWrapperResult(Builder& builder,
   if (type.kind != Kind::Void) {
     value = builder.CreateLoad(ValueType(builder.getContext(), type), result);
   }
+  llvm::Value* encoded = nullptr;
   if (type.value_layout != nullptr) {
     auto* boxed = BoxStructValue(builder, program, entry.getArg(0), value, type, destination);
     ReturnOnFailure(builder, entry, boxed);
+    encoded = builder.CreateLoad(NativeRecordType(builder.getContext()), destination);
   } else {
-    builder.CreateStore(EncodeValue(builder, value, type), destination);
+    encoded = EncodeValue(builder, value, type);
+  }
+  if (!entry.getReturnType()->isIntegerTy(8)) {
+    builder.CreateRet(EncodeNullaryResult(builder, encoded, status));
+    return;
+  }
+  if (type.value_layout == nullptr) {
+    builder.CreateStore(encoded, destination);
   }
   builder.CreateRet(status);
 }
@@ -842,6 +884,27 @@ llvm::Function* ExternalAdapter(llvm::Module& module,
 
 }  // namespace
 
+bool CanUseNullaryEntry(const ir::Function& function) {
+  if (function.struct_receiver || function.parameter_count > 1 ||
+      (function.signature && !function.signature->parameters.empty())) {
+    return false;
+  }
+  if (function.parameter_count == 0) {
+    return true;
+  }
+  if (!function.signature) {
+    return false;
+  }
+  const auto& type = function.value_types.front();
+  return type.value_layout == nullptr && !type.nullable && IsReferenceKind(type.kind) &&
+         type.kind != Kind::String;
+}
+
+bool CanUseNullaryCall(const ir::Function& source, const ir::Instruction& instruction) {
+  const auto& type = source.value_types[instruction.rhs];
+  return instruction.index == 0 && type.kind == Kind::Function && !type.nullable;
+}
+
 void EmitWrapper(llvm::Module& module,
                  const ir::Program& program,
                  std::uint32_t function_index,
@@ -850,9 +913,10 @@ void EmitWrapper(llvm::Module& module,
                  NativeCodePlacement placement,
                  NativeEntryContract contract) {
   const auto& source = program.functions[function_index];
-  const auto external = contract == NativeEntryContract::External;
-  if (external && IsClosedLinkedProgram(program.native_mode, placement) &&
-      source.native_symbol.empty()) {
+  const auto nullary = contract == NativeEntryContract::Nullary;
+  const auto external = contract != NativeEntryContract::Reflection;
+  if (contract == NativeEntryContract::External &&
+      IsClosedLinkedProgram(program.native_mode, placement) && source.native_symbol.empty()) {
     auto* adapter = ExternalAdapter(module, program, source, function);
     auto* entry = function.entry;
     Builder builder(llvm::BasicBlock::Create(module.getContext(), "entry", entry));
@@ -868,7 +932,8 @@ void EmitWrapper(llvm::Module& module,
   }
   const auto bounded = !external && function.scalar_field_body != nullptr;
   auto* body = bounded ? function.scalar_field_body : function.body;
-  auto* entry = external ? function.entry : function.reflection_entry;
+  auto* entry =
+      nullary ? function.nullary_entry : (external ? function.entry : function.reflection_entry);
   auto& context = module.getContext();
   Builder builder(llvm::BasicBlock::Create(context, "entry", entry));
   if (bounded) {
@@ -884,8 +949,17 @@ void EmitWrapper(llvm::Module& module,
                          llvm::MDBuilder(context).createLikelyBranchWeights());
     builder.SetInsertPoint(initialized);
   }
-  auto arguments = external ? ExternalArguments(builder, *entry, source)
-                            : ReflectionArguments(builder, *entry, program, source);
+  std::vector<llvm::Value*> arguments;
+  if (nullary) {
+    EmitExecutionBoundary(builder);
+    arguments.push_back(entry->getArg(0));
+    if (source.parameter_count != 0) {
+      arguments.push_back(entry->getArg(1));
+    }
+  } else {
+    arguments = external ? ExternalArguments(builder, *entry, source)
+                         : ReflectionArguments(builder, *entry, program, source);
+  }
   llvm::Value* current_image = image;
   if (external && function.baseline_body != nullptr) {
     current_image = LoadProgramImage(builder, entry->getArg(0));
@@ -922,9 +996,14 @@ void EmitWrapper(llvm::Module& module,
   } else {
     status = builder.CreateCall(body, arguments);
   }
-  ReturnWrapperResult(
-      builder, *entry, program, source.return_type,
-      {.result = result, .status = status, .destination = entry->getArg(external ? 3 : 4)});
+  llvm::Value* destination = nullptr;
+  if (!nullary) {
+    destination = entry->getArg(external ? 3 : 4);
+  } else if (source.return_type.value_layout != nullptr) {
+    destination = allocation.CreateAlloca(NativeRecordType(context));
+  }
+  ReturnWrapperResult(builder, *entry, program, source.return_type,
+                      {.result = result, .status = status, .destination = destination});
 }
 
 }  // namespace vela::compiler::native

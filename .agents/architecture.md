@@ -67,6 +67,120 @@ for execution and validation.
   repeating defensive checks at every layer. When removing redundant checks, also remove their
   result enums, branches, and tests.
 
+### Reactive observations
+
+The reactive kernel adapts alien-signals 3.2.1's ordered links, Pending/Dirty propagation, pull
+validation, shallow change confirmation and last-subscriber unwatching. Attribution and the MIT
+license are retained in [ALIEN_SIGNALS_LICENSE](../runtime/reactivity/ALIEN_SIGNALS_LICENSE).
+The implementation does not depend on its JavaScript package.
+
+Active caches use Clean/Pending/Dirty observer states. A changed signal or list makes immediate
+consumers Dirty and descendants Pending, stopping at already invalidated regions. Pending caches
+validate dependencies in read order and stop at the first confirmed change. Dirty caches execute
+their bodies directly, so switching a branch does not evaluate its obsolete inputs. Direct
+evaluation does not carry a graph-validation buffer; the iterative checker owns a separate native
+frame so nested getter calls do not each reserve its inline validation stack. Changed computed
+results shallowly upgrade Pending consumers to Dirty. Prepared, pending and executing
+memberships prevent duplicate scheduling while retaining later effect waves. An explicit read in
+an update permits the next write to invalidate the refreshed region again. Notification versions
+remain independent of cache validation.
+
+Each computation's managed identity map owns all forward records. A collection cursor reuses the
+ordered prefix; out-of-order reads relocate existing records, duplicate reads reuse their identity,
+and successful collection trims only the unused suffix. Links borrow nonmoving record addresses.
+Only the map owns managed record references; the head, cursor and links borrow their stable
+addresses without publishing duplicate GC edges. Each record traces its source owner.
+Forward records use private managed storage rather than user-object Value slots. Their payload
+keeps the source owner, consumed version and borrowed links; GC traces the owner through that
+payload. Unused per-kind object-header slots hold the borrowed source record, full 64-bit read
+epoch, dependency kind and successful-read membership. They retain all epoch bits and do not
+grow the object header or ordinary field offsets. The measured x64 record uses a 96-byte pool
+slot instead of 192 bytes. Source identity remains in the stable source record; ordered reads
+compare that record's address, while unordered lookup and removal keep its 64-bit identity key.
+Reverse edges remain separate compact allocations and borrow the owner and
+declaration from the forward record instead of duplicating them.
+They maintain source subscriber links only; consumer disposal, activation rollback and cycle
+traversal reuse the managed forward chain and its active-edge links.
+New reverse edges are prepared from the newly read records rather than rescanning the prefix.
+When every read already has an active edge, preparation does not enter an empty activation pass.
+Successful-read membership is permanent for a surviving record: each new successful evaluation
+deletes every record outside its read set. The cell's last-success epoch lazily classifies records
+whose membership has not yet been confirmed, avoiding a normal-path snapshot scan or repeated
+success-epoch copies on warm reads. Failed caches settle retained upstream versions before becoming
+Clean, preserving the original exception and allowing the next source change to propagate through
+those inputs.
+
+Every observed source has a stable record for its owner's lifetime. The first field shares its
+weak owner allocation; additional fields have separate records, and the sorted index only moves
+pointers. GC retires these records before reclaiming the owner. Forward dependencies borrow their
+record while tracing that owner; ordered signal reads, version checks and reverse-edge removal
+use the borrowed record directly. Lists continue to read versions from their private list storage.
+Non-callable instances and reactive lists store one-based 32-bit owner handles in an otherwise
+unused object metadata word. A dense directory keeps these handles stable during growth and
+reuses retired slots after clearing the old owner's handle. The separate 64-bit source identity
+is never reused. Registration reports allocation failure before publishing an incomplete owner,
+including exhaustion of the handle space. Callable target indices and array/string lengths retain
+their own metadata roles; object headers and ordinary field offsets do not grow.
+Each private computation caches its source record after registration. Computed subscriber
+traversal uses that record directly. A computed read registers its outer
+dependency once, then updates the retained record's version after refreshing the source.
+Private fixed-layout stores bypass user-field validation while retaining managed-reference
+write barriers. Their field access uses the proven inline-storage contract; user objects continue
+to select inline or reloadable storage at their normal boundary. These borrowed pointers and
+counters are not GC references. Runtime reference stores skip the marking slow path when an
+object target is already marked, as generated stores do; Sweep still drains every newly marked
+reference before returning to script.
+
+A successful, current cache can return without temporary roots when no computation is active or
+its dependency already matches the collection cursor. This path only updates existing dependency
+records and executes neither allocation nor user code. New or reordered dependencies enter the
+rooted collection path before allocation; invalidation, recursive reads and cached failures retain
+their normal validation and exception boundaries.
+
+Generated signal reads, signal writes and computed reads use typed runtime entries with the same
+collection, write-permission, failure and rooting contracts as dynamic access. Closed, statically
+resolved computed fields load the private cell directly from their physical slot; reloadable fields still resolve by
+declaration. Callable invocation reuses the current instance when its captured state matches;
+cross-version calls borrow and enter their captured instance. Complete argument lists skip
+default-argument storage, while omitted/default arguments retain their validation and roots.
+Zero-argument callable entries return their payload, kind and status together through Clang's
+128-bit integer ABI. Windows x64 uses the corresponding two-lane integer-vector LLVM return
+type; other targets use an integer. Closed dispatch, JIT entry binding and captured-instance calls
+share this representation. Failures retain the original status without writing a caller's output
+slot; enum and struct results keep their existing boxing boundaries.
+
+A reactive delivery wave reuses an idle native execution while consecutive reads, binding commits
+or callbacks share the same captured program state. Each independent invocation starts without
+pending exceptions or a retained out-of-memory flag; script entries still own their logical frames.
+Changing captured state destroys the old execution before releasing its instance root and borrowing
+the next instance. Scheduler context and run ownership remain scoped to each observer. The wave
+releases the execution before leaving its publication barrier.
+
+Reverse-edge unlinking is local. Losing the final subscriber cascades unwatching iteratively.
+Computed-to-computed edges identify possible cycle regions; structural cuts lazily recheck them.
+Only those regions require consumer-reachability collection: failed or caught computations can
+retain cycles even without a newly thrown cycle error. A real subscription or executing observer
+retains such a region; reference counts alone do not establish liveness. The graph is weak and GC
+removes unmarked observers before sweeping their borrowed managed records.
+If collection removes a root while reverse edges are being prepared, unwatching waits for the
+outermost preparation to finish and is drained on both success and rollback before returning.
+
+Vela's adapters follow its language contract: writes publish immediately, collection/commit reject
+inner writes, failed caches retain the last successful and current failed read sets, dormant
+caches retain forward versions without reverse edges, and read/model preparation precedes effects.
+Consequently alien-signals' inner-write Recursed/isValidLink path is replaced by the shared write
+boundary; Computing/Evaluating still detect actual getter recursion and distinguish cached failure
+cycles. Watch and binding lifetimes use explicit subscriptions and run ownership rather than nested
+effect scopes. Graph validation is iterative; synchronous Dirty getter calls borrow nonmoving
+stack segments through the shared native entry when physical capacity is exhausted, while the
+logical call-depth limit remains enforced. See [reactivity](../docs/reactivity.md) for observable contracts and
+[graph regression tests](../compiler/language/reactivity_graph_unittest.cc) for the adapter cases.
+
+Computed storage layout is shared by IR, native code, debugger and runtime. The build identity
+hashes base/compiler/runtime sources and headers, invalidates JIT object keys and AOT ABI identities,
+and rejects older images before instantiation; changing private cell layout requires no separate
+product version. Baseline/optimized reload and standalone AOT use the same kernel and GC ownership.
+
 ### Object fields
 
 Object fields store eight-byte payloads in one contiguous region and `ValueKind` tags in a separate
@@ -285,6 +399,26 @@ Synchronous explicit arguments share the Heap's LIFO native root chain. Publishi
 span uses the existing root write barrier, including immediate tracing during mark and sweep; the
 previous head is restored after result conversion on every return path.
 
+Resolved callables without explicit parameters may publish a nullary native entry. Its optional
+object receiver is retained by the callable; string, nullable and value-layout receivers use the
+ordinary argument ABI. The entry shares execution validation, result boxing and optimized-version
+selection with other wrappers. Eager JIT, lazy compilation, code reuse and linked AOT bind the same
+entry contract. Up to two scalar callback arguments use local encoded slots; references and omitted
+arguments retain their rooted conversion and default-value storage. General argument buffers and
+captured-version instance scopes occupy separate call frames.
+
+Closed linked Release calls to `Reactive.update` may specialize the SDK wrapper when register
+flow proves a locally created, fixed nullary closure returning void. The wrapper retains its
+logical frame, call-depth check and failure position; its stack-growth bridge and continuation
+enter the same specialized copy. The callback remains a code dependency, and its captured
+environment stays rooted through scope exit. Unknown or reassigned callbacks use ordinary callable
+binding. Nested updates, readonly rejection and unwinding share `ReactiveUpdateScope`.
+
+Closed Release AOT emits a nullary dispatch table over its generated entries so ordinary LLVM
+inlining can see small getter bodies. The runtime validates the callable's code domain and enters
+its captured instance before using that table. Calls that require omitted arguments retain the
+complete argument binder. Dispatch-table size participates in normal inlining costs.
+
 Closed linked exports with one required non-null array may also publish a bounded host entry.
 Its acyclic call graph contains no allocation, imports, handlers, reference-graph writes or unknown
 runtime calls. The entry checks initialized globals and an input-derived instruction/iteration
@@ -330,6 +464,31 @@ internal closed async activations continue to rely on their managed object graph
 
 The execution registers its exception root when it publishes an exception envelope, and releases
 that root when ownership transfers to a catch handler, execution aborts, or the execution ends.
+
+Native entry budgets separate logical depth from physical capacity. Before user instructions run,
+an entry can tail-call a cold bridge that forwards its exact typed arguments onto a 1 MiB segment
+on the same thread. Short calls allocate no growth argument storage. The bridge preserves the
+original result ABI, errors and call position without replaying user instructions. Bounded host
+graphs remain fully inlineable and contain no growth calls; their outer wrapper reserves the
+whole graph's stack budget and owns growth before any effects. Each grown segment uses a child
+execution context that inherits the logical frame chain and transfers exception ownership for
+the duration of the call. Each execution's stack limit remains immutable, preserving invariant
+loads and loop optimization. Reload traversal visits only the frames owned by each execution;
+inherited frames remain owned by their original context. Bounded host contexts similarly retain
+their original limits and return the child context's observed trace. Only the shared callback
+limit changes during a borrowed segment and is restored on return; it is not an invariant load.
+Each physical function activation snapshots its entry budget in SSA and prepays bounded leaf
+capacity. Specialized leaf bodies do not read the physical budget or own a growth bridge; their
+caller reserves capacity or enters the complete body before effects.
+
+`NativeControlState` owns the stack pool, with idle segments reused by nesting depth. Closing
+`NativeControl` releases its segments even if external endpoints retain the closed queue. Windows
+uses reusable Fibers without permanently converting the host thread; Linux x64 and macOS arm64
+use guarded mappings and ABI-preserving stack-call bridges. POSIX bounds queries observe the
+active segment, and cached callback limits are checked against the current stack address.
+Existing frames, checkpoints, root links and active code owners never move. The 1,024-frame
+logical limit and initial safety budget remain separate from allocation failure; segment
+allocation failure reports `OutOfMemory`. External C++ recursion has no generated growth checks.
 
 Synchronous native stack roots form a LIFO chain owned by the Heap, including reloadable frames
 and their synchronous recovery calls. Async frames retain independent root registration. Frames
@@ -492,8 +651,10 @@ the map and key have unchanged single-definition origins, and every intervening 
 access, allocation and user calls. Existing untagged integer entries can then be written directly;
 insertions retain the normal allocation, GC, iteration-order and failure behavior.
 
-Linked Release AOT imports selected integer/string Map reads and Map/Set membership queries from
-the same runtime C++ sources. `runtime:collection_query_bitcode` derives their bitcode from the
+Linked Release AOT imports selected integer/string Map reads, Map/Set membership queries,
+nullary callable dispatch, reactive reads, signal writes and fixed update closures from the same
+runtime C++ sources.
+`runtime:runtime_helpers_bitcode` derives their bitcode from the
 runtime compilation database and tracks compiler and header dependencies. `compiler/native`
 validates the build identity, target layout and helper signatures before importing the definitions;
 an incompatible resource is a compilation error. Imported definitions belong to that AOT module,

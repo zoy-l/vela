@@ -20,6 +20,7 @@
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
 #include "compiler/native/call_targets.h"
+#include "compiler/native/closure_update_specializer.h"
 #include "compiler/native/compile_options.h"
 #include "compiler/native/function_emitter.h"
 #include "compiler/native/integer_loop_optimizer.h"
@@ -321,6 +322,9 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
     auto* depth = builder_.CreateAdd(entry_depth_, builder_.getInt64(kRecursiveLeafDepth + 1));
     ready = builder_.CreateAnd(
         ready, HasStackBudget(depth, kMaximumNativeStackBytes * kRecursiveLeafDepth));
+  } else {
+    // 普通叶体自行检查逻辑深度；这里只预付物理容量，保持无请求轮询条件可化简。
+    ready = builder_.CreateAnd(ready, HasStackCapacity(kMaximumNativeStackBytes));
   }
   if (target.leaf_guard != nullptr) {
     ready = builder_.CreateAnd(ready, builder_.CreateCall(target.leaf_guard, leaf_arguments));
@@ -487,8 +491,18 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   } else if (call_entry == CallEntry::ScalarField) {
     status = EmitScalarFieldCall(selected, arguments);
   } else {
-    status = builder_.CreateCall(call_entry == CallEntry::Borrowed ? target.borrowed : target.body,
-                                 arguments);
+    auto* call = builder_.CreateCall(
+        call_entry == CallEntry::Borrowed ? target.borrowed : target.body, arguments);
+    if (IsClosedLinkedProgram(program_.native_mode, placement_) &&
+        instruction.opcode == Opcode::Call && !direct_calls_.empty()) {
+      if (const auto callback = direct_calls_[instruction_index_]) {
+        call->setMetadata(kClosureUpdateTargetMetadata,
+                          llvm::MDNode::get(module_.getContext(),
+                                            llvm::ValueAsMetadata::get(
+                                                generated_[callback->function].nullary_entry)));
+      }
+    }
+    status = call;
   }
   if (selection.borrowed) {
     // 被调用方可能在抛错前修改引用字段；错误封套分配前刷新调用者根。

@@ -1,8 +1,10 @@
 #include "compiler/native/call_targets.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -73,7 +75,14 @@ TEST(NativeCallPlanTest, VirtualLoopTargetsRetainBodyDependenciesAndCanonicalIns
   for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
     const auto program = ScalarVirtualProgram(mode);
     const auto baseline = PlanNativeCalls(program, NativeCodeTier::Baseline);
-    EXPECT_TRUE(baseline.direct_calls[0].empty());
+    if (mode == NativeProgramMode::Reloadable) {
+      EXPECT_TRUE(baseline.direct_calls[0].empty());
+    } else {
+      ASSERT_EQ(baseline.direct_calls[0].size(), program.functions[0].instructions.size());
+      ASSERT_TRUE(baseline.direct_calls[0][1]);
+      EXPECT_EQ(baseline.direct_calls[0][1]->function, 1U);
+      EXPECT_EQ(baseline.dependencies[0], (std::vector<std::size_t>{1}));
+    }
     const auto optimized = PlanNativeCalls(program, NativeCodeTier::Optimized);
     const auto& direct = optimized.direct_calls[0];
     ASSERT_EQ(direct.size(), program.functions[0].instructions.size());

@@ -81,17 +81,6 @@ const NativeFunctionDescription* Heap::CallableFunction(const HeapObject& callab
   return index < functions.size() ? &functions[index] : nullptr;
 }
 
-std::uint32_t Heap::NativeFunctionIndex(const HeapObject& callable) noexcept {
-  return callable.length;
-}
-
-HeapObject* Heap::NativeEnvironment(const HeapObject& callable) noexcept {
-  if (callable.kind != ObjectKind::Instance || (callable.layout->callable() == nullptr)) {
-    return nullptr;
-  }
-  return static_cast<HeapObject*>(callable.native_payload());
-}
-
 void Heap::MarkNativeProgram(HeapObject& object) noexcept {
   const auto& program = NativeProgram(object);
   for (const auto value : program.values) {

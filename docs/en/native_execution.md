@@ -50,9 +50,25 @@ code. They are not an arbitrary-input instruction format or a sandbox. See
 ## Frames, roots and limits
 
 Logical frames preserve source call sites, error propagation and the 1,024-frame
-call-depth limit. Native calls also check the current thread's physical stack
-boundary and reserve 64 KiB for reporting failure and unwinding. A call can return
-`StackOverflow` before the logical limit if the host stack is smaller.
+call-depth limit. Native entries check physical capacity before executing user
+instructions and reserve 64 KiB for growth, failure reporting and unwinding.
+Short calls use the ordinary native stack. When more capacity is needed, a cold
+entry bridge borrows a nonmoving 1 MiB stack segment on the same thread and returns
+to the original stack after the call. It neither restarts a running function nor
+moves its frames, checkpoints or managed roots.
+
+The new segment uses its own execution context with an immutable stack boundary.
+It inherits the logical frame chain and takes ownership of any pending exception,
+returning that ownership before leaving the segment. This preserves exception traces
+and allows ordinary stack checks to remain invariant during loop optimization.
+Reload processing visits each context's own frames once, excluding inherited frames.
+
+Idle segments are reused by nesting depth and released when native control closes,
+including when external safepoint endpoints outlive the execution owner. JIT and
+AOT share this mechanism. The logical frame limit remains enforced across segments;
+exceeding it, or entering without a safe initial stack budget, reports `StackOverflow`.
+Segment allocation failure reports `OutOfMemory`. Growth occurs at Vela's native
+entry boundaries; arbitrary recursion inside external C++ functions is not instrumented.
 
 The compiler uses typed frame storage and precise shadow roots for managed values.
 For synchronous closed linked code, the collector and callees only read the frame's non-moving

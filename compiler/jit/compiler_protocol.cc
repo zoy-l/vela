@@ -302,7 +302,8 @@ auto Fields(Record& value) {
 template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, native::FunctionEntrySymbols>
 auto Fields(Record& value) {
-  return std::tie(value.external, value.reflection, value.typed, value.implementations);
+  return std::tie(value.external, value.nullary, value.reflection, value.typed,
+                  value.implementations);
 }
 
 template <class Record>

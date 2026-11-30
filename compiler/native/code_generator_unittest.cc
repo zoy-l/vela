@@ -60,9 +60,13 @@ TEST(NativeCodeGeneratorTest, OptimizationControlsBothIrAndMachineCodeForEveryPl
 }
 
 TEST(NativeCodeGeneratorTest, BaselinePlanNamesMatchRealDefinitions) {
-  auto prepared = ir::test::Prepare(
-      "func identity(value: int): int { return value; } "
-      "export func answer(): int { return identity(42); }");
+  auto prepared = ir::test::Prepare(R"(
+struct Point { x: int; read(): int { return this.x; } }
+class Counter { value: int = 42; read(): int { return this.value; } }
+func identity(value: int): int { return value; }
+export func reader(): () => int { const counter = Counter(); return () => counter.read(); }
+export func answer(): int { const point = Point(x: 42); return identity(point.read()); }
+)");
   ASSERT_TRUE(prepared.Succeeded());
   auto& program = prepared.program;
   program.native_mode = NativeProgramMode::Reloadable;

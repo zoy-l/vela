@@ -1,5 +1,7 @@
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -10,6 +12,7 @@
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_control.h"
 #include "runtime/native/native_execution.h"
 #include "runtime/reactivity/context.h"
 #include "runtime/reactivity/graph.h"
@@ -28,6 +31,7 @@ constexpr std::int64_t kMediumStruct = 8;
 constexpr std::int64_t kLargeStruct = 32;
 constexpr std::int64_t kShortChain = 8;
 constexpr std::int64_t kLongChain = 64;
+constexpr std::int64_t kDeepChain = 512;
 
 enum class Storage : std::uint8_t { Ordinary, Reactive };
 enum class UpdateMode : std::uint8_t { Batch, Individual };
@@ -35,6 +39,8 @@ enum class Delivery : std::uint8_t { None, Effects };
 enum class Traversal : std::uint8_t { Index, ForIn };
 enum class DormantWork : std::uint8_t { Read, UnrelatedWrite, Activate };
 enum class StructStorage : std::uint8_t { Signal, List };
+enum class ObserverTopology : std::uint8_t { Independent, Shared };
+enum class DependencyOrder : std::uint8_t { Stable, Reversed };
 
 bool IsAnswer(const runtime::ExecutionResult& result, std::int64_t expected) {
   return result.Succeeded() && result.value.IsInteger() && result.value.AsInteger() == expected;
@@ -43,7 +49,66 @@ bool IsAnswer(const runtime::ExecutionResult& result, std::int64_t expected) {
 struct ScriptWork final {
   std::int64_t expected;
   std::int64_t items;
+  bool expect_clean_cache = false;
+  bool expect_empty_graph = false;
 };
+
+std::expected<void, std::string> PrepareScriptIteration(runtime::NativeInstance& instance,
+                                                        std::optional<std::uint32_t> prepare) {
+  if (prepare && !IsAnswer(runtime::ExecuteNativeFunction(instance, *prepare), kAnswer)) {
+    return std::unexpected("reactive workload preparation failed");
+  }
+  return {};
+}
+
+void ReportScriptStatistics(benchmark::State& state,
+                            runtime::NativeInstance& instance,
+                            runtime::Isolate& isolate,
+                            std::size_t baseline,
+                            ScriptWork work) {
+  auto& heap = isolate.heap();
+  const auto iterations = static_cast<double>(state.iterations());
+  const auto allocations = heap.allocation_statistics();
+  const auto statistics = isolate.reactivity().statistics();
+  if (work.expect_clean_cache &&
+      (statistics.dependency_checks != 0 || statistics.computed_evaluations != 0)) {
+    state.SkipWithError("unrelated writes revalidated or evaluated an active cache");
+    return;
+  }
+  state.counters["allocations_per_batch"] = static_cast<double>(allocations.count) / iterations;
+  state.counters["allocated_bytes_per_batch"] = static_cast<double>(allocations.bytes) / iterations;
+  state.counters["heap_peak_bytes"] = static_cast<double>(allocations.peak_live_bytes - baseline);
+  state.counters["node_evaluations_per_batch"] =
+      static_cast<double>(statistics.computed_evaluations) / iterations;
+  if (const auto evaluations = instance.FindFunction("evaluations")) {
+    const auto count = runtime::ExecuteNativeFunction(instance, *evaluations);
+    if (!count.Succeeded() || !count.value.IsInteger()) {
+      state.SkipWithError("cannot inspect the user computation counter");
+      return;
+    }
+    state.counters["user_computed_evaluations_per_batch"] =
+        static_cast<double>(count.value.AsInteger());
+  }
+  state.counters["dependency_checks"] =
+      static_cast<double>(statistics.dependency_checks) / iterations;
+  state.counters["watch_callbacks"] =
+      static_cast<double>(statistics.watch_callback_attempts) / iterations;
+  state.counters["native_stack_segments"] =
+      static_cast<double>(isolate.native_control().state().stack_pool.segment_count());
+  const auto* graph = isolate.reactivity().graph();
+  const auto observers = graph == nullptr ? 0U : graph->observer_count();
+  const auto edges = graph == nullptr ? 0U : graph->edge_count();
+  if (work.expect_empty_graph && (observers != 0 || edges != 0)) {
+    state.SkipWithError("disposed subscriptions retained reverse graph nodes or edges");
+    return;
+  }
+  state.counters["active_nodes"] = static_cast<double>(observers);
+  state.counters["reverse_edges"] = static_cast<double>(edges);
+  heap.Collect();
+  state.counters["retained_delta_bytes"] =
+      static_cast<double>(heap.allocated_bytes()) - static_cast<double>(baseline);
+  state.SetItemsProcessed(state.iterations() * work.items);
+}
 
 void RunScript(benchmark::State& state,
                std::string_view source,
@@ -60,7 +125,7 @@ void RunScript(benchmark::State& state,
     return;
   }
   const auto verify = instance->FindFunction("verify");
-  const auto evaluations = instance->FindFunction("evaluations");
+  const auto prepare = instance->FindFunction("prepare");
   const auto run = [&] -> std::expected<void, std::string> {
     auto result = runtime::ExecuteNativeFunction(*instance, *main);
     if (!IsAnswer(result, work.expected)) {
@@ -74,6 +139,11 @@ void RunScript(benchmark::State& state,
     return {};
   };
   for (std::uint32_t warm = 0; warm < kWarmCycles; ++warm) {
+    const auto prepared = PrepareScriptIteration(*instance, prepare);
+    if (!prepared) {
+      state.SkipWithError(prepared.error());
+      return;
+    }
     const auto result = run();
     if (!result) {
       state.SkipWithError(result.error());
@@ -87,6 +157,15 @@ void RunScript(benchmark::State& state,
   isolate.reactivity().ResetStatistics();
   for (auto iteration : state) {
     benchmark::DoNotOptimize(iteration);
+    if (prepare) {
+      state.PauseTiming();
+      const auto prepared = PrepareScriptIteration(*instance, prepare);
+      state.ResumeTiming();
+      if (!prepared) {
+        state.SkipWithError(prepared.error());
+        return;
+      }
+    }
     const auto result = run();
     if (!result) {
       state.SkipWithError(result.error());
@@ -102,36 +181,7 @@ void RunScript(benchmark::State& state,
       }
     }
   }
-  const auto iterations = static_cast<double>(state.iterations());
-  const auto allocations = heap.allocation_statistics();
-  const auto statistics = isolate.reactivity().statistics();
-  state.counters["allocations_per_batch"] = static_cast<double>(allocations.count) / iterations;
-  state.counters["allocated_bytes_per_batch"] = static_cast<double>(allocations.bytes) / iterations;
-  state.counters["heap_peak_bytes"] = static_cast<double>(allocations.peak_live_bytes - baseline);
-  state.counters["node_evaluations_per_batch"] =
-      static_cast<double>(statistics.computed_evaluations) / iterations;
-  if (evaluations) {
-    const auto count = runtime::ExecuteNativeFunction(*instance, *evaluations);
-    if (!count.Succeeded() || !count.value.IsInteger()) {
-      state.SkipWithError("cannot inspect the user computation counter");
-      return;
-    }
-    state.counters["user_computed_evaluations_per_batch"] =
-        static_cast<double>(count.value.AsInteger());
-  }
-  state.counters["dependency_checks"] =
-      static_cast<double>(statistics.dependency_checks) / iterations;
-  state.counters["watch_callbacks"] =
-      static_cast<double>(statistics.watch_callback_attempts) / iterations;
-  const auto* graph = isolate.reactivity().graph();
-  state.counters["active_nodes"] =
-      graph == nullptr ? 0.0 : static_cast<double>(graph->observer_count());
-  state.counters["reverse_edges"] =
-      graph == nullptr ? 0.0 : static_cast<double>(graph->edge_count());
-  heap.Collect();
-  state.counters["retained_delta_bytes"] =
-      static_cast<double>(heap.allocated_bytes()) - static_cast<double>(baseline);
-  state.SetItemsProcessed(state.iterations() * work.items);
+  ReportScriptStatistics(state, *instance, isolate, baseline, work);
 }
 
 void Scalar(benchmark::State& state, Storage storage, UpdateMode mode) {
@@ -260,6 +310,166 @@ void Dormant(benchmark::State& state, DormantWork work) {
   RunScript(state, source, {.expected = expected, .items = items});
 }
 
+enum class ActiveChainWork : std::uint8_t { BatchWrites, UnrelatedWrites };
+
+void ActiveChain(benchmark::State& state, ActiveChainWork work) {
+  const auto depth = state.range(0);
+  std::string source =
+      "let bodies = 0; let callbacks = 0; "
+      "class Model { signal value: int = 42; signal unrelated: int = 0; ";
+  for (std::int64_t index = 0; index < depth; ++index) {
+    const auto input = index == 0 ? "this.value" : "this.derived" + std::to_string(index - 1);
+    source +=
+        "computed derived" + std::to_string(index) + ": int { bodies++; return " + input + "; } ";
+  }
+  const auto result = "model.derived" + std::to_string(depth - 1);
+  source +=
+      "} const model = Model(); let subscription: WatchSubscription? = null; "
+      "func main(): int { if (subscription == null) { "
+      "subscription = Reactive.watch(() => " +
+      result + ", (current, previous) => { callbacks++; }); } bodies = 0; callbacks = 0; ";
+  if (work == ActiveChainWork::BatchWrites) {
+    source +=
+        "const before = model.value; Reactive.update(() => { "
+        "for (let index = 0; index < " +
+        std::to_string(kBatchWrites) +
+        "; index++) { model.value++; } }); return model.value - before; } "
+        "export func verify(): int { return bodies == " +
+        std::to_string(depth) + " && callbacks == 1 ? 42 : -1; }";
+  } else {
+    source += "let sum = 0; Reactive.update(() => { for (let index = 0; index < " +
+              std::to_string(kBatchWrites) + "; index++) { model.unrelated++; sum += " + result +
+              "; } }); return sum; } "
+              "export func verify(): int { return bodies == 0 && callbacks == 0 ? 42 : -1; }";
+  }
+  source += " export func evaluations(): int { return bodies; }";
+  RunScript(
+      state, source,
+      {
+          .expected = work == ActiveChainWork::BatchWrites ? kBatchWrites : kAnswer * kBatchWrites,
+          .items = kBatchWrites,
+          .expect_clean_cache = work == ActiveChainWork::UnrelatedWrites,
+      },
+      work == ActiveChainWork::BatchWrites ? Delivery::Effects : Delivery::None);
+}
+
+void DisposeMany(benchmark::State& state, ObserverTopology topology) {
+  const auto count = state.range(0);
+  const std::string model = topology == ObserverTopology::Shared
+                                ? "class Shared { signal value: int = 1; computed total = "
+                                  "this.value + 1; } const shared = Shared(); "
+                                  "class Model { const shared: Shared; computed value = "
+                                  "this.shared.total + 1; } "
+                                : "class Model { signal value: int = 1; } const model = Model(); ";
+  const auto source =
+      model +
+      "const subscriptions: WatchSubscription[] = []; "
+      "export func prepare(): int { for (let index = 0; index < " +
+      std::to_string(count) + "; index++) { " +
+      (topology == ObserverTopology::Shared ? "const model = Model(shared: shared); " : "") +
+      "subscriptions.push(Reactive.watch(() => model.value, "
+      "(current, previous) => {})); } return 42; } "
+      "func main(): int { for (const subscription in subscriptions) { subscription.dispose(); } "
+      "subscriptions.clear(); return 42; } "
+      "export func verify(): int { return subscriptions.length == 0 ? 42 : -1; }";
+  state.SetLabel("setup excluded from timing; allocation counters include setup");
+  RunScript(state, source, {.expected = kAnswer, .items = count, .expect_empty_graph = true});
+}
+
+void OrderedInputs(benchmark::State& state, DependencyOrder order) {
+  const auto width = state.range(0);
+  std::string source = "class Model { signal reverse: bool = false; ";
+  std::string ascending;
+  std::string descending;
+  for (std::int64_t index = 0; index < width; ++index) {
+    source += "signal s" + std::to_string(index) + ": int = 0; ";
+    if (index != 0) {
+      ascending += " + ";
+      descending += " + ";
+    }
+    ascending += "this.s" + std::to_string(index);
+    descending += "this.s" + std::to_string(width - index - 1);
+  }
+  source += "computed total = this.reverse ? " + descending + " : " + ascending +
+            "; } const model = Model(); let subscription: WatchSubscription? = null; "
+            "let callbacks = 0; export func prepare(): int { if (subscription == null) { "
+            "subscription = Reactive.watch(() => model.total, (current, previous) => { "
+            "if (current - previous == " +
+            std::to_string(kBatchWrites) +
+            ") { callbacks++; } }); } callbacks = 0; return 42; } "
+            "func main(): int { let sum = 0; const before = model.total; Reactive.update(() => { "
+            "for (let index = 0; index < " +
+            std::to_string(kBatchWrites) + "; index++) { model.s0++; ";
+  if (order == DependencyOrder::Reversed) {
+    source += "model.reverse = index % 2 == 0; ";
+  }
+  source +=
+      "sum += model.total - before; } }); return sum; } "
+      "export func verify(): int { return callbacks == 1 ? 42 : -1; }";
+  RunScript(state, source,
+            {.expected = kBatchWrites * (kBatchWrites + 1) / 2, .items = kBatchWrites},
+            Delivery::Effects);
+}
+
+void ObsoleteBranch(benchmark::State& state) {
+  const auto depth = state.range(0);
+  std::string source =
+      "let bodies = 0; let calls = 0; class Model { "
+      "signal input: int = 0; signal enabled: bool = true; ";
+  for (std::int64_t index = 0; index < depth; ++index) {
+    const auto input = index == 0 ? "this.input" : "this.c" + std::to_string(index - 1);
+    source +=
+        "computed c" + std::to_string(index) + ": int { bodies++; return " + input + " + 1; } ";
+  }
+  source +=
+      "computed result = this.enabled ? this.c" + std::to_string(depth - 1) +
+      " : 42; } const model = Model(); let subscription: WatchSubscription? = null; "
+      "export func prepare(): int { const previous = subscription; "
+      "if (previous != null) { previous.dispose(); } Reactive.update(() => { model.input = 0; "
+      "model.enabled = true; }); subscription = Reactive.watch(() => model.result, "
+      "(current, previous) => { if (current == 42 && previous == " +
+      std::to_string(depth) +
+      ") { calls++; } }); bodies = 0; calls = 0; return 42; } "
+      "func main(): int { Reactive.update(() => { model.input = 1; model.enabled = false; }); "
+      "return model.result; } export func verify(): int { const current = subscription; "
+      "if (current != null) { current.dispose(); } "
+      "return bodies == 0 && calls == 1 ? 42 : -1; }";
+  RunScript(state, source, {.expected = kAnswer, .items = 1, .expect_empty_graph = true},
+            Delivery::Effects);
+}
+
+void DirectDirtyChain(benchmark::State& state) {
+  const auto depth = state.range(0);
+  const auto writes = std::to_string(kBatchWrites);
+  const auto evaluations = std::to_string(depth * kBatchWrites);
+  std::string source = "let bodies = 0; let calls = 0; class Model { signal value: int = 1; ";
+  for (std::int64_t index = 0; index < depth; ++index) {
+    const auto child = index == 0 ? "" : " + this.c" + std::to_string(index - 1);
+    source += "computed c" + std::to_string(index) + ": int { bodies++; return this.value" + child +
+              "; } ";
+  }
+  const auto result = "model.c" + std::to_string(depth - 1);
+  source +=
+      "} const model = Model(); let subscription: WatchSubscription? = null; "
+      "export func prepare(): int { if (subscription == null) { subscription = "
+      "Reactive.watch(() => " +
+      result +
+      ", (current, previous) => { "
+      "if (current - previous == " +
+      evaluations +
+      ") { calls++; } }); } "
+      "bodies = 0; calls = 0; return 42; } "
+      "func main(): int { const before = " +
+      result + "; let sum = 0; Reactive.update(() => { for (let index = 0; index < " + writes +
+      "; index++) { model.value++; sum += " + result +
+      " - before; } }); return sum; } "
+      "export func verify(): int { return bodies == " +
+      evaluations + " && calls == 1 ? 42 : -1; } export func evaluations(): int { return bodies; }";
+  RunScript(state, source,
+            {.expected = depth * kBatchWrites * (kBatchWrites + 1) / 2, .items = kBatchWrites},
+            Delivery::Effects);
+}
+
 BENCHMARK_CAPTURE(Scalar, Plain, Storage::Ordinary, UpdateMode::Batch)
     ->Name("reactivity/jit/plain_field")
     ->UseRealTime();
@@ -314,6 +524,40 @@ BENCHMARK_CAPTURE(Dormant, Activation, DormantWork::Activate)
     ->UseRealTime()
     ->Arg(kShortChain)
     ->Arg(kLongChain);
+BENCHMARK_CAPTURE(ActiveChain, Batch, ActiveChainWork::BatchWrites)
+    ->Name("reactivity/jit/active_batch_chain")
+    ->UseRealTime()
+    ->Arg(kShortChain)
+    ->Arg(kLongChain);
+BENCHMARK_CAPTURE(ActiveChain, Unrelated, ActiveChainWork::UnrelatedWrites)
+    ->Name("reactivity/jit/active_unrelated")
+    ->UseRealTime()
+    ->Arg(kShortChain)
+    ->Arg(kLongChain);
+BENCHMARK_CAPTURE(DisposeMany, Independent, ObserverTopology::Independent)
+    ->Name("reactivity/jit/dispose_many")
+    ->UseRealTime()
+    ->Arg(kBatchWrites)
+    ->Arg(kArraySize);
+BENCHMARK_CAPTURE(DisposeMany, Shared, ObserverTopology::Shared)
+    ->Name("reactivity/jit/dispose_shared")
+    ->UseRealTime()
+    ->Arg(kBatchWrites)
+    ->Arg(kArraySize);
+BENCHMARK_CAPTURE(OrderedInputs, Stable, DependencyOrder::Stable)
+    ->Name("reactivity/jit/stable_dependencies")
+    ->UseRealTime()
+    ->Arg(kLongChain);
+BENCHMARK_CAPTURE(OrderedInputs, Reversed, DependencyOrder::Reversed)
+    ->Name("reactivity/jit/reorder_dependencies")
+    ->UseRealTime()
+    ->Arg(kLongChain);
+BENCHMARK(ObsoleteBranch)->Name("reactivity/jit/obsolete_branch")->UseRealTime()->Arg(kLongChain);
+BENCHMARK(DirectDirtyChain)
+    ->Name("reactivity/jit/direct_dirty_chain")
+    ->UseRealTime()
+    ->Arg(kLongChain)
+    ->Arg(kDeepChain);
 
 }  // namespace
 }  // namespace vela::benchmarks

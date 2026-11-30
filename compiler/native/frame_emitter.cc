@@ -25,6 +25,7 @@
 #include "compiler/native/field_access.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
+#include "compiler/native/stack_emitter.h"
 #include "runtime/heap/heap.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_control.h"
@@ -51,21 +52,31 @@ llvm::Value* FunctionEmitter::AllocateAuxiliary(std::size_t bytes) {
   return address;
 }
 
-llvm::Value* FunctionEmitter::HasStackBudget(llvm::Value* depth, std::uint64_t reserved_bytes) {
+llvm::Value* FunctionEmitter::HasStackCapacity(std::uint64_t reserved_bytes) {
   using runtime::NativeMemoryLayout;
   auto* word = builder_.getInt64Ty();
-  auto* stack_limit = builder_.CreateLoad(
-      word, ByteAddress(body_->getArg(0), kind_ == NativeEntryKind::HostLeaf
-                                              ? NativeMemoryLayout::kHostStackLimit
-                                              : NativeMemoryLayout::kExecutionStackLimit));
-  MarkInvariant(*stack_limit);
-  auto* stack_position = builder_.CreateIntrinsic(llvm::Intrinsic::frameaddress,
-                                                  {builder_.getPtrTy()}, {builder_.getInt32(0)});
-  auto* stack_available =
-      builder_.CreateICmpUGT(builder_.CreatePtrToInt(stack_position, word),
-                             builder_.CreateAdd(stack_limit, builder_.getInt64(reserved_bytes)));
+  if (entry_stack_limit_ == nullptr) {
+    // 每个执行上下文的预算终身不变；新段使用独立上下文，保留循环提升契约。
+    const llvm::IRBuilderBase::InsertPointGuard insertion(builder_);
+    builder_.SetInsertPoint(&body_->getEntryBlock(), body_->getEntryBlock().getFirstInsertionPt());
+    entry_stack_limit_ =
+        LoadMemory(word,
+                   ByteAddress(body_->getArg(0), kind_ == NativeEntryKind::HostLeaf
+                                                     ? NativeMemoryLayout::kHostStackLimit
+                                                     : NativeMemoryLayout::kExecutionStackLimit),
+                   MemoryRegion::Execution);
+    MarkInvariant(*llvm::cast<llvm::LoadInst>(entry_stack_limit_));
+    entry_stack_position_ = builder_.CreateIntrinsic(llvm::Intrinsic::frameaddress,
+                                                     {builder_.getPtrTy()}, {builder_.getInt32(0)});
+  }
+  return builder_.CreateICmpUGT(
+      builder_.CreatePtrToInt(entry_stack_position_, word),
+      builder_.CreateAdd(entry_stack_limit_, builder_.getInt64(reserved_bytes)));
+}
+
+llvm::Value* FunctionEmitter::HasStackBudget(llvm::Value* depth, std::uint64_t reserved_bytes) {
   return builder_.CreateAnd(builder_.CreateICmpULT(depth, builder_.getInt64(kMaxCallFrames)),
-                            stack_available);
+                            HasStackCapacity(reserved_bytes));
 }
 
 bool FunctionEmitter::CanUseLeafEntry() const {
@@ -220,12 +231,34 @@ void FunctionEmitter::EmitFrameEntry() {
   }
   entry_depth_ = depth;
   auto* available = llvm::BasicBlock::Create(context, "depth.available", body_);
-  error->addIncoming(Status(builder_, ExecutionStatus::StackOverflow), builder_.GetInsertBlock());
-  auto* budget = kind_ == NativeEntryKind::Leaf && generated_[function_index_].budgeted_recursion
-                     ? builder_.getTrue()
-                     : HasStackBudget(depth);
-  builder_.CreateCondBr(budget, available, failed,
-                        llvm::MDBuilder(context).createLikelyBranchWeights());
+  llvm::Value* budget = nullptr;
+  if (kind_ == NativeEntryKind::Leaf) {
+    // 调用点为整段叶执行预留物理空间；叶体不再重复读取物理预算。
+    budget = generated_[function_index_].budgeted_recursion
+                 ? builder_.getTrue()
+                 : builder_.CreateICmpULT(depth, builder_.getInt64(kMaxCallFrames));
+  } else {
+    budget =
+        HasStackBudget(depth, kind_ == NativeEntryKind::HostLeaf ? 0 : kMaximumNativeStackBytes);
+  }
+  if (kind_ == NativeEntryKind::HostLeaf || kind_ == NativeEntryKind::Leaf) {
+    // 专用叶入口不分配栈段；调用点或 HostWrapper 已预留物理空间。
+    error->addIncoming(Status(builder_, ExecutionStatus::StackOverflow), builder_.GetInsertBlock());
+    builder_.CreateCondBr(budget, available, failed,
+                          llvm::MDBuilder(context).createLikelyBranchWeights());
+  } else {
+    auto* unavailable = llvm::BasicBlock::Create(context, "depth.unavailable", body_);
+    auto* grow = llvm::BasicBlock::Create(context, "stack.grow", body_);
+    builder_.CreateCondBr(budget, available, unavailable,
+                          llvm::MDBuilder(context).createLikelyBranchWeights());
+    builder_.SetInsertPoint(unavailable);
+    error->addIncoming(Status(builder_, ExecutionStatus::StackOverflow), unavailable);
+    // 逻辑深度仍是语言限制；只有物理空间不足才扩展，不重放已执行的用户指令。
+    builder_.CreateCondBr(builder_.CreateICmpULT(depth, builder_.getInt64(kMaxCallFrames)), grow,
+                          failed);
+    builder_.SetInsertPoint(grow);
+    EmitStackGrowth(module_, *body_, builder_, NativeStackContext::Execution);
+  }
   builder_.SetInsertPoint(available);
   builder_.CreateBr(initialize);
   builder_.SetInsertPoint(initialize);

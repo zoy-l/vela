@@ -496,6 +496,77 @@ interaction workloads. Both check test results and suspended-state cleanup.
 Mock execution additionally checks matcher counts and retained heap state.
 See [testing_benchmark.cc](testing_benchmark.cc) and [mock_benchmark.cc](mock_benchmark.cc).
 
+## Reactive dependency graphs
+
+`reactivity/jit/active_batch_chain` measures 1,024 writes through an observed
+computed chain and delivery of its final value. `reactivity/jit/active_unrelated`
+measures cached reads interleaved with writes to an unrelated signal; the user
+computation and dependency-check counters must remain zero. Both use optimized
+JIT code and cover two chain depths.
+
+`reactivity/jit/dispose_many` measures disposal of 1,024 or 4,096 independent
+subscriptions. Registration is outside the timed interval. Allocation counters
+include that registration, and the final active-node and reverse-edge counts
+must be zero. Every case checks its result and subscription lifecycle.
+
+`reactivity/jit/dispose_shared` uses the same timed disposal boundary with a
+separate row computation for each subscription and one shared upstream computation.
+It exposes consumer scans that independent subscriptions do not exercise.
+`stable_dependencies` and `reorder_dependencies` each perform 1,024 updates and
+explicit reads of a 64-input computed value, followed by one delivery. The latter
+reverses read order on every update. `obsolete_branch` changes both a 64-node chain's
+input and its selector; the unused chain must execute zero bodies. Its setup and
+final disposal checks are outside timing. Dependency/evaluation/allocation counters
+include preparation in these cases and must not be interpreted as timed work only.
+`direct_dirty_chain` makes all 64 or 512 chain nodes depend directly on one signal
+and performs 1,024 writes with immediate reads; exactly 65,536 or 524,288 user
+computations and one callback must run. It exercises actual nested Dirty getters,
+separately from the iterative Pending validation in `active_batch_chain`. The
+512-node case repeatedly crosses the growth boundary and reuses cached stack
+segments. `native_stack_segments` reports retained segment capacity after warmup,
+not the number of growth calls or managed-heap allocations.
+
+```powershell
+python -m tools.vl bench -- --benchmark_filter="^reactivity/jit/" --benchmark_repetitions=7 --benchmark_min_time=0.2s
+```
+
+The native AOT workload validation adapts the 34 default workloads from
+`js-reactivity-benchmark` using Vela's `signal`, `computed` and observation APIs.
+It preserves the workload methods and checksums rather than porting JavaScript
+reactive frameworks. The `deep` workload has 500 layers of width five: five input
+signals and 2,495 computed nodes, with each computed reading three nodes from the
+preceding layer. This is a different shape from `direct_dirty_chain/512`.
+The [native driver](reactivity_upstream/run.py) retains the default 1 MiB host stack.
+Each timed sample enters one complete Vela workload; update and read loops run in Vela.
+Observed transactions request a normal native safepoint and consume it on a bounded
+script backedge after the host callback returns. This preserves delivery between batches
+without bypassing the runtime's prohibition on delivery inside a host callback. These
+bridge costs remain timed. Unobserved update/read cases require no delivery bridge.
+The watch read executes the reference effect body and returns a fixed value, so it
+does not add an empty change callback on every result change. Dynamic workloads retain
+all graph rows through the run and include graph construction in their timed scope.
+Kairo result assertions remain inside timing; other result checks and explicit GC stay
+outside. Times are milliseconds per original workload, separate from the nanosecond
+iteration units of the Google Benchmark cases above.
+The retained summary records source hashes, complete coverage, medians and
+variation. Generated fixtures and raw samples remain outside the repository.
+To reproduce the reference chart's aggregate, take the minimum of each workload's
+three samples, then the arithmetic mean of those 34 minima. This aggregate remains
+separate from the retained per-workload medians and CV. A supplied reference score
+is a comparison value; no reference-engine rerun is needed to compute Vela's score.
+Results from the earlier driver that repeatedly entered public write/read exports are
+not comparable as runtime speedups against this corrected driver.
+
+```powershell
+python benchmarks/reactivity_upstream/run.py --upstream-root C:/path/to/js-reactivity-benchmark --output-dir $env:TEMP/vela-reactivity-measurement
+```
+
+The driver currently uses the Windows project toolchain. `--case "simple component"`
+selects a single workload. Generated sources, build logs, executable and all three raw
+samples are written to the output directory. A 34-case aggregate is emitted only when
+the complete suite passes. The local upstream checkout is read for provenance; no
+JavaScript framework code is imported or executed.
+
 ## Metrics and retained evidence
 
 Native frame bytes are the declared LLVM frame aggregate before optimization;

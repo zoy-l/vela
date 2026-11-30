@@ -92,11 +92,6 @@ bool TypeSignature::IsSubtypeOf(const TypeSignature& target) const noexcept {
   return matched && unmatched;
 }
 
-const ClassLayout* Heap::ClassOf(const HeapObject& object) noexcept {
-  return object.kind == ObjectKind::Instance || object.kind == ObjectKind::Host ? object.layout
-                                                                                : nullptr;
-}
-
 TypeConstraint Heap::TypeOf(Value value) noexcept {
   TypeConstraint type{.kind = value.kind()};
   if (value.IsNull()) {
@@ -110,7 +105,8 @@ TypeConstraint Heap::TypeOf(Value value) noexcept {
     }
     const auto* layout = ClassOf(object);
     type.nominal = layout == nullptr ? nullptr : &layout->nominal_type();
-    type.array = object.kind == ObjectKind::ReactiveList ? object.array_layout() : ArrayTypeOf(object);
+    type.array =
+        object.kind == ObjectKind::ReactiveList ? object.array_layout() : ArrayTypeOf(object);
     type.collection = CollectionTypeOf(object);
     if (layout != nullptr && (layout->callable() != nullptr)) {
       type.callable = true;

@@ -44,6 +44,8 @@ struct NativeRetainedFunction;
 struct LayoutCounts;
 struct ReflectionHandle;
 class ReactiveList;
+struct ReactiveSourceRecord;
+enum class ReactiveDependencyKind : std::uint8_t;
 
 // 同步原生根严格后进先出；生成帧的槽在发布前清空，宿主实参保留新根写屏障。
 // 根链不持有独立外部资源。
@@ -222,10 +224,17 @@ class Heap final {
   void SetNativeEnvironment(HeapObject& callable,
                             HeapObject& state,
                             std::uint32_t function) noexcept;
-  [[nodiscard]] static HeapObject* NativeEnvironment(const HeapObject& callable) noexcept;
+  [[nodiscard]] static HeapObject* NativeEnvironment(const HeapObject& callable) noexcept {
+    if (callable.kind != ObjectKind::Instance || callable.layout->callable() == nullptr) {
+      return nullptr;
+    }
+    return static_cast<HeapObject*>(callable.native_payload());
+  }
   [[nodiscard]] static const NativeFunctionDescription* CallableFunction(
       const HeapObject& callable) noexcept;
-  [[nodiscard]] static std::uint32_t NativeFunctionIndex(const HeapObject& callable) noexcept;
+  [[nodiscard]] static std::uint32_t NativeFunctionIndex(const HeapObject& callable) noexcept {
+    return callable.length;
+  }
   [[nodiscard]] HeapObject* AllocateFuture(Future future) noexcept;
   [[nodiscard]] static Future* GetFuture(HeapObject& object) noexcept;
   [[nodiscard]] HeapObject* AllocateCompleter(Future future) noexcept;
@@ -245,10 +254,16 @@ class Heap final {
   // 非空引用数组的初始空槽只供构建使用；交给脚本或宿主前必须完成所有元素初始化。
   [[nodiscard]] HeapObject* AllocateArray(const ArrayLayout& layout, std::size_t length) noexcept;
   [[nodiscard]] HeapObject* AllocateReactiveList(const ArrayLayout& layout,
-                                                  std::size_t length) noexcept;
+                                                 std::size_t length) noexcept;
+  // 私有依赖记录以固定类型字段持有版本、读集链及源强引用。
+  [[nodiscard]] HeapObject* AllocateReactiveDependency(HeapObject& owner,
+                                                       ReactiveSourceRecord& source,
+                                                       std::uint64_t version,
+                                                       std::uint64_t epoch,
+                                                       ReactiveDependencyKind kind) noexcept;
   // 仅用于尚未发布的列表字面量填充，不授予任何脚本可调用的修改入口。
-  [[nodiscard]] std::expected<void, ArrayAccessError> InitializeReactiveListElement(
-      HeapObject& list, std::uint32_t index, Value value) noexcept;
+  [[nodiscard]] std::expected<void, ArrayAccessError>
+  InitializeReactiveListElement(HeapObject& list, std::uint32_t index, Value value) noexcept;
   [[nodiscard]] HeapObject* AllocateByteArray(std::size_t length) noexcept;
   // 原生块参与堆压力核算；调用者负责配对释放，分配期间须保根所有借用对象。
   [[nodiscard]] void* AllocateNative(std::size_t size) noexcept;
@@ -429,7 +444,10 @@ class Heap final {
                                                                      std::uint32_t index) noexcept;
   // 调用方已验证字段编号和字段类型；写入展开叶子并执行引用写屏障。
   void WriteValueField(HeapObject& object, std::uint32_t index, Value value) noexcept;
-  [[nodiscard]] static const ClassLayout* ClassOf(const HeapObject& object) noexcept;
+  [[nodiscard]] static const ClassLayout* ClassOf(const HeapObject& object) noexcept {
+    return object.kind == ObjectKind::Instance || object.kind == ObjectKind::Host ? object.layout
+                                                                                  : nullptr;
+  }
   [[nodiscard]] static ObjectKind KindOf(const HeapObject& object) noexcept { return object.kind; }
   [[nodiscard]] static TypeConstraint TypeOf(Value value) noexcept;
   [[nodiscard]] static const ArrayLayout* ArrayTypeOf(const HeapObject& object) noexcept {
@@ -450,6 +468,11 @@ class Heap final {
   // 原生代码已完成类型化存储；引用写入仍须经过同一个增量 GC 屏障。
   void WriteBarrier(HeapObject& source, Value value) noexcept {
     if (IsCollecting() && source.mark_bit == barrier_state_.mark_bit) {
+      // 已标记对象不产生新的灰节点；游标等重复引用无须进入标记慢路径。
+      if (auto* target = value.AsObjectOrNull();
+          target != nullptr && target->mark_bit == barrier_state_.mark_bit) {
+        return;
+      }
       WriteBarrierSlow(value);
     }
   }

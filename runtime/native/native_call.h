@@ -193,6 +193,20 @@ namespace internal {
 [[nodiscard]] std::expected<Value, ExecutionStatus>
 BoxNativeEnumResult(const NativeInstance& instance, std::uint32_t type, Value value);
 
+[[nodiscard]] inline std::expected<Value, ExecutionStatus> DecodeNativeCallResult(
+    const NativeInstance& instance,
+    const NativeFunctionDescription& target,
+    const NativeValue& output,
+    ExecutionStatus status) {
+  if (status != ExecutionStatus::Returned) {
+    return std::unexpected(status);
+  }
+  const auto value = DecodeNativeValue(output);
+  return (target.flags & kNativeEnumResult) != 0
+             ? BoxNativeEnumResult(instance, target.result_type, value)
+             : std::expected<Value, ExecutionStatus>(value);
+}
+
 }  // namespace internal
 
 // 参数已经过调用点绑定与验证；返回 runtime 表示，enum 结果在此完成盒装。
@@ -205,13 +219,7 @@ BoxNativeEnumResult(const NativeInstance& instance, std::uint32_t type, Value va
   NativeValue output;
   const auto status = static_cast<ExecutionStatus>(
       target.entry(&execution, arguments.data(), arguments.size(), &output));
-  if (status != ExecutionStatus::Returned) {
-    return std::unexpected(status);
-  }
-  const auto value = DecodeNativeValue(output);
-  return (target.flags & kNativeEnumResult) != 0
-             ? internal::BoxNativeEnumResult(instance, target.result_type, value)
-             : std::expected<Value, ExecutionStatus>(value);
+  return internal::DecodeNativeCallResult(instance, target, output, status);
 }
 
 [[nodiscard]] inline std::expected<Value, ExecutionStatus> InvokeNativeTarget(
@@ -241,6 +249,15 @@ BoxNativeEnumResult(const NativeInstance& instance, std::uint32_t type, Value va
   return InvokeResolvedNativeCallable(
       execution, {.target = {.function = function}, .function = &description}, arguments);
 }
+
+// 静态函数值的零参数调用直接借用 callable；调用点保持生成帧中的根与安全点。
+extern "C" std::uint8_t vela_native_v1_call_nullary(NativeExecution* execution,
+                                                    HeapObject* callable,
+                                                    NativeValue* result);
+extern "C" std::uint8_t vela_native_v1_call_dispatched_nullary(NativeExecution* execution,
+                                                               HeapObject* callable,
+                                                               NativeNullaryDispatch dispatch,
+                                                               NativeValue* result);
 
 // indirect 参数区首槽预留给闭包环境或绑定接收者；显式实参从第二槽开始。
 extern "C" std::uint8_t vela_native_v1_call_indirect(NativeExecution* execution,

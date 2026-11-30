@@ -48,9 +48,11 @@ class ReactiveContext final {
   void RecordInitialSnapshot(std::size_t bytes) noexcept {
     statistics_.initial_snapshot_bytes += bytes;
   }
-  [[nodiscard]] std::expected<ReactiveVersion, ExecutionStatus> ObserveSource(
+  [[nodiscard]] std::expected<ReactiveSourceRecord*, ExecutionStatus> ObserveSource(
       HeapObject& owner,
       DeclarationId declaration) noexcept;
+  [[nodiscard]] std::expected<ReactiveSourceRecord*, ExecutionStatus> ObserveComputationSource(
+      HeapObject& computation) noexcept;
   [[nodiscard]] std::optional<ReactiveVersion> SourceVersion(
       const HeapObject& owner,
       DeclarationId declaration) const noexcept;
@@ -59,7 +61,6 @@ class ReactiveContext final {
   void Shutdown() noexcept;
   [[nodiscard]] std::size_t source_owner_count() const noexcept;
   [[nodiscard]] HeapObject* collector() const noexcept { return collector_; }
-  [[nodiscard]] const ClassLayout& dependency_record_layout();
   [[nodiscard]] const CollectionLayout& dependency_map_layout();
   void ComputedChanged(const HeapObject& owner) noexcept;
   [[nodiscard]] std::expected<ReactiveGraph*, ExecutionStatus> EnsureGraph();
@@ -83,7 +84,6 @@ class ReactiveContext final {
   ReactiveStatistics statistics_;
   ReactiveSources* sources_ = nullptr;
   HeapObject* collector_ = nullptr;
-  const ClassLayout* dependency_record_layout_ = nullptr;
   const CollectionLayout* dependency_map_layout_ = nullptr;
   const ClassLayout* computation_layout_ = nullptr;
   const ClassLayout* binding_layout_ = nullptr;

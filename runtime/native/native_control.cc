@@ -60,11 +60,9 @@ NativeControl::NativeControl(std::weak_ptr<std::counting_semaphore<>> wakeup)
   if (const auto bounds = CurrentNativeStackBounds()) {
     if (const auto limit = NativeStackLimit(*bounds)) {
       control.callback_stack_limit = *limit;
-#ifdef _WIN32
       if (IsOnNativeThreadStack()) {
-        control.thread_stack_size = bounds->upper - bounds->lower;
+        control.cached_stack_bytes = bounds->upper - bounds->lower;
       }
-#endif
     }
   }
   queue_->wakeup = std::move(wakeup);
@@ -80,6 +78,8 @@ NativeControl::~NativeControl() {
     queue_->requests.fetch_and(static_cast<std::uint8_t>(~kQueuedAction),
                                std::memory_order_relaxed);
   }
+  // 外部端点可以继续持有已关闭的队列，但不应延长执行栈缓存的寿命。
+  queue_->control.stack_pool.ReleaseSegments();
 }
 
 NativeSafepointEndpoint NativeControl::endpoint() const {

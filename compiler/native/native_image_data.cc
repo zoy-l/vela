@@ -659,12 +659,14 @@ void NativeImageData::BindInlineScalarCallback(std::size_t function,
 
 void NativeImageData::BindEntries(
     std::span<const runtime::NativeEntry> entries,
+    std::span<const runtime::NativeNullaryEntry> nullary_entries,
     std::span<const runtime::NativeReflectionEntry> reflection_entries,
     std::span<const runtime::NativeTypedEntry> typed_entries,
     std::span<const runtime::NativeIntegerCallback> callbacks) {
   for (std::size_t index = 0; index < functions_.size(); ++index) {
     auto& function = functions_.at(index);
     function.entry = entries[index];
+    function.nullary_entry = nullary_entries[index];
     function.reflection_entry = reflection_entries[index];
     function.typed_entry = typed_entries[index];
     function.integer_callback = callbacks[index];

@@ -17,22 +17,21 @@ namespace vela::runtime {
 
 class Isolate;
 class NativeExecution;
+class ReactiveWaveExecution;
 struct HeapObject;
 struct ReactiveObserver;
 struct FutureTaskRun;
 struct ReactiveBindingState;
 enum class ReactiveCommit : std::uint8_t;
+enum class ReactiveInvalidation : std::uint8_t { Clean, Pending, Dirty };
 
-// 边只借用托管前向记录。GC 在清扫前一次性撤销不可达消费者，不能等到记录释放后解链。
+// 消费者使用已有的前向记录链，反向边只维护源订阅链，避免重复的消费者链。
+// GC 在清扫前一次性撤销不可达消费者，不能等到记录释放后解链。
 struct ReactiveEdge final {
   ReactiveObserver* consumer = nullptr;
-  HeapObject* record = nullptr;
-  const HeapObject* source = nullptr;
-  DeclarationId declaration;
   ReactiveEdge* source_next = nullptr;
+  HeapObject* record = nullptr;
   ReactiveEdge* source_previous = nullptr;
-  ReactiveEdge* consumer_next = nullptr;
-  ReactiveEdge** consumer_previous = nullptr;
   std::uint64_t activation = 0;
   bool computed = false;
 };
@@ -41,16 +40,22 @@ struct ReactiveObserver final {
   ReactiveObserver(Isolate& isolate, HeapObject& computation, HeapObject* subscription) noexcept;
   HeapObject* computation;
   HeapObject* subscription;
-  ReactiveEdge* dependencies = nullptr;
+  std::size_t dependency_count = 0;
+  HeapObject* pending_dependencies = nullptr;
   ReactiveObserver* next = nullptr;
   ReactiveObserver** previous = nullptr;
   ReactiveObserver* work_next = nullptr;
+  ReactiveObserver* component_next = nullptr;
+  ReactiveObserver* reconcile_next = nullptr;
+  ReactiveObserver** reconcile_previous = nullptr;
   ReactiveObserver* pending_next = nullptr;
   ReactiveObserver** pending_previous = nullptr;
   ReactiveObserver* prepared_next = nullptr;
   ReactiveObserver** prepared_previous = nullptr;
   std::uint64_t activation = 0;
   std::uint64_t traversal = 0;
+  std::uint64_t cycle_checked = 0;
+  std::size_t computed_consumers = 0;
   std::uint64_t reported_failure = 0;
   std::uint64_t prepared_version = 0;
   ExecutionStatus prepared_status = ExecutionStatus::Returned;
@@ -58,6 +63,8 @@ struct ReactiveObserver final {
   bool is_watch = false;
   bool changed = false;
   bool executing = false;
+  bool cycle_possible = false;
+  ReactiveInvalidation invalidation = ReactiveInvalidation::Clean;
   std::array<Value, 2> retained;
   RootRange root;
   std::optional<ExecutionContext> context;
@@ -86,6 +93,7 @@ class ReactiveGraph final {
   void ForgetDependency(HeapObject& record) noexcept;
   void Reconcile() noexcept;
   void Invalidate(const HeapObject& source, DeclarationId declaration) noexcept;
+  void ConfirmChange(const HeapObject& computation) noexcept;
   void BeforeSweep() noexcept;
   void Dispose(HeapObject& subscription) noexcept;
   void Rebind(HeapObject& subscription, Value read) noexcept;
@@ -100,32 +108,42 @@ class ReactiveGraph final {
   void DeliverWave();
 
  private:
+  enum class DependencyPreparation : std::uint8_t { All, New };
   [[nodiscard]] std::expected<ReactiveObserver*, ExecutionStatus> CreateObserver(
       HeapObject& computation,
       HeapObject* subscription);
-  [[nodiscard]] std::expected<void, ExecutionStatus> PrepareEdges(ReactiveObserver& root,
-                                                                  ExecutionStatus status);
+  [[nodiscard]] std::expected<void, ExecutionStatus>
+  PrepareEdges(ReactiveObserver& root, ExecutionStatus status, DependencyPreparation preparation);
   [[nodiscard]] std::expected<void, ExecutionStatus> AddEdge(ReactiveObserver& node,
-                                                             HeapObject& record);
+                                                             HeapObject& record,
+                                                             ReactiveObserver*& work);
   void RemoveEdge(ReactiveEdge& edge) noexcept;
+  void RemoveDependencies(ReactiveObserver& node) noexcept;
   void ReleaseObserver(ReactiveObserver& node) noexcept;
   void DetachSubscription(ReactiveObserver& node) noexcept;
+  void ScheduleReconciliation(ReactiveObserver& node) noexcept;
+  [[nodiscard]] std::uint64_t ScanComputedConsumers(ReactiveObserver& root) noexcept;
+  void MarkCycleRegion(ReactiveObserver& consumer, ReactiveObserver& source) noexcept;
+  void CollectCycleRegion(ReactiveObserver& root) noexcept;
   void RollbackActivation() noexcept;
   void Queue(ReactiveObserver& node) noexcept;
   static void ReleaseRetained(ReactiveObserver& node) noexcept;
-  [[nodiscard]] ExecutionStatus PrepareWatcher(ReactiveObserver& node);
-  void DeliverWatcher(ReactiveObserver& node);
-  [[nodiscard]] ExecutionStatus CommitBinding(ReactiveObserver& node);
+  [[nodiscard]] ExecutionStatus PrepareWatcher(ReactiveObserver& node,
+                                               ReactiveWaveExecution& wave_execution);
+  void DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution& wave_execution);
+  [[nodiscard]] ExecutionStatus CommitBinding(ReactiveObserver& node,
+                                              ReactiveWaveExecution& wave_execution);
   [[nodiscard]] std::expected<ReactiveCommit, ExecutionStatus>
   CommitListBinding(NativeExecution& execution, ReactiveBindingState& state, Value value);
   void RetireBinding(ReactiveBindingState& state) noexcept;
   void DeliverCleanup();
-  [[nodiscard]] ExecutionStatus PreparePending();
-  [[nodiscard]] ExecutionStatus CommitPrepared();
+  [[nodiscard]] ExecutionStatus PreparePending(ReactiveWaveExecution& wave_execution);
+  [[nodiscard]] ExecutionStatus CommitPrepared(ReactiveWaveExecution& wave_execution);
   void SuspendPrepared() noexcept;
 
   Isolate* isolate_;
   ReactiveObserver* observers_ = nullptr;
+  ReactiveObserver* reconcile_ = nullptr;
   ReactiveObserver* pending_ = nullptr;
   ReactiveObserver** pending_tail_ = &pending_;
   ReactiveObserver* prepared_ = nullptr;
@@ -134,6 +152,7 @@ class ReactiveGraph final {
   std::size_t edge_count_ = 0;
   std::uint64_t activation_ = 0;
   std::uint64_t traversal_ = 0;
+  std::uint64_t cycle_revision_ = 0;
   bool delivering_ = false;
   bool suspended_ = false;
   bool shutting_down_ = false;

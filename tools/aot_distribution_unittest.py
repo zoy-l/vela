@@ -86,6 +86,8 @@ class NativeDistributionTest(unittest.TestCase):
             original = vela_executable()
             package = work / "toolchain"
             roots = create_native_package(original, package)
+            self.assertEqual((package / "share/vela/licenses/alien-signals.txt").read_bytes(),
+                             (ROOT / "runtime/reactivity/ALIEN_SIGNALS_LICENSE").read_bytes())
             environment = dict(os.environ, **roots)
             environment["PATH"] = ""
             compiler = package / "bin" / executable_name("vela")

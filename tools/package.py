@@ -80,6 +80,7 @@ def package_licenses(package: Path) -> None:
     for name, path in {
         "vela": ROOT / "LICENSE", "llvm": sdk_directory() / "LICENSE.TXT",
         "abseil": ROOT / "third_party/abseil-cpp/LICENSE",
+        "alien-signals": ROOT / "runtime/reactivity/ALIEN_SIGNALS_LICENSE",
         "pcre2": ROOT / "third_party/pcre2/LICENCE.md",
         "utf8proc": ROOT / "third_party/utf8proc/LICENSE.md",
         "yyjson": ROOT / "third_party/yyjson/LICENSE",

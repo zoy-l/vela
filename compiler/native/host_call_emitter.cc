@@ -528,14 +528,14 @@ llvm::BasicBlock* FunctionEmitter::EmitInlineImportCall(const ir::Instruction& i
   auto* direct = llvm::BasicBlock::Create(context, "call.import.direct", body_);
   auto* checked = llvm::BasicBlock::Create(context, "call.import.checked", body_);
   auto* done = llvm::BasicBlock::Create(context, "call.import.done", body_);
-  builder_.CreateCondBr(
-      builder_.CreateICmpNE(call_kind,
-                            builder_.getInt8(static_cast<std::uint8_t>(AotCallKind::Checked))),
-      direct, checked, llvm::MDBuilder(context).createLikelyBranchWeights());
-  builder_.SetInsertPoint(direct);
   // 调用者逻辑帧已经物化；嵌套调用返回时恢复深度，因此复用本次入口保存的值。
   auto* depth = builder_.CreateAdd(entry_depth_, builder_.getInt64(1));
-  Check(HasStackBudget(depth), ExecutionStatus::StackOverflow);
+  auto* direct_kind = builder_.CreateICmpNE(
+      call_kind, builder_.getInt8(static_cast<std::uint8_t>(AotCallKind::Checked)));
+  // 栈不足时进入同一个导入函数的完整入口，由它在宿主调用前扩栈。
+  builder_.CreateCondBr(builder_.CreateAnd(direct_kind, HasStackBudget(depth)), direct, checked,
+                        llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.SetInsertPoint(direct);
   // 元数据由调用者初始化一次；位置必须逐次重置，因为宿主可修改当前指令位置。
   builder_.CreateStore(builder_.getInt32(selected.function),
                        ByteAddress(import_frame_, offsetof(NativeTraceFrame, position) +

@@ -17,6 +17,7 @@
 #include "runtime/reactivity/list.h"
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/sources.h"
+#include "runtime/reactivity/storage.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -77,7 +78,7 @@ std::expected<void, ExecutionStatus> ReactiveContext::CheckWrite() const noexcep
   return {};
 }
 
-std::expected<ReactiveVersion, ExecutionStatus> ReactiveContext::ObserveSource(
+std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveContext::ObserveSource(
     HeapObject& owner,
     DeclarationId declaration) noexcept {
   if (sources_ == nullptr) {
@@ -88,11 +89,25 @@ std::expected<ReactiveVersion, ExecutionStatus> ReactiveContext::ObserveSource(
     }
     sources_ = std::construct_at(static_cast<ReactiveSources*>(storage), heap);
   }
-  auto stamp = sources_->Observe(owner, declaration);
-  if (stamp && Heap::KindOf(owner) == ObjectKind::ReactiveList) {
-    stamp->version = ReactiveList::Version(owner);
+  return sources_->Observe(owner, declaration);
+}
+
+std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveContext::ObserveComputationSource(
+    HeapObject& computation) noexcept {
+  using reactive_internal::DecodePointer;
+  const auto cached = reactive_internal::Read(computation, ComputedStorageField::SourceRecord);
+  if (!cached.IsNull()) {
+    return DecodePointer<ReactiveSourceRecord>(cached);
   }
-  return stamp;
+  const auto observed = ObserveSource(computation, {});
+  if (!observed) {
+    return std::unexpected(observed.error());
+  }
+  auto* source = *observed;
+  // 源记录在 owner 寿命内稳定，弱索引在其拥有者释放前退休该记录。
+  reactive_internal::Store(isolate_->heap(), computation, ComputedStorageField::SourceRecord,
+                           reactive_internal::EncodePointer(source));
+  return source;
 }
 
 std::optional<ReactiveVersion> ReactiveContext::SourceVersion(
@@ -170,8 +185,11 @@ std::size_t ReactiveContext::source_owner_count() const noexcept {
 }
 
 void ReactiveContext::ComputedChanged(const HeapObject& owner) noexcept {
-  sources_->Advance(owner, {});
+  ++reactive_internal::ComputationSource(owner).stamp.version;
   ++validation_epoch_;
+  if (graph_ != nullptr) {
+    graph_->ConfirmChange(owner);
+  }
 }
 
 ReactiveComputationScope::ReactiveComputationScope(ReactiveContext& context,
@@ -180,13 +198,13 @@ ReactiveComputationScope::ReactiveComputationScope(ReactiveContext& context,
       owner_(&owner),
       previous_(std::exchange(context.collector_, &owner)),
       collection_(ReactiveReadScope::Collect(context)) {
-  std::ignore = context_->isolate_->heap().SetField(
-      owner, static_cast<std::uint32_t>(ComputedStorageField::Evaluating), Value::Boolean(true));
+  reactive_internal::Store(context_->isolate_->heap(), owner, ComputedStorageField::Evaluating,
+                           Value::Boolean(true));
 }
 
 ReactiveComputationScope::~ReactiveComputationScope() {
-  std::ignore = context_->isolate_->heap().SetField(
-      *owner_, static_cast<std::uint32_t>(ComputedStorageField::Evaluating), Value::Boolean(false));
+  reactive_internal::Store(context_->isolate_->heap(), *owner_, ComputedStorageField::Evaluating,
+                           Value::Boolean(false));
   context_->collector_ = previous_;
 }
 

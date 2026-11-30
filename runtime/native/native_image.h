@@ -147,6 +147,13 @@ using NativeEntry = std::uint8_t (*)(NativeExecution*,
                                      std::uint64_t,
                                      NativeValue*) noexcept;
 
+// 仅由已解析的零显式实参 callable 调用；对象接收者由 callable 保活并保证类型。
+using NativeNullaryEntry = NativeNullaryResult (*)(NativeExecution*, HeapObject*) noexcept;
+// 编译映像提供完整的零参数目标表；运行时在分派前验证代码域并切换捕获实例。
+using NativeNullaryDispatch = NativeNullaryResult (*)(NativeExecution*,
+                                                      HeapObject*,
+                                                      std::uint32_t) noexcept;
+
 // items 与 interleaved value/name 快照二选一；不匹配时尚未进入用户代码。
 inline constexpr std::uint8_t kNativeReflectionCallMiss = 255;
 using NativeReflectionEntry = std::uint8_t (*)(NativeExecution*,
@@ -201,6 +208,7 @@ struct NativeFunctionDescription final {
   NativeTable<NativeCallParameter> parameters;
   NativeTable<SourceLocation> locations;
   NativeEntry entry = nullptr;
+  NativeNullaryEntry nullary_entry = nullptr;
   // 调用者保存根/检查点并确认本次安全点未处理请求，再验证 epoch、接收者和执行实例。
   // 入口按具体签名拆包；有界入口复用该安全点并在副作用前检查字段就绪。
   NativeReflectionEntry reflection_entry = nullptr;

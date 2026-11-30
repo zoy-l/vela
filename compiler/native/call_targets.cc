@@ -32,6 +32,19 @@ namespace {
 
 bool HasScalarFieldBody(const ir::Function& function, NativeProgramMode mode);
 
+bool IsUpdateWrapperCall(const ir::Instruction& instruction, const ir::Program& program) {
+  if (program.native_mode != NativeProgramMode::Closed || instruction.opcode != Opcode::Call) {
+    return false;
+  }
+  const auto& wrapper = program.functions[instruction.index];
+  const auto& code = wrapper.instructions;
+  return wrapper.parameter_count == 1 && !wrapper.is_async &&
+         wrapper.return_type.kind == frontend::TypeDescriptor::Kind::Void &&
+         wrapper.value_types.front().kind == frontend::TypeDescriptor::Kind::Function &&
+         code.size() == 2 && ir::IsBuiltinCall(code.front(), Builtin::ReactiveUpdate) &&
+         code.front().lhs == 0 && code.back().opcode == Opcode::Return;
+}
+
 void SortUnique(std::vector<std::size_t>& values) {
   std::ranges::sort(values);
   const auto duplicates = std::ranges::unique(values);
@@ -360,9 +373,8 @@ NativeCallPlan PlanNativeCalls(const ir::Program& program,
   plan.slot_calls.resize(count);
   plan.direct_calls.resize(count);
   const auto reloadable = program.native_mode == NativeProgramMode::Reloadable;
-  const auto unique = !reloadable && tier == NativeCodeTier::Optimized
-                          ? FindUniqueVirtualTargets(program)
-                          : std::vector<std::optional<std::uint32_t>>{};
+  const auto unique =
+      !reloadable ? FindUniqueVirtualTargets(program) : std::vector<std::optional<std::uint32_t>>{};
   absl::flat_hash_map<std::string_view, const ir::Class*> classes;
   if (reloadable && tier == NativeCodeTier::Optimized) {
     for (const auto& owner : program.classes) {
@@ -373,7 +385,7 @@ NativeCallPlan PlanNativeCalls(const ir::Program& program,
   for (std::size_t index = 0; index < count; ++index) {
     const auto& function = functions[index];
     auto& direct = plan.direct_calls[index];
-    if (tier == NativeCodeTier::Optimized) {
+    if (!reloadable || tier == NativeCodeTier::Optimized) {
       direct = FindDirectCalls(function, program);
       PlanVirtualCalls(function, program, unique, classes, debugging, direct);
     }
@@ -558,8 +570,9 @@ LeafKind PlanNonrecursiveLeaf(const ir::Function& function, NativeDebugging debu
 
 std::vector<std::optional<CallableTarget>> FindDirectCalls(const ir::Function& function,
                                                            const ir::Program& program) {
-  if (std::ranges::none_of(function.instructions, [](const auto& instruction) {
-        return instruction.opcode == Opcode::CallIndirect;
+  if (std::ranges::none_of(function.instructions, [&](const auto& instruction) {
+        return instruction.opcode == Opcode::CallIndirect ||
+               IsUpdateWrapperCall(instruction, program);
       })) {
     return {};
   }
@@ -568,10 +581,12 @@ std::vector<std::optional<CallableTarget>> FindDirectCalls(const ir::Function& f
   std::vector<std::optional<CallableTarget>> targets(function.instructions.size());
   for (std::size_t index = 0; index < function.instructions.size(); ++index) {
     const auto& instruction = function.instructions.at(index);
-    if (instruction.opcode != Opcode::CallIndirect) {
+    const bool update = IsUpdateWrapperCall(instruction, program);
+    if (instruction.opcode != Opcode::CallIndirect && !update) {
       continue;
     }
-    const auto definition = register_flow.OriginDefinition(instruction.rhs);
+    const auto definition =
+        register_flow.OriginDefinition(update ? instruction.lhs : instruction.rhs);
     if (!definition) {
       continue;
     }
@@ -583,7 +598,17 @@ std::vector<std::optional<CallableTarget>> FindDirectCalls(const ir::Function& f
       continue;
     }
     const auto& callee = program.functions.at(target->function);
-    if (CanCallDirectly(instruction, function, callee, target->mode)) {
+    if (update && (target->mode != CallableMode::Closure || !CanUseNullaryEntry(callee) ||
+                   callee.return_type.kind != frontend::TypeDescriptor::Kind::Void)) {
+      continue;
+    }
+    auto call = instruction;
+    if (update) {
+      // update 额外拥有同步写权限边界；回调仍是本次零参数调用的真实依赖边。
+      call.opcode = Opcode::CallIndirect;
+      call.index = 0;
+    }
+    if (CanCallDirectly(call, function, callee, target->mode)) {
       targets.at(index) = target;
     }
   }

@@ -16,6 +16,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/external_resources.h"
 #include "runtime/native/native_context.h"
+#include "runtime/native/native_stack.h"
 #include "runtime/value/value.h"
 #include "vela/error.h"
 
@@ -100,6 +101,33 @@ struct NativeValue final {
   std::uint32_t reserved_word = 0;
 };
 static_assert(sizeof(NativeValue) == kNativeValueBytes);
+
+// 零参数入口用 Clang 的 128 位整数返回 ABI；低半部保留完整载荷，
+// 高半部依次保存 kind 与 status，避免调用方提供单独的结果槽。
+using NativeNullaryResult = unsigned __int128;
+inline constexpr unsigned kNativeNullaryPayloadBits = std::numeric_limits<std::uint64_t>::digits;
+inline constexpr unsigned kNativeNullaryKindBits = std::numeric_limits<std::uint8_t>::digits;
+
+[[nodiscard]] constexpr NativeNullaryResult EncodeNativeNullaryResult(
+    NativeValue value,
+    std::uint8_t status) noexcept {
+  const auto metadata = static_cast<std::uint64_t>(value.kind) |
+                        (static_cast<std::uint64_t>(status) << kNativeNullaryKindBits);
+  return value.payload | (static_cast<NativeNullaryResult>(metadata) << kNativeNullaryPayloadBits);
+}
+
+[[nodiscard]] constexpr NativeValue DecodeNativeNullaryValue(NativeNullaryResult result) noexcept {
+  return {
+      .payload = static_cast<std::uint64_t>(result),
+      .kind = static_cast<NativeValueKind>(
+          static_cast<std::uint8_t>(result >> kNativeNullaryPayloadBits)),
+  };
+}
+
+[[nodiscard]] constexpr std::uint8_t DecodeNativeNullaryStatus(
+    NativeNullaryResult result) noexcept {
+  return static_cast<std::uint8_t>(result >> (kNativeNullaryPayloadBits + kNativeNullaryKindBits));
+}
 
 // 仅在本次原生访问内借用，调用者在下一次安全点前消费；对象字段迁移会使其失效。
 struct NativeStructField final {
@@ -215,6 +243,7 @@ class NativeExecution final {
   [[nodiscard]] Isolate& isolate() const noexcept { return context_.isolate(); }
   [[nodiscard]] NativeContext& context() noexcept { return context_; }
   [[nodiscard]] std::uintptr_t stack_limit() const noexcept { return stack_limit_; }
+  [[nodiscard]] std::uint8_t GrowStack(NativeStackContinuation entry, void* argument) noexcept;
   [[nodiscard]] const NativeTraceFrame* current_frame() const noexcept { return current_frame_; }
   [[nodiscard]] std::size_t frame_count() const noexcept { return frame_count_; }
   [[nodiscard]] std::uint32_t* current_instruction() noexcept {
@@ -238,6 +267,13 @@ class NativeExecution final {
   [[nodiscard]] ExecutionStatus Throw(Value payload);
   [[nodiscard]] ExecutionStatus Rethrow(Value exception) noexcept;
   [[nodiscard]] Value TakeException() noexcept;
+  // 仅在所有脚本帧退出后开始独立调用；物理栈预算和实例注册仍覆盖本次借用。
+  void ResetInvocation() noexcept {
+    if (!pending_exception_.IsNull()) {
+      static_cast<void>(TakeException());
+    }
+    exception_allocation_failed_ = false;
+  }
   [[nodiscard]] bool HasException() const noexcept {
     return !exception_allocation_failed_ && !pending_exception_.IsNull();
   }

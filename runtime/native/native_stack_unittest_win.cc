@@ -6,10 +6,12 @@
 #include <winbase.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include <gtest/gtest.h>
 
+#include "base/execution_status.h"
 #include "runtime/native/native_control.h"
 
 namespace vela::runtime {
@@ -32,6 +34,14 @@ void WINAPI CheckFiberStack(void* parameter) {
     EXPECT_EQ(CachedNativeStackLimit(fiber_control.state()),
               NativeControlState::kUnknownStackLimit);
     EXPECT_EQ(CurrentNativeStackLimit(fiber_control.state()), limit);
+    void* original = GetCurrentFiber();
+    const auto nested = +[](void* argument) noexcept -> std::uint8_t {
+      EXPECT_NE(GetCurrentFiber(), *static_cast<void**>(argument));
+      return static_cast<std::uint8_t>(ExecutionStatus::Returned);
+    };
+    EXPECT_EQ(state.thread_control->stack_pool.Invoke(nested, &original),
+              static_cast<std::uint8_t>(ExecutionStatus::Returned));
+    EXPECT_EQ(GetCurrentFiber(), original);
   }
   SwitchToFiber(state.original_fiber);
 }

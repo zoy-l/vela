@@ -62,7 +62,7 @@
 #include "compiler/native/integer_loop_optimizer.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_roots.h"
-#include "compiler/native/runtime_query_inliner.h"
+#include "compiler/native/runtime_helper_inliner.h"
 #include "compiler/test_support/native_pass_test_support.h"
 #include "compiler/test_support/preparation_test_support.h"
 #include "compiler/test_support/test_sources.h"
@@ -882,6 +882,83 @@ TEST(NativeCompilerTest, EmitsConcreteGenericMethodsAndInterfaceSelectors) {
   }
 }
 
+TEST(NativeCompilerTest, KnownUpdateClosuresRetainTheWrapperAndItsStackGrowthTargets) {
+  auto prepared = Prepare(R"(
+class Model { signal value: int = 0; }
+const model = Model();
+export func known(value: int): void {
+  Reactive.update(() => { model.value = value; });
+}
+export func unknown(callback: () => void): void { Reactive.update(callback); }
+export func replaced(select: bool): void {
+  let action = () => { model.value = 1; };
+  if (select) { action = () => { model.value = 2; }; }
+  Reactive.update(action);
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  auto& program = prepared.program;
+  DevirtualizeNativeCalls(program);
+  const auto calls = native::PlanNativeCalls(program, NativeCodeTier::Baseline);
+  std::optional<std::size_t> wrapper_index;
+  std::optional<std::size_t> callback_index;
+  for (const auto& [name, expected] : std::array{
+           std::pair{"known", true}, std::pair{"unknown", false}, std::pair{"replaced", false}}) {
+    const auto function = std::ranges::find(program.functions, name, &ir::Function::name);
+    ASSERT_NE(function, program.functions.end());
+    const auto index = static_cast<std::size_t>(function - program.functions.begin());
+    const auto& targets = calls.direct_calls[index];
+    std::size_t specialized = 0;
+    for (std::size_t position = 0; position < function->instructions.size(); ++position) {
+      const auto& instruction = function->instructions[position];
+      if (instruction.opcode != Opcode::Call) {
+        continue;
+      }
+      const auto& callee = program.functions[instruction.index];
+      if (callee.instructions.size() != 2 ||
+          !ir::IsBuiltinCall(callee.instructions.front(), Builtin::ReactiveUpdate)) {
+        continue;
+      }
+      if (!targets.empty() && targets[position]) {
+        ++specialized;
+        wrapper_index = instruction.index;
+        callback_index = targets[position]->function;
+        const auto& dependencies = calls.dependencies[index];
+        EXPECT_NE(std::ranges::find(dependencies, *wrapper_index), dependencies.end());
+        EXPECT_NE(std::ranges::find(dependencies, *callback_index), dependencies.end());
+      }
+    }
+    EXPECT_EQ(specialized, expected ? 1U : 0U) << name;
+  }
+  ASSERT_TRUE(wrapper_index);
+  ASSERT_TRUE(callback_index);
+  auto generated = GenerateForTest(program, "update_closures", NativeCodePlacement::Linked,
+                                   NativeCodeTier::Baseline);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto original = "update_closures_body_" + std::to_string(*wrapper_index);
+  const auto specialized =
+      original + ".update.update_closures_nullary_" + std::to_string(*callback_index);
+  auto& module = *generated->module;
+  const auto* body = module.getFunction(specialized);
+  const auto* grow = module.getFunction(specialized + ".grow");
+  const auto* entry = module.getFunction(specialized + ".grow.entry");
+  ASSERT_NE(body, nullptr);
+  ASSERT_NE(grow, nullptr);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_TRUE(std::ranges::any_of(llvm::instructions(body), [&](const auto& instruction) {
+    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    const auto* target = call == nullptr ? nullptr : call->getCalledFunction();
+    return target != nullptr &&
+           target->getName() == llvm::StringRef(runtime::kNativeUpdateClosureSymbol);
+  }));
+  EXPECT_TRUE(std::ranges::any_of(llvm::instructions(entry), [&](const auto& instruction) {
+    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    return call != nullptr && call->getCalledFunction() == body;
+  }));
+  const auto finalized = native::Finalize(*generated);
+  ASSERT_TRUE(finalized) << finalized.error();
+}
+
 TEST(NativeCompilerTest, ReactiveFieldsWatchFactoriesAndDefaultLocationsSurviveLinkedAotEmission) {
   const auto prepared = Prepare(R"(
 export class Model { signal value: int = 1; computed doubled: int = this.value * 2; }
@@ -906,6 +983,30 @@ export func main(): int {
   ASSERT_TRUE(location);
   EXPECT_EQ(location->line, 2U);
   EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeBuiltinSymbol));
+}
+
+TEST(NativeCompilerTest, ReactiveReadsUseTypedEntriesAndClosedComputedFieldsLoadTheirOwnCell) {
+  const auto prepared = Prepare(R"(
+struct Padding { first: int; second: int; }
+class Base { padding: Padding = Padding(first: 1, second: 2); }
+class Model extends Base {
+  signal input: int = 21;
+  computed doubled: int = this.input * 2;
+}
+export func main(): int {
+  signal input = 1;
+  computed value = input + 1;
+  Reactive.update(() => { input = 2; });
+  return Model().doubled + value;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"main"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeReadComputedSymbol));
+  EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeReadSignalFieldSymbol));
+  EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeWriteSignalFieldSymbol));
+  EXPECT_FALSE(result->llvm_ir.contains(runtime::kNativeReadComputedFieldSymbol));
 }
 
 TEST(NativeCompilerTest, ReactiveListsKeepTheirIndependentLayoutsAndControlledAotCalls) {
@@ -1949,7 +2050,7 @@ TEST(NativeCompilerTest, RejectsIncompatibleRuntimeQuerySignatures) {
                                        runtime::kNativeIntegerCollectionHasSymbol, module);
   new llvm::GlobalVariable(module, pointer, true, llvm::GlobalValue::PrivateLinkage, query,
                            "query_reference");
-  const auto imported = native::ImportRuntimeQueries(module);
+  const auto imported = native::ImportRuntimeHelpers(module);
   ASSERT_FALSE(imported);
   EXPECT_NE(imported.error().find("signature mismatch"), std::string::npos);
 }

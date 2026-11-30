@@ -41,14 +41,105 @@ export func change(): void {
   });
 }
 export func replace(): void { Reactive.update(() => { model.items = [42]; }); }
+
+class Core {
+  signal reverse: bool = false;
+  signal failing: bool = false;
+  signal a: int = 20;
+  signal b: int = 22;
+  computed total: int {
+    if (this.failing) { throw Error(message: 'before old input'); }
+    const first = this.reverse ? this.b : this.a;
+    collect();
+    return first + (this.reverse ? this.a : this.b);
+  }
+}
+const core = Core();
+let coreWatch: WatchSubscription? = null;
+export func coreSetup(): int {
+  coreWatch = Reactive.watch(() => core.total, (current, previous) => {});
+  return core.total;
+}
+export func coreChange(): int {
+  Reactive.update(() => { core.reverse = true; core.a++; core.b--; });
+  return core.total;
+}
+export func coreFail(): int { Reactive.update(() => { core.failing = true; }); return 42; }
+export func coreRetry(): int { Reactive.update(() => { core.a++; }); return 42; }
+export func coreRecover(): int {
+  Reactive.update(() => { core.failing = false; core.a = 20; core.b = 22; });
+  return core.total;
+}
+export func coreDispose(): int {
+  const current = coreWatch;
+  if (current != null) { current.dispose(); }
+  return 42;
+}
+
+class DeepState {
+  signal value: int = 0;
+  signal enabled: bool = true;
+  signal failing: bool = false;
+}
+const deepState = DeepState();
+let deepBodies = 0;
+class DeepNode {
+  const previous: DeepNode?;
+  const ordinal: int;
+  computed total: int {
+    deepBodies++;
+    const text = 'kept:${deepState.value}:${this.ordinal}'.toUpperCase();
+    const previous = this.previous;
+    if (previous == null && deepState.failing) { throw Error(message: 'deep AOT failure'); }
+    const total = previous == null ? 0 : previous.total;
+    collect();
+    if (text != 'kept:${deepState.value}:${this.ordinal}'.toUpperCase()) { return -100000; }
+    return total + text.length;
+  }
+}
+let deepRoot = DeepNode(previous: null, ordinal: 0);
+class DeepResult { computed value: int { return deepState.enabled ? deepRoot.total : 42; } }
+const deepResult = DeepResult();
+export func deepSetup(): int {
+  deepRoot = DeepNode(previous: null, ordinal: 0);
+  // 让缩小后的原生 getter 帧仍跨越一个栈段，验证活跃根和异常跨段恢复。
+  for (let index = 1; index < 768; index++) {
+    deepRoot = DeepNode(previous: deepRoot, ordinal: index);
+  }
+  return 42;
+}
+export func deepWork(): int {
+  deepBodies = 0;
+  for (let round = 1; round <= 3; round++) {
+    Reactive.update(() => { deepState.value = round; });
+    if (deepResult.value != 7570) { return -1; }
+  }
+  return deepBodies == 2304 ? 42 : -2;
+}
+export func deepObsolete(): int {
+  deepBodies = 0;
+  Reactive.update(() => { deepState.value = 9; deepState.enabled = false; });
+  return deepResult.value == 42 && deepBodies == 0 ? 42 : -1;
+}
+export func deepFail(): int {
+  Reactive.update(() => { deepState.enabled = true; deepState.failing = true; });
+  return deepResult.value;
+}
+export func deepRecover(): int {
+  deepBodies = 0;
+  Reactive.update(() => { deepState.enabled = true; deepState.failing = false; deepState.value = 0; });
+  return deepResult.value == 7570 && deepBodies == 768 ? 42 : -1;
+}
 """
 
 HOST_TESTS = r'''
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
@@ -60,9 +151,11 @@ HOST_TESTS = r'''
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_execution.h"
+#include "runtime/native/native_control.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
+#include "runtime/reactivity/graph.h"
 
 extern "C" const vela::runtime::NativeImage* REACTIVITY_IMAGE() noexcept;
 
@@ -160,6 +253,92 @@ TEST(ReactiveAotTest, PublicListBindingReplaysFinalModelsAndRebindsWithGc) {
   EXPECT_EQ(effects, 3U);
   binding->Dispose();
   EXPECT_EQ(isolate.scheduler().PumpOne(), vela::runtime::FuturePumpStep::Idle);
+}
+TEST(ReactiveAotTest, OrderedCoreDependenciesFailuresAndLastSubscriberSurviveGc) {
+  vela::runtime::Isolate isolate(1);
+  ASSERT_TRUE(isolate.RegisterNative(
+      vela::runtime::NativeFunction::Bind<CollectReactive>("collect")));
+  const auto instance = vela::runtime::NativeInstance::Instantiate(isolate, *REACTIVITY_IMAGE());
+  ASSERT_TRUE(instance) << instance.error().message;
+  std::uint32_t errors = 0;
+  isolate.scheduler().SetUnhandledErrorHandler(
+      [&](const vela::runtime::Future&, vela::runtime::Value) { ++errors; });
+  using Pump = vela::runtime::FuturePumpStep;
+  struct Step {
+    std::string_view function;
+    Pump pump;
+    std::uint32_t errors;
+  };
+  constexpr std::array steps{
+      Step{"coreSetup", Pump::Idle, 0},
+      Step{"coreChange", Pump::Executed, 0},
+      Step{"coreFail", Pump::Executed, 1},
+      Step{"coreRetry", Pump::Executed, 2},
+      Step{"coreRecover", Pump::Executed, 2},
+      Step{"coreDispose", Pump::Idle, 2},
+  };
+  for (const auto& step : steps) {
+    SCOPED_TRACE(step.function);
+    const auto function = (*instance)->FindFunction(step.function);
+    ASSERT_TRUE(function);
+    const auto result = vela::runtime::ExecuteNativeFunction(**instance, *function);
+    ASSERT_TRUE(result.Succeeded()) << result.message;
+    EXPECT_EQ(result.value.AsInteger(), 42);
+    isolate.heap().Collect();
+    EXPECT_EQ(isolate.scheduler().PumpOne(), step.pump);
+    EXPECT_EQ(errors, step.errors);
+  }
+  const auto& graph = *isolate.reactivity().graph();
+  EXPECT_EQ(graph.observer_count(), 0U);
+  EXPECT_EQ(graph.edge_count(), 0U);
+}
+
+struct DeepReactiveCall {
+  vela::runtime::NativeInstance& instance;
+  std::uint32_t function;
+  vela::runtime::ExecutionResult result;
+};
+
+std::uint8_t InvokeDeepReactive(void* argument) noexcept {
+  auto& call = *static_cast<DeepReactiveCall*>(argument);
+  call.result = vela::runtime::ExecuteNativeFunction(call.instance, call.function);
+  return static_cast<std::uint8_t>(call.result.status);
+}
+
+TEST(ReactiveAotTest, DeepSegmentsPreserveGcRootsAndErrorsWithoutEvaluatingObsoleteBranches) {
+  using vela::ExecutionStatus;
+  vela::runtime::Isolate isolate(1);
+  ASSERT_TRUE(isolate.RegisterNative(
+      vela::runtime::NativeFunction::Bind<CollectReactive>("collect")));
+  const auto instance = vela::runtime::NativeInstance::Instantiate(isolate, *REACTIVITY_IMAGE());
+  ASSERT_TRUE(instance) << instance.error().message;
+  auto& pool = isolate.native_control().state().stack_pool;
+  struct Step { std::string_view name; ExecutionStatus status; };
+  const std::array steps{
+      Step{"deepSetup", ExecutionStatus::Returned},
+      Step{"deepWork", ExecutionStatus::Returned},
+      Step{"deepObsolete", ExecutionStatus::Returned},
+      Step{"deepFail", ExecutionStatus::Thrown},
+      Step{"deepRecover", ExecutionStatus::Returned},
+      Step{"deepWork", ExecutionStatus::Returned},
+  };
+  for (const auto& step : steps) {
+    SCOPED_TRACE(step.name);
+    const auto function = (*instance)->FindFunction(step.name);
+    ASSERT_TRUE(function);
+    DeepReactiveCall call{**instance, *function, {}};
+    ASSERT_EQ(pool.Invoke(&InvokeDeepReactive, &call), static_cast<std::uint8_t>(step.status));
+    ASSERT_EQ(call.result.status, step.status) << call.result.message;
+    if (step.status == ExecutionStatus::Returned) {
+      EXPECT_EQ(call.result.value.AsInteger(), 42);
+    } else {
+      EXPECT_GE(call.result.stack_trace.size(), 768U);
+    }
+    isolate.heap().Collect();
+    EXPECT_EQ(*isolate.heap().native_stack_roots_head(), nullptr);
+    EXPECT_FALSE(isolate.native_control().HasHostBorrow());
+  }
+  EXPECT_GE(pool.segment_count(), 2U);
 }
 }  // namespace
 '''

@@ -250,18 +250,23 @@ std::expected<void, std::string> BindEntries(const std::shared_ptr<LazyBatch>& b
   }
   auto updated = RetainImageCode(batch->interned, *resolved, batch, plan, owner);
   std::vector<runtime::NativeEntry> external;
+  std::vector<runtime::NativeNullaryEntry> nullary;
   std::vector<runtime::NativeReflectionEntry> reflection;
   std::vector<runtime::NativeTypedEntry> typed;
   std::vector<runtime::NativeIntegerCallback> callbacks(batch->compiler->symbols.size());
   for (const auto& symbol : batch->compiler->symbols) {
     external.push_back(
         llvm::orc::ExecutorAddr(updated.at(symbol.external).address).toPtr<runtime::NativeEntry>());
+    nullary.push_back(symbol.nullary.empty()
+                          ? nullptr
+                          : llvm::orc::ExecutorAddr(updated.at(symbol.nullary).address)
+                                .toPtr<runtime::NativeNullaryEntry>());
     reflection.push_back(llvm::orc::ExecutorAddr(updated.at(symbol.reflection).address)
                              .toPtr<runtime::NativeReflectionEntry>());
     typed.push_back(llvm::orc::ExecutorAddr(updated.at(symbol.typed).address)
                         .toPtr<runtime::NativeTypedEntry>());
   }
-  data.BindEntries(external, reflection, typed, callbacks);
+  data.BindEntries(external, nullary, reflection, typed, callbacks);
   if (reuse != nullptr) {
     UpdateSourceCache(*reuse, plan, *data.image(), [&](std::size_t index) {
       CodeReuseCache::Source source;

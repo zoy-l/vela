@@ -130,6 +130,7 @@ void UpdateSourceCache(CodeReuseCache& reuse,
     const auto& function = functions[index];
     source.fingerprint = plan.inputs[index].fingerprint;
     source.entry = function.entry;
+    source.nullary_entry = function.nullary_entry;
     source.reflection_entry = function.reflection_entry;
     source.typed_entry = function.typed_entry;
     source.integer_callback = function.integer_callback;

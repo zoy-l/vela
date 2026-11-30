@@ -2,6 +2,7 @@
 
 #include "compiler/development/source_session.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_control.h"
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_image.h"
 #include "runtime/value/value.h"
@@ -37,6 +38,7 @@ struct SmallStackRun final {
   ExecutionStatus overflow = ExecutionStatus::NativeFailure;
   std::int64_t calls = 0;
   std::int64_t answer = 0;
+  std::size_t segments = 0;
 };
 
 DWORD WINAPI RunOnSmallStack(void* parameter) {
@@ -61,12 +63,13 @@ DWORD WINAPI RunOnSmallStack(void* parameter) {
   }
   run.calls = counted->AsInteger();
   run.answer = recovered->AsInteger();
+  run.segments = isolate.native_control().state().stack_pool.segment_count();
   return 0;
 }
 
 class JitStackTest : public testing::TestWithParam<NativeCodeTier> {};
 
-TEST_P(JitStackTest, ReportsPhysicalStackExhaustionBeforeTheLogicalLimitAndRemainsUsable) {
+TEST_P(JitStackTest, GrowsASmallHostStackUntilTheLogicalLimitAndRemainsUsable) {
   auto compiler = Compiler::Create();
   ASSERT_TRUE(compiler);
   SourceSession source("main.vela");
@@ -103,7 +106,8 @@ export func answer(): int { return 42; }
   ASSERT_EQ(exit_code, 0U);
   EXPECT_EQ(run.overflow, ExecutionStatus::StackOverflow);
   EXPECT_GT(run.calls, 0);
-  EXPECT_LT(run.calls, kMaxCallFrames - 1);
+  EXPECT_EQ(run.calls, kMaxCallFrames - 1);
+  EXPECT_GT(run.segments, 0U);
   EXPECT_EQ(run.answer, 42);
 }
 

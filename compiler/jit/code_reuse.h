@@ -37,6 +37,7 @@ struct CodeReuseCache final {
     std::vector<std::string> symbols;
     native::NativeFunctionMetrics metrics;
     runtime::NativeEntry entry = nullptr;
+    runtime::NativeNullaryEntry nullary_entry = nullptr;
     runtime::NativeReflectionEntry reflection_entry = nullptr;
     runtime::NativeTypedEntry typed_entry = nullptr;
     runtime::NativeIntegerCallback integer_callback = nullptr;

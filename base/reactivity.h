@@ -65,6 +65,9 @@ enum class ComputedStorageField : std::uint8_t {
   Computing,
   Evaluating,
   Observer,
+  DependencyCursor,
+  SuccessfulEpoch,
+  SourceRecord,
   Count,
 };
 

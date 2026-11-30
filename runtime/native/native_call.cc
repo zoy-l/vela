@@ -152,9 +152,8 @@ std::uint8_t InvokeResolvedDeclaration(NativeExecution* execution,
   return origin.image().function(target.function).entry(execution, arguments, count, result);
 }
 
-std::expected<NativeResolvedCallable, ExecutionStatus> ResolveCallableInDomain(
-    const NativeCallDomain& domain,
-    Value callable) {
+[[clang::always_inline]] std::expected<NativeResolvedCallable, ExecutionStatus>
+ResolveCallableInDomain(const NativeCallDomain& domain, Value callable) {
   auto* object = callable.IsObject() ? callable.AsObject() : nullptr;
   auto* environment = object != nullptr ? Heap::NativeEnvironment(*object) : nullptr;
   if (environment == nullptr) {
@@ -169,23 +168,24 @@ std::expected<NativeResolvedCallable, ExecutionStatus> ResolveCallableInDomain(
     return std::unexpected(ExecutionStatus::TypeError);
   }
   const auto functions = state.image->functions.values();
-  ResolvedCallable target{.function = Heap::NativeFunctionIndex(*object)};
+  // 直接构造返回存储，避免 optional<Value> 经中间聚合复制未使用的尾部字节。
+  std::expected<NativeResolvedCallable, ExecutionStatus> resolved(std::in_place);
+  resolved->state = environment;
+  auto& target = resolved->target;
+  target.function = Heap::NativeFunctionIndex(*object);
+  resolved->function = &functions[target.function];
   switch (Heap::ClassOf(*object)->callable()->mode) {
     case CallableMode::Plain:
       break;
     case CallableMode::Closure:
-      target.implicit = callable;
+      target.implicit = Value::Object(object);
       break;
     case CallableMode::BoundMethod:
     case CallableMode::VirtualMethod:
       target.implicit = Heap::LoadField(*object, 0);
       break;
   }
-  return NativeResolvedCallable{
-      .state = environment,
-      .target = target,
-      .function = &functions.subspan(target.function).front(),
-  };
+  return resolved;
 }
 
 Future FailedCallback(Isolate& isolate,
@@ -199,59 +199,58 @@ Future FailedCallback(Isolate& isolate,
   return result;
 }
 
-std::expected<Value, ExecutionStatus> ConvertCallbackArgument(const NativeInstance& instance,
-                                                              const NativeCallParameter& parameter,
-                                                              Value value) {
-  const auto& declared = instance.layouts().types.at(parameter.type);
+[[clang::always_inline]] std::expected<void, ExecutionStatus> EncodeCallbackArgument(
+    const NativeInstance& instance,
+    const NativeFunctionDescription& function,
+    std::size_t position,
+    const Value& value,
+    NativeValue& output) {
+  if ((function.flags & kNativeTypedFunction) == 0) {
+    output = EncodeNativeValue(value);
+    return {};
+  }
+  const auto& parameter = function.parameters.values()[position - function.hidden_parameters];
+  const auto& type = instance.layouts().types.at(parameter.type);
   const auto optional = parameter.IsOptional() && !parameter.HasDefault();
+  // 省略参数只放宽 null；非空输入直接复用不可变类型，避免每个标量复制完整约束。
+  if (optional && value.IsNull() && !type.IsNever()) {
+    output = EncodeNativeValue(value);
+    return {};
+  }
   // 元素布局同时服务 T[] 和 Reactive.list；普通数组的参数快路径不能接收列表。
-  if (const auto* array = declared.array;
-      array != nullptr && declared.object_kind == ObjectKind::Array) {
+  if (const auto* array = type.array; array != nullptr && type.object_kind == ObjectKind::Array) {
     // 规范数组布局完整表达容器约束；无需 nominal、enum 或 callable 转换。
-    if (value.IsNull() && (declared.nullable || optional)) {
-      return value;
+    if (value.IsNull() && type.nullable) {
+      output = EncodeNativeValue(value);
+      return {};
     }
     if (internal::MatchNativeArrayArgument(value, *array) == nullptr) {
       return std::unexpected(ExecutionStatus::InvalidCast);
     }
-    return value;
-  }
-  auto type = declared;
-  if (optional) {
-    type.nullable = true;
+    output = EncodeNativeValue(value);
+    return {};
   }
   if (!Heap::IsValueOfType(value, type)) {
     return std::unexpected(ExecutionStatus::InvalidCast);
   }
-  const auto* layout = value.IsObject() ? Heap::ClassOf(*value.AsObject()) : nullptr;
+  if (!value.IsObject()) {
+    output = EncodeNativeValue(value);
+    return {};
+  }
+  const auto* layout = Heap::ClassOf(*value.AsObject());
   if (layout != nullptr && layout->callable() != nullptr) {
     if (const auto checked = ResolveNativeCallable(instance, value); !checked) {
       return std::unexpected(checked.error());
     }
   }
-  return UnboxDynamicValue(value, type);
+  output = EncodeNativeValue(UnboxDynamicValue(value, type));
+  return {};
 }
 
 void EncodePresence(std::span<NativeValue> output, std::size_t supplied) {
   for (std::size_t index = 0; index < output.size(); ++index) {
     output[index] = EncodeNativeValue(Value::Boolean(index < supplied));
   }
-}
-
-std::expected<NativeValue, ExecutionStatus> EncodeCallbackArgument(
-    const NativeInstance& instance,
-    const NativeFunctionDescription& function,
-    std::size_t position,
-    Value value) {
-  if ((function.flags & kNativeTypedFunction) != 0) {
-    const auto& parameter = function.parameters.values()[position - function.hidden_parameters];
-    const auto converted = ConvertCallbackArgument(instance, parameter, value);
-    if (!converted) {
-      return std::unexpected(converted.error());
-    }
-    value = *converted;
-  }
-  return EncodeNativeValue(value);
 }
 
 std::expected<Value, ExecutionStatus> MakeOmittedCallbackArgument(
@@ -320,37 +319,93 @@ std::expected<void, ExecutionStatus> CompleteCallableArguments(
   return {};
 }
 
-}  // namespace
+[[clang::noinline]] std::uint8_t CompleteEncodedCallable(NativeExecution& execution,
+                                                         const NativeFunctionDescription& function,
+                                                         std::span<const NativeValue> supplied,
+                                                         std::uint64_t count,
+                                                         std::size_t hidden,
+                                                         NativeValue* result) {
+  const auto plan = PlanCallableArguments(function, count, hidden);
+  if (!plan) {
+    return ToNativeStatus(plan.error());
+  }
+  constexpr std::size_t kInlineArguments = 8;
+  auto& heap = execution.isolate().heap();
+  NativeBuffer<Value, kInlineArguments> omitted(heap, plan->logical - plan->supplied);
+  if (!omitted.IsAllocated()) {
+    return ToNativeStatus(ExecutionStatus::OutOfMemory);
+  }
+  const auto omitted_values = omitted.values();
+  std::uninitialized_value_construct_n(omitted_values.data(), omitted_values.size());
+  const RootRange roots(heap, omitted_values.data(), omitted_values.size(), std::nullopt);
+  NativeBuffer<NativeValue, kInlineArguments> completed(heap, function.parameter_count);
+  if (!completed.IsAllocated()) {
+    return ToNativeStatus(ExecutionStatus::OutOfMemory);
+  }
+  const auto values = completed.values();
+  std::ranges::copy(supplied, values.begin());
+  if (const auto filled = CompleteCallableArguments(heap, execution.instance(), function, *plan,
+                                                    values, omitted_values);
+      !filled) {
+    return ToNativeStatus(filled.error());
+  }
+  return function.entry(&execution, values.data(), values.size(), result);
+}
 
-std::expected<Value, ExecutionStatus> InvokeResolvedNativeCallable(
+[[clang::always_inline]] std::uint8_t InvokeEncodedCallable(
+    NativeExecution& execution,
+    const NativeResolvedCallable& resolved,
+    NativeValue* arguments,
+    std::uint64_t count,
+    NativeValue* result,
+    NativeNullaryDispatch dispatch = nullptr) {
+  const auto& target = resolved.target;
+  const auto& function = *resolved.function;
+  if (count == 0 && function.nullary_entry != nullptr) {
+    auto* implicit = target.implicit ? target.implicit->AsObject() : nullptr;
+    const auto output = dispatch == nullptr ? function.nullary_entry(&execution, implicit)
+                                            : dispatch(&execution, implicit, target.function);
+    const auto status = DecodeNativeNullaryStatus(output);
+    if (status == ToNativeStatus(ExecutionStatus::Returned)) {
+      *result = DecodeNativeNullaryValue(output);
+    }
+    return status;
+  }
+  const auto input = std::span(arguments, count + 1);
+  const auto hidden = target.implicit ? 1U : 0U;
+  if (target.implicit) {
+    input.front() = EncodeNativeValue(*target.implicit);
+  }
+  const auto supplied = input.subspan(1 - hidden);
+  // 已提供完整参数时不进入缺省值计划；typed 入口仍验证原来的实参和返回契约。
+  if (supplied.size() == function.parameter_count && !function.HasDefaults()) {
+    return function.entry(&execution, supplied.data(), supplied.size(), result);
+  }
+  return CompleteEncodedCallable(execution, function, supplied, count, hidden, result);
+}
+
+[[clang::noinline]] std::uint8_t InvokeCapturedEncodedCallable(
+    NativeExecution& execution,
+    const NativeResolvedCallable& resolved,
+    NativeValue* arguments,
+    std::uint64_t count,
+    NativeValue* result,
+    NativeNullaryDispatch dispatch = nullptr) {
+  auto origin = NativeInstance::Borrow(*resolved.state);
+  const NativeInstanceScope scope(execution, origin);
+  return InvokeEncodedCallable(execution, resolved, arguments, count, result, dispatch);
+}
+
+// 缺省、引用和长参数列表独占通用暂存区，普通 getter 与短标量回调不承担其栈帧。
+[[clang::noinline]] std::expected<Value, ExecutionStatus> InvokeBufferedCallable(
     NativeExecution& execution,
     const NativeResolvedCallable& callback,
-    std::span<const Value> arguments) {
+    std::span<const Value> arguments,
+    const CallableArguments& plan) {
   const auto& function = *callback.function;
   const auto& target = callback.target;
   const auto hidden = target.implicit ? 1U : 0U;
   const auto& instance = execution.instance();
-  const auto plan = PlanCallableArguments(function, arguments.size(), hidden);
-  if (!plan) {
-    return std::unexpected(plan.error());
-  }
-  if (function.parameter_count == 0) {
-    // 数量检查已排除实参和隐式接收者；没有需要编码、补缺省或保根的输入。
-    return InvokeNativeTarget(execution, function, {});
-  }
-  if (arguments.size() == 1 && function.parameter_count == hidden + 1 &&
-      !arguments.front().IsReference()) {
-    // 调用方保活闭包及其接收者；单个标量实参不需要根槽，也没有待填充的参数。
-    const auto encoded = EncodeCallbackArgument(instance, function, hidden, arguments.front());
-    if (!encoded) {
-      return std::unexpected(encoded.error());
-    }
-    if (target.implicit) {
-      const std::array input{EncodeNativeValue(*target.implicit), *encoded};
-      return InvokeNativeTarget(execution, function, input);
-    }
-    return InvokeNativeTarget(execution, function, std::span(&*encoded, 1));
-  }
   auto& heap = execution.isolate().heap();
   const NativeArgumentRoots arguments_root(heap, arguments);
   constexpr std::size_t kInlineArguments = 8;
@@ -380,20 +435,80 @@ std::expected<Value, ExecutionStatus> InvokeResolvedNativeCallable(
     encoded.front() = EncodeNativeValue(*target.implicit);
   }
   for (std::size_t index = 0; index < arguments.size(); ++index) {
-    const auto argument =
-        EncodeCallbackArgument(instance, function, index + hidden, arguments[index]);
+    const auto argument = EncodeCallbackArgument(instance, function, index + hidden,
+                                                 arguments[index], encoded[index + hidden]);
     if (!argument) {
       return std::unexpected(argument.error());
     }
-    encoded[index + hidden] = *argument;
   }
-  const auto omitted = values.subspan(hidden, plan->logical - plan->supplied);
+  const auto omitted = values.subspan(hidden, plan.logical - plan.supplied);
   if (const auto completed =
-          CompleteCallableArguments(heap, instance, function, *plan, encoded, omitted);
+          CompleteCallableArguments(heap, instance, function, plan, encoded, omitted);
       !completed) {
     return std::unexpected(completed.error());
   }
   return InvokeNativeTarget(execution, function, encoded);
+}
+
+[[clang::noinline]] std::expected<Value, ExecutionStatus> InvokeCapturedCallable(
+    NativeExecution& execution,
+    const NativeResolvedCallable& callback,
+    std::span<const Value> arguments) {
+  auto origin = NativeInstance::Borrow(*callback.state);
+  const NativeInstanceScope scope(execution, origin);
+  return InvokeResolvedNativeCallable(execution, callback, arguments);
+}
+
+}  // namespace
+
+std::expected<Value, ExecutionStatus> InvokeResolvedNativeCallable(
+    NativeExecution& execution,
+    const NativeResolvedCallable& callback,
+    std::span<const Value> arguments) {
+  const auto& function = *callback.function;
+  const auto& target = callback.target;
+  const auto hidden = target.implicit ? 1U : 0U;
+  const auto& instance = execution.instance();
+  if (arguments.empty() && function.nullary_entry != nullptr) {
+    // 此入口只为零显式实参签名生成，解析 callable 后无需再制定缺省参数计划。
+    const auto output =
+        function.nullary_entry(&execution, target.implicit ? target.implicit->AsObject() : nullptr);
+    const auto status = static_cast<ExecutionStatus>(DecodeNativeNullaryStatus(output));
+    return internal::DecodeNativeCallResult(instance, function, DecodeNativeNullaryValue(output),
+                                            status);
+  }
+  const auto plan = PlanCallableArguments(function, arguments.size(), hidden);
+  if (!plan) {
+    return std::unexpected(plan.error());
+  }
+  if (function.parameter_count == 0) {
+    // 数量检查已排除实参和隐式接收者；没有需要编码、补缺省或保根的输入。
+    return InvokeNativeTarget(execution, function, {});
+  }
+  if (arguments.empty() && function.parameter_count == hidden) {
+    const auto input = EncodeNativeValue(*target.implicit);
+    return InvokeNativeTarget(execution, function, std::span(&input, 1));
+  }
+  constexpr std::size_t kInlineScalarArguments = 2;
+  if (!arguments.empty() && arguments.size() <= kInlineScalarArguments &&
+      function.parameter_count == hidden + arguments.size() &&
+      std::ranges::none_of(arguments, &Value::IsReference)) {
+    // 短标量回调不需要根槽；隐式接收者由调用方的 callable 保活。
+    std::array<NativeValue, kInlineScalarArguments + 1> input;
+    const auto encoded = std::span(input).first(function.parameter_count);
+    if (target.implicit) {
+      encoded.front() = EncodeNativeValue(*target.implicit);
+    }
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+      const auto argument = EncodeCallbackArgument(instance, function, index + hidden,
+                                                   arguments[index], encoded[index + hidden]);
+      if (!argument) {
+        return std::unexpected(argument.error());
+      }
+    }
+    return InvokeNativeTarget(execution, function, encoded);
+  }
+  return InvokeBufferedCallable(execution, callback, arguments, *plan);
 }
 
 namespace {
@@ -704,9 +819,10 @@ std::expected<Value, ExecutionStatus> InvokeNativeCallable(NativeExecution& exec
   if (!callback) {
     return std::unexpected(callback.error());
   }
-  auto origin = NativeInstance::Borrow(*callback->state);
-  const NativeInstanceScope scope(execution, origin);
-  return InvokeResolvedNativeCallable(execution, *callback, arguments);
+  if (callback->state == execution.instance().state().front().AsObject()) {
+    return InvokeResolvedNativeCallable(execution, *callback, arguments);
+  }
+  return InvokeCapturedCallable(execution, *callback, arguments);
 }
 
 std::expected<Value, ExecutionStatus> internal::BoxNativeEnumResult(const NativeInstance& instance,
@@ -752,44 +868,42 @@ extern "C" std::uint8_t vela_native_v1_call_indirect(NativeExecution* execution,
   if (!resolved) {
     return static_cast<std::uint8_t>(resolved.error());
   }
-  auto origin = NativeInstance::Borrow(*resolved->state);
-  const NativeInstanceScope scope(*execution, origin);
-  const auto input = std::span(arguments, count + 1);
-  const auto& target = resolved->target;
-  const auto hidden = target.implicit ? 1U : 0U;
-  if (target.implicit) {
-    input.front() = EncodeNativeValue(*target.implicit);
+  // 闭包的 managed 环境已由调用方保根；同一实例不需要再登记程序根或切换上下文。
+  if (resolved->state == instance.state().front().AsObject()) {
+    return InvokeEncodedCallable(*execution, *resolved, arguments, count, result);
   }
-  const auto& function = origin.image().function(target.function);
-  const auto supplied = input.subspan(1 - hidden);
-  const auto plan = PlanCallableArguments(function, count, hidden);
-  if (!plan) {
-    return ToNativeStatus(plan.error());
+  return InvokeCapturedEncodedCallable(*execution, *resolved, arguments, count, result);
+}
+
+extern "C" std::uint8_t vela_native_v1_call_nullary(NativeExecution* execution,
+                                                    HeapObject* callable,
+                                                    NativeValue* result) {
+  const auto& instance = execution->instance();
+  const auto resolved = ResolveCallableInDomain(Domain(instance), Value::Object(callable));
+  if (!resolved) {
+    return ToNativeStatus(resolved.error());
   }
-  if (!plan->has_defaults && supplied.size() == plan->logical) {
-    return function.entry(execution, supplied.data(), supplied.size(), result);
+  NativeValue implicit;
+  if (resolved->state == instance.state().front().AsObject()) {
+    return InvokeEncodedCallable(*execution, *resolved, &implicit, 0, result);
   }
-  constexpr std::size_t kInlineArguments = 8;
-  auto& heap = execution->isolate().heap();
-  NativeBuffer<Value, kInlineArguments> omitted(heap, plan->logical - plan->supplied);
-  if (!omitted.IsAllocated()) {
-    return ToNativeStatus(ExecutionStatus::OutOfMemory);
+  return InvokeCapturedEncodedCallable(*execution, *resolved, &implicit, 0, result);
+}
+
+extern "C" std::uint8_t vela_native_v1_call_dispatched_nullary(NativeExecution* execution,
+                                                               HeapObject* callable,
+                                                               NativeNullaryDispatch dispatch,
+                                                               NativeValue* result) {
+  const auto& instance = execution->instance();
+  const auto resolved = ResolveCallableInDomain(Domain(instance), Value::Object(callable));
+  if (!resolved) {
+    return ToNativeStatus(resolved.error());
   }
-  const auto omitted_values = omitted.values();
-  std::uninitialized_value_construct_n(omitted_values.data(), omitted_values.size());
-  const RootRange roots(heap, omitted_values.data(), omitted_values.size(), std::nullopt);
-  NativeBuffer<NativeValue, kInlineArguments> completed(heap, function.parameter_count);
-  if (!completed.IsAllocated()) {
-    return ToNativeStatus(ExecutionStatus::OutOfMemory);
+  NativeValue implicit;
+  if (resolved->state == instance.state().front().AsObject()) {
+    return InvokeEncodedCallable(*execution, *resolved, &implicit, 0, result, dispatch);
   }
-  const auto values = completed.values();
-  std::ranges::copy(supplied, values.begin());
-  if (const auto filled =
-          CompleteCallableArguments(heap, origin, function, *plan, values, omitted_values);
-      !filled) {
-    return ToNativeStatus(filled.error());
-  }
-  return function.entry(execution, values.data(), values.size(), result);
+  return InvokeCapturedEncodedCallable(*execution, *resolved, &implicit, 0, result, dispatch);
 }
 
 extern "C" std::uint8_t vela_native_v1_call_virtual(NativeExecution* execution,

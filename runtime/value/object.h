@@ -20,6 +20,10 @@
 
 namespace vela::runtime {
 
+namespace reactive_internal {
+struct DependencyStorage;
+}
+
 class Isolate;
 class ReactiveList;
 class ReactiveListJournal;
@@ -186,6 +190,7 @@ enum class ObjectKind : std::uint8_t {
   NativeProgram,
   Reflection,
   ReactiveList,
+  ReactiveDependency,
 };
 
 struct CollectionLayout;
@@ -324,17 +329,22 @@ struct HeapObject final {
   friend class Heap;
   friend class ReactiveList;
   friend class ReactiveListJournal;
+  friend class ReactiveSources;
+  friend struct reactive_internal::DependencyStorage;
   friend class StringObject;
   friend struct NativeMemoryLayout;
   friend class InstanceMigration;
   friend void* HostObjectPointer(const HeapObject& object) noexcept;
   friend std::span<std::byte> ObjectFieldStorage(HeapObject& object) noexcept;
   friend std::span<const std::byte> ObjectFieldStorage(const HeapObject& object) noexcept;
+  friend std::span<std::byte> InlineObjectFieldStorage(HeapObject& object) noexcept;
+  friend std::span<const std::byte> InlineObjectFieldStorage(const HeapObject& object) noexcept;
 
   ObjectKind kind = ObjectKind::Instance;
   std::uint8_t mark_bit = 0;
   std::uint8_t size_class = 0;
   // 零表示没有内联字段；普通实例复用尾部元数据槽，可调用环境保留该槽。
+  // ReactiveDependency 不含内联字段，在此保存依赖 kind 与成功读集标记。
   std::uint8_t inline_field_offset = 0;
   std::uint32_t allocation_size = 0;
   const ClassLayout* layout = nullptr;
@@ -346,6 +356,8 @@ struct HeapObject final {
   };
   // length：String 为 UTF-8 字节数，MutableString 为已用字节数，Array/ValueSlots
   // 为元素数，ByteArray/ByteData 为可见字节数；native callable 的 Instance 为函数编号。
+  // 非 callable Instance 和 ReactiveList 保存一基的弱源句柄，零表示尚未登记。
+  // ReactiveDependency 与 auxiliary_length 共同保存收集世代的两个字。
   // Collection 的大小存于尾部 CollectionStorage，其他 kind 不使用本槽。
   std::uint32_t length = 0;
   // 字符串逻辑长度、内联实例的物理字段数或新构造 Host 的内联载荷字节数。
@@ -370,7 +382,8 @@ struct HeapObject final {
   // native_payload：reloadable Instance 持有 InstanceStorage；native callable 借用
   // NativeProgram 对象；Timer、CancellationToken 分别拥有对应句柄；
   // ValueSlots 拥有 Value 数组；NativeProgram 拥有 NativeProgramState；ByteData 借用
-  // 其保根 ByteArray 中的固定字节地址。其他 kind 不使用。
+  // 其保根 ByteArray 中的固定字节地址；ReactiveDependency 借用稳定源记录。
+  // 其他 kind 不使用。
   // Future/Completer 的内部句柄位于对象头之后；实例字段块与 callable 环境互斥。
   // Heap 按 kind 追踪引用并销毁其拥有的存储。
   void SetNativePayload(void* payload) noexcept { SetTypeMetadata(payload); }

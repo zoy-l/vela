@@ -28,6 +28,7 @@ class NativeImageData final {
            (functions_.size() * sizeof(runtime::NativeFunctionDescription));
   }
   void BindEntries(std::span<const runtime::NativeEntry> entries,
+                   std::span<const runtime::NativeNullaryEntry> nullary_entries,
                    std::span<const runtime::NativeReflectionEntry> reflection_entries,
                    std::span<const runtime::NativeTypedEntry> typed_entries,
                    std::span<const runtime::NativeIntegerCallback> callbacks);

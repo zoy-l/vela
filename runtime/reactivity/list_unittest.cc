@@ -82,7 +82,7 @@ TEST_F(ReactiveListTest, IndependentIdentityRejectsArrayAccessAndKeepsVersionsAt
     EXPECT_EQ(ReactiveList::Structure(list), 0U);
     const auto observed = isolate_.reactivity().ObserveSource(list, {});
     ASSERT_TRUE(observed);
-    EXPECT_EQ(observed->version, 1U);
+    EXPECT_EQ(isolate_.reactivity().SourceVersion(list, {})->version, 1U);
     ASSERT_TRUE(ReactiveList::Push(isolate_, list, Value::Integer(4)));
     const auto advanced = isolate_.reactivity().SourceVersion(list, {});
     ASSERT_TRUE(advanced);

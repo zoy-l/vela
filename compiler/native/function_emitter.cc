@@ -16,6 +16,7 @@
 #include "compiler/native/native_roots.h"
 #include "compiler/native/native_values.h"
 #include "compiler/native/root_store_optimizer.h"
+#include "compiler/native/stack_emitter.h"
 #include "compiler/native/struct_values.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_symbols.h"
@@ -902,8 +903,13 @@ std::expected<void, std::string> FunctionEmitter::EmitIntegerCallback() {
       builder_.getPtrTy(),
       ByteAddress(control, offsetof(runtime::NativeControlState, host_execution)));
   Check(builder_.CreateIsNull(active), ExecutionStatus::InvalidEntry);
-  Check(builder_.CreateICmpUGT(builder_.CreatePtrToInt(position, word), limit),
-        ExecutionStatus::StackOverflow);
+  auto* ready = llvm::BasicBlock::Create(context, "stack.ready", body_);
+  auto* grow = llvm::BasicBlock::Create(context, "stack.grow", body_);
+  builder_.CreateCondBr(builder_.CreateICmpUGT(builder_.CreatePtrToInt(position, word), limit),
+                        ready, grow, llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.SetInsertPoint(grow);
+  EmitStackGrowth(module_, *body_, builder_, NativeStackContext::Callback);
+  builder_.SetInsertPoint(ready);
   slots_.resize(source_.register_count);
   for (std::size_t index = 0; index < slots_.size(); ++index) {
     const auto& type = source_.value_types[index];
@@ -1125,7 +1131,7 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       facts.arrays.element_bits = array_access.element_bits;
     }
   }
-  if (tier == NativeCodeTier::Optimized) {
+  if (program.native_mode == NativeProgramMode::Closed || tier == NativeCodeTier::Optimized) {
     // 规范 IR 复用调用计划；逃逸改写后的寄存器与指令位置必须重新分析。
     facts.direct_calls =
         ProjectCallTargets(function, program, calls, function_index, escape.origins);

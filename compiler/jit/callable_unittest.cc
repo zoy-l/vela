@@ -1,5 +1,6 @@
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <span>
@@ -60,6 +61,90 @@ struct JitCallableTest : public testing::TestWithParam<NativeCodeTier> {
 
 void CollectCallbackInputs(runtime::NativeContext& context) noexcept {
   context.isolate().heap().Collect();
+}
+
+TEST_P(JitCallableTest, NullaryEntriesPreserveFullPayloadKindsAndFailureStatus) {
+  const auto published = Publish(R"(
+export func integer(): int { return -9223372036854775807; }
+export func decimal(): double { return -0.0; }
+export func boolean(): bool { return true; }
+export func nullable(): int? { return null; }
+export func empty(): void {}
+export func failing(): int { let zero = 0; return 42 / zero; }
+)");
+  ASSERT_TRUE(published) << published.error();
+  auto& dispatch = isolate_.native_dispatch();
+  const std::array names{"integer", "decimal", "boolean", "nullable", "empty"};
+  const std::array expected{
+      runtime::Value::Integer(-9223372036854775807LL),
+      runtime::Value::Double(-0.0),
+      runtime::Value::Boolean(true),
+      runtime::Value::Null(),
+      runtime::Value::Null(),
+  };
+  for (std::size_t index = 0; index < names.size(); ++index) {
+    SCOPED_TRACE(names[index]);
+    const auto selected = dispatch.FindEntry("main.vela", names[index]);
+    ASSERT_TRUE(selected);
+    const auto target = selected->Resolve();
+    ASSERT_TRUE(target);
+    auto instance = runtime::NativeInstance::Borrow(*target->state);
+    runtime::NativeExecution execution(instance);
+    const auto entry = instance.image().function(target->function).nullary_entry;
+    ASSERT_NE(entry, nullptr);
+    const auto returned = entry(&execution, nullptr);
+    EXPECT_EQ(runtime::DecodeNativeNullaryStatus(returned),
+              runtime::ToNativeStatus(ExecutionStatus::Returned));
+    const auto output = runtime::DecodeNativeNullaryValue(returned);
+    const auto encoded = runtime::EncodeNativeValue(expected[index]);
+    EXPECT_EQ(output.kind, encoded.kind);
+    EXPECT_EQ(output.payload, encoded.payload);
+    EXPECT_EQ(runtime::DecodeNativeNullaryStatus(entry(nullptr, nullptr)),
+              runtime::ToNativeStatus(ExecutionStatus::InvalidIsolate));
+  }
+  const auto failing = dispatch.FindEntry("main.vela", "failing");
+  ASSERT_TRUE(failing);
+  const auto target = failing->Resolve();
+  ASSERT_TRUE(target);
+  auto instance = runtime::NativeInstance::Borrow(*target->state);
+  runtime::NativeExecution execution(instance);
+  const auto failed =
+      instance.image().function(target->function).nullary_entry(&execution, nullptr);
+  EXPECT_EQ(runtime::DecodeNativeNullaryStatus(failed),
+            runtime::ToNativeStatus(ExecutionStatus::DivisionByZero));
+  EXPECT_TRUE(execution.HasException());
+}
+
+TEST_P(JitCallableTest, NullaryCallbacksBoxValuesAndKeepCapturedRootsAcrossCollection) {
+  ASSERT_TRUE(
+      isolate_.RegisterNative(runtime::NativeFunction::Bind<CollectCallbackInputs>("collect")));
+  const auto published = Publish(R"(
+external func collect(): void;
+struct Point { x: int; }
+enum Choice { first, second }
+class Box {
+  value: int = 42;
+  read(): Box { collect(); return this; }
+}
+export func main(): int {
+  const box = Box();
+  const object: () => Box = box.read;
+  const point: () => Point = () => { collect(); return Point(x: box.value); };
+  const choice: () => Choice = () => { collect(); return Choice.second; };
+  const text: () => string = () => { collect(); return 'value: ${box.value}'; };
+  const erased: () => dynamic = () => { collect(); return box; };
+  const maybe: () => Box? = () => { collect(); return box; };
+  const result: dynamic = erased();
+  const optional = maybe();
+  if (object().value != 42 || point().x != 42 || choice() != Choice.second ||
+      text() != 'value: 42' || result.value != 42 || optional == null) { return -1; }
+  return optional.value;
+}
+)");
+  ASSERT_TRUE(published) << published.error();
+  const auto main = isolate_.native_dispatch().FindEntry("main.vela", "main");
+  ASSERT_TRUE(main);
+  ASSERT_TRUE(test::ReturnsInteger(*main, 42));
 }
 
 std::expected<runtime::HostRoot, ExecutionStatus> CreateForeignIntegerArray(

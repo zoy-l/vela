@@ -121,7 +121,7 @@ std::expected<ReactiveReadBinding, ExecutionStatus> ReactiveReadBinding::Create(
   heap.WriteRootBarrier(std::span(retained).last(1));
   Store(heap, *subscription, WatchStorageField::Computation, retained[2]);
   Store(heap, *computation, ComputedStorageField::Function, read);
-  const auto observed = context.ObserveSource(*computation, {});
+  const auto observed = context.ObserveComputationSource(*computation);
   if (!observed) {
     return std::unexpected(observed.error());
   }

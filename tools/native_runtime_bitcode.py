@@ -1,4 +1,4 @@
-"""Embed canonical runtime query implementations for native AOT inlining."""
+"""Embed canonical runtime helper implementations for native AOT inlining."""
 
 from __future__ import annotations
 
@@ -93,14 +93,14 @@ def depfile_escape(path: Path) -> str:
 
 def embedded_header(data: bytes, roots: list[str], identity: str) -> str:
     lines = ["#pragma once", "", "#include <array>", "#include <string_view>", "",
-             "namespace vela::compiler::native::query_resource {", "",
+             "namespace vela::compiler::native::helper_resource {", "",
              f"inline constexpr std::array<char, {len(data)}> kBitcode = {{"]
     for index in range(0, len(data), 16):
         lines.append("    " + ", ".join(f"'\\x{value:02x}'" for value in data[index:index + 16]) + ",")
     lines += ["};", "", f"inline constexpr std::array<std::string_view, {len(roots)}> kRoots = {{"]
     lines += ["    " + json.dumps(value) + "," for value in roots]
     lines += ["};", "", "inline constexpr std::string_view kBuildIdentity = "
-              + json.dumps(identity) + ";", "", "}  // namespace vela::compiler::native::query_resource", ""]
+              + json.dumps(identity) + ";", "", "}  // namespace vela::compiler::native::helper_resource", ""]
     return "\n".join(lines)
 
 
@@ -114,20 +114,20 @@ def build(arguments: argparse.Namespace) -> None:
     dependencies = {database, compiler, arguments.linker.resolve(strict=True),
                     arguments.extractor.resolve(strict=True), Path(__file__).resolve()}
     objects = []
-    with tempfile.TemporaryDirectory(prefix="vela-query-bitcode-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="vela-runtime-bitcode-") as temporary:
         work = Path(temporary)
         for index, source in enumerate(sources):
             entry, = [entry for entry in entries
                        if (Path(entry["directory"]) / entry["file"]).resolve() == source]
             directory = Path(entry["directory"])
-            bitcode = work / f"query-{index}.bc"
-            includes = work / f"query-{index}.d"
+            bitcode = work / f"helper-{index}.bc"
+            includes = work / f"helper-{index}.d"
             subprocess.run(bitcode_command(entry, compiler, bitcode, includes),
                            cwd=directory, check=True)
             dependencies.update(dependency_paths(includes.read_text(encoding="utf-8"), directory))
             objects.append(bitcode)
         linked = work / "linked.bc"
-        selected = work / "queries.bc"
+        selected = work / "helpers.bc"
         subprocess.run([str(arguments.linker), *map(str, objects), "-o", str(linked)], check=True)
         subprocess.run([str(arguments.extractor), "--recursive",
                         *["--func=" + name for name in arguments.root], str(linked),

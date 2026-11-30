@@ -40,14 +40,26 @@ struct InstanceStorage final {
   }
 };
 
-// 固定布局字段紧接对象头；可重载实例借用独立字段块，地址不得跨安全点保存。
+// 调用者已证明内联布局；字段视图借用拥有者，不跨对象生命周期保存。
+[[nodiscard]] inline std::span<std::byte> InlineObjectFieldStorage(HeapObject& object) noexcept {
+  const auto header = std::as_writable_bytes(std::span(&object, 1));
+  return {header.subspan(object.inline_field_offset).data(),
+          FieldStorage::Size(object.auxiliary_length)};
+}
+
+[[nodiscard]] inline std::span<const std::byte> InlineObjectFieldStorage(
+    const HeapObject& object) noexcept {
+  const auto header = std::as_bytes(std::span(&object, 1));
+  return {header.subspan(object.inline_field_offset).data(),
+          FieldStorage::Size(object.auxiliary_length)};
+}
+
+// 可重载实例借用独立字段块，地址不得跨可能迁移字段的安全点保存。
 [[nodiscard]] inline std::span<std::byte> ObjectFieldStorage(HeapObject& object) noexcept {
   if (object.layout->storage() == ClassStorage::Reloadable) {
     return static_cast<InstanceStorage*>(object.native_payload())->fields();
   }
-  const auto header = std::as_writable_bytes(std::span(&object, 1));
-  return {header.subspan(object.inline_field_offset).data(),
-          FieldStorage::Size(object.auxiliary_length)};
+  return InlineObjectFieldStorage(object);
 }
 
 [[nodiscard]] inline std::span<const std::byte> ObjectFieldStorage(
@@ -55,9 +67,7 @@ struct InstanceStorage final {
   if (object.layout->storage() == ClassStorage::Reloadable) {
     return static_cast<const InstanceStorage*>(object.native_payload())->fields();
   }
-  const auto header = std::as_bytes(std::span(&object, 1));
-  return {header.subspan(object.inline_field_offset).data(),
-          FieldStorage::Size(object.auxiliary_length)};
+  return InlineObjectFieldStorage(object);
 }
 
 }  // namespace vela::runtime

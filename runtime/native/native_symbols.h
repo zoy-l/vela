@@ -9,6 +9,13 @@ inline constexpr std::string_view kNativeFieldCachesSymbol = "vela_native_v10_fi
 inline constexpr std::string_view kNativeLoadGlobalSymbol = "vela_native_v33_load_global";
 inline constexpr std::string_view kNativeNewArraySymbol = "vela_native_v10_new_array";
 inline constexpr std::string_view kNativeNewReactiveListSymbol = "vela_native_v1_new_reactive_list";
+inline constexpr std::string_view kNativeReadComputedSymbol = "vela_native_v1_read_computed";
+inline constexpr std::string_view kNativeReadComputedFieldSymbol =
+    "vela_native_v1_read_computed_field";
+inline constexpr std::string_view kNativeReadSignalFieldSymbol = "vela_native_v1_read_signal_field";
+inline constexpr std::string_view kNativeWriteSignalFieldSymbol =
+    "vela_native_v1_write_signal_field";
+inline constexpr std::string_view kNativeUpdateClosureSymbol = "vela_native_v1_update_closure";
 inline constexpr std::string_view kNativePushRecordSymbol = "vela_native_v1_push_record";
 inline constexpr std::string_view kNativeNewCallableSymbol = "vela_native_v10_new_callable";
 inline constexpr std::string_view kNativeNewObjectSymbol = "vela_native_v10_new_object";
@@ -44,6 +51,9 @@ inline constexpr std::string_view kNativeStringAffixSymbol = "vela_native_v1_str
 inline constexpr std::string_view kNativeReflectionInvokeSymbol =
     "vela_native_v12_reflection_invoke";
 inline constexpr std::string_view kNativeCallIndirectSymbol = "vela_native_v1_call_indirect";
+inline constexpr std::string_view kNativeCallNullarySymbol = "vela_native_v1_call_nullary";
+inline constexpr std::string_view kNativeCallDispatchedNullarySymbol =
+    "vela_native_v1_call_dispatched_nullary";
 inline constexpr std::string_view kNativeCallVirtualV1Symbol = "vela_native_v1_call_virtual";
 inline constexpr std::string_view kNativeCatchSymbol = "vela_native_v1_catch";
 inline constexpr std::string_view kNativeCompareStringsSymbol = "vela_native_v2_compare_strings";
@@ -54,6 +64,10 @@ inline constexpr std::string_view kNativeFailureSymbol = "vela_native_v1_failure
 inline constexpr std::string_view kNativeUnrootedFailureSymbol = "vela_native_v1_unrooted_failure";
 inline constexpr std::string_view kNativeFrameReleaseSymbol = "vela_native_v1_frame_release";
 inline constexpr std::string_view kNativeFrameStorageSymbol = "vela_native_v1_frame_storage";
+inline constexpr std::string_view kNativeGrowStackSymbol = "vela_native_v1_grow_stack";
+inline constexpr std::string_view kNativeGrowHostStackSymbol = "vela_native_v1_grow_host_stack";
+inline constexpr std::string_view kNativeGrowCallbackStackSymbol =
+    "vela_native_v1_grow_callback_stack";
 inline constexpr std::string_view kNativeHasExceptionSymbol = "vela_native_v1_has_exception";
 inline constexpr std::string_view kNativeInterpolateSymbol = "vela_native_v1_interpolate";
 inline constexpr std::string_view kNativeNewCollectionSymbol = "vela_native_v1_new_collection";

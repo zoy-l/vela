@@ -305,23 +305,9 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
   function_ = RecordType<NativeFunctionDescription>(
       "vela.function",
       std::to_array<llvm::Type*>({
-          text_,
-          text_,
-          table_,
-          table_,
-          pointer_,
-          pointer_,
-          pointer_,
-          pointer_,
-          pointer_,
-          wide_,
-          word_,
-          word_,
-          word_,
-          word_,
-          word_,
-          word_,
-          function_identity_,
+          text_,    text_,    table_,   table_,   pointer_, pointer_,
+          pointer_, pointer_, pointer_, pointer_, wide_,    word_,
+          word_,    word_,    word_,    word_,    word_,    function_identity_,
           pointer_,
       }),
       std::array{
@@ -330,6 +316,7 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           offsetof(NativeFunctionDescription, parameters),
           offsetof(NativeFunctionDescription, locations),
           offsetof(NativeFunctionDescription, entry),
+          offsetof(NativeFunctionDescription, nullary_entry),
           offsetof(NativeFunctionDescription, reflection_entry),
           offsetof(NativeFunctionDescription, typed_entry),
           offsetof(NativeFunctionDescription, host_entry_selector),
@@ -713,6 +700,8 @@ llvm::Constant* ImageEmitter::Functions(std::span<const NativeFunctionDescriptio
             CallParameters(function.parameters.values()),
             Table(location_, locations, ImageDataKind::Source),
             entry,
+            entries.nullary[index] == nullptr ? llvm::Constant::getNullValue(pointer_)
+                                              : entries.nullary[index],
             entries.reflection[index] == nullptr ? llvm::Constant::getNullValue(pointer_)
                                                  : entries.reflection[index],
             llvm::Constant::getNullValue(pointer_),

@@ -92,6 +92,7 @@ void ApplyCodeReuse(native::NativeModule& generated,
 
 struct ImageEntrySymbols final {
   std::string boxed;
+  std::string nullary;
   std::string reflection;
   std::string typed;
   std::string integer_callback;
@@ -104,8 +105,10 @@ std::vector<ImageEntrySymbols> EntrySymbols(const native::NativeModule& generate
     const auto* entry = generated.entry_functions[index];
     const auto reused = !reuse_plan.reused.empty() && reuse_plan.reused[index] != 0;
     const auto* callback = generated.integer_callbacks[index];
+    const auto* nullary = generated.nullary_functions[index];
     entry_symbols.push_back({
         .boxed = reused ? std::string() : entry->getName().str(),
+        .nullary = reused || nullary == nullptr ? std::string() : nullary->getName().str(),
         .reflection =
             reused ? std::string() : generated.reflection_functions[index]->getName().str(),
         .typed = reused ? std::string() : generated.typed_functions[index]->getName().str(),
@@ -147,6 +150,9 @@ llvm::Expected<llvm::orc::SymbolMap> LookupImageSymbols(
       requested.insert(interned.Get(symbol.boxed));
       requested.insert(interned.Get(symbol.reflection));
       requested.insert(interned.Get(symbol.typed));
+      if (!symbol.nullary.empty()) {
+        requested.insert(interned.Get(symbol.nullary));
+      }
       if (!symbol.integer_callback.empty()) {
         requested.insert(interned.Get(symbol.integer_callback));
       }
@@ -174,6 +180,7 @@ const runtime::NativeImage* BindImageEntries(BatchSymbols& interned,
                                              const llvm::orc::SymbolMap& resolved,
                                              const CodeReuseCache* reuse) {
   std::vector<runtime::NativeEntry> addresses;
+  std::vector<runtime::NativeNullaryEntry> nullary_addresses;
   std::vector<runtime::NativeReflectionEntry> reflection_addresses;
   std::vector<runtime::NativeTypedEntry> typed_addresses;
   std::vector<runtime::NativeIntegerCallback> callbacks;
@@ -192,6 +199,15 @@ const runtime::NativeImage* BindImageEntries(BatchSymbols& interned,
                                                    : resolved.find(interned.Get(symbol.typed))
                                                          ->second.getAddress()
                                                          .toPtr<runtime::NativeTypedEntry>());
+    runtime::NativeNullaryEntry nullary = nullptr;
+    if (symbol.boxed.empty()) {
+      nullary = reuse->sources[index].nullary_entry;
+    } else if (!symbol.nullary.empty()) {
+      nullary = resolved.find(interned.Get(symbol.nullary))
+                    ->second.getAddress()
+                    .toPtr<runtime::NativeNullaryEntry>();
+    }
+    nullary_addresses.push_back(nullary);
     runtime::NativeIntegerCallback callback = nullptr;
     if (symbol.boxed.empty()) {
       callback = reuse->sources[index].integer_callback;
@@ -202,7 +218,8 @@ const runtime::NativeImage* BindImageEntries(BatchSymbols& interned,
     }
     callbacks.push_back(callback);
   }
-  image_data.BindEntries(addresses, reflection_addresses, typed_addresses, callbacks);
+  image_data.BindEntries(addresses, nullary_addresses, reflection_addresses, typed_addresses,
+                         callbacks);
   return image_data.image();
 }
 

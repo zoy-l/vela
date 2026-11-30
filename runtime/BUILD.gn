@@ -52,10 +52,10 @@ source_set("runtime") {
     "//include/vela/host.h",
     "//include/vela/native_values.h",
     "//include/vela/objects.h",
-    "//include/vela/reactivity.h",
     "//include/vela/reactive_binding.h",
     "//include/vela/reactive_list.h",
     "//include/vela/reactive_list_subscription.h",
+    "//include/vela/reactivity.h",
     "//include/vela/reflection.h",
     "//include/vela/regexp.h",
     "//include/vela/runtime.h",
@@ -103,13 +103,14 @@ source_set("runtime") {
     "heap/heap.cc",
     "heap/heap.h",
     "heap/heap_array.cc",
-    "heap/heap_reactive_list.cc",
     "heap/heap_bytes.cc",
     "heap/heap_collection.cc",
     "heap/heap_exception.cc",
     "heap/heap_host_object.cc",
     "heap/heap_instance.cc",
     "heap/heap_native_program.cc",
+    "heap/heap_reactive_dependency.cc",
+    "heap/heap_reactive_list.cc",
     "heap/heap_regexp.cc",
     "heap/heap_string.cc",
     "heap/heap_string_case.cc",
@@ -159,6 +160,8 @@ source_set("runtime") {
     "library/random.h",
     "library/standard_library.cc",
     "library/standard_library.h",
+    "native/dynamic_place.cc",
+    "native/dynamic_place.h",
     "native/handle_access.h",
     "native/host_async.cc",
     "native/host_async.h",
@@ -167,8 +170,6 @@ source_set("runtime") {
     "native/host_bytes.cc",
     "native/host_callback.h",
     "native/host_collection.cc",
-    "native/dynamic_place.cc",
-    "native/dynamic_place.h",
     "native/host_collection.h",
     "native/host_entry.cc",
     "native/host_entry.h",
@@ -232,7 +233,9 @@ source_set("runtime") {
     "native/native_operations.cc",
     "native/native_operations.h",
     "native/native_program_state.h",
+    "native/native_stack.cc",
     "native/native_stack.h",
+    "native/native_stack_internal.h",
     "native/native_symbols.h",
     "native/native_type.cc",
     "native/native_type.h",
@@ -242,11 +245,12 @@ source_set("runtime") {
     "native/native_version.h",
     "process/process_entry.cc",
     "process/process_entry.h",
-    "reactivity/context.cc",
     "reactivity/binding.cc",
     "reactivity/binding.h",
     "reactivity/binding_storage.h",
+    "reactivity/context.cc",
     "reactivity/context.h",
+    "reactivity/dependency_storage.h",
     "reactivity/graph.cc",
     "reactivity/graph.h",
     "reactivity/list.cc",
@@ -262,6 +266,8 @@ source_set("runtime") {
     "reactivity/native_fields.h",
     "reactivity/native_list.cc",
     "reactivity/native_list.h",
+    "reactivity/native_update.cc",
+    "reactivity/native_update.h",
     "reactivity/native_watch.cc",
     "reactivity/native_watch.h",
     "reactivity/sources.cc",
@@ -305,17 +311,22 @@ source_set("runtime") {
   if (target_os == "win") {
     sources += [
       "heap/block_page_memory_win.cc",
+      "native/native_stack_segment_win.cc",
       "native/native_stack_win.cc",
     ]
   } else if (target_os == "mac") {
     sources += [
       "heap/block_page_memory_posix.cc",
       "native/native_stack_mac.cc",
+      "native/native_stack_segment_posix.cc",
+      "native/native_stack_switch_mac.cc",
     ]
   } else {
     sources += [
       "heap/block_page_memory_posix.cc",
       "native/native_stack_linux.cc",
+      "native/native_stack_segment_posix.cc",
+      "native/native_stack_switch_linux.cc",
     ]
   }
 }
@@ -325,19 +336,23 @@ static_library("vela_runtime") {
   deps = [ ":runtime" ]
 }
 
-action("collection_query_bitcode") {
-  script = "//tools/native_query_bitcode.py"
+action("runtime_helpers_bitcode") {
+  script = "//tools/native_runtime_bitcode.py"
   deps = [ ":runtime" ]
-  _query_sources = [
+  _helper_sources = [
     "heap/heap_collection.cc",
+    "native/native_call.cc",
     "native/native_operations.cc",
+    "reactivity/native_computed.cc",
+    "reactivity/native_fields.cc",
+    "reactivity/native_update.cc",
   ]
 
   # GN exports the database during generation; the action tracks it in its
   # depfile.
-  inputs = _query_sources
-  outputs = [ "$target_gen_dir/native_collection_queries.h" ]
-  depfile = "$target_gen_dir/native_collection_queries.d"
+  inputs = _helper_sources
+  outputs = [ "$target_gen_dir/native_runtime_helpers.h" ]
+  depfile = "$target_gen_dir/native_runtime_helpers.d"
   _tool_suffix = ""
   if (host_os == "win") {
     _tool_suffix = ".exe"
@@ -358,7 +373,7 @@ action("collection_query_bitcode") {
     "--depfile",
     rebase_path(depfile, root_build_dir),
   ]
-  foreach(source, _query_sources) {
+  foreach(source, _helper_sources) {
     args += [
       "--source",
       rebase_path(source, root_build_dir),
@@ -370,6 +385,12 @@ action("collection_query_bitcode") {
             "vela_native_v1_string_collection_has",
             "vela_native_v1_integer_map_get",
             "vela_native_v1_string_map_get",
+            "vela_native_v1_call_nullary",
+            "vela_native_v1_call_dispatched_nullary",
+            "vela_native_v1_read_computed",
+            "vela_native_v1_read_signal_field",
+            "vela_native_v1_write_signal_field",
+            "vela_native_v1_update_closure",
           ]) {
     args += [
       "--root",
@@ -420,6 +441,7 @@ executable("runtime_tests") {
     "native/native_image_lifetime_unittest.cc",
     "native/native_instance_unittest.cc",
     "native/native_materialization_unittest.cc",
+    "native/native_stack_unittest.cc",
     "native/native_type_unittest.cc",
     "process/process_entry_unittest.cc",
     "reactivity/context_unittest.cc",

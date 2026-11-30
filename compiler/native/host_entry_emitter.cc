@@ -1,4 +1,5 @@
 #include "compiler/native/host_entry_emitter.h"
+#include "compiler/native/stack_emitter.h"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/ValueHandle.h>
@@ -39,6 +41,7 @@
 
 #include "base/builtin.h"
 #include "base/callable.h"
+#include "base/execution_limits.h"
 #include "base/execution_status.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
@@ -222,6 +225,30 @@ void EmitHostWrapper(llvm::Module& module,
                       {.function = static_cast<std::uint32_t>(index), .instruction = 0}));
   builder.CreateRet(builder.getInt8(runtime::kNativeHostEnter));
   builder.SetInsertPoint(available);
+  auto* stack_ready = llvm::BasicBlock::Create(context, "stack.ready", entry);
+  auto* stack_unavailable = llvm::BasicBlock::Create(context, "stack.unavailable", entry);
+  auto* stack_limit = builder.CreateLoad(
+      builder.getInt64Ty(), Address(builder, state, NativeMemoryLayout::kHostStackLimit));
+  auto* stack_position = builder.CreateIntrinsic(llvm::Intrinsic::frameaddress,
+                                                 {builder.getPtrTy()}, {builder.getInt32(0)});
+  // 整图完整内联后最多包含这些固定帧；在任何用户写入前预留预算。
+  const auto stack_bytes = kMaximumNativeStackBytes * runtime::kNativeHostTraceCapacity;
+  builder.CreateCondBr(
+      builder.CreateICmpUGT(builder.CreatePtrToInt(stack_position, builder.getInt64Ty()),
+                            builder.CreateAdd(stack_limit, builder.getInt64(stack_bytes))),
+      stack_ready, stack_unavailable, llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder.SetInsertPoint(stack_unavailable);
+  auto* logical_depth = builder.CreateLoad(builder.getInt64Ty(),
+                                           Address(builder, state, NativeMemoryLayout::kHostDepth));
+  auto* grow = llvm::BasicBlock::Create(context, "stack.grow", entry);
+  auto* overflow = llvm::BasicBlock::Create(context, "depth.exceeded", entry);
+  builder.CreateCondBr(builder.CreateICmpULT(logical_depth, builder.getInt64(kMaxCallFrames)), grow,
+                       overflow);
+  builder.SetInsertPoint(overflow);
+  builder.CreateRet(builder.getInt8(runtime::kNativeHostEnter));
+  builder.SetInsertPoint(grow);
+  EmitStackGrowth(module, *entry, builder, NativeStackContext::Host);
+  builder.SetInsertPoint(stack_ready);
   auto* globals_ready = llvm::BasicBlock::Create(context, "globals.ready", entry);
   llvm::Value* ready = builder.getTrue();
   const auto& parameter = source.value_types.front();

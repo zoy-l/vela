@@ -26,6 +26,7 @@
 #include "runtime/heap/intrusive_link_internal.h"
 #include "runtime/isolate/external_resources.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/list_storage.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
@@ -508,6 +509,9 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
       return;
     case ObjectKind::ReactiveList:
       MarkObject(*reactive_internal::List(object).backing);
+      return;
+    case ObjectKind::ReactiveDependency:
+      MarkObject(*reactive_internal::Dependency(object).owner);
       return;
     default:
       return;

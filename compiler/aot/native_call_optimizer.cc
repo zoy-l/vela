@@ -100,7 +100,7 @@ void DevirtualizeNativeCalls(ir::Program& program) {
       offsets.at(index) = static_cast<std::uint32_t>(code.size());
       auto instruction = function.instructions.at(index);
       const auto target = targets.at(index);
-      if (target) {
+      if (target && instruction.opcode == Opcode::CallIndirect) {
         if (target->mode == CallableMode::Closure || target->mode == CallableMode::BoundMethod) {
           const auto& callee = program.functions.at(target->function);
           BindClosureArguments(function, callee, instruction, target->mode, code);

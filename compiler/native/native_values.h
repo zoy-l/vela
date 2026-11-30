@@ -40,6 +40,7 @@ using Kind = SourceType::Kind;
 using Builder = llvm::IRBuilder<>;
 
 inline constexpr std::uint64_t kMaximumNativeStackBytes = 4096;
+inline constexpr char kClosedNullaryDispatchSymbol[] = "vela.closed.nullary.dispatch";
 
 // 叶入口的参数顺序为 execution、源参数、depth、可选递归 budget、result。
 struct LeafEntryLayout final {
@@ -107,6 +108,8 @@ llvm::Value* LoadNativeRequestBits(Builder& builder, llvm::Value* requests_addre
 llvm::Value* LoadNativeRequests(Builder& builder, llvm::Value* control);
 llvm::Value* HasNonnegative31ArrayRange(Builder& builder, llvm::Value* array);
 llvm::Value* EncodeValue(Builder& builder, llvm::Value* value, const SourceType& type);
+llvm::Type* NativeWideResultType(const llvm::Module& module);
+llvm::Value* EncodeNullaryResult(Builder& builder, llvm::Value* record, llvm::Value* status);
 llvm::Value* DecodeValue(Builder& builder, llvm::Value* record, const SourceType& type);
 llvm::ConstantInt* Status(Builder& builder, ExecutionStatus status);
 // 失败块直接返回原状态；成功块成为后续结果写入的插入点。
@@ -118,7 +121,9 @@ llvm::Value* Convert(Builder& builder,
                      llvm::Value* value,
                      const SourceType& source,
                      const SourceType& target);
-enum class NativeEntryContract : std::uint8_t { External, Reflection };
+enum class NativeEntryContract : std::uint8_t { External, Reflection, Nullary };
+bool CanUseNullaryEntry(const ir::Function& function);
+bool CanUseNullaryCall(const ir::Function& source, const ir::Instruction& instruction);
 struct ReflectionCallInputs final {
   llvm::Value* execution;
   llvm::Value* receiver;

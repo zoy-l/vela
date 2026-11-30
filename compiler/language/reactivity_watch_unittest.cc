@@ -12,6 +12,8 @@
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_image.h"
+#include "runtime/native/native_instance.h"
 #include "runtime/reactivity/context.h"
 #include "runtime/reactivity/graph.h"
 #include "runtime/value/value.h"
@@ -294,6 +296,92 @@ func verify(): int { return calls == 1 ? 42 : -1; }
   EXPECT_EQ(isolate.reactivity().graph()->edge_count(), 0U);
 }
 
+TEST(ReactiveWatchTest, DisposedReaderFailuresDoNotBecomeTheNextCallbacksException) {
+  runtime::Isolate isolate{1};
+  std::size_t errors = 0;
+  auto reported = ExecutionStatus::Returned;
+  isolate.scheduler().SetUnhandledErrorHandler([&](const runtime::Future& failure, auto) {
+    ++errors;
+    reported = failure.result().diagnostic.status;
+  });
+  const auto instance = test::CompileSource(R"(
+class Model { signal value: int = 0; }
+let first: WatchSubscription? = null;
+let second: WatchSubscription? = null;
+let third: WatchSubscription? = null;
+let calls = 0;
+func main(): int {
+  const model = Model();
+  first = Reactive.watch(() => {
+    const value = model.value;
+    if (value == 1) {
+      const active = first;
+      if (active != null) { active.dispose(); }
+      throw Error(message: 'discarded reader');
+    }
+    return value;
+  }, (current, previous) => { calls += 100; });
+  second = Reactive.watch(() => model.value, (current, previous) => {
+    const values: int[] = [];
+    calls += values[current];
+  });
+  third = Reactive.watch(() => model.value, (current, previous) => { calls++; });
+  Reactive.update(() => { model.value = 1; });
+  return 42;
+}
+func verify(): int { return calls == 1 ? 42 : -1; }
+)",
+                                            isolate);
+  ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
+  test::ExpectAnswer(*instance.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  EXPECT_EQ(errors, 1U);
+  EXPECT_EQ(reported, ExecutionStatus::IndexOutOfBounds);
+  test::ExpectInteger(*instance.instance, kAnswer, "verify");
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
+}
+
+TEST(ReactiveWatchTest, OneWaveKeepsIndependentClosedProgramsInTheirCapturedInstances) {
+  runtime::Isolate isolate{1};
+  const auto first = test::CompileSource(R"(
+class Model { signal value: int = 0; }
+let subscription: WatchSubscription? = null;
+let calls = 0;
+func main(): int {
+  const model = Model();
+  subscription = Reactive.watch(() => model.value, (current, previous) => { calls += current; });
+  Reactive.update(() => { model.value = 1; });
+  return 42;
+}
+func verify(): int { return calls == 1 ? 42 : -1; }
+)",
+                                         isolate);
+  const auto second = test::CompileSource(R"(
+class Other { signal value: int = 0; }
+let subscription: WatchSubscription? = null;
+let calls = 0;
+func main(): int {
+  const model = Other();
+  subscription = Reactive.watch(() => model.value, (current, previous) => { calls += current * 2; });
+  Reactive.update(() => { model.value = 1; });
+  return 42;
+}
+func verify(): int { return calls == 2 ? 42 : -1; }
+)",
+                                          isolate);
+  ASSERT_TRUE(first.Succeeded()) << frontend::DiagnosticsText(first.diagnostics);
+  ASSERT_TRUE(second.Succeeded()) << frontend::DiagnosticsText(second.diagnostics);
+  EXPECT_FALSE(first.instance->image().IsReloadable());
+  EXPECT_FALSE(second.instance->image().IsReloadable());
+  EXPECT_NE(&first.instance->code_identity(), &second.instance->code_identity());
+  test::ExpectAnswer(*first.instance);
+  test::ExpectAnswer(*second.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  test::ExpectInteger(*first.instance, kAnswer, "verify");
+  test::ExpectInteger(*second.instance, kAnswer, "verify");
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
+}
+
 TEST(ReactiveWatchTest, DisposingAnExecutingCallbackKeepsItsComputationRootedAcrossGc) {
   runtime::Isolate isolate{1};
   const auto instance = test::CompileSource(R"(
@@ -528,7 +616,7 @@ func main(): int {
   const leaf = Node(child: null, counter: counter);
   let root = leaf;
   if (root.total != 1) { return -1; }
-  for (let index = 1; index < 128; index++) {
+  for (let index = 1; index < 512; index++) {
     root = Node(child: root, counter: counter);
     if (root.total != index + 1) { return -2; }
   }
@@ -536,7 +624,7 @@ func main(): int {
   retained = target;
   subscription = Reactive.watch(() => target.total, (current, previous) => {
     calls++;
-    valid = valid && current == 129 && previous == 128 && counter.value == 256;
+    valid = valid && current == 513 && previous == 512 && counter.value == 1024;
   });
   Reactive.update(() => { leaf.value = 2; });
   return 42;
@@ -552,14 +640,157 @@ func dispose(): int {
   ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
   test::ExpectAnswer(*instance.instance);
   auto& graph = *isolate.reactivity().graph();
-  EXPECT_EQ(graph.observer_count(), 129U);
-  EXPECT_EQ(graph.edge_count(), 256U);
+  EXPECT_EQ(graph.observer_count(), 513U);
+  EXPECT_EQ(graph.edge_count(), 1024U);
   isolate.heap().Collect();
   EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
   test::ExpectInteger(*instance.instance, kAnswer, "verify");
   test::ExpectInteger(*instance.instance, kAnswer, "dispose");
   EXPECT_EQ(graph.observer_count(), 0U);
   EXPECT_EQ(graph.edge_count(), 0U);
+}
+
+TEST(ReactiveWatchTest, ActiveCachesIgnoreWritesOutsideTheirDependencyGraph) {
+  constexpr std::int64_t kReadCount = 100;
+  runtime::Isolate isolate;
+  const auto instance = test::CompileSource(R"(
+class Model {
+  signal value: int = 42;
+  signal unrelated: int = 0;
+  computed first = this.value;
+  computed second = this.first;
+}
+const model = Model();
+let subscription: WatchSubscription? = null;
+func main(): int {
+  subscription = Reactive.watch(() => model.second, (current, previous) => {});
+  return model.second;
+}
+func readAfterUnrelatedWrites(): int {
+  let sum = 0;
+  Reactive.update(() => {
+    for (let index = 0; index < 100; index++) {
+      model.unrelated++;
+      sum += model.second;
+    }
+  });
+  return sum;
+}
+)",
+                                            isolate);
+  ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
+  test::ExpectAnswer(*instance.instance);
+  auto& context = isolate.reactivity();
+  context.ResetStatistics();
+  test::ExpectInteger(*instance.instance, kAnswer * kReadCount, "readAfterUnrelatedWrites");
+  const auto statistics = context.statistics();
+  EXPECT_EQ(statistics.computed_evaluations, 0U);
+  EXPECT_EQ(statistics.dependency_checks, 0U);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
+}
+
+TEST(ReactiveWatchTest, ReadingInsideABatchAllowsAnotherInvalidationBeforeDelivery) {
+  runtime::Isolate isolate;
+  const auto instance = test::CompileSource(R"(
+let subscription: WatchSubscription? = null;
+let calls = 0;
+let valid = true;
+func main(): int {
+  signal value = 1;
+  computed doubled = value * 2;
+  computed result = doubled + 1;
+  subscription = Reactive.watch(() => result, (current, previous) => {
+    calls++;
+    valid = valid && current == 43 && previous == 3;
+  });
+  Reactive.update(() => {
+    value = 20;
+    valid = valid && result == 41;
+    value = 21;
+  });
+  return valid && calls == 0 ? 42 : -1;
+}
+func verify(): int { return valid && calls == 1 ? 42 : -1; }
+)",
+                                            isolate);
+  ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
+  test::ExpectAnswer(*instance.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  test::ExpectInteger(*instance.instance, kAnswer, "verify");
+}
+
+TEST(ReactiveWatchTest, DisposingOneRootPreservesSharedComputationsForTheOtherRoot) {
+  runtime::Isolate isolate(1);
+  const auto instance = test::CompileSource(R"(
+class Model { signal value: int = 1; computed doubled = this.value * 2; }
+const model = Model();
+let first: WatchSubscription? = null;
+let second: WatchSubscription? = null;
+let calls = 0;
+func main(): int {
+  first = Reactive.watch(() => model.doubled, (current, previous) => { calls += 100; });
+  second = Reactive.watch(() => model.doubled, (current, previous) => { calls++; });
+  const disposable = first;
+  if (disposable != null) { disposable.dispose(); }
+  Reactive.update(() => { model.value = 21; });
+  return 42;
+}
+func verify(): int { return calls == 1 && model.doubled == 42 ? 42 : -1; }
+func dispose(): int {
+  const disposable = second;
+  if (disposable != null) { disposable.dispose(); }
+  return 42;
+}
+)",
+                                            isolate);
+  ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
+  test::ExpectAnswer(*instance.instance);
+  auto& graph = *isolate.reactivity().graph();
+  EXPECT_EQ(graph.observer_count(), 2U);
+  EXPECT_EQ(graph.edge_count(), 2U);
+  isolate.heap().Collect();
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  test::ExpectInteger(*instance.instance, kAnswer, "verify");
+  test::ExpectInteger(*instance.instance, kAnswer, "dispose");
+  EXPECT_EQ(graph.observer_count(), 0U);
+  EXPECT_EQ(graph.edge_count(), 0U);
+}
+
+TEST(ReactiveWatchTest, CaughtCyclesAreCollectedEvenWhenTheirCachesContainSuccessfulValues) {
+  runtime::Isolate isolate(1);
+  const auto instance = test::CompileSource(R"(
+let subscription: WatchSubscription? = null;
+func main(): int {
+  signal cyclic = false;
+  let invoke: () => int = () => 0;
+  computed first: int {
+    try { return cyclic ? invoke() : 1; }
+    catch (error: Error) { return 0; }
+  }
+  computed second = first;
+  invoke = () => second;
+  subscription = Reactive.watch(() => second, (current, previous) => {});
+  Reactive.update(() => { cyclic = true; });
+  return 42;
+}
+func dispose(): int {
+  const disposable = subscription;
+  if (disposable != null) { disposable.dispose(); }
+  return 42;
+}
+)",
+                                            isolate);
+  ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
+  test::ExpectAnswer(*instance.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  auto& graph = *isolate.reactivity().graph();
+  EXPECT_EQ(graph.observer_count(), 3U);
+  EXPECT_EQ(graph.edge_count(), 4U);
+  test::ExpectInteger(*instance.instance, kAnswer, "dispose");
+  EXPECT_EQ(graph.observer_count(), 0U);
+  EXPECT_EQ(graph.edge_count(), 0U);
+  isolate.heap().Collect();
+  EXPECT_EQ(isolate.reactivity().source_owner_count(), 0U);
 }
 
 }  // namespace

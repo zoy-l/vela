@@ -1,4 +1,5 @@
 #include "runtime/native/native_stack.h"
+#include "runtime/native/native_stack_internal.h"
 
 #include <pthread.h>
 
@@ -12,6 +13,9 @@
 namespace vela::runtime {
 
 std::expected<NativeStackBounds, ExecutionStatus> CurrentNativeStackBounds() noexcept {
+  if (const auto* active = ActiveNativeStackBounds()) {
+    return *active;
+  }
   // 线程栈区在线程存活期间固定；与 Darwin 一样只缓存成功的查询。
   constinit thread_local NativeStackBounds bounds{};
   if (bounds.upper != 0) {

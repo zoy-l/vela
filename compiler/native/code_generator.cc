@@ -60,6 +60,7 @@
 #include "compiler/native/borrow_analysis.h"
 #include "compiler/native/call_loop_optimizer.h"
 #include "compiler/native/call_targets.h"
+#include "compiler/native/closure_update_specializer.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/field_access.h"
 #include "compiler/native/field_loop_optimizer.h"
@@ -78,7 +79,7 @@
 #include "compiler/native/recursive_inliner.h"
 #include "compiler/native/repeated_field_optimizer.h"
 #include "compiler/native/root_store_optimizer.h"
-#include "compiler/native/runtime_query_inliner.h"
+#include "compiler/native/runtime_helper_inliner.h"
 #include "compiler/native/target_version_emitter.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_image.h"
@@ -386,12 +387,20 @@ bool HasResumeEntry(const ir::Function& function) {
          });
 }
 
-enum class FunctionRole : std::uint8_t { Prefix, Body, Entry, Reflection, Resume, Borrowed };
+enum class FunctionRole : std::uint8_t {
+  Prefix,
+  Body,
+  Entry,
+  Reflection,
+  Resume,
+  Borrowed,
+  Nullary,
+};
 constexpr std::string_view kBaselineModuleName = "vela_jit";
 
 std::string FunctionSymbol(const std::string& module, FunctionRole role, std::size_t index) {
-  constexpr std::array<std::string_view, 6> kRoles{
-      "_", "_body_", "_entry_", "_reflection_", "_resume_", "_borrowed_",
+  constexpr std::array<std::string_view, 7> kRoles{
+      "_", "_body_", "_entry_", "_reflection_", "_resume_", "_borrowed_", "_nullary_",
   };
   auto symbol = module;
   symbol.append(kRoles[static_cast<std::size_t>(role)]);
@@ -734,11 +743,7 @@ void AddCallbackLeafEntries(llvm::Module& module,
   }
   auto& context = module.getContext();
   auto* integer = llvm::Type::getInt64Ty(context);
-  const auto& target = module.getTargetTriple();
-  llvm::Type* result = llvm::Type::getInt128Ty(context);
-  if (target.isOSWindows() && target.getArch() == llvm::Triple::x86_64) {
-    result = llvm::FixedVectorType::get(integer, 2);
-  }
+  auto* result = NativeWideResultType(module);
   auto* signature =
       llvm::FunctionType::get(result, {integer, llvm::PointerType::getUnqual(context)}, false);
   current.integer_callback = llvm::Function::Create(signature, llvm::GlobalValue::InternalLinkage,
@@ -805,6 +810,13 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
         {pointer, pointer, llvm::Type::getInt64Ty(context), pointer}, false);
     auto* entry = llvm::Function::Create(wrapper_type, llvm::GlobalValue::InternalLinkage,
                                          symbol(FunctionRole::Entry), module);
+    llvm::Function* nullary = nullptr;
+    if (CanUseNullaryEntry(function)) {
+      auto* nullary_type =
+          llvm::FunctionType::get(NativeWideResultType(module), {pointer, pointer}, false);
+      nullary = llvm::Function::Create(nullary_type, llvm::GlobalValue::InternalLinkage,
+                                       symbol(FunctionRole::Nullary), module);
+    }
     auto* reflection_type = llvm::FunctionType::get(
         llvm::Type::getInt8Ty(context), {pointer, pointer, pointer, pointer, pointer}, false);
     auto* reflection = llvm::Function::Create(reflection_type, llvm::GlobalValue::InternalLinkage,
@@ -818,12 +830,16 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
                                 ? ".text$vela_entry"
                                 : "__TEXT,__vela_entry,regular,pure_instructions";
       entry->setSection(section);
+      if (nullary != nullptr) {
+        nullary->setSection(section);
+      }
       reflection->setSection(section);
     }
     auto* resume = AddResumeEntry(module, function, symbol(FunctionRole::Resume));
     GeneratedFunction baseline{
         .body = body,
         .entry = entry,
+        .nullary_entry = nullary,
         .reflection_entry = reflection,
         .resume = resume,
         .math_intrinsic = FindMathIntrinsic(function, program.layouts),
@@ -924,6 +940,7 @@ std::vector<std::string> FunctionSymbols(const GeneratedFunction& baseline,
   const std::array functions{
       baseline.body,
       baseline.entry,
+      baseline.nullary_entry,
       baseline.reflection_entry,
       baseline.resume,
       baseline.recovery,
@@ -1040,6 +1057,10 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
               NativeEntryContract::External);
   EmitWrapper(module, program, function_index, target, image, placement,
               NativeEntryContract::Reflection);
+  if (target.nullary_entry != nullptr) {
+    EmitWrapper(module, program, function_index, target, image, placement,
+                NativeEntryContract::Nullary);
+  }
   return emitted;
 }
 
@@ -1050,6 +1071,11 @@ void BindDynamicEntries(NativeModule& output,
   for (const auto& function : functions) {
     auto* typed = function.body;
     output.typed_functions.push_back(typed);
+    auto* nullary = function.nullary_entry;
+    output.nullary_functions.push_back(nullary);
+    if (nullary != nullptr) {
+      nullary->setLinkage(llvm::GlobalValue::ExternalLinkage);
+    }
     auto* callback = function.integer_callback;
     output.integer_callbacks.push_back(callback);
     if (callback != nullptr) {
@@ -1140,6 +1166,36 @@ std::vector<std::uint8_t> ReflectedFunctions(const ir::Program& program,
   return functions;
 }
 
+void EmitClosedNullaryDispatch(llvm::Module& module, std::span<const GeneratedFunction> functions) {
+  auto& context = module.getContext();
+  auto* pointer = llvm::PointerType::getUnqual(context);
+  auto* type = llvm::FunctionType::get(NativeWideResultType(module),
+                                       {pointer, pointer, llvm::Type::getInt32Ty(context)}, false);
+  auto* dispatch = llvm::Function::Create(type, llvm::GlobalValue::InternalLinkage,
+                                          kClosedNullaryDispatchSymbol, module);
+  // 表大小参与普通 LLVM 内联成本；大型映像不强制把完整分派表复制到每个调用点。
+  dispatch->addFnAttr(llvm::Attribute::InlineHint);
+  Builder builder(llvm::BasicBlock::Create(context, "entry", dispatch));
+  auto* invalid = llvm::BasicBlock::Create(context, "invalid", dispatch);
+  auto* selected = builder.CreateSwitch(dispatch->getArg(2), invalid);
+  for (std::size_t index = 0; index < functions.size(); ++index) {
+    auto* entry = functions[index].nullary_entry;
+    if (entry == nullptr) {
+      continue;
+    }
+    auto* target = llvm::BasicBlock::Create(context, "target", dispatch);
+    selected->addCase(builder.getInt32(static_cast<std::uint32_t>(index)), target);
+    builder.SetInsertPoint(target);
+    auto* status = builder.CreateCall(entry, {dispatch->getArg(0), dispatch->getArg(1)});
+    status->setTailCallKind(llvm::CallInst::TCK_Tail);
+    builder.CreateRet(status);
+  }
+  builder.SetInsertPoint(invalid);
+  builder.CreateRet(EncodeNullaryResult(builder,
+                                        llvm::Constant::getNullValue(NativeRecordType(context)),
+                                        Status(builder, ExecutionStatus::TypeError)));
+}
+
 std::expected<llvm::Constant*, std::string> EmitModuleImage(
     NativeModule& output,
     const ir::Program& program,
@@ -1152,11 +1208,17 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
   const auto& optimized = declarations.optimized;
   const auto placement = output.placement;
   std::vector<llvm::Function*> entries;
+  std::vector<llvm::Function*> nullary_entries;
   std::vector<llvm::Function*> reflection_entries;
   std::vector<llvm::Function*> host_entries;
   std::vector<llvm::Function*> callbacks;
   const auto count = generated.size();
+  if (output.optimization == NativeOptimization::Release &&
+      IsClosedLinkedProgram(program.native_mode, placement)) {
+    EmitClosedNullaryDispatch(module, generated);
+  }
   entries.reserve(count);
+  nullary_entries.reserve(count);
   reflection_entries.reserve(count);
   host_entries.reserve(count);
   callbacks.reserve(count);
@@ -1164,6 +1226,7 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
   for (std::size_t index = 0; index < count; ++index) {
     const auto& function = generated[index];
     entries.push_back(function.entry);
+    nullary_entries.push_back(function.nullary_entry);
     // 封闭映像只为实际描述的反射目标保留运行时入口；普通宿主调用使用独立 external ABI。
     // 编译器直接绑定的反射调用仍通过 LLVM 引用保留其包装，动态代码继续发布完整入口表。
     reflection_entries.push_back(reflected[index] != 0 ? function.reflection_entry : nullptr);
@@ -1187,6 +1250,7 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
     const auto emitted = EmitNativeImage(module, *description->image(),
                                          {
                                              .external = entries,
+                                             .nullary = nullary_entries,
                                              .reflection = reflection_entries,
                                              .host = host_entries,
                                              .integer_callbacks = callbacks,
@@ -1288,6 +1352,7 @@ std::expected<BaselineCompilationPlan, frontend::Diagnostics> PlanBaselineCompil
     auto typed = symbol(FunctionRole::Body);
     FunctionEntrySymbols entries{
         .external = external,
+        .nullary = CanUseNullaryEntry(function) ? symbol(FunctionRole::Nullary) : std::string(),
         .reflection = reflection,
         .typed = typed,
         .implementations =
@@ -1297,6 +1362,9 @@ std::expected<BaselineCompilationPlan, frontend::Diagnostics> PlanBaselineCompil
                 std::move(reflection),
             },
     };
+    if (!entries.nullary.empty()) {
+      entries.implementations.push_back(entries.nullary);
+    }
     if (HasResumeEntry(function)) {
       entries.implementations.push_back(symbol(FunctionRole::Resume));
     }
@@ -1442,6 +1510,12 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
       debugging == NativeDebugging::Safepoints) {
     output.target_functions = PlanTargetVersions(program, calls, *declarations);
   }
+  if (optimization == NativeOptimization::Release &&
+      IsClosedLinkedProgram(program.native_mode, placement)) {
+    if (const auto specialized_updates = SpecializeClosureUpdates(module); !specialized_updates) {
+      return diagnostic(specialized_updates.error());
+    }
+  }
   SetModuleTargetAttributes(output);
   return output;
 }
@@ -1461,7 +1535,7 @@ std::expected<void, std::string> Finalize(NativeModule& generated) {
     EmitTargetVersions(module, generated.target_functions, generated.function_symbols);
     generated.target_functions.clear();
     if (generated.placement == NativeCodePlacement::Linked) {
-      if (auto imported = ImportRuntimeQueries(module); !imported) {
+      if (auto imported = ImportRuntimeHelpers(module); !imported) {
         return std::unexpected(std::move(imported.error()));
       }
     }

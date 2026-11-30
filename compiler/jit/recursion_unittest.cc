@@ -1,9 +1,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -21,14 +23,126 @@
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_call.h"
+#include "runtime/native/native_context.h"
+#include "runtime/native/native_control.h"
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_execution.h"
+#include "runtime/native/native_function.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
+#include "runtime/native/native_stack.h"
 #include "runtime/value/value.h"
 
 namespace vela::compiler::jit {
 namespace {
+
+void CollectSegmentValue(runtime::NativeContext& context, std::string_view text) noexcept {
+  context.isolate().heap().Collect();
+  EXPECT_FALSE(text.empty());
+}
+
+void StopSegmentExecution(runtime::NativeContext& context) noexcept {
+  context.isolate().native_control().RequestStop();
+}
+
+std::int64_t ReenterSegmentExecution(runtime::NativeContext& context) noexcept {
+  auto* execution = context.isolate().native_control().state().host_execution;
+  EXPECT_NE(execution, nullptr);
+  if (execution == nullptr) {
+    return 0;
+  }
+  auto& instance = execution->instance();
+  const auto function = instance.FindFunction("answer");
+  EXPECT_TRUE(function);
+  if (!function) {
+    return 0;
+  }
+  const auto result = runtime::ExecuteNativeFunction(instance, *function);
+  EXPECT_TRUE(result.Succeeded()) << result.message;
+  return result.Succeeded() ? result.value.AsInteger() : 0;
+}
+
+constexpr auto kSegmentedComputedSource = R"(
+external func keep(value: string): void;
+external func reenter(): int;
+external func stop(): void;
+class Shared {
+  signal value: int = 1;
+  signal failing: bool = false;
+  signal stopping: bool = false;
+}
+class Token { value: int; text: string; }
+const shared = Shared();
+let bodies = 0;
+class Node {
+  const previous: Node?;
+  const ordinal: int;
+  computed total: int {
+    bodies++;
+    const token = Token(value: shared.value, text: 'kept:${shared.value}:${this.ordinal}');
+    const previous = this.previous;
+    if (previous == null) {
+      if (shared.stopping) { stop(); while (true) { bodies++; } }
+      if (shared.failing) { throw Error(message: 'deep failure'); }
+      if (reenter() != 42) { return -10000; }
+    }
+    const total = previous == null ? 0 : previous.total;
+    keep(token.text);
+    if (token.text != 'kept:${shared.value}:${this.ordinal}') { return -100000; }
+    return total + token.value;
+  }
+}
+let root = Node(previous: null, ordinal: 0);
+export func setup(): int {
+  root = Node(previous: null, ordinal: 0);
+  for (let index = 1; index < 512; index++) { root = Node(previous: root, ordinal: index); }
+  return 42;
+}
+export func exercise(): int {
+  bodies = 0;
+  for (let round = 1; round <= 3; round++) {
+    Reactive.update(() => { shared.value = round; });
+    if (root.total != 512 * round) { return -1; }
+  }
+  return bodies == 1536 ? 42 : -2;
+}
+export func fail(): int {
+  bodies = 0;
+  Reactive.update(() => { shared.failing = true; shared.value = 7; });
+  return root.total;
+}
+export func recover(): int {
+  bodies = 0;
+  Reactive.update(() => { shared.failing = false; shared.value = 1; });
+  return root.total == 512 && bodies == 512 ? 42 : -1;
+}
+export func stopped(): int {
+  Reactive.update(() => { shared.stopping = true; });
+  return root.total;
+}
+export func answer(): int {
+  const token = Token(value: 42, text: 'answer'); keep(token.text); return token.value;
+}
+)";
+
+struct SegmentInvocation final {
+  runtime::NativeExecution& execution;
+  std::uint32_t function;
+  const std::uintptr_t original_limit = execution.stack_limit();
+  std::expected<runtime::Value, ExecutionStatus> result =
+      std::unexpected(ExecutionStatus::NativeFailure);
+};
+
+std::uint8_t InvokeSegmentFunction(void* argument, void* context) noexcept {
+  auto& invocation = *static_cast<SegmentInvocation*>(argument);
+  auto& execution = *static_cast<runtime::NativeExecution*>(context);
+  EXPECT_NE(&execution, &invocation.execution);
+  EXPECT_NE(execution.stack_limit(), invocation.original_limit);
+  EXPECT_EQ(invocation.execution.stack_limit(), invocation.original_limit);
+  invocation.result = runtime::InvokeNativeFunction(execution, invocation.function);
+  return runtime::ToNativeStatus(invocation.result ? ExecutionStatus::Returned
+                                                   : invocation.result.error());
+}
 
 class RecursiveCallTest
     : public testing::TestWithParam<std::tuple<NativeProgramMode, NativeCodeTier>> {
@@ -58,6 +172,16 @@ class RecursiveCallTest
                                                : isolate_.native_dispatch().current_state());
   }
   runtime::Isolate& isolate() { return isolate_; }
+
+  void LoadSegmentedSource() {
+    ASSERT_TRUE(
+        isolate_.RegisterNative(runtime::NativeFunction::Bind<CollectSegmentValue>("keep")));
+    ASSERT_TRUE(
+        isolate_.RegisterNative(runtime::NativeFunction::Bind<ReenterSegmentExecution>("reenter")));
+    ASSERT_TRUE(
+        isolate_.RegisterNative(runtime::NativeFunction::Bind<StopSegmentExecution>("stop")));
+    Load(kSegmentedComputedSource);
+  }
 
  private:
   runtime::Isolate isolate_{1};
@@ -326,6 +450,152 @@ export func fail(depth: int): int { return 8 / (walk(depth) - 2); }
   heap.FinishCollection();
   heap.Collect();
   EXPECT_EQ(heap.object_count(), baseline);
+}
+
+TEST_P(RecursiveCallTest, GrownSegmentsKeepRootsThroughGcAndHostReentryWithoutReplayingGetters) {
+  ASSERT_NO_FATAL_FAILURE(LoadSegmentedSource());
+  auto instance = BorrowInstance();
+  runtime::NativeExecution execution(instance);
+  const auto setup = instance.FindFunction("setup");
+  const auto exercise = instance.FindFunction("exercise");
+  ASSERT_TRUE(setup);
+  ASSERT_TRUE(exercise);
+  ASSERT_TRUE(runtime::InvokeNativeFunction(execution, *setup));
+  const auto original_limit = execution.stack_limit();
+  SegmentInvocation invocation{execution, *exercise};
+  ASSERT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
+            runtime::ToNativeStatus(ExecutionStatus::Returned));
+  ASSERT_TRUE(invocation.result);
+  EXPECT_EQ(invocation.result->AsInteger(), 42);
+  auto& owner = isolate();
+  auto& pool = owner.native_control().state().stack_pool;
+  const auto segments = pool.segment_count();
+  EXPECT_GE(segments, 2U);
+  auto& heap = owner.heap();
+  heap.FinishCollection();
+  heap.Collect();
+  const auto baseline = heap.object_count();
+  ASSERT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
+            runtime::ToNativeStatus(ExecutionStatus::Returned));
+  ASSERT_TRUE(invocation.result);
+  EXPECT_EQ(invocation.result->AsInteger(), 42);
+  EXPECT_EQ(pool.segment_count(), segments);
+  EXPECT_EQ(execution.stack_limit(), original_limit);
+  EXPECT_EQ(execution.current_frame(), nullptr);
+  EXPECT_EQ(*heap.native_stack_roots_head(), nullptr);
+  EXPECT_FALSE(owner.native_control().HasHostBorrow());
+  heap.FinishCollection();
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), baseline);
+}
+
+TEST_P(RecursiveCallTest, SegmentContextsTransferExceptionOwnershipAndPreserveLogicalFrames) {
+  ASSERT_NO_FATAL_FAILURE(Load("export func identity(value: int): int { return value; }"));
+  auto instance = BorrowInstance();
+  const auto identity = instance.FindFunction("identity");
+  ASSERT_TRUE(identity);
+  runtime::NativeExecution execution(instance);
+  runtime::NativeTraceFrame outer;
+  execution.MaterializeFrame(outer, *identity);
+  ASSERT_EQ(execution.HandleFailure(ExecutionStatus::DivisionByZero),
+            ExecutionStatus::DivisionByZero);
+  const auto payload = execution.ExceptionPayload();
+  const auto original_limit = execution.stack_limit();
+  struct Probe {
+    runtime::NativeExecution& parent;
+    runtime::Value payload;
+    std::uint32_t function;
+  } probe{execution, payload, *identity};
+  const auto preserve = +[](void* argument, void* context) noexcept -> std::uint8_t {
+    const auto& probe = *static_cast<Probe*>(argument);
+    auto& active = *static_cast<runtime::NativeExecution*>(context);
+    EXPECT_NE(active.stack_limit(), probe.parent.stack_limit());
+    EXPECT_EQ(active.current_frame(), probe.parent.current_frame());
+    EXPECT_EQ(active.frame_count(), probe.parent.frame_count());
+    EXPECT_FALSE(probe.parent.HasException());
+    EXPECT_TRUE(active.HasException());
+    active.isolate().heap().Collect();
+    EXPECT_EQ(active.ExceptionPayload().AsObject(), probe.payload.AsObject());
+    EXPECT_EQ(active.HandleFailure(ExecutionStatus::TypeError), ExecutionStatus::DivisionByZero);
+    runtime::NativeTraceFrame inner;
+    active.MaterializeFrame(inner, probe.function);
+    active.Exit();
+    return runtime::ToNativeStatus(ExecutionStatus::Returned);
+  };
+  ASSERT_EQ(execution.GrowStack(preserve, &probe),
+            runtime::ToNativeStatus(ExecutionStatus::Returned));
+  EXPECT_EQ(execution.stack_limit(), original_limit);
+  ASSERT_TRUE(execution.HasException());
+  EXPECT_EQ(execution.ExceptionPayload().AsObject(), payload.AsObject());
+  const auto consume = +[](void*, void* context) noexcept -> std::uint8_t {
+    auto& active = *static_cast<runtime::NativeExecution*>(context);
+    EXPECT_FALSE(active.TakeException().IsNull());
+    return runtime::ToNativeStatus(ExecutionStatus::Returned);
+  };
+  ASSERT_EQ(execution.GrowStack(consume, nullptr),
+            runtime::ToNativeStatus(ExecutionStatus::Returned));
+  EXPECT_FALSE(execution.HasException());
+  execution.AbortWithOutOfMemory();
+  const auto fail = +[](void*, void* context) noexcept -> std::uint8_t {
+    auto& active = *static_cast<runtime::NativeExecution*>(context);
+    return runtime::ToNativeStatus(active.HandleFailure(ExecutionStatus::TypeError));
+  };
+  EXPECT_EQ(execution.GrowStack(fail, nullptr),
+            runtime::ToNativeStatus(ExecutionStatus::OutOfMemory));
+  EXPECT_EQ(execution.HandleFailure(ExecutionStatus::DivisionByZero), ExecutionStatus::OutOfMemory);
+  EXPECT_EQ(execution.current_frame(), &outer);
+  execution.Exit();
+}
+
+TEST_P(RecursiveCallTest, ExceptionsAcrossSegmentsKeepTheirTraceAndTheExecutionCanBeReused) {
+  ASSERT_NO_FATAL_FAILURE(LoadSegmentedSource());
+  auto instance = BorrowInstance();
+  runtime::NativeExecution execution(instance);
+  const auto setup = instance.FindFunction("setup");
+  const auto fail = instance.FindFunction("fail");
+  const auto recover = instance.FindFunction("recover");
+  ASSERT_TRUE(setup);
+  ASSERT_TRUE(fail);
+  ASSERT_TRUE(recover);
+  ASSERT_TRUE(runtime::InvokeNativeFunction(execution, *setup));
+  const auto original_limit = execution.stack_limit();
+  SegmentInvocation invocation{execution, *fail};
+  EXPECT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
+            runtime::ToNativeStatus(ExecutionStatus::Thrown));
+  ASSERT_FALSE(invocation.result);
+  EXPECT_EQ(invocation.result.error(), ExecutionStatus::Thrown);
+  EXPECT_GE(execution.ExceptionDiagnostic().stack_trace.size(), 512U);
+  (void)execution.TakeException();
+  invocation.function = *recover;
+  ASSERT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
+            runtime::ToNativeStatus(ExecutionStatus::Returned));
+  ASSERT_TRUE(invocation.result);
+  EXPECT_EQ(invocation.result->AsInteger(), 42);
+  EXPECT_EQ(execution.stack_limit(), original_limit);
+  EXPECT_EQ(execution.current_frame(), nullptr);
+  EXPECT_EQ(*isolate().heap().native_stack_roots_head(), nullptr);
+}
+
+TEST_P(RecursiveCallTest, StoppingAcrossSegmentsReleasesFramesAndHostBorrows) {
+  ASSERT_NO_FATAL_FAILURE(LoadSegmentedSource());
+  auto instance = BorrowInstance();
+  runtime::NativeExecution execution(instance);
+  const auto setup = instance.FindFunction("setup");
+  const auto stopped = instance.FindFunction("stopped");
+  ASSERT_TRUE(setup);
+  ASSERT_TRUE(stopped);
+  ASSERT_TRUE(runtime::InvokeNativeFunction(execution, *setup));
+  const auto original_limit = execution.stack_limit();
+  SegmentInvocation invocation{execution, *stopped};
+  EXPECT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
+            runtime::ToNativeStatus(ExecutionStatus::ExecutionStopped));
+  ASSERT_FALSE(invocation.result);
+  EXPECT_EQ(invocation.result.error(), ExecutionStatus::ExecutionStopped);
+  EXPECT_EQ(execution.stack_limit(), original_limit);
+  EXPECT_EQ(execution.current_frame(), nullptr);
+  EXPECT_EQ(*isolate().heap().native_stack_roots_head(), nullptr);
+  EXPECT_FALSE(isolate().native_control().HasHostBorrow());
+  EXPECT_TRUE(isolate().native_control().IsStopRequested());
 }
 
 INSTANTIATE_TEST_SUITE_P(

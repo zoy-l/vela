@@ -29,6 +29,7 @@
 #include "runtime/native/native_image_test_support.h"
 #include "runtime/native/native_instance.h"
 #include "runtime/native/native_program_state.h"
+#include "runtime/reactivity/context.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -226,6 +227,26 @@ std::expected<NativePublicationTimings, NativePublicationError> PublishVersion(
     return std::unexpected(prepared.error());
   }
   return dispatch.Publish(std::move(*prepared));
+}
+
+TEST(NativeDispatchTest, IndependentInvocationsClearPendingExceptionsAndOutOfMemoryState) {
+  Isolate isolate;
+  const auto image = test::EmptyImage();
+  const auto instance = NativeInstance::Instantiate(isolate, image);
+  ASSERT_TRUE(instance);
+  NativeExecution execution(**instance);
+  execution.AbortWithOutOfMemory();
+  EXPECT_EQ(execution.HandleFailure(ExecutionStatus::TypeError), ExecutionStatus::OutOfMemory);
+  execution.ResetInvocation();
+  EXPECT_EQ(execution.HandleFailure(ExecutionStatus::TypeError), ExecutionStatus::TypeError);
+  ASSERT_TRUE(execution.HasException());
+  execution.ResetInvocation();
+  EXPECT_FALSE(execution.HasException());
+  EXPECT_EQ(execution.frame_count(), 0U);
+  EXPECT_EQ(execution.current_frame(), nullptr);
+  EXPECT_EQ(&execution.instance(), instance->get());
+  EXPECT_EQ(execution.HandleFailure(ExecutionStatus::IndexOutOfBounds),
+            ExecutionStatus::IndexOutOfBounds);
 }
 
 TEST(NativeDispatchTest, ClosedCapturedEntryOwnsItsProgramAndBlocksStopUntilReleased) {
@@ -470,6 +491,11 @@ TEST(NativeDispatchTest, CallableValuesUseTheirProducingVersionAcrossCallsAndFut
   Isolate isolate(1);
   auto& dispatch = isolate.native_dispatch();
   const auto first = std::make_shared<VersionedImage>(1, OldAnswer);
+  first->functions.front().nullary_entry = +[](NativeExecution* execution, HeapObject*) noexcept {
+    NativeValue output;
+    const auto status = OldAnswer(execution, nullptr, 0, &output);
+    return EncodeNativeNullaryResult(output, status);
+  };
   ASSERT_TRUE(PublishVersion(dispatch, 0, first));
   const auto old_target = dispatch.Resolve(kAnswer);
   ASSERT_TRUE(old_target);
@@ -481,6 +507,10 @@ TEST(NativeDispatchTest, CallableValuesUseTheirProducingVersionAcrossCallsAndFut
   const auto value_storage = HostRoot::Create(isolate, Value::Object(closure));
   ASSERT_TRUE(value_storage);
   const auto& value = *value_storage;
+  const auto original_index = Heap::NativeFunctionIndex(*closure);
+  EXPECT_EQ(isolate.reactivity().ObserveSource(*closure, {.value = 1}).error(),
+            ExecutionStatus::TypeError);
+  EXPECT_EQ(Heap::NativeFunctionIndex(*closure), original_index);
   const auto second = std::make_shared<VersionedImage>(2, NewAnswer);
   std::swap(second->functions.front(), second->functions.back());
   ASSERT_TRUE(PublishVersion(dispatch, 1, second));
@@ -495,7 +525,27 @@ TEST(NativeDispatchTest, CallableValuesUseTheirProducingVersionAcrossCallsAndFut
                 vela_native_v1_call_indirect(&execution, &callable, arguments.data(), 0, &output)),
             ExecutionStatus::Returned);
   EXPECT_EQ(DecodeNativeValue(output).AsInteger(), 40);
+  EXPECT_EQ(static_cast<ExecutionStatus>(
+                vela_native_v1_call_nullary(&execution, value.value().AsObject(), &output)),
+            ExecutionStatus::Returned);
+  EXPECT_EQ(DecodeNativeValue(output).AsInteger(), 40);
   const auto callbacks = NativeFutureCallbacks(instance);
+  const auto nullary_dispatch =
+      +[](NativeExecution* target, HeapObject*, std::uint32_t function) noexcept {
+        NativeValue output;
+        const auto& description = target->instance().image().function(function);
+        EXPECT_EQ(description.entry, &OldAnswer);
+        const auto status = description.entry(target, nullptr, 0, &output);
+        // 区分真实使用编译分派入口和绕过该入口的普通调用。
+        if (status == static_cast<std::uint8_t>(ExecutionStatus::Returned)) {
+          output.payload += static_cast<std::uint64_t>(kOptionalValue);
+        }
+        return EncodeNativeNullaryResult(output, status);
+      };
+  EXPECT_EQ(static_cast<ExecutionStatus>(vela_native_v1_call_dispatched_nullary(
+                &execution, value.value().AsObject(), nullary_dispatch, &output)),
+            ExecutionStatus::Returned);
+  EXPECT_EQ(DecodeNativeValue(output).AsInteger(), kNewValue);
   const auto callback = callbacks.resolve(value.value());
   ASSERT_TRUE(callback);
   EXPECT_EQ(callback->arity, 0U);
@@ -513,6 +563,13 @@ TEST(NativeDispatchTest, CallableValuesUseTheirProducingVersionAcrossCallsAndFut
   const auto foreign = ResolveNativeCallable(**independent, value.value());
   ASSERT_FALSE(foreign);
   EXPECT_EQ(foreign.error(), ExecutionStatus::InvalidIsolate);
+  NativeExecution other_execution(**independent);
+  EXPECT_EQ(static_cast<ExecutionStatus>(
+                vela_native_v1_call_nullary(&other_execution, value.value().AsObject(), &output)),
+            ExecutionStatus::InvalidIsolate);
+  EXPECT_EQ(static_cast<ExecutionStatus>(vela_native_v1_call_dispatched_nullary(
+                &other_execution, value.value().AsObject(), nullary_dispatch, &output)),
+            ExecutionStatus::InvalidIsolate);
 }
 
 TEST(NativeDispatchTest, IndirectCallsCompleteDefaultsAndRestAndRejectWrongArity) {
@@ -559,6 +616,9 @@ TEST(NativeDispatchTest, IndirectCallsCompleteDefaultsAndRestAndRejectWrongArity
   NativeValue output;
   EXPECT_EQ(static_cast<ExecutionStatus>(
                 vela_native_v1_call_indirect(&execution, &encoded, arguments.data(), 0, &output)),
+            ExecutionStatus::TypeError);
+  EXPECT_EQ(static_cast<ExecutionStatus>(
+                vela_native_v1_call_nullary(&execution, callable->value().AsObject(), &output)),
             ExecutionStatus::TypeError);
   ASSERT_EQ(static_cast<ExecutionStatus>(
                 vela_native_v1_call_indirect(&execution, &encoded, arguments.data(), 1, &output)),
@@ -612,6 +672,10 @@ TEST(NativeDispatchTest, BoundReceiverCountsAsPresentWhenItIsASignatureParameter
                 vela_native_v1_call_indirect(&execution, &encoded, arguments.data(), 0, &output)),
             ExecutionStatus::Returned);
   EXPECT_EQ(output.kind, NativeValueKind::Integer);
+  EXPECT_EQ(DecodeNativeValue(output).AsInteger(), kOldValue);
+  ASSERT_EQ(static_cast<ExecutionStatus>(
+                vela_native_v1_call_nullary(&execution, callable->value().AsObject(), &output)),
+            ExecutionStatus::Returned);
   EXPECT_EQ(DecodeNativeValue(output).AsInteger(), kOldValue);
   const auto callback = InvokeNativeCallable(execution, callable->value(), {});
   ASSERT_TRUE(callback);

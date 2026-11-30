@@ -373,6 +373,60 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     return {};
   }
   switch (builtin) {
+    case Builtin::ReactiveReadComputed: {
+      auto* cell = Reference(instruction.lhs);
+      CheckReference(cell);
+      auto read = module_.getOrInsertFunction(runtime::kNativeReadComputedSymbol,
+                                              builder_.getInt8Ty(), builder_.getPtrTy(),
+                                              builder_.getPtrTy(), builder_.getPtrTy());
+      CompleteCall(builder_.CreateCall(read, {body_->getArg(0), cell, result_}), instruction.dst);
+      return {};
+    }
+    case Builtin::ReactiveReadField:
+    case Builtin::ReactiveReadComputedField: {
+      auto* owner = Reference(instruction.lhs);
+      CheckReference(owner);
+      const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
+      if (builtin == Builtin::ReactiveReadComputedField &&
+          program_.native_mode == NativeProgramMode::Closed && storage != nullptr &&
+          storage->kind == ir::Class::Kind::Instance) {
+        // 固定布局的 computed 字段只存放私有计算单元；直接取槽后进入同一个响应式读契约。
+        auto* fields = ByteAddress(owner, runtime::NativeMemoryLayout::kInlineObjectFields);
+        auto* cell = LoadMemory(
+            builder_.getPtrTy(),
+            builder_.CreateInBoundsGEP(builder_.getPtrTy(), fields, Payload(instruction.lhs + 2)),
+            MemoryRegion::FieldPayloads);
+        auto read = module_.getOrInsertFunction(runtime::kNativeReadComputedSymbol,
+                                                builder_.getInt8Ty(), builder_.getPtrTy(),
+                                                builder_.getPtrTy(), builder_.getPtrTy());
+        CompleteCall(builder_.CreateCall(read, {body_->getArg(0), cell, result_}), instruction.dst);
+        return {};
+      }
+      const auto symbol = builtin == Builtin::ReactiveReadField
+                              ? runtime::kNativeReadSignalFieldSymbol
+                              : runtime::kNativeReadComputedFieldSymbol;
+      auto read = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+                                              builder_.getPtrTy(), builder_.getInt64Ty(),
+                                              builder_.getInt32Ty(), builder_.getPtrTy());
+      auto* slot = builder_.CreateTrunc(Payload(instruction.lhs + 2), builder_.getInt32Ty());
+      CompleteCall(builder_.CreateCall(read, {body_->getArg(0), owner, Payload(instruction.lhs + 1),
+                                              slot, result_}),
+                   instruction.dst);
+      return {};
+    }
+    case Builtin::ReactiveWriteField: {
+      auto* owner = Reference(instruction.lhs);
+      CheckReference(owner);
+      auto write = module_.getOrInsertFunction(
+          runtime::kNativeWriteSignalFieldSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+          builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getInt32Ty(), builder_.getPtrTy());
+      auto* value = Pack(Encode(instruction.lhs + 3), 0);
+      auto* slot = builder_.CreateTrunc(Payload(instruction.lhs + 2), builder_.getInt32Ty());
+      CompleteCall(builder_.CreateCall(
+                       write, {body_->getArg(0), owner, Payload(instruction.lhs + 1), slot, value}),
+                   instruction.dst);
+      return {};
+    }
     case Builtin::Reflection:
     case Builtin::ReflectionInvoke:
       EmitReflection(instruction);
@@ -713,6 +767,20 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
         return {};
       }
       const auto count = instruction.index;
+      if (CanUseNullaryCall(source_, instruction)) {
+        if (auto* dispatch = module_.getFunction(kClosedNullaryDispatchSymbol)) {
+          auto helper =
+              module_.getOrInsertFunction(runtime::kNativeCallDispatchedNullarySymbol, status_type,
+                                          pointer, pointer, pointer, pointer);
+          status =
+              builder_.CreateCall(helper, {context, Reference(instruction.rhs), dispatch, result_});
+          break;
+        }
+        auto helper = module_.getOrInsertFunction(runtime::kNativeCallNullarySymbol, status_type,
+                                                  pointer, pointer, pointer);
+        status = builder_.CreateCall(helper, {context, Reference(instruction.rhs), result_});
+        break;
+      }
       PackArguments(instruction.lhs, count, ArgumentPrefix::Implicit);
       auto* callable = Pack(Encode(instruction.rhs), static_cast<std::size_t>(count) + 1);
       auto helper =

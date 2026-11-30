@@ -772,7 +772,8 @@ void NativeDispatch::AppendExecutionFunctions(
   for (const auto* execution = executions_; execution != nullptr;
        execution = execution->version_next_) {
     const auto* current = execution->current_frame();
-    for (const auto* frame = current; frame != nullptr; frame = frame->previous) {
+    auto remaining = execution->frame_count_ - execution->base_frame_count_;
+    for (const auto* frame = current; remaining != 0; frame = frame->previous, --remaining) {
       const auto* checkpoint = frame->checkpoint;
       const auto waiting = checkpoint == nullptr
                                ? frame != current
@@ -790,7 +791,9 @@ void NativeDispatch::AppendExecutionFunctions(
 
 void NativeDispatch::DeoptimizeExecutions() noexcept {
   for (auto* execution = executions_; execution != nullptr; execution = execution->version_next_) {
-    for (auto* frame = execution->current_frame_; frame != nullptr; frame = frame->previous) {
+    auto remaining = execution->frame_count_ - execution->base_frame_count_;
+    for (auto* frame = execution->current_frame_; remaining != 0;
+         frame = frame->previous, --remaining) {
       auto* checkpoint = frame->checkpoint;
       if (checkpoint != nullptr && checkpoint->tier == NativeCodeTier::Optimized) {
         checkpoint->tier = NativeCodeTier::Baseline;

@@ -1,3 +1,5 @@
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -14,6 +16,7 @@
 #include <vela/reactivity.h>
 #include <vela/types.h>
 
+#include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "compiler/development/development_session.h"
 #include "compiler/test_support/checkpoint_publication.h"
@@ -21,6 +24,8 @@
 #include "runtime/async/future.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/handle_access.h"
+#include "runtime/native/native_control.h"
+#include "runtime/native/native_stack.h"
 #include "runtime/reactivity/context.h"
 
 namespace vela::compiler::jit {
@@ -243,6 +248,85 @@ TEST_P(ReactiveReloadTest, HoldsPublicationUntilTheOutermostReactiveBatchIsSeale
   EXPECT_EQ(session().Pump().status, DevelopmentStatus::Accepted);
   EXPECT_EQ(session().snapshot()->revision, 2U);
   EXPECT_EQ(session().isolate().reactivity().update_depth(), 0U);
+}
+
+TEST_P(ReactiveReloadTest, ActiveFramesOnSeveralStackSegmentsRecoverAcrossPublicationAndGc) {
+  const auto source = [](std::int64_t increment) {
+    return R"(
+class Token { const depth: int; const text: string; }
+const tokens: Token[] = [];
+let bodies = 0;
+func checkpoint(): void {}
+func descend(depth: int): int {
+  bodies++;
+  const token = Token(depth: depth, text: 'depth:${depth}'.toUpperCase());
+  let value = 0;
+  if (depth == 0) { checkpoint(); }
+  else { value = recursive(depth - 1); }
+  tokens.push(token);
+  return value + )" +
+           std::to_string(increment) + R"(;
+}
+let recursive = descend;
+export func work(): int { recursive = descend; bodies = 0; tokens.clear(); return recursive(800); }
+export func verify(): int {
+  if (bodies != 801 || tokens.length != 801) { return -1; }
+  let sum = 0;
+  for (const token in tokens) { sum += token.depth; }
+  return sum == 320400 && tokens[0].text == 'DEPTH:0' && tokens[800].text == 'DEPTH:800' ? 42 : -2;
+}
+)";
+  };
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(source(1))));
+  auto candidate = session().Prepare(
+      {
+          .base_revision = session().snapshot()->revision,
+          .changes = {{.path = "main.vela", .text = source(2)}},
+          .added_roots = {},
+      },
+      DevelopmentOperation::HotReload);
+  ASSERT_TRUE(candidate);
+  test::CheckpointPublication publication(session());
+  publication.Stage(std::move(*candidate));
+  session().SetDebugger(&publication);
+  struct Invocation {
+    DevelopmentSession& session;
+    std::int64_t value = 0;
+  } invocation{session()};
+  const auto invoke = +[](void* argument) noexcept -> std::uint8_t {
+    auto& call = *static_cast<Invocation*>(argument);
+    // 额外预留宿主空间，让较小的基线帧也必然在逻辑上限之前跨段。
+    std::byte stack_slot{};
+    constexpr std::uintptr_t kCallerBudgetBytes = std::size_t{32} * 1024;
+    call.session.isolate().native_control().state().callback_stack_limit =
+        std::bit_cast<std::uintptr_t>(&stack_slot) - kCallerBudgetBytes;
+    const auto result = call.session.Invoke("main.vela", "work");
+    EXPECT_TRUE(result);
+    if (!result) {
+      return static_cast<std::uint8_t>(ExecutionStatus::NativeFailure);
+    }
+    call.value = result->AsInteger();
+    return static_cast<std::uint8_t>(ExecutionStatus::Returned);
+  };
+  auto& owner = session().isolate();
+  auto& pool = owner.native_control().state().stack_pool;
+  const auto status = pool.Invoke(invoke, &invocation);
+  session().SetDebugger(nullptr);
+  ASSERT_EQ(status, static_cast<std::uint8_t>(ExecutionStatus::Returned));
+  EXPECT_EQ(invocation.value, 801);
+  EXPECT_GE(pool.segment_count(), 2U);
+  EXPECT_FALSE(publication.HasPending());
+  EXPECT_EQ(publication.result().status, DevelopmentStatus::Accepted);
+  owner.heap().Collect();
+  const auto first = session().Invoke("main.vela", "verify");
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->AsInteger(), 42);
+  ASSERT_EQ(pool.Invoke(invoke, &invocation), static_cast<std::uint8_t>(ExecutionStatus::Returned));
+  EXPECT_EQ(invocation.value, 1602);
+  owner.heap().Collect();
+  const auto second = session().Invoke("main.vela", "verify");
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->AsInteger(), 42);
 }
 
 INSTANTIATE_TEST_SUITE_P(NativeTiers,

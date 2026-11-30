@@ -222,7 +222,9 @@ NativeDispatch::PrepareMaterializations() {
   std::vector<std::unique_ptr<NativeMaterialization>> prepared;
   const NativeInitializationScope initialization(isolate_->native_control());
   for (auto* execution = executions_; execution != nullptr; execution = execution->version_next_) {
-    for (auto* frame = execution->current_frame_; frame != nullptr; frame = frame->previous) {
+    auto remaining = execution->frame_count_ - execution->base_frame_count_;
+    for (auto* frame = execution->current_frame_; remaining != 0;
+         frame = frame->previous, --remaining) {
       auto* checkpoint = frame->checkpoint;
       if (checkpoint == nullptr || !NativeMaterialization::HasVirtualObjects(*checkpoint)) {
         continue;

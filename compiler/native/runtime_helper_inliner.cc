@@ -1,4 +1,4 @@
-#include "compiler/native/runtime_query_inliner.h"
+#include "compiler/native/runtime_helper_inliner.h"
 
 #include <algorithm>
 #include <expected>
@@ -23,12 +23,12 @@
 #include <llvm/Transforms/IPO/Internalize.h>
 
 #include "runtime/native_build_identity.h"
-#include "runtime/native_collection_queries.h"
+#include "runtime/native_runtime_helpers.h"
 
 namespace vela::compiler::native {
 namespace {
 
-static_assert(query_resource::kBuildIdentity == runtime::kNativeBuildIdentity);
+static_assert(helper_resource::kBuildIdentity == runtime::kNativeBuildIdentity);
 
 bool HasPortableBody(const llvm::Function& function) {
   return std::ranges::none_of(llvm::instructions(function), [](const auto& instruction) {
@@ -42,7 +42,7 @@ bool HasPortableBody(const llvm::Function& function) {
   });
 }
 
-void PrepareQueries(llvm::Module& library, llvm::StringSet<>& definitions) {
+void PrepareHelpers(llvm::Module& library, llvm::StringSet<>& definitions) {
   for (const auto& value : library.global_values()) {
     if (!value.isDeclaration()) {
       definitions.insert(value.getName());
@@ -68,19 +68,19 @@ void PrepareQueries(llvm::Module& library, llvm::StringSet<>& definitions) {
 
 }  // namespace
 
-std::expected<void, std::string> ImportRuntimeQueries(llvm::Module& module) {
-  const auto needed = std::ranges::any_of(query_resource::kRoots, [&](const auto name) {
+std::expected<void, std::string> ImportRuntimeHelpers(llvm::Module& module) {
+  const auto needed = std::ranges::any_of(helper_resource::kRoots, [&](const auto name) {
     const auto* function = module.getFunction(name);
     return function != nullptr && function->isDeclaration() && !function->use_empty();
   });
   if (!needed) {
     return {};
   }
-  const llvm::StringRef bytes(query_resource::kBitcode.data(), query_resource::kBitcode.size());
-  auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "vela.runtime.queries"),
+  const llvm::StringRef bytes(helper_resource::kBitcode.data(), helper_resource::kBitcode.size());
+  auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "vela.runtime.helpers"),
                                        module.getContext());
   if (!parsed) {
-    return std::unexpected("cannot read runtime query IR: " + llvm::toString(parsed.takeError()));
+    return std::unexpected("cannot read runtime helper IR: " + llvm::toString(parsed.takeError()));
   }
   auto library = std::move(*parsed);
   const auto& source_target = library->getTargetTriple();
@@ -88,29 +88,29 @@ std::expected<void, std::string> ImportRuntimeQueries(llvm::Module& module) {
   if (library->getDataLayout() != module.getDataLayout() ||
       source_target.getArch() != target.getArch() || source_target.getOS() != target.getOS() ||
       source_target.getEnvironment() != target.getEnvironment()) {
-    return std::unexpected("runtime query IR does not match the native target ABI");
+    return std::unexpected("runtime helper IR does not match the native target ABI");
   }
   if (library->getGlobalVariable("llvm.global_ctors") != nullptr ||
       library->getGlobalVariable("llvm.global_dtors") != nullptr) {
-    return std::unexpected("runtime query IR must not introduce global initialization");
+    return std::unexpected("runtime helper IR must not introduce global initialization");
   }
-  for (const auto name : query_resource::kRoots) {
+  for (const auto name : helper_resource::kRoots) {
     const auto* implementation = library->getFunction(name);
     if (implementation == nullptr || implementation->isDeclaration()) {
-      return std::unexpected("missing runtime query implementation: " + std::string(name));
+      return std::unexpected("missing runtime helper implementation: " + std::string(name));
     }
     const auto* declaration = module.getFunction(name);
     if (declaration != nullptr &&
         (declaration->getFunctionType() != implementation->getFunctionType() ||
          declaration->getCallingConv() != implementation->getCallingConv())) {
-      return std::unexpected("runtime query signature mismatch: " + std::string(name));
+      return std::unexpected("runtime helper signature mismatch: " + std::string(name));
     }
   }
   library->setTargetTriple(target);
   llvm::StringSet<> definitions;
-  PrepareQueries(*library, definitions);
+  PrepareHelpers(*library, definitions);
   if (llvm::Linker::linkModules(module, std::move(library), llvm::Linker::LinkOnlyNeeded)) {
-    return std::unexpected("cannot link runtime query IR");
+    return std::unexpected("cannot link runtime helper IR");
   }
   // 导入的实现只服务本模块；共享种子等外部声明仍由原运行时拥有。
   llvm::internalizeModule(module, [&](const llvm::GlobalValue& value) {
