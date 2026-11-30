@@ -48,8 +48,8 @@ TEST(UnicodeOperationsTest, CodePointSnapshotsPublishIndependentCertifiedArrays)
   auto& heap = isolate.heap();
   std::array<Value, 3> values;
   const RootRange roots(heap, values.data(), values.size());
-  constexpr char kText[] = "a\0中😀!";
-  auto* text = heap.AllocateString(std::string_view(kText, sizeof(kText) - 1U));
+  constexpr auto kText = std::to_array("a\0中😀!");
+  auto* text = heap.AllocateString(std::string_view(kText.data(), kText.size() - 1U));
   ASSERT_NE(text, nullptr);
   values.front() = Value::String(text);
   const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::Integer}});

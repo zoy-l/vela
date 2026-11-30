@@ -402,6 +402,7 @@ source_set("native") {
     "native/array_capacity_analysis.h",
     "native/array_reduction_optimizer.cc",
     "native/array_reduction_optimizer.h",
+    "native/ascii_string_emitter.cc",
     "native/async_emitter.cc",
     "native/async_schedule_optimizer.cc",
     "native/async_schedule_optimizer.h",
@@ -783,6 +784,8 @@ executable("vela_jit_tests") {
 
 source_set("aot") {
   sources = [
+    "aot/ascii_string_optimizer.cc",
+    "aot/ascii_string_optimizer.h",
     "aot/json_record_optimizer.cc",
     "aot/json_record_optimizer.h",
     "aot/json_view_optimizer.cc",
@@ -847,6 +850,7 @@ executable("vela_aot_tests") {
   testonly = true
   include_dirs = [ root_gen_dir ]
   sources = [
+    "aot/ascii_string_optimizer_unittest.cc",
     "aot/json_record_optimizer_unittest.cc",
     "aot/native_compiler_unittest.cc",
     "aot/reachability_unittest.cc",

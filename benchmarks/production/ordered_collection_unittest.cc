@@ -73,7 +73,7 @@ TEST(ProductionSchedulerTest, FailurePayloadAndCancelledFramesAreReleased) {
   const AllocationScope scope(ledger);
   {
     Scheduler<true> scheduler;
-    const auto failed = FailureFlow(&scheduler, Kind::AsyncFailure);
+    const auto failed = PropagateFailure(&scheduler);
     scheduler.Drain();
     ASSERT_TRUE(failed.IsDone());
     EXPECT_EQ(failed.value(), kSuccess);

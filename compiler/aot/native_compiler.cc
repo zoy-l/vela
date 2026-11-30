@@ -26,6 +26,7 @@
 
 #include "base/fingerprint.h"
 #include "base/native_program_mode.h"
+#include "compiler/aot/ascii_string_optimizer.h"
 #include "compiler/aot/json_record_optimizer.h"
 #include "compiler/aot/native_call_optimizer.h"
 #include "compiler/aot/native_export_emitter.h"
@@ -145,6 +146,7 @@ std::expected<std::optional<std::uint32_t>, std::string> PrepareNativeProgram(
   // 按改写后的调用边重新裁剪，去掉失去调用者的 selector、JSON 内建包装和原生入口。
   PruneNativeProgram(program, main);
   if (optimize_private_values) {
+    StorePrivateAsciiStringsInFrame(program);
     PackPrivateRecordArrays(program);
     ReusePrivateStringStorage(program);
   }

@@ -69,6 +69,7 @@ struct GeneratedFunction final {
   llvm::Constant* folded_async_plan = nullptr;
   // 未挂起的结果只供直接等待的宿主调用使用，无需改写普通 Future 入口。
   std::size_t folded_async_depth = 0;
+  bool folded_async_starts_with_timer = false;
   bool has_linear_async_plan = false;
   bool budgeted_recursion = false;
   runtime::NativeFunction::Intrinsic math_intrinsic = runtime::NativeFunction::Intrinsic::None;
@@ -439,12 +440,21 @@ class FunctionEmitter final {
   template <typename Address>
   void BindFrameSlots(const Address& address);
   std::size_t PlanAuxiliaryStorage();
+  std::size_t PlanPrivateAsciiStorage() const;
+  llvm::Value* PrivateAsciiAddress(ir::RegisterId reg);
+  void EmitPrivateAsciiFormat(const ir::Instruction& instruction, llvm::Value* output);
+  void EmitPrivateAscii(const ir::Instruction& instruction);
   std::size_t PlanJsonViewStorage();
   void InitializeJsonView();
   void CheckInlinedJsonCallDepth();
   void EmitJsonViewParse(const ir::Instruction& instruction);
   void EmitJsonViewRead(const ir::Instruction& instruction);
-  llvm::Value* EmitJsonScalarEqual(llvm::Value* node, llvm::Value* tag, ir::RegisterId other);
+  struct JsonNode final {
+    llvm::Value* address;
+    llvm::Value* tag;
+  };
+  llvm::Value* EmitJsonScalarEqual(JsonNode value, ir::RegisterId other);
+  llvm::Value* EmitJsonIndex(const ir::Instruction& instruction, JsonNode value);
   [[nodiscard]] bool CanUseLeafEntry() const;
   [[nodiscard]] bool CanUseSynchronousStackFrame() const;
   [[nodiscard]] bool CanDeferRoots() const;

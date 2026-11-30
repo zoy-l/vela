@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -69,54 +70,99 @@ void FunctionEmitter::CheckInlinedJsonCallDepth() {
 }
 
 void FunctionEmitter::EmitJsonViewParse(const ir::Instruction& instruction) {
-  if (instruction.immediate != 0) {
-    CheckInlinedJsonCallDepth();
-  }
+  CheckInlinedJsonCallDepth();
   auto* pointer = builder_.getPtrTy();
-  const auto parse = module_.getOrInsertFunction(runtime::kNativeJsonParseSymbol,
-                                                 builder_.getInt8Ty(), pointer, pointer, pointer);
-  CheckStatus(
-      builder_.CreateCall(parse, {body_->getArg(0), Reference(instruction.lhs), json_view_}));
+  const auto parse =
+      module_.getOrInsertFunction(runtime::kNativeJsonParseSymbol, builder_.getInt8Ty(), pointer,
+                                  pointer, pointer, builder_.getInt8Ty());
+  CheckStatus(builder_.CreateCall(
+      parse, {
+                 body_->getArg(0),
+                 Reference(instruction.lhs),
+                 json_view_,
+                 builder_.getInt8(static_cast<std::uint8_t>(instruction.immediate != 0)),
+             }));
   auto* root =
       builder_.CreateLoad(pointer, ByteAddress(json_view_, offsetof(NativeJsonView, root)));
   Store(instruction.dst, builder_.CreatePtrToInt(root, builder_.getInt64Ty()),
         {.kind = Kind::Int, .name = frontend::kIntTypeName});
 }
 
-llvm::Value* FunctionEmitter::EmitJsonScalarEqual(llvm::Value* node,
-                                                  llvm::Value* tag,
-                                                  ir::RegisterId other) {
-  const auto kind = source_.value_types[other].kind;
+llvm::Value* FunctionEmitter::EmitJsonScalarEqual(JsonNode value, ir::RegisterId other) {
+  const auto [node, tag] = value;
+  const auto& type = source_.value_types[other];
+  const auto kind = JsonComparableScalar(type.kind, type.nullable);
   auto* missing = HasTag(builder_, tag, YYJSON_TYPE_NULL);
-  if (kind == Kind::Null) {
+  if (kind == JsonScalarKind::Null) {
     return missing;
   }
   auto* expected = Payload(other);
   llvm::Value* matches = nullptr;
   llvm::Value* equal = nullptr;
-  if (kind == Kind::Bool) {
+  if (kind == JsonScalarKind::Bool) {
     matches = HasTag(builder_, tag, YYJSON_TYPE_BOOL);
     auto* actual = HasTag(builder_, tag, YYJSON_TYPE_BOOL | YYJSON_SUBTYPE_TRUE, YYJSON_TAG_MASK);
     equal = builder_.CreateICmpEQ(actual, expected);
   } else {
     auto* bits =
         builder_.CreateLoad(builder_.getInt64Ty(), ByteAddress(node, offsetof(yyjson_val, uni)));
-    if (kind == Kind::Int) {
-      matches = HasTag(builder_, tag, YYJSON_TYPE_NUM, kNumericMask);
-      equal = builder_.CreateICmpEQ(bits, expected);
-    } else {
-      matches = HasTag(builder_, tag, YYJSON_TYPE_NUM | YYJSON_SUBTYPE_REAL, YYJSON_TAG_MASK);
-      auto* actual = builder_.CreateBitCast(bits, builder_.getDoubleTy());
-      equal = builder_.CreateFCmpOEQ(actual, expected);
+    switch (kind) {
+      case JsonScalarKind::Int:
+        matches = HasTag(builder_, tag, YYJSON_TYPE_NUM, kNumericMask);
+        equal = builder_.CreateICmpEQ(bits, expected);
+        break;
+      case JsonScalarKind::Double: {
+        matches = HasTag(builder_, tag, YYJSON_TYPE_NUM | YYJSON_SUBTYPE_REAL, YYJSON_TAG_MASK);
+        auto* actual = builder_.CreateBitCast(bits, builder_.getDoubleTy());
+        equal = builder_.CreateFCmpOEQ(actual, expected);
+        break;
+      }
+      default:
+        std::unreachable();
     }
   }
   Check(builder_.CreateOr(matches, missing), ExecutionStatus::TypeError);
   return builder_.CreateAnd(matches, equal);
 }
 
+llvm::Value* FunctionEmitter::EmitJsonIndex(const ir::Instruction& instruction, JsonNode value) {
+  const auto [node, tag] = value;
+  const auto operation = static_cast<JsonReadOperation>(instruction.immediate);
+  const auto operand = instruction.rhs;
+  auto* index = operation == JsonReadOperation::InlineIndex
+                    ? static_cast<llvm::Value*>(builder_.getInt64(operand))
+                    : Payload(operand);
+  auto* length = builder_.CreateLShr(tag, YYJSON_TAG_BIT);
+  Check(builder_.CreateICmpULT(index, length), ExecutionStatus::IndexOutOfBounds);
+  auto* pointer = builder_.getPtrTy();
+  if (operation == JsonReadOperation::RootIndex) {
+    auto* elements =
+        builder_.CreateLoad(pointer, ByteAddress(json_view_, offsetof(NativeJsonView, elements)));
+    return builder_.CreateLoad(pointer, builder_.CreateInBoundsGEP(pointer, elements, index));
+  }
+  if (operation == JsonReadOperation::InlineIndex) {
+    // 非平坦数组的元素用相邻节点的子树大小前进。
+    auto* element = ByteAddress(node, sizeof(yyjson_val));
+    auto* word = builder_.getInt64Ty();
+    for (std::uint32_t position = 0; position < operand; ++position) {
+      auto* element_tag =
+          builder_.CreateLoad(word, ByteAddress(element, offsetof(yyjson_val, tag)));
+      auto* container = builder_.CreateOr(HasTag(builder_, element_tag, YYJSON_TYPE_ARR),
+                                          HasTag(builder_, element_tag, YYJSON_TYPE_OBJ));
+      auto* skip = builder_.CreateLoad(word, ByteAddress(element, offsetof(yyjson_val, uni)));
+      auto* step = builder_.CreateSelect(container, skip, builder_.getInt64(sizeof(yyjson_val)));
+      element = builder_.CreateInBoundsGEP(builder_.getInt8Ty(), element, step);
+    }
+    return element;
+  }
+  const auto get = module_.getOrInsertFunction(runtime::kNativeJsonIndexSymbol, pointer, pointer,
+                                               builder_.getInt64Ty());
+  return builder_.CreateCall(get, {node, index});
+}
+
 void FunctionEmitter::EmitJsonViewRead(const ir::Instruction& instruction) {
   const auto operation = static_cast<JsonReadOperation>(instruction.immediate);
-  const auto other = instruction.lhs + 1;
+  const auto other = instruction.rhs;
   auto* pointer = builder_.getPtrTy();
   auto* word = builder_.getInt64Ty();
   auto* input = Payload(instruction.lhs);
@@ -142,23 +188,11 @@ void FunctionEmitter::EmitJsonViewRead(const ir::Instruction& instruction) {
       result = builder_.CreateLShr(tag, YYJSON_TAG_BIT);
       break;
     case JsonReadOperation::RootIndex:
-    case JsonReadOperation::Index: {
-      auto* index = Payload(other);
-      auto* length = builder_.CreateLShr(tag, YYJSON_TAG_BIT);
-      Check(builder_.CreateICmpULT(index, length), ExecutionStatus::IndexOutOfBounds);
-      llvm::Value* value = nullptr;
-      if (operation == JsonReadOperation::RootIndex) {
-        auto* elements = builder_.CreateLoad(
-            pointer, ByteAddress(json_view_, offsetof(NativeJsonView, elements)));
-        value = builder_.CreateLoad(pointer, builder_.CreateInBoundsGEP(pointer, elements, index));
-      } else {
-        const auto get =
-            module_.getOrInsertFunction(runtime::kNativeJsonIndexSymbol, pointer, pointer, word);
-        value = builder_.CreateCall(get, {node, index});
-      }
-      result = builder_.CreatePtrToInt(value, word);
+    case JsonReadOperation::Index:
+    case JsonReadOperation::InlineIndex:
+      result =
+          builder_.CreatePtrToInt(EmitJsonIndex(instruction, {.address = node, .tag = tag}), word);
       break;
-    }
     case JsonReadOperation::Field: {
       CheckInlinedJsonCallDepth();
       const auto get =
@@ -167,9 +201,9 @@ void FunctionEmitter::EmitJsonViewRead(const ir::Instruction& instruction) {
       break;
     }
     case JsonReadOperation::CodePointLength: {
-      const auto length =
-          module_.getOrInsertFunction(runtime::kNativeJsonStringLengthSymbol, word, pointer);
-      result = builder_.CreateCall(length, {node});
+      const auto length = module_.getOrInsertFunction(runtime::kNativeJsonStringLengthSymbol, word,
+                                                      pointer, pointer);
+      result = builder_.CreateCall(length, {json_view_, node});
       break;
     }
     case JsonReadOperation::StringEqual:
@@ -186,7 +220,7 @@ void FunctionEmitter::EmitJsonViewRead(const ir::Instruction& instruction) {
     }
     case JsonReadOperation::ScalarEqual:
     case JsonReadOperation::ScalarNotEqual:
-      result = EmitJsonScalarEqual(node, tag, other);
+      result = EmitJsonScalarEqual({.address = node, .tag = tag}, other);
       if (operation == JsonReadOperation::ScalarNotEqual) {
         result = builder_.CreateNot(result);
       }
@@ -194,8 +228,10 @@ void FunctionEmitter::EmitJsonViewRead(const ir::Instruction& instruction) {
       break;
   }
   Store(instruction.dst, result,
-        {.kind = kind,
-         .name = kind == Kind::Bool ? frontend::kBoolTypeName : frontend::kIntTypeName});
+        {
+            .kind = kind,
+            .name = kind == Kind::Bool ? frontend::kBoolTypeName : frontend::kIntTypeName,
+        });
 }
 
 }  // namespace vela::compiler::native

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -18,6 +19,12 @@ using NativeStackContinuation = std::uint8_t (*)(void*, void*) noexcept;
 // 为异常构造、宿主返回和展开保留栈空间；生成代码在每次原生入口检查同一边界。
 inline constexpr std::size_t kNativeStackReserveBytes = std::size_t{64} * 1024;
 inline constexpr std::size_t kNativeStackSegmentBytes = std::size_t{1024} * 1024;
+
+[[nodiscard, clang::always_inline]] inline bool HasNativeStackBudget(
+    std::uintptr_t limit) noexcept {
+  std::byte position{};
+  return limit != 0 && std::bit_cast<std::uintptr_t>(&position) > limit;
+}
 
 struct NativeStackBounds final {
   std::uintptr_t lower;

@@ -84,6 +84,12 @@ enum class Opcode : std::uint8_t {
   PushRecord,
   Return,
   AppendPrivateString,
+  FormatPrivateAscii,
+  LowerPrivateAscii,
+  UpperPrivateAscii,
+  EqualPrivateAscii,
+  NotEqualPrivateAscii,
+  PrivateAsciiLength,
 };
 
 [[nodiscard]] constexpr bool IsJumpOpcode(Opcode opcode) noexcept {

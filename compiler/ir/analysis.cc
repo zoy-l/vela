@@ -11,6 +11,7 @@
 #include "base/async_operation.h"
 #include "base/builtin.h"
 #include "base/byte_access.h"
+#include "base/json_decode.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
@@ -158,6 +159,10 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::Catch:
       return {.defines_value = true};
     case Opcode::Move:
+    case Opcode::FormatPrivateAscii:
+    case Opcode::LowerPrivateAscii:
+    case Opcode::UpperPrivateAscii:
+    case Opcode::PrivateAsciiLength:
     case Opcode::NegInt:
     case Opcode::BitNotInt:
     case Opcode::NegDouble:
@@ -209,6 +214,15 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
           .argument_count = CallArgumentCount(instruction),
       };
     case Opcode::BuiltinCall:
+      if (IsBuiltinCall(instruction, Builtin::JsonPrivateRead)) {
+        const auto operation = static_cast<JsonReadOperation>(instruction.immediate);
+        return {
+            .defines_value = true,
+            .uses = {Field::Left, Field::Right},
+            .use_count = JsonReadHasArgument(operation) ? std::uint8_t{2} : std::uint8_t{1},
+        };
+      }
+      [[fallthrough]];
     case Opcode::AsyncCall:
     case Opcode::StringInterpolate:
       return {.defines_value = true, .argument_count = CallArgumentCount(instruction)};
@@ -245,6 +259,8 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::GreaterEqualInt:
     case Opcode::StringConcat:
     case Opcode::AppendPrivateString:
+    case Opcode::EqualPrivateAscii:
+    case Opcode::NotEqualPrivateAscii:
     case Opcode::EqualString:
     case Opcode::NotEqualString:
     case Opcode::GetIndex:
@@ -366,6 +382,20 @@ FunctionFlow AnalyzeFunctionFlow(const Function& function, std::span<const Funct
       .values = std::move(values),
       .graph = BuildFlowGraph(function),
   };
+}
+
+std::vector<std::vector<OriginUse>> FindOriginUses(const Function& function,
+                                                   const FunctionFlow& flow) {
+  std::vector<std::vector<OriginUse>> uses(function.instructions.size());
+  for (std::size_t index = 0; index < function.instructions.size(); ++index) {
+    const auto& instruction = function.instructions[index];
+    ForEachUse(instruction, flow.accesses[index], [&](RegisterId reg) {
+      if (const auto source = flow.values.OriginDefinition(reg)) {
+        uses[*source].push_back({.instruction = index, .reg = reg});
+      }
+    });
+  }
+  return uses;
 }
 
 std::optional<std::size_t> FindSingleEntryLoopPreheader(const FlowGraph& graph,
@@ -685,6 +715,14 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
     return {};
   }
   switch (instruction.opcode) {
+    case Opcode::FormatPrivateAscii:
+    case Opcode::LowerPrivateAscii:
+    case Opcode::UpperPrivateAscii:
+      return {.reads_state = true, .writes_state = true};
+    case Opcode::EqualPrivateAscii:
+    case Opcode::NotEqualPrivateAscii:
+    case Opcode::PrivateAsciiLength:
+      return {.reads_state = true};
     case Opcode::LoadNull:
     case Opcode::LoadBool:
     case Opcode::LoadInt:

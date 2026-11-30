@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -13,6 +15,7 @@
 
 #include "base/utf8.h"
 
+#include "runtime/native/native_ascii_string.h"
 #include "runtime/strings/string.h"
 #include "runtime/unicode_case_data.h"
 #include "runtime/value/value.h"
@@ -22,6 +25,19 @@ namespace {
 
 constexpr std::int32_t kCapitalSigma = 0x3a3;
 constexpr std::int32_t kFinalSigma = 0x3c2;
+
+bool IsAsciiCaseInput(char byte, char first) noexcept {
+  return static_cast<unsigned int>(byte - first) <= static_cast<unsigned int>('Z' - 'A');
+}
+
+void WriteAsciiCase(std::string_view text, std::span<char> output, char first) noexcept {
+  constexpr auto kAsciiCaseBit = static_cast<unsigned>('a') ^ static_cast<unsigned>('A');
+  std::ranges::transform(text, output.begin(), [first](char byte) {
+    return IsAsciiCaseInput(byte, first)
+               ? static_cast<char>(static_cast<unsigned>(byte) ^ kAsciiCaseBit)
+               : byte;
+  });
+}
 
 std::int32_t NextPoint(std::string_view& remaining) {
   const auto point = DecodeUtf8Prefix(remaining);
@@ -82,8 +98,43 @@ void WalkCase(std::string_view text, StringCase conversion, const Visitor& visit
 
 }  // namespace
 
+extern "C" std::uint32_t vela_native_v1_ascii_format_integer(char* target,
+                                                             std::int64_t integer) noexcept {
+  const std::span buffer(target, NativeAsciiString::kIntegerBytes);
+  const auto formatted = std::to_chars(buffer.data(), std::to_address(buffer.end()), integer);
+  return static_cast<std::uint32_t>(formatted.ptr - target);
+}
+
+extern "C" void vela_native_v1_ascii_convert_case(NativeAsciiString* target,
+                                                  const NativeAsciiString* source,
+                                                  StringCase conversion) noexcept {
+  const auto text = source->value();
+  WriteAsciiCase(text, target->bytes, conversion == StringCase::Lower ? 'A' : 'a');
+  target->length = source->length;
+}
+
+extern "C" std::uint8_t vela_native_v1_ascii_equal(const NativeAsciiString* left,
+                                                   const NativeAsciiString* right) noexcept {
+  return static_cast<std::uint8_t>(left->value() == right->value());
+}
+
 StringObject* Heap::ConvertStringCase(StringObject& source, StringCase conversion) noexcept {
   const auto text = source.value();
+  // 合法 UTF-8 的字节数等于码点数时，每个字符都在 ASCII 范围内。
+  if (text.size() == source.length()) {
+    const auto first = conversion == StringCase::Lower ? 'A' : 'a';
+    if (std::ranges::none_of(text, [first](char byte) { return IsAsciiCaseInput(byte, first); })) {
+      return &source;
+    }
+    const auto value = Value::String(&source);
+    RootRange root(*this, &value, 1, std::nullopt);
+    const auto length = text.size();
+    auto* output = AllocateStringStorage({.bytes = length, .code_points = length});
+    if (output != nullptr) {
+      WriteAsciiCase(text, std::span(StorageAfter<char>(*output), length), first);
+    }
+    return output;
+  }
   std::optional<std::size_t> length = 0;
   std::size_t code_points = 0;
   bool changed = false;

@@ -8,18 +8,27 @@ EXPORTS = {
     'async/completed_await': 'readyAwait',
     'async/suspend_resume': 'microtaskAwait',
     'async/then_chain/64': 'thenChain',
+    'async/concurrent/1': 'concurrentOne',
+    'async/concurrent/100': 'concurrentMany',
+    'async/timeout/replacement': 'timeoutReplacement',
     'async/failure/recover': 'recover',
     'async/failure/finally': 'finalize',
     'async/failure/wait_cleanup': 'waitCleanup',
 }
 
-SOURCE = DECLARATIONS + '\n'.join(
-    f"export async func {EXPORTS[case['name']]}(): Future<int> {{ {case['body']} }}"
-    for case in async_cases() if case['name'] in EXPORTS
-) + '\n'
+def fixture_source() -> str:
+    bodies = {case['name']: case['body'] for case in async_cases() if 'body' in case}
+    return DECLARATIONS + '\n'.join(
+        f'export async func {export}(): Future<int> {{ {bodies[name]} }}'
+        for name, export in EXPORTS.items()
+    ) + '\n'
+
+
+SOURCE = fixture_source()
 
 HOST_TESTS = r'''
-#include "runtime/native/native_await.h"
+#include "runtime/async/future_operations.h"
+#include "runtime/native/native_execution.h"
 
 extern "C" const NativeImage* ASYNC_FAILURE_IMAGE() noexcept;
 
@@ -222,7 +231,6 @@ TEST(NativeHostTest, DirectAsyncWaitHonorsQueuedWorkAndAvoidsPrivateFutureAlloca
   auto& scheduler = isolate.scheduler();
   const auto instance = NativeInstance::Instantiate(isolate, *ASYNC_FAILURE_IMAGE());
   ASSERT_TRUE(instance);
-  NativeExecution execution(**instance);
   const auto& image = (*instance)->image();
   for (const auto& test : kPrivateAsyncSchedules) {
     SCOPED_TRACE(test.name);
@@ -231,16 +239,28 @@ TEST(NativeHostTest, DirectAsyncWaitHonorsQueuedWorkAndAvoidsPrivateFutureAlloca
     const auto& target = image.function(*function);
     ASSERT_NE(target.awaited, nullptr);
     const auto baseline = heap.object_count();
-    const auto completed = InvokeNativeAsyncToCompletion(execution, target);
-    ASSERT_TRUE(completed);
-    EXPECT_EQ(completed->AsInteger(), test.result);
+    const auto completed = ExecuteNativeFunctionForAwait(**instance, *function);
+    ASSERT_TRUE(completed.Succeeded());
+    ASSERT_TRUE(completed.value.IsInteger());
+    EXPECT_EQ(completed.value.AsInteger(), test.result);
     EXPECT_EQ(heap.object_count(), baseline);
 
     int calls = 0;
     scheduler.PostMicrotask([&] { ++calls; });
-    const auto with_work = InvokeNativeAsyncToCompletion(execution, target);
-    ASSERT_TRUE(with_work);
-    EXPECT_EQ(with_work->AsInteger(), test.result);
+    auto with_work = ExecuteNativeFunctionForAwait(**instance, *function);
+    ASSERT_TRUE(with_work.Succeeded());
+    if (test.steps == 0) {
+      ASSERT_TRUE(with_work.value.IsInteger());
+      EXPECT_EQ(with_work.value.AsInteger(), test.result);
+    } else {
+      const RootRange root(heap, &with_work.value, 1);
+      auto* future = AsFuture(with_work.value);
+      ASSERT_NE(future, nullptr);
+      ASSERT_EQ(scheduler.PumpUntil(*future), FuturePumpResult::Completed);
+      const auto result = future->succeeded_value();
+      ASSERT_TRUE(result);
+      EXPECT_EQ(result->AsInteger(), test.result);
+    }
     EXPECT_EQ(calls, test.steps == 0 ? 0 : 1);
     EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork),
               test.steps == 0 ? FuturePumpStep::Executed : FuturePumpStep::Idle);
@@ -292,6 +312,218 @@ TEST(NativeHostTest, OrdinaryAsyncEntriesKeepDistinctFuturesAndEachResumptionBou
     EXPECT_EQ(first->result().value.AsInteger(), test.result);
     EXPECT_EQ(second->result().value.AsInteger(), test.result);
     ExpectNoSuspendedFrames(scheduler);
+  }
+}
+
+TEST(NativeHostTest, FoldedTimerWaitKeepsTheEventAndEveryFifoBoundary) {
+  constexpr std::array schedules{
+      PrivateAsyncSchedule{"concurrentOne", 1, 42},
+      PrivateAsyncSchedule{"concurrentMany", 100, 4200},
+  };
+  for (const auto& test : schedules) {
+    SCOPED_TRACE(test.name);
+    for (const bool force_ordinary : {true, false}) {
+      SCOPED_TRACE(force_ordinary);
+      Isolate isolate(1);
+      auto& heap = isolate.heap();
+      auto& scheduler = isolate.scheduler();
+      const auto baseline = heap.object_count();
+      const auto& image = *ASYNC_FAILURE_IMAGE();
+      const auto entry = ImageEntry(image, test.name);
+      ASSERT_NE(entry, nullptr);
+      int order = 0;
+      std::ignore = scheduler.After(std::chrono::milliseconds::zero(), [&] { order = 1; });
+      if (force_ordinary) {
+        ASSERT_TRUE(isolate.native_control().ScheduleSafepoint([] {}));
+      }
+      Value value;
+      RootRange root(heap, &value, 1, std::nullopt);
+      ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+      ASSERT_TRUE(value.IsObject());
+      auto* future = Heap::GetFuture(*value.AsObject());
+      ASSERT_NE(future, nullptr);
+      ASSERT_TRUE(future->is_pending());
+      EXPECT_EQ(scheduler.suspended_frame_count(), force_ordinary ? test.steps + 1 : 1U);
+
+      std::ignore = scheduler.After(std::chrono::milliseconds::zero(), [&] { order = 3; });
+      ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+      ASSERT_EQ(order, 1);
+      int checks = 0;
+      ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks == 1; }),
+                FuturePumpStep::Executed);
+      EXPECT_TRUE(future->is_pending());
+      scheduler.PostMicrotask([&] { order = 2; });
+
+      for (std::size_t step = 0; step < test.steps * 2 + 2; ++step) {
+        SCOPED_TRACE(step);
+        ASSERT_TRUE(future->is_pending());
+        checks = 0;
+        ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks <= 2; }),
+                  FuturePumpStep::Executed);
+        EXPECT_EQ(order, step < test.steps ? 1 : 2);
+        heap.Collect();
+      }
+      ASSERT_EQ(future->state(), FutureState::Succeeded);
+      EXPECT_EQ(future->result().value.AsInteger(), test.result);
+      ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+      EXPECT_EQ(order, 3);
+      EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
+      value = Value::Null();
+      ExpectAsyncCleanup(isolate, baseline);
+    }
+  }
+}
+
+TEST(NativeHostTest, FoldedTimeoutKeepsTheTimerAndBothContinuationBoundaries) {
+  const auto& image = *ASYNC_FAILURE_IMAGE();
+  const auto entry = ImageEntry(image, "timeoutReplacement");
+  ASSERT_NE(entry, nullptr);
+  for (const bool force_ordinary : {true, false}) {
+    SCOPED_TRACE(force_ordinary);
+    Isolate isolate(1);
+    auto& heap = isolate.heap();
+    auto& scheduler = isolate.scheduler();
+    auto& control = isolate.native_control();
+    const auto baseline = heap.object_count();
+    int timer_order = 0;
+    std::ignore = scheduler.After(std::chrono::milliseconds::zero(), [&] { timer_order = 1; });
+    if (force_ordinary) {
+      ASSERT_TRUE(control.ScheduleSafepoint([] {}));
+    }
+    Value value;
+    RootRange root(heap, &value, 1);
+    ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+    if (force_ordinary) {
+      control.CancelSafepoint();
+    }
+    auto* future = AsFuture(value);
+    ASSERT_NE(future, nullptr);
+    ASSERT_TRUE(future->is_pending());
+    std::ignore = scheduler.After(std::chrono::milliseconds::zero(), [&] { timer_order = 2; });
+    ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+    EXPECT_EQ(timer_order, 1);
+    int checks = 0;
+    ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks == 1; }),
+              FuturePumpStep::Executed);
+    EXPECT_TRUE(future->is_pending());
+    bool pending_at_marker = false;
+    scheduler.PostMicrotask([&] { pending_at_marker = future->is_pending(); });
+    for (int step = 0; step < 3; ++step) {
+      SCOPED_TRACE(step);
+      EXPECT_TRUE(future->is_pending());
+      checks = 0;
+      ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks <= 2; }),
+                FuturePumpStep::Executed);
+      EXPECT_EQ(timer_order, 1);
+      heap.Collect();
+    }
+    EXPECT_TRUE(pending_at_marker);
+    const auto result = future->succeeded_value();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->AsInteger(), 42);
+    ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+    EXPECT_EQ(timer_order, 2);
+    EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
+    value = Value::Null();
+    ExpectAsyncCleanup(isolate, baseline);
+  }
+
+  for (const bool fire_timer : {false, true}) {
+    SCOPED_TRACE(fire_timer);
+    Isolate isolate(1);
+    auto& heap = isolate.heap();
+    auto& scheduler = isolate.scheduler();
+    const auto baseline = heap.object_count();
+    FutureRunScope run(scheduler);
+    Value value;
+    RootRange root(heap, &value, 1);
+    ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+    auto* future = AsFuture(value);
+    ASSERT_NE(future, nullptr);
+    if (fire_timer) {
+      int checks = 0;
+      ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks == 1; }),
+                FuturePumpStep::Executed);
+    }
+    run.Close();
+    EXPECT_TRUE(future->is_pending());
+    EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
+    value = Value::Null();
+    ExpectAsyncCleanup(isolate, baseline);
+  }
+}
+
+TEST(NativeHostTest, FoldedTimerWaitReleasesQueuedWorkWhenRunCloses) {
+  for (const bool start_workers : {false, true}) {
+    SCOPED_TRACE(start_workers);
+    Isolate isolate(1);
+    auto& heap = isolate.heap();
+    auto& scheduler = isolate.scheduler();
+    const auto baseline = heap.object_count();
+    const auto& image = *ASYNC_FAILURE_IMAGE();
+    const auto entry = ImageEntry(image, "concurrentMany");
+    ASSERT_NE(entry, nullptr);
+    FutureRunScope run(scheduler);
+    Value value;
+    RootRange root(heap, &value, 1, std::nullopt);
+    ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+    ASSERT_TRUE(value.IsObject());
+    auto* future = Heap::GetFuture(*value.AsObject());
+    ASSERT_NE(future, nullptr);
+    if (start_workers) {
+      int checks = 0;
+      ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks == 1; }),
+                FuturePumpStep::Executed);
+    }
+    run.Close();
+    EXPECT_TRUE(future->is_pending());
+    EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
+    value = Value::Null();
+    ExpectAsyncCleanup(isolate, baseline);
+  }
+}
+
+TEST(NativeHostTest, FoldedTimerWaitConsumesQueuedSlotsAfterStopWithoutPublishingResult) {
+  constexpr std::size_t worker_count = 100;
+  for (const bool force_ordinary : {true, false}) {
+    SCOPED_TRACE(force_ordinary);
+    Isolate isolate(1);
+    auto& heap = isolate.heap();
+    auto& scheduler = isolate.scheduler();
+    auto& control = isolate.native_control();
+    const auto baseline = heap.object_count();
+    const auto& image = *ASYNC_FAILURE_IMAGE();
+    const auto entry = ImageEntry(image, "concurrentMany");
+    ASSERT_NE(entry, nullptr);
+    if (force_ordinary) {
+      ASSERT_TRUE(control.ScheduleSafepoint([] {}));
+    }
+    Value value;
+    RootRange root(heap, &value, 1, std::nullopt);
+    ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+    ASSERT_TRUE(value.IsObject());
+    auto* future = Heap::GetFuture(*value.AsObject());
+    ASSERT_NE(future, nullptr);
+    int checks = 0;
+    ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks == 1; }),
+              FuturePumpStep::Executed);
+    checks = 0;
+    ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks <= 2; }),
+              FuturePumpStep::Executed);
+
+    control.RequestStop();
+    // 短 worker 与汇总继续执行，最终 await 的循环在原安全点停止。
+    for (std::size_t step = 0; step < worker_count * 2; ++step) {
+      SCOPED_TRACE(step);
+      checks = 0;
+      ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks <= 2; }),
+                FuturePumpStep::Executed);
+      EXPECT_TRUE(future->is_pending());
+    }
+    EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
+    value = Value::Null();
+    heap.FinishCollection();
+    ExpectAsyncCleanup(isolate, baseline);
   }
 }
 '''

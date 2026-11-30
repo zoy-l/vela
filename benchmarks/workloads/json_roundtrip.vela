@@ -12,16 +12,16 @@ func run(): int {
     records.push(record);
   }
   const text = JSON.stringify(records);
-  const decoded: dynamic[] = JSON.parse(text);
+  const decoded: dynamic[] = JSON.parse(text) as dynamic[];
   if (decoded.length != size) {
     return -1;
   }
   let checksum = text.byteLength;
   for (let index = 0; index < size; index ++) {
     const record: dynamic = decoded[index];
-    const id: int = record.get('id');
-    const name: string = record.get('text');
-    const items: dynamic[] = record.get('items');
+    const id: int = record.get('id') as int;
+    const name: string = record.get('text') as string;
+    const items: dynamic[] = record.get('items') as dynamic[];
     if (
       id != data.values[index] || name != 'Vela😀' || items.length != 3 || items[0] != true || items[1] != null || items[2] != 1.25
     ) {

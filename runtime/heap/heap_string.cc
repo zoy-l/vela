@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include <absl/container/inlined_vector.h>
+#include <absl/functional/function_ref.h>
 
 #include "base/execution_status.h"
 #include "base/utf8.h"
@@ -159,9 +160,17 @@ StringObject* Heap::AllocateString(std::string_view text) noexcept {
 }
 
 StringObject* Heap::AllocateString(std::string_view text, std::size_t code_points) noexcept {
-  auto* string = AllocateStringStorage({.bytes = text.size(), .code_points = code_points});
+  return AllocateString(text.size(), code_points, [text](std::span<char> output) {
+    std::ranges::copy(text, output.begin());
+  });
+}
+
+StringObject* Heap::AllocateString(std::size_t bytes,
+                                   std::size_t code_points,
+                                   absl::FunctionRef<void(std::span<char>)> fill) noexcept {
+  auto* string = AllocateStringStorage({.bytes = bytes, .code_points = code_points});
   if (string != nullptr) {
-    std::ranges::copy(text, StringStorage(*string, text.size()).begin());
+    fill(StringStorage(*string, bytes));
   }
   return string;
 }

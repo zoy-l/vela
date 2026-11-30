@@ -343,8 +343,7 @@ struct Future::Observer final {
 
 Future::Future(FutureScheduler* scheduler) : Future(scheduler, Rooting::External) {}
 
-Future::Future(FutureScheduler* scheduler, Rooting rooting)
-    : rooting_(rooting) {
+Future::Future(FutureScheduler* scheduler, Rooting rooting) : rooting_(rooting) {
   InitializeShared(scheduler);
 }
 
@@ -447,17 +446,16 @@ void Future::Retain() noexcept {
   }
 }
 
-Future::Future(const Future& other) : state_(other.ShareState()), rooting_(other.rooting_) {
-  Retain();
+Future Future::Copy() const {
+  const auto& shared = ShareState();
+  return Future(shared, rooting_);
 }
+
+Future::Future(const Future& other) : Future(other.Copy()) {}
 
 Future& Future::operator=(const Future& other) {
   if (this != &other) {
-    Release();
-    local_isolate_ = nullptr;
-    state_ = other.ShareState();
-    rooting_ = other.rooting_;
-    Retain();
+    *this = other.Copy();
   }
   return *this;
 }
@@ -663,9 +661,8 @@ bool Future::IsCompleted() const noexcept {
 }
 
 std::optional<FutureDiagnostic> Future::error_diagnostic() const {
-  return state() == FutureState::Failed
-             ? std::optional(state_->completion.diagnostic)
-             : std::nullopt;
+  return state() == FutureState::Failed ? std::optional(state_->completion.diagnostic)
+                                        : std::nullopt;
 }
 
 void Future::MarkObserved() const noexcept {
@@ -753,32 +750,15 @@ void Future::NotifyObserver(absl::AnyInvocable<void(const FutureResult&)> callba
 }
 
 std::expected<void, FutureCompletionError> Future::Complete(::vela::runtime::Value value) {
-  return Settle({.state = FutureState::Succeeded, .value = value, .diagnostic = {}});
-}
-
-std::expected<void, FutureCompletionError> Future::CompleteIntegerOnOwner(std::int64_t value) {
-  if (local_isolate_ != nullptr) {
+  if (local_isolate_ != nullptr && value.IsInteger()) {
     if (rooting_ == Rooting::LocalSucceeded) {
       return std::unexpected(FutureCompletionError::AlreadyCompleted);
     }
-    local_integer_ = value;
+    local_integer_ = value.AsInteger();
     rooting_ = Rooting::LocalSucceeded;
     return {};
   }
-  assert(state_->scheduler == nullptr || state_->scheduler->IsOwnerThread());
-  auto& state = *state_;
-  if (state.completion_requested.exchange(true, std::memory_order_acq_rel)) {
-    return std::unexpected(FutureCompletionError::AlreadyCompleted);
-  }
-  const auto result = ::vela::runtime::Value::Integer(value);
-  if (!state.waiters.empty() || state.retained != nullptr) {
-    Publish({.state = FutureState::Succeeded, .value = result, .diagnostic = {}});
-    return {};
-  }
-  state.completion.value = result;
-  state.completion.state = FutureState::Succeeded;
-  MarkObserved();
-  return {};
+  return Settle({.state = FutureState::Succeeded, .value = value, .diagnostic = {}});
 }
 
 std::expected<void, FutureCompletionError> Future::CompleteError(::vela::runtime::Value error) {
@@ -906,9 +886,10 @@ std::expected<void, FutureCompletionError> Future::Adopt(const Future& source) {
 std::expected<void, FutureCompletionError> Future::CheckAdoption(const Future& source) const {
   const auto& target = *ShareState();
   auto* source_isolate = source.local_isolate_;
-  const auto* source_scheduler = source_isolate != nullptr ? &source_isolate->scheduler()
-                                                           : source.state_->scheduler;
-  const auto* source_heap = source_isolate != nullptr ? &source_isolate->heap() : source.state_->heap;
+  const auto* source_scheduler =
+      source_isolate != nullptr ? &source_isolate->scheduler() : source.state_->scheduler;
+  const auto* source_heap =
+      source_isolate != nullptr ? &source_isolate->heap() : source.state_->heap;
   if ((target.scheduler != nullptr && source_scheduler != nullptr &&
        target.scheduler != source_scheduler) ||
       (target.heap != nullptr && source_heap != nullptr && target.heap != source_heap)) {

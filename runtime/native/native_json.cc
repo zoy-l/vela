@@ -17,7 +17,6 @@
 #include "base/utf8.h"
 #include "runtime/dynamic/dynamic_call.h"
 #include "runtime/heap/heap.h"
-#include "runtime/heap/native_buffer.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/json/json.h"
 #include "runtime/json/parsed_json.h"
@@ -32,15 +31,6 @@
 
 namespace vela::runtime {
 namespace {
-
-struct JsonViewOwner final {
-  JsonViewOwner(Heap& heap, JsonDocument input) noexcept
-      : document(std::move(input)), elements(heap, yyjson_arr_size(document.root())) {}
-
-  JsonDocument document;
-  static constexpr std::size_t kInlineElements = 64;
-  NativeBuffer<const yyjson_val*, kInlineElements> elements;
-};
 
 std::unexpected<ExecutionStatus> Failure(NativeExecution& execution,
                                          const JsonRuntimeError& error) {
@@ -90,36 +80,35 @@ std::expected<Value, ExecutionStatus> Convert(NativeExecution& execution,
 
 extern "C" std::uint8_t vela_native_v1_json_view_parse(NativeExecution* execution,
                                                        const StringObject* text,
-                                                       NativeJsonView* view) {
+                                                       NativeJsonView* view,
+                                                       std::uint8_t index_root) {
   auto& heap = execution->isolate().heap();
   // 此入口的文本来自编译器已证明只有 int64 和有限 binary64 的编码器。
   auto parsed = ReadJSONDocument(text->value(), heap, YYJSON_READ_NOFLAG);
   if (!parsed) {
     return ToNativeStatus(Failure(*execution, parsed.error()).error());
   }
-  auto* storage = static_cast<JsonViewOwner*>(heap.AllocateNative(sizeof(JsonViewOwner)));
+  // 非平坦根数组在 yyjson 中按子树偏移串联。动态索引才需要构建常数时间访问表。
+  const auto count = index_root == 0 ? 0 : yyjson_arr_size(parsed->root());
+  auto* storage = static_cast<JsonDocument*>(
+      heap.AllocateNative(sizeof(JsonDocument) + (count * sizeof(const yyjson_val*))));
   if (storage == nullptr) {
     return ToNativeStatus(ExecutionStatus::OutOfMemory);
   }
-  auto* owner = std::construct_at(storage, heap, std::move(*parsed));
-  view->owner = owner;
-  if (!owner->elements.IsAllocated()) {
-    return ToNativeStatus(ExecutionStatus::OutOfMemory);
-  }
-  auto* root = owner->document.root();
-  const auto elements = owner->elements.values();
+  auto* owner = std::construct_at(storage, std::move(*parsed));
+  const auto* root = owner->root();
+  const auto elements = std::span(StorageAfter<const yyjson_val*>(*owner), count);
   auto iterator = yyjson_arr_iter_with(root);
   for (auto& element : elements) {
     element = yyjson_arr_iter_next(&iterator);
   }
-  view->root = root;
-  view->elements = elements.data();
+  *view = {.owner = owner, .root = root, .elements = elements.data()};
   return ToNativeStatus(ExecutionStatus::Returned);
 }
 
 extern "C" void vela_native_v1_json_view_release(NativeExecution* execution,
                                                  NativeJsonView* view) noexcept {
-  auto* owner = static_cast<JsonViewOwner*>(view->owner);
+  auto* owner = static_cast<JsonDocument*>(view->owner);
   if (owner != nullptr) {
     std::destroy_at(owner);
     execution->isolate().heap().FreeNative(owner);
@@ -135,11 +124,23 @@ extern "C" const yyjson_val* vela_native_v1_json_view_field(const yyjson_val* no
 
 extern "C" const yyjson_val* vela_native_v1_json_view_index(const yyjson_val* node,
                                                             std::uint64_t index) noexcept {
-  return yyjson_arr_get(node, static_cast<std::size_t>(index));
+  const auto* element = unsafe_yyjson_get_first(node);
+  if (unsafe_yyjson_arr_is_flat(node)) {
+    return &std::span(element, unsafe_yyjson_get_len(node))[static_cast<std::size_t>(index)];
+  }
+  for (std::uint64_t current = 0; current < index; ++current) {
+    element = unsafe_yyjson_get_next(element);
+  }
+  return element;
 }
 
-extern "C" std::uint64_t vela_native_v1_json_view_string_length(const yyjson_val* node) noexcept {
-  return Utf8Length(GetJsonString(node));
+extern "C" std::uint64_t vela_native_v1_json_view_string_length(NativeJsonView* view,
+                                                                const yyjson_val* node) noexcept {
+  if (view->measured_string != node) {
+    view->code_points = Utf8Length(GetJsonString(node));
+    view->measured_string = node;
+  }
+  return view->code_points;
 }
 
 extern "C" std::uint8_t vela_native_v1_json_view_string_equal(const yyjson_val* node,

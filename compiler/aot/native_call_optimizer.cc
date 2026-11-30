@@ -94,11 +94,8 @@ void DevirtualizeNativeCalls(ir::Program& program) {
     if (std::ranges::none_of(targets, [](const auto& target) { return target.has_value(); })) {
       continue;
     }
-    std::vector<ir::Instruction> code;
-    std::vector<std::uint32_t> offsets(function.instructions.size() + 1);
-    for (std::size_t index = 0; index < function.instructions.size(); ++index) {
-      offsets.at(index) = static_cast<std::uint32_t>(code.size());
-      auto instruction = function.instructions.at(index);
+    ir::RewriteInstructions(function, [&](std::size_t index, ir::Instruction& instruction,
+                                          std::vector<ir::Instruction>& code) {
       const auto target = targets.at(index);
       if (target && instruction.opcode == Opcode::CallIndirect) {
         if (target->mode == CallableMode::Closure || target->mode == CallableMode::BoundMethod) {
@@ -111,11 +108,8 @@ void DevirtualizeNativeCalls(ir::Program& program) {
         instruction.rhs = 0;
         instruction.index = target->function;
       }
-      code.push_back(instruction);
-    }
-    offsets.back() = static_cast<std::uint32_t>(code.size());
-    function.instructions = std::move(code);
-    ir::RemapJumpTargets(function, offsets);
+      code.push_back(std::move(instruction));
+    });
   }
 }
 

@@ -8,7 +8,10 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
@@ -24,12 +27,12 @@
 #include "base/builtin.h"
 #include "base/callable.h"
 #include "base/declaration.h"
-#include "base/integer_arithmetic.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
+#include "compiler/ir/optimizer.h"
 #include "compiler/native/field_access.h"
 #include "compiler/native/function_declarations.h"
 #include "compiler/native/native_values.h"
@@ -42,8 +45,8 @@ namespace vela::compiler::native {
 namespace {
 
 using Trace = std::vector<runtime::TracePosition>;
-constexpr std::size_t kMaximumFoldedInstructions = 4096;
-constexpr std::size_t kMaximumFoldedArrayLength = 32;
+constexpr std::size_t kMaximumFoldedInstructions = 65536;
+constexpr std::size_t kMaximumFoldedArrayLength = 1024;
 
 struct ConstantObject;
 struct ConstantFuture;
@@ -59,6 +62,7 @@ struct ConstantValue final {
     Array,
     Future,
     Completer,
+    Timer,
   };
   Kind kind = Kind::Unknown;
   std::int64_t scalar = 0;
@@ -107,9 +111,13 @@ struct EvaluationFrame final {
   ConstantFuture* output = nullptr;
 };
 
+enum class ScheduledAction : std::uint8_t { Other, Resume, WaitInput, Timer, TimeoutForward };
+
 struct ScheduledStep final {
   Trace trace;
+  Trace safepoints;
   runtime::NativeFoldedQueueEffect queued;
+  ScheduledAction action = ScheduledAction::Other;
 };
 
 struct ScheduledResult final {
@@ -117,13 +125,23 @@ struct ScheduledResult final {
   runtime::NativeFoldedQueueEffect initial;
   std::int64_t value;
   bool raised = false;
+  std::optional<runtime::NativeFoldedTimerPurpose> timer;
+};
+
+struct ConstantTimer final {
+  ConstantValue callback;
+  ConstantFuture* timeout_result = nullptr;
+  const ConstantFuture* timeout_source = nullptr;
 };
 
 struct ConstantWait final {
   ConstantFuture* output;
   ConstantValue cleanup;
   std::vector<ConstantValue> successes;
-  bool failed = false;
+  std::size_t remaining;
+  std::uint32_t layout;
+  bool eager;
+  std::optional<ConstantCompletion> failure;
 };
 
 class AsyncEligibility final {
@@ -191,14 +209,24 @@ class AsyncEvaluator final {
       return std::nullopt;
     }
     auto& output = *result->value.future;
-    ScheduledResult schedule{.steps = {}, .initial = QueueEffect(), .value = 0};
+    ScheduledResult schedule{.steps = {}, .initial = QueueEffect(), .value = 0, .timer = {}};
+    if (timer_) {
+      if (schedule.initial.microtasks != 0 || schedule.initial.checkpoints != 0 ||
+          output.completion) {
+        return std::nullopt;
+      }
+      schedule.timer = timer_->timeout_source == nullptr
+                           ? runtime::NativeFoldedTimerPurpose::Wait
+                           : runtime::NativeFoldedTimerPurpose::Timeout;
+      tasks_.emplace_back([this, &output, &timer = *timer_] { return RunTimer(output, timer); });
+    }
     while (!tasks_.empty() && remaining_ > 0 && !output.completion) {
       --remaining_;
       auto run = std::move(tasks_.front());
       tasks_.pop_front();
       const auto before = QueueEffect();
       auto& step = schedule.steps.emplace_back();
-      trace_ = &step.trace;
+      current_step_ = &step;
       if (run() == EvaluationStep::Unsupported || trace_overflow_) {
         return std::nullopt;
       }
@@ -209,20 +237,81 @@ class AsyncEvaluator final {
       };
     }
     if (!tasks_.empty() || !output.completion || output.completion->failed ||
-        output.completion->value.kind != ValueKind::Integer || !AllFailuresObserved() ||
+        output.completion->value.kind != ValueKind::Integer || !AllFuturesAccountedFor() ||
         (!schedule.steps.empty() && schedule.steps.back().trace.empty())) {
       return std::nullopt;
     }
     schedule.value = output.completion->value.scalar;
     schedule.raised = raised_;
+    if (timer_ && !IsTimedSchedule(schedule)) {
+      return std::nullopt;
+    }
     return schedule;
   }
 
   [[nodiscard]] std::size_t maximum_depth() const { return maximum_depth_; }
 
  private:
-  [[nodiscard]] bool AllFailuresObserved() const {
-    return std::ranges::all_of(futures_, [](const ConstantFuture& future) {
+  [[nodiscard]] bool IsTimedSchedule(const ScheduledResult& schedule) const {
+    const auto steps = std::span(schedule.steps);
+    if (schedule.raised || has_handlers_ || steps.empty()) {
+      return false;
+    }
+    const auto& timer = steps.front();
+    if (timer.action != ScheduledAction::Timer || timer.trace.size() != 1 ||
+        !timer.safepoints.empty()) {
+      return false;
+    }
+    if (schedule.timer == runtime::NativeFoldedTimerPurpose::Timeout) {
+      // timer 执行替换回调，随后分别排队转发结果和恢复 await。
+      return steps.size() == 3 && timer.queued.microtasks == 1 &&
+             steps[1].action == ScheduledAction::TimeoutForward &&
+             steps[1].queued.microtasks == 1 && steps.back().action == ScheduledAction::Resume &&
+             steps.back().trace.size() == 1 && steps.back().queued.microtasks == 0;
+    }
+    return IsTimedWaitSchedule(steps);
+  }
+
+  [[nodiscard]] bool IsTimedWaitSchedule(std::span<const ScheduledStep> steps) const {
+    // 保留真实 timer、每个 worker 的恢复、每个输入的汇总和最终 await。
+    // 该队列形状也确定了调度中断或栈失败时仍需执行的步骤。
+    if (waits_.size() != 1 || steps.size() < 4) {
+      return false;
+    }
+    const auto& wait = waits_.front();
+    const auto count = static_cast<std::size_t>(steps.front().queued.microtasks);
+    if (wait.eager || wait.cleanup.kind != ValueKind::Null || count == 0 ||
+        steps.size() != (2 * count) + 2) {
+      return false;
+    }
+    const auto workers = steps.subspan(1, count);
+    const auto gathered = steps.subspan(1 + count, count);
+    const auto is_resume = [](const ScheduledStep& step) {
+      return step.action == ScheduledAction::Resume && step.trace.size() == 1;
+    };
+    const auto is_waiter = [](const ScheduledStep& step) {
+      return step.action == ScheduledAction::WaitInput && step.trace.empty();
+    };
+    return std::ranges::all_of(workers,
+                               [&](const ScheduledStep& step) {
+                                 return is_resume(step) && step.safepoints.empty() &&
+                                        step.queued.microtasks == 1;
+                               }) &&
+           std::ranges::all_of(gathered.first(count - 1),
+                               [&](const ScheduledStep& step) {
+                                 return is_waiter(step) && step.queued.microtasks == 0;
+                               }) &&
+           is_waiter(gathered.back()) && gathered.back().queued.microtasks == 1 &&
+           is_resume(steps.back()) && steps.back().queued.microtasks == 0;
+  }
+
+  [[nodiscard]] bool AllFuturesAccountedFor() const {
+    const auto* timeout_source = timer_ ? timer_->timeout_source : nullptr;
+    return std::ranges::all_of(futures_, [timeout_source](const ConstantFuture& future) {
+      if (&future == timeout_source) {
+        // 源值只被 timeout 使用，且整个闭合执行中没有产生者完成它。
+        return !future.completion && !future.observed;
+      }
       return future.completion && (!future.completion->failed || future.observed);
     });
   }
@@ -298,25 +387,32 @@ class AsyncEvaluator final {
   }
 
   void RecordTrace(runtime::TracePosition position, const ConstantFuture& output) {
-    if (!trace_->empty()) {
+    auto& trace = current_step_->trace;
+    if (!trace.empty()) {
       return;
     }
-    trace_->push_back(position);
-    auto* next = &output;
-    while (next->awaiter && trace_->size() < runtime::kNativeFoldedAsyncTraceCapacity) {
+    trace.push_back(position);
+    const auto* next = &output;
+    while (next->awaiter && trace.size() < runtime::kNativeFoldedAsyncTraceCapacity) {
       const auto& awaiter = *next->awaiter;
-      trace_->push_back(awaiter.position);
+      trace.push_back(awaiter.position);
       next = awaiter.output;
     }
     trace_overflow_ = next->awaiter.has_value();
   }
 
-  [[nodiscard]] const ir::Class* Closure(const ConstantValue& callback) const {
+  [[nodiscard]] const CallableTarget* Closure(const ConstantValue& callback) const {
     if (callback.kind != ValueKind::Object) {
       return nullptr;
     }
     const auto& type = program_->classes[callback.object->type];
-    return type.callable && type.callable->mode == CallableMode::Closure ? &type : nullptr;
+    return type.callable && type.callable->mode == CallableMode::Closure ? &*type.callable
+                                                                         : nullptr;
+  }
+
+  [[nodiscard]] bool HasCapturelessClosure(const ConstantValue& callback) const {
+    return Closure(callback) != nullptr &&
+           program_->classes[callback.object->type].field_types.empty();
   }
 
   std::optional<ConstantCompletion> InvokeCallback(const ConstantValue& callback,
@@ -326,7 +422,7 @@ class AsyncEvaluator final {
     if (closure == nullptr) {
       return std::nullopt;
     }
-    const auto target = closure->callable->function;
+    const auto target = closure->function;
     if (program_->functions[target].is_async) {
       return std::nullopt;
     }
@@ -360,6 +456,37 @@ class AsyncEvaluator final {
            program_->classes[value.object->type].name == type.name;
   }
 
+  [[nodiscard]] std::optional<ir::ConstantScalar> ScalarOperand(const ConstantValue& value) const {
+    switch (value.kind) {
+      case ValueKind::Integer:
+        return value.scalar;
+      case ValueKind::Boolean:
+        return value.scalar != 0;
+      case ValueKind::String:
+        return std::string_view(program_->strings[static_cast<std::size_t>(value.scalar)]);
+      default:
+        return std::nullopt;
+    }
+  }
+
+  [[nodiscard]] std::optional<ConstantValue> EvaluateBinary(Opcode opcode,
+                                                            const ConstantValue& left,
+                                                            const ConstantValue& right) const {
+    const auto lhs = ScalarOperand(left);
+    const auto rhs = ScalarOperand(right);
+    if (!lhs || !rhs) {
+      return std::nullopt;
+    }
+    const auto result = ir::EvaluateScalarBinary(opcode, *lhs, *rhs);
+    if (!result) {
+      return std::nullopt;
+    }
+    if (const auto* value = std::get_if<std::int64_t>(&*result)) {
+      return Scalar(ValueKind::Integer, *value);
+    }
+    return Scalar(ValueKind::Boolean, static_cast<std::int64_t>(std::get<bool>(*result)));
+  }
+
   std::optional<ConstantValue> EvaluateValue(const ir::Instruction& instruction,
                                              std::span<const ConstantValue> values) {
     switch (instruction.opcode) {
@@ -377,8 +504,7 @@ class AsyncEvaluator final {
       case Opcode::NewInstance:
         return AllocateObject(instruction.index);
       case Opcode::NewArray: {
-        if (instruction.immediate < 0 ||
-            instruction.immediate > static_cast<std::int64_t>(kMaximumFoldedArrayLength)) {
+        if (std::cmp_greater(instruction.immediate, kMaximumFoldedArrayLength)) {
           return std::nullopt;
         }
         auto& array = objects_.emplace_back(
@@ -386,9 +512,18 @@ class AsyncEvaluator final {
             std::vector<ConstantValue>(static_cast<std::size_t>(instruction.immediate)));
         return ConstantValue{.kind = ValueKind::Array, .object = &array};
       }
+      case Opcode::GetIndex: {
+        const auto& array = values[instruction.lhs];
+        const auto& index = values[instruction.rhs];
+        if (array.kind != ValueKind::Array || index.kind != ValueKind::Integer ||
+            static_cast<std::uint64_t>(index.scalar) >= array.object->fields.size()) {
+          return std::nullopt;
+        }
+        return array.object->fields[static_cast<std::size_t>(index.scalar)];
+      }
       case Opcode::GetField: {
         const auto& left = values[instruction.lhs];
-        if (left.kind == ValueKind::Object && instruction.index < left.object->fields.size()) {
+        if (left.kind == ValueKind::Object) {
           return left.object->fields[instruction.index];
         }
         return std::nullopt;
@@ -402,54 +537,66 @@ class AsyncEvaluator final {
         return std::nullopt;
       }
       case Opcode::AddInt:
-      case Opcode::LessInt: {
-        const auto& left = values[instruction.lhs];
-        const auto& right = values[instruction.rhs];
-        if (left.kind != ValueKind::Integer || right.kind != ValueKind::Integer) {
-          return std::nullopt;
-        }
-        if (instruction.opcode == Opcode::LessInt) {
-          return Scalar(ValueKind::Boolean, static_cast<std::int64_t>(left.scalar < right.scalar));
-        }
-        const auto result =
-            EvaluateIntegerArithmetic(instruction.opcode, left.scalar, right.scalar);
-        return result ? std::optional(Scalar(ValueKind::Integer, *result)) : std::nullopt;
-      }
+      case Opcode::LessInt:
       case Opcode::EqualInt:
       case Opcode::NotEqualInt:
       case Opcode::EqualBool:
       case Opcode::NotEqualBool:
       case Opcode::EqualString:
-      case Opcode::NotEqualString: {
-        const auto& left = values[instruction.lhs];
-        const auto& right = values[instruction.rhs];
-        if (left.kind != right.kind || left.kind == ValueKind::Unknown) {
-          return std::nullopt;
-        }
-        const auto equal = left.kind == ValueKind::String
-                               ? program_->strings[static_cast<std::size_t>(left.scalar)] ==
-                                     program_->strings[static_cast<std::size_t>(right.scalar)]
-                               : left.scalar == right.scalar;
-        const auto positive = instruction.opcode == Opcode::EqualInt ||
-                              instruction.opcode == Opcode::EqualBool ||
-                              instruction.opcode == Opcode::EqualString;
-        return Scalar(ValueKind::Boolean, static_cast<std::int64_t>(equal == positive));
-      }
-      case Opcode::BuiltinCall: {
-        if (static_cast<Builtin>(instruction.index) != Builtin::BindRuntimeType) {
-          return std::nullopt;
-        }
-        const auto& metadata = values[instruction.lhs + 1];
-        const auto type = static_cast<std::uint64_t>(metadata.scalar);
-        const auto& layouts = program_->layouts.types;
-        if (metadata.kind == ValueKind::Integer && type < layouts.size()) {
-          return BindFuture(values[instruction.lhs], layouts[static_cast<std::size_t>(type)]);
-        }
-        return std::nullopt;
-      }
+      case Opcode::NotEqualString:
+        return EvaluateBinary(instruction.opcode, values[instruction.lhs], values[instruction.rhs]);
+      case Opcode::BuiltinCall:
+        return EvaluateBuiltin(instruction, values);
       default:
         return std::nullopt;
     }
+  }
+
+  [[nodiscard]] bool CanStoreArrayElement(const ConstantObject& array,
+                                          const ConstantValue& value) const {
+    const auto& element = ArrayLayout(array.type).element;
+    if (IsInteger(&element)) {
+      return value.kind == ValueKind::Integer;
+    }
+    return element.kind == layout::Type::Kind::Future && !element.nullable &&
+           IsInteger(FuturePayload(element)) && value.kind == ValueKind::Future &&
+           IsInteger(value.future->payload);
+  }
+
+  std::optional<ConstantValue> EvaluateBuiltin(const ir::Instruction& instruction,
+                                               std::span<const ConstantValue> values) {
+    switch (static_cast<Builtin>(instruction.index)) {
+      case Builtin::BindRuntimeType: {
+        const auto& metadata = values[instruction.lhs + 1];
+        if (metadata.kind == ValueKind::Integer) {
+          const auto type = static_cast<std::size_t>(metadata.scalar);
+          return BindFuture(values[instruction.lhs], program_->layouts.types[type]);
+        }
+        break;
+      }
+      case Builtin::ArrayPush: {
+        const auto& receiver = values[instruction.lhs];
+        const auto& element = values[instruction.lhs + 1];
+        if (receiver.kind != ValueKind::Array ||
+            receiver.object->fields.size() == kMaximumFoldedArrayLength ||
+            !CanStoreArrayElement(*receiver.object, element)) {
+          return std::nullopt;
+        }
+        receiver.object->fields.push_back(element);
+        [[fallthrough]];
+      }
+      case Builtin::ArrayLength: {
+        const auto& receiver = values[instruction.lhs];
+        if (receiver.kind == ValueKind::Array) {
+          return Scalar(ValueKind::Integer,
+                        static_cast<std::int64_t>(receiver.object->fields.size()));
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    return std::nullopt;
   }
 
   EvaluationStep Raise(EvaluationFrame& frame,
@@ -457,11 +604,11 @@ class AsyncEvaluator final {
                        ConstantValue payload) {
     raised_ = true;
     if (instruction.handler) {
-      frame.exception = std::move(payload);
+      frame.exception = payload;
       frame.position = program_->functions[frame.function].handlers[*instruction.handler].target;
       return EvaluationStep::Advanced;
     }
-    frame.result.value = std::move(payload);
+    frame.result.value = payload;
     frame.result.failed = true;
     return EvaluationStep::Returned;
   }
@@ -469,6 +616,10 @@ class AsyncEvaluator final {
   EvaluationStep EvaluateCall(EvaluationFrame& frame,
                               const ir::Instruction& instruction,
                               std::size_t depth) {
+    if (timer_ && current_step_ != nullptr) {
+      // 定时阶段只记录当前恢复函数的控制安全点，内部调用需要完整普通帧。
+      return EvaluationStep::Unsupported;
+    }
     const auto& callee = program_->functions[instruction.index];
     auto called =
         Call(instruction.index,
@@ -477,7 +628,7 @@ class AsyncEvaluator final {
       return EvaluationStep::Unsupported;
     }
     if (called->failed) {
-      return Raise(frame, instruction, std::move(called->value));
+      return Raise(frame, instruction, called->value);
     }
     frame.values[instruction.dst] = called->value;
     return EvaluationStep::Advanced;
@@ -498,6 +649,7 @@ class AsyncEvaluator final {
     auto& future = *source.future;
     future.awaiter = AwaitSite{.position = position, .output = frame.output};
     Observe(future, [this, &frame, &instruction, position](const ConstantCompletion& completion) {
+      current_step_->action = ScheduledAction::Resume;
       RecordTrace(position, *frame.output);
       if (completion.failed) {
         if (Raise(frame, instruction, completion.value) == EvaluationStep::Returned) {
@@ -517,8 +669,7 @@ class AsyncEvaluator final {
   }
 
   std::optional<ConstantValue> Microtask(ConstantValue callback) {
-    const auto* closure = Closure(callback);
-    if (closure == nullptr || !closure->field_types.empty()) {
+    if (!HasCapturelessClosure(callback)) {
       return std::nullopt;
     }
     auto* output = &futures_.emplace_back();
@@ -574,8 +725,7 @@ class AsyncEvaluator final {
     const frontend::TypeDescriptor* type = nullptr;
     if (operation == AsyncOperation::CatchError) {
       const auto& index = arguments.back();
-      if (index.kind != ValueKind::Integer ||
-          static_cast<std::uint64_t>(index.scalar) >= program_->runtime_types.size()) {
+      if (index.kind != ValueKind::Integer) {
         return std::nullopt;
       }
       type = &program_->runtime_types[static_cast<std::size_t>(index.scalar)];
@@ -592,7 +742,7 @@ class AsyncEvaluator final {
   }
 
   [[nodiscard]] bool CanCleanWait(const ConstantWait& wait, ConstantValue value) {
-    if (value.kind == ValueKind::Null) {
+    if (value.kind == ValueKind::Null || wait.cleanup.kind == ValueKind::Null) {
       return true;
     }
     const auto cleaned = InvokeCallback(wait.cleanup, *wait.output, std::span(&value, 1));
@@ -602,21 +752,33 @@ class AsyncEvaluator final {
   EvaluationStep ProcessWaitInput(ConstantWait& wait,
                                   std::size_t index,
                                   const ConstantCompletion& completion) {
-    if (wait.failed) {
-      return completion.failed || CanCleanWait(wait, completion.value)
-                 ? EvaluationStep::Advanced
-                 : EvaluationStep::Unsupported;
-    }
-    if (!completion.failed) {
+    current_step_->action = ScheduledAction::WaitInput;
+    if (wait.failure) {
+      if (!completion.failed && !CanCleanWait(wait, completion.value)) {
+        return EvaluationStep::Unsupported;
+      }
+    } else if (!completion.failed) {
       wait.successes[index] = completion.value;
-      return EvaluationStep::Advanced;
+    } else {
+      if (!std::ranges::all_of(wait.successes,
+                               [&](ConstantValue value) { return CanCleanWait(wait, value); })) {
+        return EvaluationStep::Unsupported;
+      }
+      wait.failure = completion;
+      if (wait.eager) {
+        Settle(*wait.output, completion);
+      }
     }
-    if (!std::ranges::all_of(wait.successes,
-                             [&](ConstantValue value) { return CanCleanWait(wait, value); })) {
-      return EvaluationStep::Unsupported;
+    if (--wait.remaining == 0 && !wait.output->completion) {
+      if (wait.failure) {
+        Settle(*wait.output, *wait.failure);
+      } else if (!timer_) {
+        return EvaluationStep::Unsupported;
+      } else {
+        auto& array = objects_.emplace_back(wait.layout, std::move(wait.successes));
+        Settle(*wait.output, {.value = {.kind = ValueKind::Array, .object = &array}});
+      }
     }
-    wait.failed = true;
-    Settle(*wait.output, completion);
     return EvaluationStep::Advanced;
   }
 
@@ -625,26 +787,88 @@ class AsyncEvaluator final {
     const auto& eager = arguments[1];
     const auto& cleanup = arguments[2];
     const auto& layout = arguments[3];
-    if (source.kind != ValueKind::Array || eager.kind != ValueKind::Boolean || eager.scalar == 0 ||
-        layout.kind != ValueKind::Integer || layout.scalar < 0 || Closure(cleanup) == nullptr) {
+    if (source.kind != ValueKind::Array || eager.kind != ValueKind::Boolean ||
+        layout.kind != ValueKind::Integer ||
+        static_cast<std::uint64_t>(layout.scalar) >= program_->layouts.array_types.size()) {
       return std::nullopt;
     }
+    const bool is_eager = eager.scalar != 0;
+    if (timer_ ? is_eager || cleanup.kind != ValueKind::Null
+               : !is_eager || Closure(cleanup) == nullptr) {
+      return std::nullopt;
+    }
+    const auto layout_index = static_cast<std::uint32_t>(layout.scalar);
     const auto& inputs = source.object->fields;
-    if (!std::ranges::all_of(inputs, [](const auto& value) {
+    if (inputs.empty() || !IsInteger(&ArrayLayout(layout_index).element) ||
+        !std::ranges::all_of(inputs, [](const auto& value) {
           return value.kind == ValueKind::Future && IsInteger(value.future->payload);
         })) {
       return std::nullopt;
     }
     auto* output = &futures_.emplace_back();
-    // 只折叠急切失败。全成功路径需要物化结果数组，保持由普通 Future.wait 处理。
-    auto& wait = waits_.emplace_back(
-        output, cleanup, std::vector<ConstantValue>(inputs.size(), Scalar(ValueKind::Null)));
+    auto& wait = waits_.emplace_back(ConstantWait{
+        .output = output,
+        .cleanup = cleanup,
+        .successes = std::vector<ConstantValue>(inputs.size(), Scalar(ValueKind::Null)),
+        .remaining = inputs.size(),
+        .layout = layout_index,
+        .eager = is_eager,
+        .failure = {},
+    });
     for (std::size_t index = 0; index < inputs.size(); ++index) {
       Observe(*inputs[index].future, [this, &wait, index](const auto& input) {
         return ProcessWaitInput(wait, index, input);
       });
     }
     return ConstantValue{.kind = ValueKind::Future, .future = output};
+  }
+
+  std::optional<ConstantValue> ScheduleTimer(std::span<const ConstantValue> arguments) {
+    const auto& delay = arguments.front();
+    const auto& callback = arguments[1];
+    if (current_step_ != nullptr || timer_ || delay.kind != ValueKind::Integer ||
+        delay.scalar != 0 || Closure(callback) == nullptr) {
+      return std::nullopt;
+    }
+    timer_ = ConstantTimer{.callback = callback};
+    return Scalar(ValueKind::Timer);
+  }
+
+  std::optional<ConstantValue> ScheduleTimeout(std::span<const ConstantValue> arguments) {
+    const auto& source = arguments.front();
+    const auto& delay = arguments[1];
+    const auto& callback = arguments[2];
+    if (current_step_ != nullptr || timer_ || delay.kind != ValueKind::Integer ||
+        delay.scalar != 0 || source.kind != ValueKind::Future ||
+        !IsInteger(source.future->payload) || source.future->completion ||
+        !HasCapturelessClosure(callback)) {
+      return std::nullopt;
+    }
+    auto* result = &futures_.emplace_back();
+    result->payload = source.future->payload;
+    timer_ = ConstantTimer{
+        .callback = callback,
+        .timeout_result = result,
+        .timeout_source = source.future,
+    };
+    return ConstantValue{.kind = ValueKind::Future, .future = result};
+  }
+
+  EvaluationStep RunTimer(const ConstantFuture& output, const ConstantTimer& timer) {
+    current_step_->action = ScheduledAction::Timer;
+    const auto completed = InvokeCallback(timer.callback, output, {});
+    const auto expected = timer.timeout_result == nullptr ? ValueKind::Null : ValueKind::Integer;
+    if (!completed || completed->failed || completed->value.kind != expected) {
+      return EvaluationStep::Unsupported;
+    }
+    if (auto* result = timer.timeout_result; result != nullptr) {
+      tasks_.emplace_back([this, result, completion = *completed] {
+        current_step_->action = ScheduledAction::TimeoutForward;
+        Settle(*result, completion);
+        return EvaluationStep::Advanced;
+      });
+    }
+    return EvaluationStep::Advanced;
   }
 
   std::optional<ConstantValue> EvaluateAsync(AsyncOperation operation,
@@ -658,6 +882,10 @@ class AsyncEvaluator final {
         return Compose(operation, arguments);
       case AsyncOperation::Wait:
         return Wait(arguments);
+      case AsyncOperation::TimerAfter:
+        return ScheduleTimer(arguments);
+      case AsyncOperation::Timeout:
+        return ScheduleTimeout(arguments);
       case AsyncOperation::NewCompleter:
         return ConstantValue{.kind = ValueKind::Completer, .future = &futures_.emplace_back()};
       case AsyncOperation::CompleterFuture: {
@@ -685,16 +913,17 @@ class AsyncEvaluator final {
   EvaluationStep EvaluateFieldWrite(EvaluationFrame& frame, const ir::Instruction& instruction) {
     auto& receiver = frame.values[instruction.dst];
     const auto& value = frame.values[instruction.lhs];
-    if (receiver.kind != ValueKind::Object || instruction.index >= receiver.object->fields.size()) {
+    if (receiver.kind != ValueKind::Object) {
       return EvaluationStep::Unsupported;
     }
     const auto& type = program_->classes[receiver.object->type];
     const auto mutable_capture =
         value.kind == ValueKind::Object && type.callable &&
         program_->classes[value.object->type].kind == ir::Class::Kind::CaptureCell;
-    if (!mutable_capture && (value.kind == ValueKind::Object || value.kind == ValueKind::Future ||
-                             value.kind == ValueKind::Completer || value.kind == ValueKind::Array ||
-                             value.kind == ValueKind::Unknown)) {
+    const auto completer_capture =
+        value.kind == ValueKind::Completer && type.callable &&
+        type.field_types[instruction.index].kind == frontend::TypeDescriptor::Kind::Completer;
+    if (!mutable_capture && !completer_capture && !IsScalarResult(value)) {
       return EvaluationStep::Unsupported;
     }
     receiver.object->fields[instruction.index] = value;
@@ -707,11 +936,7 @@ class AsyncEvaluator final {
     const auto& value = frame.values[instruction.rhs];
     if (array.kind != ValueKind::Array || index.kind != ValueKind::Integer ||
         static_cast<std::uint64_t>(index.scalar) >= array.object->fields.size() ||
-        value.kind != ValueKind::Future || !IsInteger(value.future->payload)) {
-      return EvaluationStep::Unsupported;
-    }
-    const auto& element = ArrayLayout(array.object->type).element;
-    if (element.kind != layout::Type::Kind::Future || !IsInteger(FuturePayload(element))) {
+        !CanStoreArrayElement(*array.object, value)) {
       return EvaluationStep::Unsupported;
     }
     array.object->fields[static_cast<std::size_t>(index.scalar)] = value;
@@ -743,6 +968,8 @@ class AsyncEvaluator final {
         return value.kind == ValueKind::Future;
       case Kind::Completer:
         return value.kind == ValueKind::Completer;
+      case Kind::Timer:
+        return value.kind == ValueKind::Timer;
       case Kind::Array:
         return value.kind == ValueKind::Array;
       default:
@@ -821,7 +1048,7 @@ class AsyncEvaluator final {
     if (!value) {
       return EvaluationStep::Unsupported;
     }
-    values[instruction.dst] = std::move(*value);
+    values[instruction.dst] = *value;
     return EvaluationStep::Advanced;
   }
 
@@ -835,6 +1062,7 @@ class AsyncEvaluator final {
       return std::nullopt;
     }
     maximum_depth_ = std::max(maximum_depth_, depth);
+    has_handlers_ |= !function.handlers.empty();
     EvaluationFrame initial{
         .function = index,
         .values = std::vector<ConstantValue>(function.register_count),
@@ -881,7 +1109,12 @@ class AsyncEvaluator final {
     const auto& function = program_->functions[frame.function];
     while (frame.position < function.instructions.size() && remaining_ > 0) {
       --remaining_;
+      const auto position = frame.position;
       const auto& instruction = function.instructions[frame.position++];
+      if (timer_ && current_step_ != nullptr && ir::IsBackJump(instruction, position)) {
+        current_step_->safepoints.push_back(
+            {.function = frame.function, .instruction = static_cast<std::uint32_t>(position)});
+      }
       const auto next = frame.position;
       const auto step = EvaluateInstruction(frame, instruction, depth);
       if (step == EvaluationStep::Returned) {
@@ -908,9 +1141,11 @@ class AsyncEvaluator final {
   std::deque<EvaluationFrame> frames_;
   std::deque<ConstantWait> waits_;
   std::deque<Task> tasks_;
-  Trace* trace_ = nullptr;
+  std::optional<ConstantTimer> timer_;
+  ScheduledStep* current_step_ = nullptr;
   bool trace_overflow_ = false;
   bool raised_ = false;
+  bool has_handlers_ = false;
   std::uint32_t checkpoints_ = 0;
 };
 
@@ -928,21 +1163,28 @@ llvm::Constant* EmitPlan(llvm::Module& module,
   auto* step_type = llvm::StructType::get(context, {table_type, queue_type});
   const auto queue = [queue_type, word](runtime::NativeFoldedQueueEffect effect) {
     return llvm::ConstantStruct::get(queue_type,
-                                     {llvm::ConstantInt::get(word, effect.microtasks),
-                                      llvm::ConstantInt::get(word, effect.checkpoints)});
+                                     {
+                                         llvm::ConstantInt::get(word, effect.microtasks),
+                                         llvm::ConstantInt::get(word, effect.checkpoints),
+                                     });
   };
-  std::vector<llvm::Constant*> steps;
-  for (const auto& step : schedule.steps) {
+  const auto emit_trace = [&](std::span<const runtime::TracePosition> trace,
+                              const std::string& name) {
     std::vector<llvm::Constant*> positions;
-    for (const auto& position : step.trace) {
+    positions.reserve(trace.size());
+    for (const auto& position : trace) {
       positions.push_back(llvm::ConstantStruct::get(
           position_type, {
                              llvm::ConstantInt::get(word, position.function),
                              llvm::ConstantInt::get(word, position.instruction),
                          }));
     }
-    auto* trace =
-        EmitConstantTable(module, table_type, position_type, positions, "async.schedule.trace");
+    return EmitConstantTable(module, table_type, position_type, positions, name);
+  };
+  std::vector<llvm::Constant*> steps;
+  steps.reserve(schedule.steps.size());
+  for (const auto& step : schedule.steps) {
+    auto* trace = emit_trace(step.trace, "async.schedule.trace");
     steps.push_back(llvm::ConstantStruct::get(step_type, {trace, queue(step.queued)}));
   }
   auto* plan_type = llvm::StructType::get(context, {table_type, integer, word, queue_type, word});
@@ -959,13 +1201,30 @@ llvm::Constant* EmitPlan(llvm::Module& module,
       new llvm::GlobalVariable(module, plan_type, true, llvm::GlobalValue::PrivateLinkage,
                                initializer, "async.schedule.plan");
   constant->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-  return constant;
+  if (!schedule.timer) {
+    return constant;
+  }
+  auto* purpose_type = llvm::Type::getInt8Ty(context);
+  auto* timer_type = llvm::StructType::get(context, {pointer, table_type, purpose_type});
+  auto* timer = new llvm::GlobalVariable(
+      module, timer_type, true, llvm::GlobalValue::PrivateLinkage,
+      llvm::ConstantStruct::get(
+          timer_type,
+          {
+              constant,
+              emit_trace(schedule.steps.back().safepoints, "async.schedule.result_safepoints"),
+              llvm::ConstantInt::get(purpose_type, std::to_underlying(*schedule.timer)),
+          }),
+      "async.schedule.timer");
+  timer->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+  return timer;
 }
 
 llvm::Function* EmitFoldedEntry(llvm::Module& module,
                                 llvm::Function& original,
                                 llvm::Constant* plan,
-                                std::size_t maximum_depth) {
+                                std::size_t maximum_depth,
+                                std::string_view runtime_entry) {
   const auto name = original.getName().str();
   original.setName(name + ".full");
   auto* entry =
@@ -994,9 +1253,8 @@ llvm::Function* EmitFoldedEntry(llvm::Module& module,
       ordinary);
   builder.SetInsertPoint(folded);
   auto* result = builder.CreateAlloca(builder.getPtrTy());
-  auto helper =
-      module.getOrInsertFunction(runtime::kNativeFoldedAsyncSymbol, builder.getInt8Ty(),
-                                 builder.getPtrTy(), builder.getPtrTy(), builder.getPtrTy());
+  auto helper = module.getOrInsertFunction(runtime_entry, builder.getInt8Ty(), builder.getPtrTy(),
+                                           builder.getPtrTy(), builder.getPtrTy());
   auto* status = builder.CreateCall(helper, {execution, plan, result});
   ReturnOnFailure(builder, *entry, status);
   builder.CreateStore(builder.CreateLoad(builder.getPtrTy(), result), entry->getArg(1));
@@ -1028,17 +1286,21 @@ void PlanFoldedAsync(llvm::Module& module,
     const auto has_queue = !steps.empty();
     auto& entry = functions.baseline[index];
     entry.has_linear_async_plan =
-        !completion->raised && initial.checkpoints == 0 &&
+        !completion->timer && !completion->raised && initial.checkpoints == 0 &&
         initial.microtasks == static_cast<std::uint32_t>(has_queue) &&
         (!has_queue ||
          (steps.back().queued.checkpoints == 0 && steps.back().queued.microtasks == 0 &&
           std::ranges::all_of(std::span(steps).first(steps.size() - 1), [](const auto& step) {
             return step.queued.checkpoints == 0 && step.queued.microtasks == 1;
           })));
+    if (!has_queue && !entry.has_linear_async_plan) {
+      continue;
+    }
     const auto maximum_depth = evaluator.maximum_depth();
     entry.folded_async_plan =
         EmitPlan(module, static_cast<std::uint32_t>(index), *completion, maximum_depth);
     entry.folded_async_depth = has_queue ? maximum_depth : 0;
+    entry.folded_async_starts_with_timer = completion->timer.has_value();
   }
 }
 
@@ -1046,8 +1308,11 @@ void EmitFoldedAsyncEntries(llvm::Module& module, FunctionDeclarations& function
   for (std::size_t index = 0; index < functions.baseline.size(); ++index) {
     auto& function = functions.baseline[index];
     if (function.folded_async_depth != 0) {
+      const auto symbol = function.folded_async_starts_with_timer
+                              ? runtime::kNativeFoldedTimerAsyncSymbol
+                              : runtime::kNativeFoldedAsyncSymbol;
       auto* entry = EmitFoldedEntry(module, *function.body, function.folded_async_plan,
-                                    function.folded_async_depth);
+                                    function.folded_async_depth, symbol);
       function.body = entry;
       functions.optimized[index].body = entry;
     }

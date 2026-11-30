@@ -133,6 +133,32 @@ func main(): string {
             "-42,1.25,-0,true,false");
 }
 
+TEST_F(StringLanguageTest, IntegerInterpolationCaseConversionsPreserveExactBytes) {
+  const auto result = Run(R"(
+func prefix(value: int, expected: int): int {
+  const lower = 'X\0${value}'.toUpperCase().toLowerCase();
+  const reference = 'x\0${expected}';
+  if (lower != reference) { return -1; }
+  return lower.byteLength;
+}
+func suffix(value: int, expected: int): int {
+  const upper = '${value}a\0Z'.toUpperCase();
+  const reference = '${expected}A\0Z';
+  return upper == reference ? upper.length : -1;
+}
+func main(): int {
+  const minimum = -9223372036854775808;
+  const maximum = 9223372036854775807;
+  if (prefix(minimum, minimum) != 22 || prefix(0, 1) != -1 ||
+      suffix(maximum, maximum) != 22 || suffix(-42, 42) != -1 ||
+      suffix(-42, -42) != 6) { return 0; }
+  return 42;
+}
+)");
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  EXPECT_EQ(result.value.AsInteger(), 42);
+}
+
 TEST_F(StringLanguageTest, JoinAcceptsEmptySingletonAndNamedArguments) {
   EXPECT_EQ(Text(R"(
 func main(): string {

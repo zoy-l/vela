@@ -12,7 +12,9 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from tools.bench import parse_arguments, run
-from tools.benchmark_report import aot_comparison_report, comparison_report, jit_comparison_report, native_call_report
+from tools.benchmark_report import (aot_comparison_report, comparison_report,
+                                    default_jit_comparison_cases, jit_comparison_report,
+                                    native_call_report)
 from tools.escape_benchmark_report import aggregate_escape_results
 from tools.gc_benchmark_report import gc_report
 from tools.native_class_benchmark_report import aggregate_native_class_results
@@ -341,6 +343,17 @@ class BenchmarkReportTest(unittest.TestCase):
         for suite in ("aot", "algorithms"):
             for backend in ("baseline", "optimized"):
                 self.assertEqual(text.count(f"| {suite} | {backend} |"), 1)
+
+    def test_jit_report_accepts_suite_qualified_aot_workloads(self) -> None:
+        report = reloadable_samples(1)
+        for row in report["benchmarks"]:
+            row["name"] = row["name"].replace("/queen/", "/suite/queen/")
+        names = [row["name"] for row in report["benchmarks"]]
+        selected = default_jit_comparison_cases(
+            names + ["aot/native/representative/json_roundtrip/64/real_time",
+                     "aot/cpp/int_parse/64/real_time"])
+        self.assertEqual(selected, names)
+        self.assertIn("| suite/queen | 8 |", jit_comparison_report(report, selected, 1))
 
     def test_escape_report_requires_complete_modes_checksums_and_virtual_code_retirement(self) -> None:
         rows = [dict(name=f"escape/{mode}/numeric/real_time", real_time=time, time_unit="ns",

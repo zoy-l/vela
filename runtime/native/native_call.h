@@ -229,25 +229,44 @@ BoxNativeEnumResult(const NativeInstance& instance, std::uint32_t type, Value va
   return InvokeNativeTarget(execution, execution.instance().image().function(function), arguments);
 }
 
-// 受信任的脚本驱动可调用内部声明；参数仍按真实签名校验并填充省略的可选实参。
-[[nodiscard]] inline std::expected<Value, ExecutionStatus> InvokeNativeFunction(
+namespace internal {
+
+[[nodiscard]] inline const NativeFunctionDescription* FindNamedNativeFunction(
+    const NativeInstance& instance,
+    std::uint32_t function) {
+  const auto functions = instance.image().functions.values();
+  if (function >= functions.size()) {
+    return nullptr;
+  }
+  const auto& description = functions[function];
+  return description.hidden_parameters == 0 ? &description : nullptr;
+}
+
+[[nodiscard]] inline std::expected<Value, ExecutionStatus> InvokeNamedNativeFunction(
     NativeExecution& execution,
     std::uint32_t function,
-    std::span<const Value> arguments = {}) {
-  const auto functions = execution.instance().image().functions.values();
-  if (function >= functions.size()) {
-    return std::unexpected(ExecutionStatus::InvalidEntry);
-  }
-  const auto& description = functions.subspan(function).front();
-  if (description.hidden_parameters != 0) {
-    return std::unexpected(ExecutionStatus::InvalidEntry);
-  }
+    const NativeFunctionDescription& description,
+    std::span<const Value> arguments) {
   if (description.parameter_count == 0 && arguments.empty()) {
     // 无参数的命名入口已验证目标，无需构造闭包调用描述。
     return InvokeNativeTarget(execution, description, {});
   }
   return InvokeResolvedNativeCallable(
       execution, {.target = {.function = function}, .function = &description}, arguments);
+}
+
+}  // namespace internal
+
+// 受信任的脚本驱动可调用内部声明；参数仍按真实签名校验并填充省略的可选实参。
+[[nodiscard]] inline std::expected<Value, ExecutionStatus> InvokeNativeFunction(
+    NativeExecution& execution,
+    std::uint32_t function,
+    std::span<const Value> arguments = {}) {
+  const auto* description = internal::FindNamedNativeFunction(execution.instance(), function);
+  if (description == nullptr) {
+    return std::unexpected(ExecutionStatus::InvalidEntry);
+  }
+  return internal::InvokeNamedNativeFunction(execution, function, *description, arguments);
 }
 
 // 静态函数值的零参数调用直接借用 callable；调用点保持生成帧中的根与安全点。

@@ -42,15 +42,20 @@ struct NativeFoldedAsyncPlan final {
   std::uint32_t maximum_depth = 0;
 };
 
-// 调用方已执行纯入口与前序私有微任务，恢复从下一仍可观察的队列位置开始。
-[[nodiscard]] std::expected<Value, ExecutionStatus> MaterializeFoldedAsync(
-    NativeExecution& execution,
-    const NativeFoldedAsyncPlan& plan,
-    std::size_t next_step);
+enum class NativeFoldedTimerPurpose : std::uint8_t { Wait, Timeout };
+
+struct NativeFoldedTimerAsyncPlan final {
+  const NativeFoldedAsyncPlan* schedule = nullptr;
+  NativeTable<TracePosition> result_safepoints;
+  NativeFoldedTimerPurpose purpose = NativeFoldedTimerPurpose::Wait;
+};
 
 extern "C" std::uint8_t vela_native_v1_folded_async(NativeExecution* execution,
                                                     const NativeFoldedAsyncPlan* plan,
                                                     HeapObject** result);
+extern "C" std::uint8_t vela_native_v1_folded_timer_async(NativeExecution* execution,
+                                                          const NativeFoldedTimerAsyncPlan* plan,
+                                                          HeapObject** result);
 
 [[nodiscard]] std::expected<Value, ExecutionStatus> ExecuteNativeDynamicAsync(
     NativeExecution& execution,

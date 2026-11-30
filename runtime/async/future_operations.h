@@ -9,6 +9,7 @@
 
 #include "base/execution_status.h"
 #include "runtime/async/future.h"
+#include "runtime/heap/heap.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -16,7 +17,10 @@ namespace vela::runtime {
 
 class Isolate;
 
-[[nodiscard]] Future* AsFuture(Value value) noexcept;
+[[nodiscard]] inline Future* AsFuture(Value value) noexcept {
+  auto* object = value.AsObjectOrNull();
+  return object == nullptr ? nullptr : Heap::GetFuture(*object);
+}
 // 已有 Future 取得外部根；普通值形成绑定到此 Isolate 的已完成 Future。
 [[nodiscard]] Future RootFutureValue(Isolate& isolate, Value value);
 [[nodiscard]] std::expected<Value, ExecutionStatus> AllocateFutureValue(Isolate& isolate,

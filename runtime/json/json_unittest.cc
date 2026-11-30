@@ -1,3 +1,4 @@
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include "runtime/json/json.h"
 #include "runtime/json/parsed_json.h"
 #include "runtime/strings/string.h"
+#include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
@@ -123,6 +125,41 @@ TEST(JsonRuntimeTest, QuotesAllControlBytesAndUnicodeWithoutLosingContent) {
   const auto decoded = ParseJson(encoded->AsString()->value(), isolate);
   ASSERT_TRUE(decoded);
   EXPECT_EQ(decoded->AsString()->value(), source);
+}
+
+TEST(JsonRuntimeTest, EncodesIntegerRecordsWithExactBytesAndCodePointLength) {
+  constexpr auto kValues = std::to_array({
+      std::numeric_limits<std::int64_t>::min(),
+      std::int64_t{-10},
+      std::int64_t{0},
+      std::int64_t{9},
+      std::int64_t{10},
+      std::numeric_limits<std::int64_t>::max(),
+  });
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::Integer}});
+  auto* array = heap.AllocateArray(*layout, 0);
+  ASSERT_NE(array, nullptr);
+  const auto values = Value::Object(array);
+  const RootRange root(heap, &values, 1);
+  constexpr std::string_view kPrefix = R"({"中":)";
+  const auto empty = EncodeJsonIntegerRecords(heap, *array, kPrefix, "}");
+  ASSERT_TRUE(empty);
+  EXPECT_EQ(empty->AsString()->value(), "[]");
+  std::string expected = "[";
+  for (const auto value : kValues) {
+    ASSERT_TRUE(heap.PushArray(*array, Value::Integer(value)));
+    expected += kPrefix;
+    expected += std::to_string(value);
+    expected += "},";
+  }
+  expected.back() = ']';
+  const auto encoded = EncodeJsonIntegerRecords(heap, *array, kPrefix, "}");
+  ASSERT_TRUE(encoded);
+  const auto* text = encoded->AsString();
+  EXPECT_EQ(text->value(), expected);
+  EXPECT_EQ(text->length(), expected.size() - (2 * kValues.size()));
 }
 
 TEST(JsonRuntimeTest, ReusesTraversalFramesAcrossSiblingsWithDifferentContainerKinds) {

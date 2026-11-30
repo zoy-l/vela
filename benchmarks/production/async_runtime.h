@@ -153,24 +153,29 @@ class Task final {
   }
   [[nodiscard]] Result await_resume() noexcept { return std::move(handle_.promise().value); }
   struct QueuedAwait final {
-    Task& task;
+    Task* task;
     [[nodiscard]] bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<> continuation) const {
-      if (task.IsDone()) {
-        task.handle_.promise().scheduler->Post(continuation);
+      if (task->IsDone()) {
+        task->handle_.promise().scheduler->Post(continuation);
       } else {
-        task.await_suspend(continuation);
+        task->await_suspend(continuation);
       }
     }
-    [[nodiscard]] Result await_resume() const noexcept { return task.await_resume(); }
+    [[nodiscard]] Result await_resume() const noexcept { return task->await_resume(); }
   };
-  [[nodiscard]] QueuedAwait AwaitQueued() & noexcept { return {*this}; }
+  [[nodiscard]] QueuedAwait AwaitQueued() & noexcept { return {.task = this}; }
   [[nodiscard]] bool IsDone() const noexcept { return handle_.done(); }
   [[nodiscard]] const Result& value() const noexcept { return handle_.promise().value; }
 
  private:
   Handle handle_;
 };
+
+template <bool Counted, class Result>
+Task<Counted, Result> Ready([[maybe_unused]] Scheduler<Counted>* scheduler, Result result) {
+  co_return result;
+}
 
 template <bool Counted>
 struct Event final {

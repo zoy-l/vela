@@ -9,13 +9,11 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <tuple>
 
 #include "base/execution_status.h"
@@ -24,7 +22,6 @@
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/heap.h"
-#include "runtime/heap/native_buffer.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
@@ -41,49 +38,40 @@ std::expected<Value, ExecutionStatus> EncodeJsonIntegerRecords(Heap& heap,
   const auto& layout = *Heap::ArrayTypeOf(integers);
   const auto items = ElementSlots<std::int64_t>(
       internal::ElementBytes(integers, layout, *Heap::ArrayLength(integers)));
-  constexpr auto kIntegerBytes =
-      static_cast<std::size_t>(std::numeric_limits<std::int64_t>::digits10) + 2;
-  const auto fixed_bytes = prefix.size() + suffix.size() + 1;
-  if (items.size() > (kMaximumStringLength - 1) / (fixed_bytes + 1)) {
+  const auto separators = items.empty() ? 2 : items.size() + 1;
+  const auto fragment_bytes = prefix.size() + suffix.size();
+  if (separators > kMaximumStringLength ||
+      (!items.empty() && fragment_bytes > (kMaximumStringLength - separators) / items.size())) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
-  const auto maximum = fixed_bytes + kIntegerBytes;
-  const auto bound = items.size() <= (kMaximumStringLength - 1) / maximum
-                         ? (items.size() * maximum) + 1
-                         : kMaximumStringLength;
-  constexpr std::size_t kInlineBytes = 256;
-  NativeBuffer<char, kInlineBytes> buffer(heap, std::max(bound, std::size_t{2}));
-  if (!buffer.IsAllocated()) {
-    return std::unexpected(ExecutionStatus::OutOfMemory);
-  }
-  auto remaining = buffer.values();
-  char delimiter = '[';
+  std::size_t number_bytes = 0;
   for (const auto integer : items) {
-    if (remaining.size() <= fixed_bytes + 1) {
-      return std::unexpected(ExecutionStatus::OutOfMemory);
-    }
-    remaining.front() = delimiter;
-    delimiter = ',';
-    std::ranges::copy(prefix, remaining.subspan(1).begin());
-    remaining = remaining.subspan(prefix.size() + 1);
-    const auto digits = remaining.first(remaining.size() - suffix.size() - 1);
-    const auto formatted = std::to_chars(digits.data(), std::to_address(digits.end()), integer);
-    if (formatted.ec != std::errc{}) {
-      return std::unexpected(ExecutionStatus::OutOfMemory);
-    }
-    remaining = remaining.subspan(static_cast<std::size_t>(formatted.ptr - digits.data()));
-    std::ranges::copy(suffix, remaining.begin());
-    remaining = remaining.subspan(suffix.size());
+    number_bytes += ScalarTextLength(integer);
   }
-  if (items.empty()) {
-    remaining.front() = '[';
-    remaining = remaining.subspan(1);
-  }
-  remaining.front() = ']';
-  const auto length = buffer.values().size() - remaining.size() + 1;
-  const auto extra_utf8 = prefix.size() + suffix.size() - Utf8Length(prefix) - Utf8Length(suffix);
-  auto* output =
-      heap.AllocateString({buffer.values().data(), length}, length - (extra_utf8 * items.size()));
+  const auto length = separators + number_bytes + (fragment_bytes * items.size());
+  const auto fragment_points = Utf8Length(prefix) + Utf8Length(suffix);
+  const auto points = separators + number_bytes + (fragment_points * items.size());
+  auto* output = heap.AllocateString(length, points, [&](std::span<char> remaining) {
+    const auto copy = [&remaining](std::string_view part) {
+      std::ranges::copy(part, remaining.begin());
+      remaining = remaining.subspan(part.size());
+    };
+    char delimiter = '[';
+    for (const auto integer : items) {
+      remaining.front() = delimiter;
+      remaining = remaining.subspan(1);
+      delimiter = ',';
+      copy(prefix);
+      const auto formatted =
+          std::to_chars(remaining.data(), std::to_address(remaining.end()), integer);
+      remaining = remaining.subspan(static_cast<std::size_t>(formatted.ptr - remaining.data()));
+      copy(suffix);
+    }
+    if (items.empty()) {
+      remaining.front() = '[';
+    }
+    remaining.back() = ']';
+  });
   if (output == nullptr) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
@@ -178,55 +166,21 @@ std::expected<void, JsonRuntimeError> JsonEncoder::Append(std::string_view text)
 }
 
 std::expected<void, JsonRuntimeError> JsonEncoder::Quote(std::string_view text) {
-  constexpr std::size_t kUnicodeEscapeLength = JSONByteEscape(0).size();
-  if (text.size() > kMaximumStringLength - 2) {
-    return std::unexpected(OomError(Allocation::Output));
-  }
-  auto length = text.size() + 2;
+  std::size_t length = 2;
   for (const auto character : text) {
-    const auto byte = static_cast<unsigned char>(character);
-    std::size_t extra = 0;
-    if (byte < ' ') {
-      extra = kUnicodeEscapeLength - 1;
-    } else if (byte == '"' || byte == '\\') {
-      extra = 1;
-    }
-    if (extra > kMaximumStringLength - length) {
-      return std::unexpected(OomError(Allocation::Output));
-    }
-    length += extra;
+    length += JSONEscapedByteLength(character);
   }
   const auto storage = heap_->AppendStringStorage(*values_.at(kOutput).AsObject(), length);
   if (!storage) {
     return std::unexpected(OomError(Allocation::Output));
   }
   auto output = *storage;
-  output.front() = '"';
-  output = output.subspan(1);
-  const auto copy = [&output](std::string_view part) {
+  WriteQuotedJSON(text, [&output](std::string_view part) {
     if (!part.empty()) {
       std::memcpy(output.data(), part.data(), part.size());
       output = output.subspan(part.size());
     }
-  };
-  std::size_t begin = 0;
-  for (std::size_t index = 0; index < text.size(); ++index) {
-    const auto byte = static_cast<unsigned char>(text[index]);
-    if (byte >= ' ' && byte != '"' && byte != '\\') {
-      continue;
-    }
-    copy(text.substr(begin, index - begin));
-    auto escape = JSONByteEscape(byte);
-    std::string_view encoded(escape.data(), escape.size());
-    if (byte == '"' || byte == '\\') {
-      escape.at(1) = static_cast<char>(byte);
-      encoded = encoded.substr(0, 2);
-    }
-    copy(encoded);
-    begin = index + 1;
-  }
-  copy(text.substr(begin));
-  output.front() = '"';
+  });
   return {};
 }
 

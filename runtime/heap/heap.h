@@ -356,6 +356,11 @@ class Heap final {
       CollectionProjection projection) noexcept;
   // 输入必须是合法 UTF-8；堆字符串须由调用者保根，分配可触发 GC。
   [[nodiscard]] StringObject* AllocateString(std::string_view text) noexcept;
+  // 调用者保根输入，fill 同步写满结果字节且不能触发 GC。
+  [[nodiscard]] StringObject* AllocateString(
+      std::size_t bytes,
+      std::size_t code_points,
+      absl::FunctionRef<void(std::span<char>)> fill) noexcept;
   // 内部操作已计算合法 UTF-8 的码点数；复用该事实，避免对同一结果重复扫描。
   [[nodiscard]] StringObject* AllocateString(std::string_view text,
                                              std::size_t code_points) noexcept;

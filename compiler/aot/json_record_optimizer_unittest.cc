@@ -79,5 +79,44 @@ export func observe(values: int[]): string {
   }));
 }
 
+TEST(PrivateJsonRecordsTest, RegistersIntegerStorageForFixedReadsWithNoInputArray) {
+  const auto prepared = ir::test::Prepare(R"(
+export func read(count: int): int {
+  const records: Map<string, dynamic>[] = [];
+  for (let index = 0; index < count; index++) {
+    const record = Map<string, dynamic>();
+    const value = count - index;
+    record.set('id', value);
+    records.push(record);
+  }
+  const parsed: dynamic[] = JSON.parse(JSON.stringify(records));
+  return parsed[0].get('id') as int;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"read"}, .preserve_ir = true});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonStringifyIntegerRecords));
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonPrivateParse));
+  EXPECT_FALSE(HasBuiltin(artifact->program, Builtin::DynamicIndexPlace));
+  EXPECT_FALSE(HasBuiltin(artifact->program, Builtin::DynamicPlaceResolveCall));
+  EXPECT_EQ(artifact->llvm_ir.find(runtime::kNativeJsonIndexSymbol), std::string::npos);
+}
+
+TEST(PrivateJsonRecordsTest, KeepsMutableIndexedReceiversInManagedStorage) {
+  const auto source = "export func mutate(values: int[]): int {" + std::string(kBuildRecords) + R"(
+  const parsed: dynamic[] = JSON.parse(JSON.stringify(records));
+  parsed[0].set('count', 42);
+  return parsed[0].get('count') as int;
+}
+)";
+  const auto prepared = ir::test::Prepare(source);
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"mutate"}});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonStringifyIntegerRecords));
+  EXPECT_FALSE(HasBuiltin(artifact->program, Builtin::JsonPrivateParse));
+}
+
 }  // namespace
 }  // namespace vela::compiler::aot

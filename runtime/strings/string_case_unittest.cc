@@ -49,6 +49,8 @@ INSTANTIATE_TEST_SUITE_P(UnicodeDefaults,
                          testing::ValuesIn(std::to_array<CaseSample>({
                              {"", "", ""},
                              {"Vela 42!", "vela 42!", "VELA 42!"},
+                             {std::string_view("a\0Z!", 4), std::string_view("a\0z!", 4),
+                              std::string_view("A\0Z!", 4)},
                              {"straße", "straße", "STRASSE"},
                              {"İ", "i\xcc\x87", "İ"},
                              {"ΟΣ", "ος", "ΟΣ"},

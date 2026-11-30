@@ -25,6 +25,9 @@ NATIVE_CASE = re.compile(
     r"(empty|integer|double|boolean|string_borrow(?:_\d+)?)/(\d+)/real_time$")
 TEMPORARY_OBJECT_CASE = re.compile(
     r"^(?:aot/(native)|hot/steady/(baseline|optimized))/temporaryObjects/(\d+)/real_time$")
+STEADY_WORKLOAD = r"((?:[^/]+/)*[^/]+)/(\d+)/real_time"
+AOT_CASE = re.compile(r"aot/(native|cpp|first_native)/" + STEADY_WORKLOAD)
+JIT_STEADY_CASE = re.compile(r"hot/steady/(baseline|optimized)/" + STEADY_WORKLOAD)
 NATIVE_BASELINES = {
     "math_atan2": "Same varying integer inputs, double conversions, std::atan2 semantics, scaled rounding and checksum. Compilation/input setup excluded; Vela includes ordinary native binding calls.",
     "math_cbrt": "Same positive/negative inputs, std::cbrt semantics, scaled rounding and checksum. The C++ kernel is independently compiled without fast-math.",
@@ -57,6 +60,13 @@ def benchmark_option(arguments: list[str], name: str, default: str) -> str:
         elif argument.startswith(f'--{name}='):
             value = argument.partition('=')[2]
     return value
+
+
+def default_jit_comparison_cases(cases: list[str]) -> list[str]:
+    jit_workloads = {match.groups()[1:] for name in cases
+                     if (match := JIT_STEADY_CASE.fullmatch(name)) is not None}
+    return [name for name in cases if (match := AOT_CASE.fullmatch(name)) is None
+            or match.groups()[1:] in jit_workloads]
 
 
 def variation(values: list[float]) -> str:
@@ -150,15 +160,14 @@ def append_temporary_object_allocations(lines: list[str], rows: dict[str, list[d
 
 
 def aot_comparison_report(report: dict, expected_cases: list[str], repetitions: int) -> str:
-    pattern = re.compile(r"^aot/(native|cpp|first_native)/(.+)/(\d+)/real_time$")
-    if not expected_cases or any(pattern.fullmatch(name) is None for name in expected_cases):
+    if not expected_cases or any(AOT_CASE.fullmatch(name) is None for name in expected_cases):
         raise ValueError("No supported AOT comparison cases selected")
     rows = iteration_rows(report, expected_cases, repetitions)
     samples = {}
     steady = {}
     checksums = defaultdict(set)
     for name, entries in rows.items():
-        backend, workload, size = pattern.fullmatch(name).groups()
+        backend, workload, size = AOT_CASE.fullmatch(name).groups()
         key = workload, int(size)
         samples[backend, *key] = [entry["real_time"] * MICROSECONDS[entry["time_unit"]] for entry in entries]
         if backend == "first_native":
@@ -334,7 +343,6 @@ def comparison_report(report: dict, expected_cases: list[str], repetitions: int)
 
 
 def jit_comparison_report(report: dict, expected_cases: list[str], repetitions: int) -> str:
-    pattern = re.compile(r"^(?:aot/(native|cpp)|hot/steady/(baseline|optimized))/([^/]+)/(\d+)/real_time$")
     lifecycle_pattern = re.compile(
         r"^hot/(baseline|optimized)/(edits|closures|instances|continuations|rebuild|active|virtual)(?:/(\d+))?/manual_time$")
     scaling_pattern = re.compile(
@@ -346,8 +354,8 @@ def jit_comparison_report(report: dict, expected_cases: list[str], repetitions: 
     counters = {}
     checksums = defaultdict(set)
     for name, entries in rows.items():
-        match = pattern.fullmatch(name)
-        if match is None:
+        match = AOT_CASE.fullmatch(name) or JIT_STEADY_CASE.fullmatch(name)
+        if match is None or match[1] == "first_native":
             scaling_match = scaling_pattern.fullmatch(name)
             if scaling_match is not None:
                 tier, graph, count = scaling_match.groups()
@@ -381,8 +389,7 @@ def jit_comparison_report(report: dict, expected_cases: list[str], repetitions: 
                               "materialization_ns", "materialized_objects"))
             lifecycle[name] = entries
             continue
-        aot_backend, jit_backend, workload, size_text = match.groups()
-        backend = aot_backend or jit_backend
+        backend, workload, size_text = match.groups()
         key = workload, int(size_text)
         samples[backend, *key] = [entry["real_time"] * MICROSECONDS[entry["time_unit"]]
                                  for entry in entries]

@@ -466,11 +466,10 @@ void Heap::TraceMarkedObject(HeapObject& object) noexcept {
       MarkReference(layout.program_owner_);
       return;
     }
-  } else if (IsLeafObject(object.kind)) {
-    return;
-  } else if (object.kind == ObjectKind::Future &&
-             StorageAfter<Future>(object)->local_isolate_ != nullptr) {
-    // 此载荷只含整数或未发布的结果；原生激活拥有它自己的根。
+  } else if (IsLeafObject(object.kind) ||
+             (object.kind == ObjectKind::Future &&
+              StorageAfter<Future>(object)->local_isolate_ != nullptr)) {
+    // 局部 Future 载荷只含整数或未发布的结果，原生激活拥有自己的根。
     return;
   }
   object.gray_next = gray_;

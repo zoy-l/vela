@@ -39,7 +39,7 @@ std::size_t FunctionEmitter::PlanAuxiliaryStorage() {
     const auto array_bytes = PlanFixedArrayStorage();
     auxiliary_bytes_ = array_bytes + (placement_ == NativeCodePlacement::Linked
                                           ? PlanStringViewStorage() + PlanCollectionStorage() +
-                                                PlanJsonViewStorage()
+                                                PlanJsonViewStorage() + PlanPrivateAsciiStorage()
                                           : 0);
   }
   return *auxiliary_bytes_;

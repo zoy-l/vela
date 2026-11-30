@@ -49,7 +49,7 @@ void Timer::Cancel() noexcept {
 }
 
 void Timer::Close(State& state) noexcept {
-  std::function<void()> retired;
+  absl::AnyInvocable<void()> retired;
   FutureScheduler* scheduler = nullptr;
   {
     const std::scoped_lock lock(state.mutex);
@@ -78,7 +78,6 @@ void FutureScheduler::Shutdown() {
   first_microtask_.reset();
   microtasks_.clear();
   checkpoints_.clear();
-  observed_error_checkpoints_ = 0;
   while (!events_.empty()) {
     const auto event = RemoveEvent(0);
     Timer::Close(*event.state);
@@ -167,21 +166,21 @@ void FutureScheduler::PostMicrotask(absl::AnyInvocable<void()> task) {
   PostInRun(std::move(task), nullptr);
 }
 
-void FutureScheduler::PostObservedErrorCheckpoints(std::uint32_t count) {
-  if (run_ == nullptr) [[likely]] {
-    observed_error_checkpoints_ += count;
+void FutureScheduler::EnqueueObservedErrorCheckpoints(std::uint32_t count) {
+  if (run_ != nullptr && run_->closed) {
     return;
   }
-  if (!run_->closed) {
-    PostErrorCheckpoint({.context = {}, .run = run_, .action = {}});
-    checkpoints_.back().count = count;
+  if (!checkpoints_.empty()) {
+    auto& tail = checkpoints_.back();
+    if (!tail.task.action && tail.task.run == run_) {
+      tail.count += count;
+      return;
+    }
   }
+  checkpoints_.push_back({.task = {.context = {}, .run = run_, .action = {}}, .count = count});
 }
 
 void FutureScheduler::PostErrorCheckpoint(Task task) {
-  if (observed_error_checkpoints_ != 0) {
-    checkpoints_.push_back({.task = {}, .count = std::exchange(observed_error_checkpoints_, 0)});
-  }
   checkpoints_.push_back({.task = std::move(task)});
 }
 
@@ -260,18 +259,18 @@ Completer FutureScheduler::CreateHostCompleter() {
   return {Future(this), std::make_shared<HostEventSource>(*this)};
 }
 
-Timer FutureScheduler::After(std::chrono::milliseconds delay, std::function<void()> callback) {
+Timer FutureScheduler::After(std::chrono::milliseconds delay, absl::AnyInvocable<void()> callback) {
   return ScheduleTimer(delay, std::chrono::milliseconds(0), std::move(callback));
 }
 
 Timer FutureScheduler::Periodic(std::chrono::milliseconds interval,
-                                std::function<void()> callback) {
+                                absl::AnyInvocable<void()> callback) {
   return ScheduleTimer(interval, interval, std::move(callback));
 }
 
 Timer FutureScheduler::ScheduleTimer(std::chrono::milliseconds delay,
                                      std::chrono::milliseconds interval,
-                                     std::function<void()> callback) {
+                                     absl::AnyInvocable<void()> callback) {
   assert(IsOwnerThread());
   auto state = std::make_shared<Timer::State>();
   state->callback = std::move(callback);
@@ -316,17 +315,9 @@ bool FutureScheduler::HasReactiveWork() const noexcept {
 }
 
 void FutureScheduler::DrainCheckpoint(const std::function<bool()>& pending) {
-  if (checkpoints_.empty()) {
-    // 空动作无需创建任务上下文。逐任务 pump 仍消耗每个原检查点。
-    if (pending && observed_error_checkpoints_ != 0) {
-      --observed_error_checkpoints_;
-    } else {
-      observed_error_checkpoints_ = 0;
-    }
-    return;
-  }
   auto& checkpoint = checkpoints_.front();
   if (!checkpoint.task.action) {
+    // 逐任务 pump 仍消耗每个原检查点。
     if (!pending || --checkpoint.count == 0) {
       checkpoints_.pop_front();
     }

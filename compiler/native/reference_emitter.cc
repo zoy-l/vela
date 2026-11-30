@@ -629,9 +629,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       return {};
     }
     case Builtin::JsonStringifyIntegerRecords:
-      if (instruction.immediate != 0) {
-        CheckInlinedJsonCallDepth();
-      }
+      CheckInlinedJsonCallDepth();
       EmitRuntimeBuiltin(instruction);
       return {};
     case Builtin::JsonPrivateParse:
@@ -976,6 +974,14 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
     }
     case Opcode::AppendPrivateString:
       EmitPrivateStringAppend(instruction);
+      return {};
+    case Opcode::FormatPrivateAscii:
+    case Opcode::LowerPrivateAscii:
+    case Opcode::UpperPrivateAscii:
+    case Opcode::EqualPrivateAscii:
+    case Opcode::NotEqualPrivateAscii:
+    case Opcode::PrivateAsciiLength:
+      EmitPrivateAscii(instruction);
       return {};
     case Opcode::EqualString:
     case Opcode::NotEqualString: {

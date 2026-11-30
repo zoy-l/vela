@@ -90,21 +90,9 @@ void AppendJSONKey(std::string& path, std::string_view key) {
     path += key;
     return;
   }
-  path += "[\"";
-  constexpr unsigned char kFirstPrintableByte = 0x20;
-  for (const auto character : key) {
-    const auto byte = static_cast<unsigned char>(character);
-    if (character == '"' || character == '\\') {
-      path += '\\';
-      path += character;
-    } else if (byte < kFirstPrintableByte) {
-      const auto escape = JSONByteEscape(byte);
-      path.append(escape.data(), escape.size());
-    } else {
-      path += character;
-    }
-  }
-  path += "\"]";
+  path += '[';
+  WriteQuotedJSON(key, [&](std::string_view part) { path += part; });
+  path += ']';
 }
 
 std::expected<std::string, ExecutionStatus> JSONPathAtOffset(std::string_view source,

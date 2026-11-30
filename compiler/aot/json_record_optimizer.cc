@@ -18,6 +18,7 @@
 #include "base/layout_description.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
+#include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "runtime/value/value.h"
@@ -25,12 +26,9 @@
 
 namespace vela::compiler::aot {
 
-bool IsJsonBuiltinCall(const ir::Program& program,
+bool IsJsonWrapperCall(const ir::Program& program,
                        const ir::Instruction& instruction,
                        Builtin builtin) {
-  if (ir::IsBuiltinCall(instruction, builtin)) {
-    return true;
-  }
   if (instruction.opcode != Opcode::Call) {
     return false;
   }
@@ -46,20 +44,7 @@ namespace {
 using Kind = frontend::TypeDescriptor::Kind;
 
 void AppendQuoted(std::string& output, std::string_view text) {
-  output += '"';
-  for (const auto character : text) {
-    const auto byte = static_cast<unsigned char>(character);
-    if (byte < ' ') {
-      const auto escape = JSONByteEscape(byte);
-      output.append(escape.data(), escape.size());
-    } else {
-      if (character == '"' || character == '\\') {
-        output += '\\';
-      }
-      output += character;
-    }
-  }
-  output += '"';
+  WriteQuotedJSON(text, [&output](std::string_view part) { output += part; });
 }
 
 struct RecordTemplate final {
@@ -70,58 +55,45 @@ struct RecordTemplate final {
   std::string& output() { return fragments[static_cast<std::size_t>(integer.has_value())]; }
 };
 
-struct Use final {
-  std::size_t position;
-  ir::RegisterId reg;
-};
-
 class RecordAnalysis final {
  public:
   RecordAnalysis(const ir::Program& program, const ir::Function& function)
-      : program_(program),
-        function_(function),
+      : program_(&program),
+        function_(&function),
         flow_(ir::AnalyzeFunctionFlow(function, program.functions)),
-        uses_(function.instructions.size()) {
-    for (std::size_t index = 0; index < function.instructions.size(); ++index) {
-      const auto& instruction = function.instructions[index];
-      ir::ForEachUse(instruction, flow_.accesses[index], [&](auto reg) {
-        if (const auto origin = flow_.values.OriginDefinition(reg)) {
-          uses_[*origin].push_back({.position = index, .reg = reg});
-        }
-      });
-    }
-  }
+        uses_(ir::FindOriginUses(function, flow_)) {}
 
-  std::optional<std::size_t> Origin(ir::RegisterId reg) const {
+  [[nodiscard]] std::optional<std::size_t> Origin(ir::RegisterId reg) const {
     return flow_.values.OriginDefinition(reg);
   }
 
-  std::optional<std::size_t> FindAppend(std::size_t array, std::size_t stringify) const {
+  [[nodiscard]] std::optional<std::size_t> FindAppend(std::size_t array,
+                                                      std::size_t stringify) const {
     std::optional<std::size_t> append;
     for (const auto use : uses_[array]) {
-      const auto& instruction = function_.instructions[use.position];
+      const auto& instruction = function_->instructions[use.instruction];
       if ((instruction.opcode == Opcode::Move && Origin(instruction.dst) == array) ||
-          (use.position == stringify && use.reg == instruction.lhs)) {
+          (use.instruction == stringify && use.reg == instruction.lhs)) {
         continue;
       }
       if (append || use.reg != instruction.lhs ||
           !ir::IsBuiltinCall(instruction, Builtin::ArrayPush)) {
         return std::nullopt;
       }
-      append = use.position;
+      append = use.instruction;
     }
     return append;
   }
 
-  bool DescribeValue(RecordTemplate& record, ir::RegisterId reg, Use consumer) const {
-    const auto origin = Origin(reg);
-    if (!origin || *origin >= consumer.position) {
+  bool DescribeValue(RecordTemplate& record, ir::OriginUse consumer) const {
+    const auto origin = Origin(consumer.reg);
+    if (!origin || *origin >= consumer.instruction) {
       return false;
     }
-    const auto& instruction = function_.instructions[*origin];
+    const auto& instruction = function_->instructions[*origin];
     switch (instruction.opcode) {
       case Opcode::LoadString:
-        AppendQuoted(record.output(), program_.strings[instruction.index]);
+        AppendQuoted(record.output(), program_->strings[instruction.index]);
         return true;
       case Opcode::LoadNull:
         record.output() += "null";
@@ -133,18 +105,18 @@ class RecordAnalysis final {
         record.output() += std::to_string(instruction.immediate);
         return true;
       case Opcode::LoadDouble:
-        return AppendDouble(record, function_.doubles[instruction.index]);
+        return AppendDouble(record, function_->doubles[instruction.index]);
       case Opcode::NewArray:
       case Opcode::NewCollection:
         return DescribeContainer(record, *origin, consumer);
       default:
         break;
     }
-    const auto& type = function_.value_types[reg];
+    const auto& type = function_->value_types[consumer.reg];
     if (record.integer || type.kind != Kind::Int || type.nullable) {
       return false;
     }
-    record.integer = reg;
+    record.integer = consumer.reg;
     return true;
   }
 
@@ -158,10 +130,10 @@ class RecordAnalysis final {
     return true;
   }
 
-  bool DescribeContainer(RecordTemplate& record, std::size_t origin, Use consumer) const {
-    const auto& allocation = function_.instructions[origin];
-    const auto& layouts = program_.layouts;
-    const auto kind = function_.value_types[allocation.dst].kind;
+  bool DescribeContainer(RecordTemplate& record, std::size_t origin, ir::OriginUse consumer) const {
+    const auto& allocation = function_->instructions[origin];
+    const auto& layouts = program_->layouts;
+    const auto kind = function_->value_types[allocation.dst].kind;
     if (allocation.opcode == Opcode::NewArray) {
       const auto& element = layouts.arrays[layouts.array_types[allocation.index]].element;
       if (element.kind != Kind::Dynamic) {
@@ -177,7 +149,7 @@ class RecordAnalysis final {
       return false;
     }
     const auto& blocks = flow_.graph.instruction_blocks;
-    const auto block = blocks[consumer.position];
+    const auto block = blocks[consumer.instruction];
     if (blocks[origin] != block) {
       return false;
     }
@@ -186,16 +158,16 @@ class RecordAnalysis final {
     absl::flat_hash_set<std::string_view> keys;
     std::int64_t count = 0;
     for (const auto use : uses_[origin]) {
-      const auto& instruction = function_.instructions[use.position];
-      if (use.position == consumer.position && use.reg == consumer.reg) {
+      const auto& instruction = function_->instructions[use.instruction];
+      if (use.instruction == consumer.instruction && use.reg == consumer.reg) {
         continue;
       }
-      if (use.position <= origin || use.position >= consumer.position ||
-          blocks[use.position] != block ||
+      if (use.instruction <= origin || use.instruction >= consumer.instruction ||
+          blocks[use.instruction] != block ||
           (instruction.opcode == Opcode::Move && Origin(instruction.dst) != origin)) {
         return false;
       }
-      record.removed[use.position] = 1;
+      record.removed[use.instruction] = 1;
       if (instruction.opcode == Opcode::Move) {
         continue;
       }
@@ -210,7 +182,7 @@ class RecordAnalysis final {
   bool DescribeWrite(RecordTemplate& record,
                      Kind kind,
                      const ir::Instruction& instruction,
-                     Use use,
+                     ir::OriginUse use,
                      absl::flat_hash_set<std::string_view>& keys,
                      std::int64_t ordinal) const {
     if (ordinal != 0) {
@@ -221,53 +193,75 @@ class RecordAnalysis final {
         return false;
       }
       const auto key = Origin(instruction.lhs + 1);
-      if (!key || function_.instructions[*key].opcode != Opcode::LoadString) {
+      if (!key) {
         return false;
       }
-      const auto& text = program_.strings[function_.instructions[*key].index];
+      const auto& key_load = function_->instructions[*key];
+      if (key_load.opcode != Opcode::LoadString) {
+        return false;
+      }
+      const auto& text = program_->strings[key_load.index];
       if (!keys.insert(text).second) {
         return false;
       }
       AppendQuoted(record.output(), text);
       record.output() += ':';
-      return DescribeValue(record, instruction.lhs + 2,
-                           {.position = use.position, .reg = instruction.lhs + 2});
+      return DescribeValue(record, {.instruction = use.instruction, .reg = instruction.lhs + 2});
     }
     if (instruction.opcode != Opcode::SetIndex || use.reg != instruction.dst) {
       return false;
     }
     const auto index = Origin(instruction.lhs);
-    return index && function_.instructions[*index].opcode == Opcode::LoadInt &&
-           function_.instructions[*index].immediate == ordinal &&
-           DescribeValue(record, instruction.rhs,
-                         {.position = use.position, .reg = instruction.rhs});
+    if (!index) {
+      return false;
+    }
+    const auto& index_load = function_->instructions[*index];
+    return index_load.opcode == Opcode::LoadInt && index_load.immediate == ordinal &&
+           DescribeValue(record, {.instruction = use.instruction, .reg = instruction.rhs});
   }
 
-  const ir::Program& program_;
-  const ir::Function& function_;
+  const ir::Program* program_;
+  const ir::Function* function_;
   ir::FunctionFlow flow_;
-  std::vector<std::vector<Use>> uses_;
+  std::vector<std::vector<ir::OriginUse>> uses_;
 };
 
-std::optional<std::uint32_t> FindIntegerArray(const layout::Program& program) {
-  for (std::uint32_t index = 0; index < program.array_types.size(); ++index) {
-    const auto& array = program.arrays[program.array_types[index]];
-    if (array.element.kind == Kind::Int && !array.element.nullable && array.record_fields == 0) {
+std::uint32_t GetIntegerArray(ir::Program& program) {
+  auto& layouts = program.layouts;
+  for (std::uint32_t index = 0; index < layouts.array_types.size(); ++index) {
+    const auto& element = layouts.arrays[layouts.array_types[index]].element;
+    if (element.kind == Kind::Int && !element.nullable) {
       return index;
     }
   }
-  return std::nullopt;
+  const auto index = static_cast<std::uint32_t>(layouts.array_types.size());
+  const auto canonical =
+      std::ranges::find(layouts.arrays, frontend::kIntArrayTypeName, &layout::Array::name);
+  layouts.array_types.push_back(static_cast<std::uint32_t>(canonical - layouts.arrays.begin()));
+  if (canonical == layouts.arrays.end()) {
+    layouts.arrays.push_back(
+        {.name = std::string(frontend::kIntArrayTypeName), .element = {.kind = Kind::Int}});
+  }
+  program.array_types.push_back(
+      frontend::MakeArrayType({.kind = Kind::Int, .name = frontend::kIntTypeName}));
+  return index;
 }
+
+struct RecordRewrite final {
+  std::size_t allocation;
+  std::size_t append;
+  std::size_t stringify;
+  ir::RegisterId integer;
+  std::uint32_t integer_array;
+};
 
 void Rewrite(ir::Program& program,
              ir::Function& function,
              const RecordAnalysis& analysis,
              RecordTemplate record,
-             std::size_t allocation,
-             std::size_t append,
-             std::size_t stringify,
-             std::uint32_t integer_array) {
-  const auto int_type = function.value_types[*record.integer];
+             const RecordRewrite& plan) {
+  const auto [allocation, append, stringify, integer, integer_array] = plan;
+  const auto int_type = function.value_types[integer];
   const auto array_type = program.array_types[integer_array];
   const auto string_type = function.value_types[function.instructions[stringify].dst];
   for (ir::RegisterId reg = 0; reg < function.register_count; ++reg) {
@@ -276,23 +270,20 @@ void Rewrite(ir::Program& program,
     }
   }
   function.instructions[allocation].index = integer_array;
-  const auto operand = function.instructions[append].lhs + 1;
+  auto& push = function.instructions[append];
+  const auto operand = push.lhs + 1;
   function.value_types[operand] = int_type;
-  function.instructions[append].array_type = integer_array;
+  push.array_type = integer_array;
   const auto arguments = function.register_count;
   function.value_types.insert(function.value_types.end(), {array_type, string_type, string_type});
   function.register_count += 3;
 
-  auto original = std::move(function.instructions);
-  std::vector<std::uint32_t> targets(original.size() + 1);
-  auto& code = function.instructions;
-  for (std::size_t index = 0; index < original.size(); ++index) {
-    targets[index] = static_cast<std::uint32_t>(code.size());
-    auto& instruction = original[index];
+  ir::RewriteInstructions(function, [&](std::size_t index, ir::Instruction& instruction,
+                                        std::vector<ir::Instruction>& code) {
     const auto location = instruction.location;
     if (index == append) {
       code.push_back(
-          {.opcode = Opcode::Move, .dst = operand, .lhs = *record.integer, .location = location});
+          {.opcode = Opcode::Move, .dst = operand, .lhs = integer, .location = location});
     }
     if (index == stringify) {
       code.push_back(
@@ -301,12 +292,14 @@ void Rewrite(ir::Program& program,
       for (auto& fragment : record.fragments) {
         const auto constant = static_cast<std::uint32_t>(program.strings.size());
         program.strings.push_back(std::move(fragment));
-        code.push_back({.opcode = Opcode::LoadString,
-                        .dst = parameter++,
-                        .index = constant,
-                        .location = location});
+        code.push_back({
+            .opcode = Opcode::LoadString,
+            .dst = parameter++,
+            .index = constant,
+            .location = location,
+        });
       }
-      instruction.immediate = static_cast<std::int64_t>(instruction.opcode == Opcode::Call);
+      instruction.immediate = 0;
       instruction.opcode = Opcode::BuiltinCall;
       instruction.lhs = arguments;
       instruction.index = static_cast<std::uint32_t>(Builtin::JsonStringifyIntegerRecords);
@@ -314,12 +307,12 @@ void Rewrite(ir::Program& program,
     if (record.removed[index] == 0) {
       code.push_back(std::move(instruction));
     }
-  }
-  targets.back() = static_cast<std::uint32_t>(code.size());
-  ir::RemapJumpTargets(function, targets);
+  });
 }
 
-void PackFunction(ir::Program& program, ir::Function& function, std::uint32_t integer_array) {
+void PackFunction(ir::Program& program,
+                  ir::Function& function,
+                  std::optional<std::uint32_t>& integer_array) {
   if (!ir::CanAnalyzeSynchronousFunction(function)) {
     return;
   }
@@ -327,15 +320,19 @@ void PackFunction(ir::Program& program, ir::Function& function, std::uint32_t in
   std::optional<RecordAnalysis> analysis;
   for (std::size_t index = 0; index < code.size(); ++index) {
     const auto& instruction = code[index];
-    if (!IsJsonBuiltinCall(program, instruction, Builtin::JsonStringify)) {
+    if (!IsJsonWrapperCall(program, instruction, Builtin::JsonStringify)) {
       continue;
     }
     if (!analysis) {
       analysis.emplace(program, function);
     }
     const auto allocation = analysis->Origin(instruction.lhs);
-    if (!allocation || code[*allocation].opcode != Opcode::NewArray ||
-        code[*allocation].immediate != 0) {
+    if (!allocation) {
+      continue;
+    }
+    const auto& allocation_instruction = code[*allocation];
+    if (allocation_instruction.opcode != Opcode::NewArray ||
+        allocation_instruction.immediate != 0) {
       continue;
     }
     const auto append = analysis->FindAppend(*allocation, index);
@@ -343,13 +340,24 @@ void PackFunction(ir::Program& program, ir::Function& function, std::uint32_t in
       continue;
     }
     const auto value = code[*append].lhs + 1;
-    RecordTemplate record{.fragments = {},
-                          .integer = std::nullopt,
-                          .removed = std::vector<std::uint8_t>(code.size())};
-    if (analysis->DescribeValue(record, value, {.position = *append, .reg = value}) &&
-        record.integer) {
-      Rewrite(program, function, *analysis, std::move(record), *allocation, *append, index,
-              integer_array);
+    RecordTemplate record{
+        .fragments = {},
+        .integer = std::nullopt,
+        .removed = std::vector<std::uint8_t>(code.size()),
+    };
+    if (analysis->DescribeValue(record, {.instruction = *append, .reg = value}) && record.integer) {
+      if (!integer_array) {
+        integer_array = GetIntegerArray(program);
+      }
+      const auto integer = *record.integer;
+      Rewrite(program, function, *analysis, std::move(record),
+              {
+                  .allocation = *allocation,
+                  .append = *append,
+                  .stringify = index,
+                  .integer = integer,
+                  .integer_array = *integer_array,
+              });
       return;
     }
   }
@@ -358,10 +366,9 @@ void PackFunction(ir::Program& program, ir::Function& function, std::uint32_t in
 }  // namespace
 
 void PackPrivateJsonRecords(ir::Program& program) {
-  if (const auto integer_array = FindIntegerArray(program.layouts)) {
-    for (auto& function : program.functions) {
-      PackFunction(program, function, *integer_array);
-    }
+  std::optional<std::uint32_t> integer_array;
+  for (auto& function : program.functions) {
+    PackFunction(program, function, integer_array);
   }
 }
 

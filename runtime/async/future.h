@@ -173,9 +173,6 @@ class Future final {
   // 所属线程同步检查 adoption；跨线程返回投递是否成功，adoption 失败发布为 Future 错误。
   // 跨线程传入的堆值必须属于该 Isolate，且在所属线程接收前持续保根。
   [[nodiscard]] std::expected<void, FutureCompletionError> Complete(::vela::runtime::Value value);
-  // 调度器内部的整数完成点已在所属线程，无需检查宿主投递和 Future adoption。
-  [[nodiscard]] std::expected<void, FutureCompletionError> CompleteIntegerOnOwner(
-      std::int64_t value);
   [[nodiscard]] std::expected<void, FutureCompletionError> CompleteError(
       ::vela::runtime::Value error);
   [[nodiscard]] std::expected<void, FutureCompletionError> CompleteError(
@@ -210,6 +207,7 @@ class Future final {
   void InitializeManagedShared(Isolate& isolate, std::optional<std::int64_t> value);
   void SetSharedInteger(std::int64_t value) const noexcept;
   [[nodiscard]] const std::shared_ptr<SharedState>& ShareState() const;
+  [[nodiscard]] Future Copy() const;
   [[nodiscard]] std::optional<::vela::runtime::Value> SharedSucceededValue() const noexcept;
   void RegisterExternal() const noexcept;
   void Retain() noexcept;
@@ -364,7 +362,7 @@ class Timer final {
     static constexpr auto kNotQueued = std::numeric_limits<std::size_t>::max();
     std::mutex mutex;
     std::atomic_bool cancelled{false};
-    std::function<void()> callback;
+    absl::AnyInvocable<void()> callback;
     FutureScheduler* scheduler = nullptr;
     std::optional<ExecutionContext> context;
     std::shared_ptr<FutureTaskRun> run;
@@ -402,7 +400,11 @@ class FutureScheduler final {
     }
   }
   // 已被私有观察者消费的错误仍保留一个 pump checkpoint 槽。
-  void PostObservedErrorCheckpoints(std::uint32_t count);
+  void PostObservedErrorCheckpoints(std::uint32_t count) {
+    if (count != 0) {
+      EnqueueObservedErrorCheckpoints(count);
+    }
+  }
   // 仅所属线程在当前微任务内使用；排队续延及调用者的逐任务边界都具有优先权。
   [[nodiscard]] bool CanContinueMicrotask() const noexcept {
     return !HasMicrotasks() && !has_microtask_boundary_ && (run_ == nullptr || !run_->closed);
@@ -417,8 +419,9 @@ class FutureScheduler final {
   }
   ErrorCallback SetUnhandledErrorHandler(ErrorCallback callback);
   [[nodiscard]] Completer CreateHostCompleter();
-  [[nodiscard]] Timer After(std::chrono::milliseconds delay, std::function<void()> callback);
-  [[nodiscard]] Timer Periodic(std::chrono::milliseconds interval, std::function<void()> callback);
+  [[nodiscard]] Timer After(std::chrono::milliseconds delay, absl::AnyInvocable<void()> callback);
+  [[nodiscard]] Timer Periodic(std::chrono::milliseconds interval,
+                               absl::AnyInvocable<void()> callback);
   // 默认排空本轮微任务；pending 在每个执行单元之间限定调用者的完成边界。
   [[nodiscard]] FuturePumpStep PumpOne(FuturePumpMode mode = FuturePumpMode::AvailableWork,
                                        const std::function<bool()>& pending = {});
@@ -477,7 +480,7 @@ class FutureScheduler final {
   }
   [[nodiscard]] Timer ScheduleTimer(std::chrono::milliseconds delay,
                                     std::chrono::milliseconds interval,
-                                    std::function<void()> callback);
+                                    absl::AnyInvocable<void()> callback);
   void Fire(Event event, const std::function<bool()>& pending);
   void PushEvent(Event event);
   [[nodiscard]] Event RemoveEvent(std::size_t index);
@@ -504,11 +507,10 @@ class FutureScheduler final {
     std::size_t count = 1;
   };
   void ExecuteTask(Task task);
+  void EnqueueObservedErrorCheckpoints(std::uint32_t count);
   void PostErrorCheckpoint(Task task);
   void DrainCheckpoint(const std::function<bool()>& pending);
-  [[nodiscard]] bool HasCheckpoint() const noexcept {
-    return !checkpoints_.empty() || observed_error_checkpoints_ != 0;
-  }
+  [[nodiscard]] bool HasCheckpoint() const noexcept { return !checkpoints_.empty(); }
   std::deque<Task> host_events_;
   std::shared_ptr<std::counting_semaphore<>> wakeup_ =
       std::make_shared<std::counting_semaphore<>>(0);
@@ -520,7 +522,6 @@ class FutureScheduler final {
   std::deque<Task> microtasks_;
   bool has_microtask_boundary_ = false;
   std::deque<Checkpoint> checkpoints_;
-  std::size_t observed_error_checkpoints_ = 0;
   std::vector<Event> events_;
   std::uint64_t next_sequence_ = 0;
   ErrorCallback unhandled_error_handler_;

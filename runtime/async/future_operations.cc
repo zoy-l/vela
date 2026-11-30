@@ -22,11 +22,6 @@
 
 namespace vela::runtime {
 
-Future* AsFuture(Value value) noexcept {
-  auto* object = value.AsObjectOrNull();
-  return object == nullptr ? nullptr : Heap::GetFuture(*object);
-}
-
 Future RootFutureValue(Isolate& isolate, Value value) {
   auto* source = AsFuture(value);
   if (source != nullptr) {

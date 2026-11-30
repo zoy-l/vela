@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "base/type_kind.h"
+
 namespace vela {
 
 enum class JsonReadOperation : std::uint8_t {
@@ -11,6 +13,7 @@ enum class JsonReadOperation : std::uint8_t {
   RequireObject,
   RootIndex,
   Index,
+  InlineIndex,  // rhs 为已知的非负下标。
   Length,
   Field,
   CodePointLength,
@@ -19,6 +22,45 @@ enum class JsonReadOperation : std::uint8_t {
   ScalarEqual,
   ScalarNotEqual,
 };
+
+inline constexpr std::int64_t kMaximumInlineJsonIndex = 3;
+
+[[nodiscard]] constexpr bool JsonReadHasArgument(JsonReadOperation operation) noexcept {
+  switch (operation) {
+    case JsonReadOperation::RootIndex:
+    case JsonReadOperation::Index:
+    case JsonReadOperation::Field:
+    case JsonReadOperation::StringEqual:
+    case JsonReadOperation::StringNotEqual:
+    case JsonReadOperation::ScalarEqual:
+    case JsonReadOperation::ScalarNotEqual:
+      return true;
+    default:
+      return false;
+  }
+}
+
+enum class JsonScalarKind : std::uint8_t { Unsupported, Null, Bool, Int, Double };
+
+[[nodiscard]] constexpr JsonScalarKind JsonComparableScalar(LanguageTypeKind kind,
+                                                            bool nullable) noexcept {
+  if (kind == LanguageTypeKind::Null) {
+    return JsonScalarKind::Null;
+  }
+  if (!nullable) {
+    switch (kind) {
+      case LanguageTypeKind::Bool:
+        return JsonScalarKind::Bool;
+      case LanguageTypeKind::Int:
+        return JsonScalarKind::Int;
+      case LanguageTypeKind::Double:
+        return JsonScalarKind::Double;
+      default:
+        break;
+    }
+  }
+  return JsonScalarKind::Unsupported;
+}
 
 enum class JSONDecodeKind : std::uint8_t {
   Dynamic,

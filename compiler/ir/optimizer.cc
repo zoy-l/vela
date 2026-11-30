@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -21,7 +22,7 @@
 namespace vela::ir {
 namespace {
 
-using Constant = std::variant<std::monostate, bool, std::int64_t>;
+using Constant = ConstantScalar;
 using Constants = absl::flat_hash_map<RegisterId, Constant>;
 
 void InvalidateRepresentative(RegisterId destination,
@@ -203,10 +204,11 @@ std::optional<Constant> EvaluateUnary(const Instruction& instruction, const Cons
   return std::nullopt;
 }
 
-std::optional<Constant> EvaluateBinary(const Instruction& instruction,
-                                       const Constant& left,
-                                       const Constant& right) {
-  const auto opcode = instruction.opcode;
+}  // namespace
+
+std::optional<ConstantScalar> EvaluateScalarBinary(Opcode opcode,
+                                                   const ConstantScalar& left,
+                                                   const ConstantScalar& right) {
   if (opcode == Opcode::EqualValue) {
     return left == right;
   }
@@ -215,6 +217,15 @@ std::optional<Constant> EvaluateBinary(const Instruction& instruction,
   }
   if (std::holds_alternative<std::int64_t>(left) && std::holds_alternative<std::int64_t>(right)) {
     return EvaluateIntegers(opcode, std::get<std::int64_t>(left), std::get<std::int64_t>(right));
+  }
+  if (std::holds_alternative<std::string_view>(left) &&
+      std::holds_alternative<std::string_view>(right)) {
+    if (opcode == Opcode::EqualString) {
+      return left == right;
+    }
+    if (opcode == Opcode::NotEqualString) {
+      return left != right;
+    }
   }
   if (!std::holds_alternative<bool>(left) || !std::holds_alternative<bool>(right)) {
     return std::nullopt;
@@ -230,6 +241,8 @@ std::optional<Constant> EvaluateBinary(const Instruction& instruction,
       return std::nullopt;
   }
 }
+
+namespace {
 
 std::optional<Constant> Evaluate(const Instruction& instruction, const Constants& constants) {
   switch (instruction.opcode) {
@@ -251,8 +264,9 @@ std::optional<Constant> Evaluate(const Instruction& instruction, const Constants
     return EvaluateUnary(instruction, left->second);
   }
   const auto right = constants.find(instruction.rhs);
-  return right == constants.end() ? std::nullopt
-                                  : EvaluateBinary(instruction, left->second, right->second);
+  return right == constants.end()
+             ? std::nullopt
+             : EvaluateScalarBinary(instruction.opcode, left->second, right->second);
 }
 
 void Materialize(Instruction& instruction, const Constant& value) {

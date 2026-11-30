@@ -23,6 +23,38 @@ inline constexpr std::size_t kJsonByteEscapeLength = 6;
   return {'\\', 'u', '0', '0', kHex[byte >> 4U], kHex[byte & kHexDigitMask]};
 }
 
+[[nodiscard]] constexpr std::size_t JSONEscapedByteLength(char character) noexcept {
+  if (static_cast<unsigned char>(character) < ' ') {
+    return kJsonByteEscapeLength;
+  }
+  return character == '"' || character == '\\' ? 2 : 1;
+}
+
+// 按连续片段写入，控制字符统一使用小写的 \\u00xx。
+template <class Append>
+void WriteQuotedJSON(std::string_view text, const Append& append) {
+  append("\"");
+  std::size_t begin = 0;
+  for (std::size_t index = 0; index < text.size(); ++index) {
+    const auto character = text[index];
+    const auto length = JSONEscapedByteLength(character);
+    if (length == 1) {
+      continue;
+    }
+    append(text.substr(begin, index - begin));
+    if (length == kJsonByteEscapeLength) {
+      const auto escape = JSONByteEscape(static_cast<std::uint8_t>(character));
+      append(std::string_view(escape.data(), escape.size()));
+    } else {
+      const std::array escape{'\\', character};
+      append(std::string_view(escape.data(), escape.size()));
+    }
+    begin = index + 1;
+  }
+  append(text.substr(begin));
+  append("\"");
+}
+
 struct JsonError final {
   std::size_t offset = 0;
   std::string message;

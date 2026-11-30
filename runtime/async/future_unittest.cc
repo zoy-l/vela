@@ -386,7 +386,7 @@ TEST(FutureTest, ManagedIntegerFutureSharesCompletionAfterWrapperCollection) {
   auto host = future.Rooted();
   Value observed;
   host.ObserveResult([&](const FutureResult& result) { observed = result.value; });
-  ASSERT_TRUE(future.CompleteIntegerOnOwner(kExpectedValue));
+  ASSERT_TRUE(future.Complete(Value::Integer(kExpectedValue)));
   EXPECT_TRUE(observed.IsNull());
 
   heap.Collect();
@@ -412,6 +412,25 @@ TEST(FutureTest, ManagedIntegerFutureKeepsObservationWhenFailureNeedsSharedState
   EXPECT_EQ(future.state(), FutureState::Failed);
   EXPECT_EQ(scheduler.PumpOne(), FuturePumpStep::Idle);
   EXPECT_EQ(unhandled, 0);
+}
+
+TEST(FutureTest, ObservedErrorCheckpointsCountOnlyLiveQueueEntries) {
+  Isolate isolate;
+  auto& scheduler = isolate.scheduler();
+  scheduler.PostObservedErrorCheckpoints(0);
+  scheduler.PostObservedErrorCheckpoints(1);
+  scheduler.PostObservedErrorCheckpoints(1);
+  {
+    FutureRunScope run(scheduler);
+    scheduler.PostObservedErrorCheckpoints(0);
+    scheduler.PostObservedErrorCheckpoints(3);
+  }
+  for (int index = 0; index < 2; ++index) {
+    int checks = 0;
+    EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return ++checks <= 2; }),
+              FuturePumpStep::Executed);
+  }
+  EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
 }
 
 TEST(FutureTest, ObserversBorrowOneCompletion) {

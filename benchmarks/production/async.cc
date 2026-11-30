@@ -16,18 +16,8 @@
 namespace vela::benchmarks::production {
 
 template <bool Counted>
-static Task<Counted> Immediate([[maybe_unused]] Scheduler<Counted>* scheduler, std::int64_t value) {
-  co_return value;
-}
-
-template <bool Counted>
-static Task<Counted> NoAwait(Scheduler<Counted>* scheduler, [[maybe_unused]] std::size_t count) {
-  return Immediate(scheduler, kSuccess);
-}
-
-template <bool Counted>
-static Task<Counted> Completed(Scheduler<Counted>* scheduler, [[maybe_unused]] std::size_t count) {
-  auto ready = Immediate(scheduler, kSuccess);
+static Task<Counted> Completed(Scheduler<Counted>* scheduler) {
+  auto ready = Ready(scheduler, kSuccess);
   co_return co_await ready.AwaitQueued();
 }
 
@@ -38,7 +28,7 @@ static Task<Counted> Microtask(Scheduler<Counted>* scheduler) {
 }
 
 template <bool Counted>
-static Task<Counted> Suspended(Scheduler<Counted>* scheduler, [[maybe_unused]] std::size_t count) {
+static Task<Counted> Suspended(Scheduler<Counted>* scheduler) {
   auto pending = Microtask(scheduler);
   co_return co_await pending.AwaitQueued();
 }
@@ -56,7 +46,7 @@ template <bool Counted>
 static Task<Counted> ThenChain(Scheduler<Counted>* scheduler, std::size_t count) {
   std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
   tasks.reserve(count + 1);
-  tasks.push_back(Immediate(scheduler, 0));
+  tasks.push_back(Ready(scheduler, std::int64_t{0}));
   for (std::size_t index = 0; index < count; ++index) {
     tasks.push_back(Then(scheduler, &tasks.back()));
   }
@@ -104,6 +94,34 @@ static Task<Counted> TimerBarrier(Scheduler<Counted>* scheduler, const std::int6
 }
 
 template <bool Counted>
+static Task<Counted> PendingValue([[maybe_unused]] Scheduler<Counted>* scheduler,
+                                  Event<Counted>* event) {
+  co_await *event;
+  co_return 0;
+}
+
+template <bool Counted>
+static Task<Counted> TimeoutResult(Scheduler<Counted>* scheduler, const Task<Counted>* source) {
+  co_await typename Scheduler<Counted>::Delay{
+      .scheduler = scheduler,
+      .duration = {},
+      .cancellation = {},
+  };
+  const auto value = source->IsDone() ? source->value() : kSuccess;
+  // 回调的返回值经队列交付，再恢复等待 timeout 的协程。
+  co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
+  co_return value;
+}
+
+template <bool Counted>
+static Task<Counted> TimeoutReplacement(Scheduler<Counted>* scheduler) {
+  Event<Counted> event;
+  const auto source = PendingValue(scheduler, &event);
+  auto result = TimeoutResult(scheduler, &source);
+  co_return co_await result.AwaitQueued();
+}
+
+template <bool Counted>
 static Task<Counted> Gather([[maybe_unused]] Scheduler<Counted>* scheduler,
                             std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>>* tasks) {
   std::vector<std::int64_t, Allocator<std::int64_t, Counted>> values;
@@ -121,52 +139,44 @@ static Task<Counted> Gather([[maybe_unused]] Scheduler<Counted>* scheduler,
 template <bool Counted>
 class AsyncReference final {
  public:
-  explicit AsyncReference(const Case& problem)
-      : problem_(problem), entry_(FindEntry(problem.kind)) {
-    benchmark::DoNotOptimize(entry_);
-  }
+  explicit AsyncReference(const Case& problem) : problem_(problem) {}
+
   std::int64_t Run() {
     auto& scheduler = scheduler_;
     const auto count = static_cast<std::size_t>(problem_.size);
-    if (entry_ != nullptr) {
-      return Single(scheduler, entry_(&scheduler, count));
-    }
     const auto kind = problem_.kind;
     switch (kind) {
-      case Kind::AsyncFailure:
-      case Kind::AsyncRecover:
-      case Kind::AsyncFinally:
-        return Single(scheduler, FailureFlow(&scheduler, kind));
-      case Kind::AsyncWaitFailure:
-        return Single(scheduler, WaitFailureCleanup(&scheduler));
       case Kind::AsyncCancelToken:
-        return Single(scheduler, CancelToken(&scheduler));
+        return Single(CancelToken(&scheduler));
       case Kind::AsyncTimerCancel:
-        return Single(scheduler, CancelTimers(&scheduler, problem_.size));
-      case Kind::AsyncTimeout:
-        return Single(scheduler, TimeoutReplacement(&scheduler));
+        return Single(CancelTimers(&scheduler, problem_.size));
       case Kind::AsyncDeadline:
-        return Single(scheduler, DeadlineTimers(&scheduler, &probe_, problem_.size));
+        return Single(DeadlineTimers(&scheduler, &probe_, problem_.size));
+      case Kind::AsyncNoAwait:
+        return Single(Ready(&scheduler, kSuccess));
+      case Kind::AsyncCompleted:
+        return Single(Completed(&scheduler));
+      case Kind::AsyncSuspend:
+        return Single(Suspended(&scheduler));
+      case Kind::AsyncChain:
+        return Single(ThenChain(&scheduler, count));
+      case Kind::AsyncFailure:
+        return Single(PropagateFailure(&scheduler));
+      case Kind::AsyncRecover:
+        return Single(RecoverFailure(&scheduler));
+      case Kind::AsyncFinally:
+        return Single(FinalizeFailure(&scheduler));
+      case Kind::AsyncWaitFailure:
+        return Single(WaitFailureCleanup(&scheduler));
+      case Kind::AsyncTimeout:
+        return Single(TimeoutReplacement(&scheduler));
+      case Kind::AsyncConcurrent:
+        return RunConcurrent(count);
+      case Kind::AsyncTimers:
+        return RunTimers(count);
       default:
-        break;
+        return -1;
     }
-    std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
-    tasks.reserve(count + 1);
-    if (kind == Kind::AsyncConcurrent) {
-      Event<Counted> event;
-      for (std::size_t index = 0; index < count; ++index) {
-        tasks.push_back(WaitEvent(&scheduler, &event));
-      }
-      const auto producer = SignalEvent(&scheduler, &event);
-      const auto aggregate = Gather(&scheduler, &tasks);
-      scheduler.Drain();
-      return producer.IsDone() && aggregate.IsDone() ? aggregate.value() : -1;
-    }
-    std::int64_t total = 0;
-    for (std::size_t index = 0; index < count; ++index) {
-      tasks.push_back(TimerTask(&scheduler, &total));
-    }
-    return Single(scheduler, TimerBarrier(&scheduler, &total));
   }
   void ResetMetrics() { probe_.Reset(); }
   void ReportMetrics(benchmark::State& state) const {
@@ -176,30 +186,34 @@ class AsyncReference final {
   }
 
  private:
-  using Entry = Task<Counted> (*)(Scheduler<Counted>*, std::size_t);
-
-  static Entry FindEntry(Kind kind) {
-    switch (kind) {
-      case Kind::AsyncNoAwait:
-        return &NoAwait<Counted>;
-      case Kind::AsyncCompleted:
-        return &Completed<Counted>;
-      case Kind::AsyncSuspend:
-        return &Suspended<Counted>;
-      case Kind::AsyncChain:
-        return &ThenChain<Counted>;
-      default:
-        return nullptr;
+  std::int64_t RunConcurrent(std::size_t count) {
+    Event<Counted> event;
+    std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
+    tasks.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+      tasks.push_back(WaitEvent(&scheduler_, &event));
     }
+    const auto producer = SignalEvent(&scheduler_, &event);
+    const auto value = Single(Gather(&scheduler_, &tasks));
+    return producer.IsDone() ? value : -1;
   }
 
-  static std::int64_t Single(Scheduler<Counted>& scheduler, Task<Counted> task) {
-    scheduler.Drain();
+  std::int64_t RunTimers(std::size_t count) {
+    std::int64_t total = 0;
+    std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
+    tasks.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+      tasks.push_back(TimerTask(&scheduler_, &total));
+    }
+    return Single(TimerBarrier(&scheduler_, &total));
+  }
+
+  std::int64_t Single(Task<Counted> task) {
+    scheduler_.Drain();
     return task.IsDone() ? task.value() : -1;
   }
   Case problem_;
   DeadlineProbe probe_;
-  Entry entry_;
   Scheduler<Counted> scheduler_;
 };
 

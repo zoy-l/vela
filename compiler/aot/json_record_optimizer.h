@@ -7,7 +7,7 @@ namespace vela::compiler::aot {
 
 void PackPrivateJsonRecords(ir::Program& program);
 void BorrowPrivateJsonReads(ir::Program& program);
-[[nodiscard]] bool IsJsonBuiltinCall(const ir::Program& program,
+[[nodiscard]] bool IsJsonWrapperCall(const ir::Program& program,
                                      const ir::Instruction& instruction,
                                      Builtin builtin);
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "base/builtin.h"
@@ -101,6 +102,21 @@ void ForEachPropertyFunction(const MemberDefinition& member, const Visitor& visi
                                                 const RegisterAccess& access);
 void RemapJumpTargets(Function& function, std::span<const std::uint32_t> targets);
 
+// rewrite 按旧指令位置追加输出，跳转和 handler 的目标仍使用旧编号。
+template <class Rewrite>
+void RewriteInstructions(Function& function, const Rewrite& rewrite) {
+  auto original = std::exchange(function.instructions, {});
+  auto& code = function.instructions;
+  code.reserve(original.size());
+  std::vector<std::uint32_t> targets(original.size() + 1);
+  for (std::size_t index = 0; index < original.size(); ++index) {
+    targets[index] = static_cast<std::uint32_t>(code.size());
+    rewrite(index, original[index], code);
+  }
+  targets.back() = static_cast<std::uint32_t>(code.size());
+  RemapJumpTargets(function, targets);
+}
+
 [[nodiscard]] RegisterAccess AnalyzeRegisters(const Instruction& instruction,
                                               std::span<const Function> functions);
 // 直接 Call 的实参数量属于目标函数；这里只读取指令中编码的调用窗口。
@@ -196,6 +212,14 @@ struct FunctionFlow final {
   RegisterFlow values;
   FlowGraph graph;
 };
+
+struct OriginUse final {
+  std::size_t instruction;
+  RegisterId reg;
+};
+
+[[nodiscard]] std::vector<std::vector<OriginUse>> FindOriginUses(const Function& function,
+                                                                 const FunctionFlow& flow);
 
 struct BlockLiveness final {
   RegisterSet live_in;

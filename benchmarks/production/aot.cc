@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <benchmark/benchmark.h>
@@ -17,11 +18,11 @@
 #include "benchmarks/production/soak.h"
 #include "benchmarks/production_native/entries.h"
 #include "runtime/async/future.h"
+#include "runtime/async/future_operations.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/host_data.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
-#include "runtime/native/native_await.h"
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_context.h"
 #include "runtime/native/native_execution.h"
@@ -51,7 +52,23 @@ static std::expected<runtime::Value, ExecutionStatus> Complete(
   if (!value) {
     return value;
   }
-  return runtime::AwaitNativeFuture(execution, *value);
+  auto* future = runtime::AsFuture(*value);
+  if (future == nullptr) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  if (const auto ready = future->succeeded_value()) {
+    return *ready;
+  }
+  auto& isolate = execution.isolate();
+  const runtime::RootRange root(isolate.heap(), &*value, 1, std::nullopt);
+  future->MarkObserved();
+  if (isolate.scheduler().PumpUntil(*future) == runtime::FuturePumpResult::Idle) {
+    return std::unexpected(ExecutionStatus::AsyncIdle);
+  }
+  if (const auto completed = future->succeeded_value()) {
+    return *completed;
+  }
+  return std::unexpected(execution.RestoreFutureError(future->result()));
 }
 
 static std::expected<runtime::Value, ExecutionStatus> Invoke(runtime::NativeExecution& execution,

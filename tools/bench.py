@@ -8,10 +8,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
-from tools.benchmark_report import aot_comparison_report, benchmark_option, comparison_report, jit_comparison_report, native_call_report
+from tools.benchmark_report import (aot_comparison_report, benchmark_option, comparison_report,
+                                    default_jit_comparison_cases, jit_comparison_report,
+                                    native_call_report)
 from tools.escape_benchmark_report import escape_comparison_report
 from tools.gc_benchmark_report import gc_report
 from tools.native_class_benchmark_report import native_class_comparison_report
@@ -131,6 +134,9 @@ def run(parsed: argparse.Namespace) -> None:
     executable = output / executable_name(name)
     arguments = list(parsed.benchmark_arguments)
     if mode:
+        default_filter = not any(argument == "--benchmark_filter" or
+                                 argument.startswith("--benchmark_filter=")
+                                 for argument in arguments)
         report = (parsed.report or ROOT / "out" / "benchmarks" / mode.filename).resolve()
         report.parent.mkdir(parents=True, exist_ok=True)
         # A failed invocation must never reuse an earlier successful report.
@@ -151,6 +157,13 @@ def run(parsed: argparse.Namespace) -> None:
              "--benchmark_filter=" + benchmark_option(arguments, "benchmark_filter", ".*")],
             cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8")
         expected_cases = selected.stdout.splitlines()
+        if parsed.report_mode == "jit_compare" and default_filter:
+            paired_cases = default_jit_comparison_cases(expected_cases)
+            if paired_cases != expected_cases:
+                expected_cases = paired_cases
+                arguments.remove(f"--benchmark_filter={mode.filter_pattern}")
+                exact_filter = "^(" + "|".join(map(re.escape, expected_cases)) + ")$"
+                arguments.append(f"--benchmark_filter={exact_filter}")
         repetitions = int(benchmark_option(arguments, "benchmark_repetitions", "7"))
         if not expected_cases:
             raise ValueError("No benchmarks match the report filter")

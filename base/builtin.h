@@ -228,6 +228,7 @@ enum class Builtin : std::uint8_t {
 [[nodiscard]] constexpr std::size_t BuiltinArity(Builtin builtin) noexcept {
   switch (builtin) {
     case Builtin::NewMutableString:
+    case Builtin::JsonPrivateRead:
       return 0;
     case Builtin::ScalarToString:
     case Builtin::ReactiveUpdate:
@@ -295,7 +296,6 @@ enum class Builtin : std::uint8_t {
     case Builtin::ReflectionTypeInfo:
     case Builtin::ArrayJoin:
     case Builtin::DynamicIndexRead:
-    case Builtin::JsonPrivateRead:
     case Builtin::DynamicMemberGet:
     case Builtin::DynamicIndexPlace:
     case Builtin::DynamicMemberPlace:

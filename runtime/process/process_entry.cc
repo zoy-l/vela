@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <ostream>
 #include <string_view>
 #include <utility>
@@ -114,33 +115,37 @@ ProcessEntry::~ProcessEntry() {
 }
 
 int ProcessEntry::Finish(Value value, const TypeConstraint* result_type) {
-  if (value.IsInteger()) {
-    run_.Close();
-    return FinishValue(value, result_type);
+  RootRange root(std::nullopt);
+  if (value.IsReference()) {
+    root.Attach(isolate_->heap(), &value, 1);
   }
-  auto& scheduler = isolate_->scheduler();
-  auto root = RootFutureValue(*isolate_, value);
-  root.MarkObserved();
-  if (AsFuture(value) != nullptr) {
+  auto* future = AsFuture(value);
+  auto& control = isolate_->native_control();
+  if (future != nullptr) {
     const auto* signature = Heap::TypeOf(value).signature;
     result_type = signature->result ? &*signature->result : nullptr;
-  }
-  auto& control = isolate_->native_control();
-  const std::function<bool()> pending = [&] {
-    if (!root.is_pending()) {
-      return false;
+    future->MarkObserved();
+    auto& scheduler = isolate_->scheduler();
+    const std::function<bool()> pending = [&] {
+      return future->is_pending() &&
+             control.ProcessSafepoint() != ExecutionStatus::ExecutionStopped &&
+             future->is_pending();
+    };
+    while (pending()) {
+      static_cast<void>(scheduler.PumpOne(FuturePumpMode::WaitForCompletion, pending));
     }
-    return control.ProcessSafepoint() != ExecutionStatus::ExecutionStopped && root.is_pending();
-  };
-  while (pending()) {
-    static_cast<void>(scheduler.PumpOne(FuturePumpMode::WaitForCompletion, pending));
   }
   run_.Close();
-  if (root.state() == FutureState::Failed && !control.IsStopRequested()) {
-    WriteAsyncFailure(*errors_, root, "async main failed");
-    return kProgramFailureExitCode;
+  auto output = value;
+  if (future != nullptr && !control.IsStopRequested()) {
+    const auto& completion = future->result();
+    if (completion.state == FutureState::Failed) {
+      WriteAsyncFailure(*errors_, *future, "async main failed");
+      return kProgramFailureExitCode;
+    }
+    output = completion.value;
   }
-  return FinishValue(root.result().value, result_type);
+  return FinishValue(output, result_type);
 }
 
 int ProcessEntry::FinishValue(Value value, const TypeConstraint* result_type) {

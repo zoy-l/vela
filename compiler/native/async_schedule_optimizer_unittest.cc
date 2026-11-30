@@ -49,5 +49,56 @@ TEST(AsyncScheduleOptimizerTest, RetainsEffectsCapturesGeneralPayloadsAndUntyped
   }
 }
 
+TEST(AsyncScheduleOptimizerTest, OmitsPlansForSynchronousCaughtFailures) {
+  const auto prepared = ir::test::Prepare(R"(
+class Failure { code: int; }
+export async func caught(): Future<int> {
+  try { throw Failure(code: 42); }
+  catch (error: Failure) { return error.code; }
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact =
+      aot::Compile(prepared.program, {.exports = {"caught"}, .preserve_ir = true});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_EQ(artifact->llvm_ir.find("async.schedule.plan"), std::string::npos);
+}
+
+TEST(AsyncScheduleOptimizerTest, FoldsTimeoutOnlyWhenThePrivateSourceStaysPending) {
+  struct Case final {
+    const char* body;
+    bool folded;
+  };
+  for (const auto& [body, folded] : {
+           Case{
+               .body = "return await Completer<int>().future.timeout(0, onTimeout: () => 42);",
+               .folded = true,
+           },
+           Case{
+               .body = "return await Future.value(7).timeout(0, onTimeout: () => 42);",
+               .folded = false,
+           },
+           Case{
+               .body = "const source = Completer<int>(); "
+                       "const timed = source.future.timeout(0, onTimeout: () => 42); "
+                       "source.complete(7); return await timed;",
+               .folded = false,
+           },
+           Case{
+               .body = "return await Completer<int>().future.timeout(1, onTimeout: () => 42);",
+               .folded = false,
+           },
+       }) {
+    SCOPED_TRACE(body);
+    const auto prepared =
+        ir::test::Prepare(std::string("export async func probe(): Future<int> { ") + body + " }");
+    ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+    const auto artifact =
+        aot::Compile(prepared.program, {.exports = {"probe"}, .preserve_ir = true});
+    ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+    EXPECT_EQ(artifact->llvm_ir.contains(runtime::kNativeFoldedTimerAsyncSymbol), folded);
+  }
+}
+
 }  // namespace
 }  // namespace vela::compiler::native

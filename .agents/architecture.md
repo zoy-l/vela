@@ -475,22 +475,26 @@ continuations, recovery, completion callbacks and eager wait failure in FIFO ord
 each callback, resume and observed-error checkpoint enters the queue, including cleanup for a success arriving
 after the first failure. The ordinary entry handles pending entry requests and insufficient logical
 depth. Folded continuations retain their instance and result through exact roots, preserve source
-positions for control requests and honor the pump caller's per-task stopping condition. Queue
-entries retain the activation until execution or cancellation. A heap Future for an integer result
-stores simple owner-thread state inline when it has no run or execution context. A shared handle,
+positions for control requests and honor the pump caller's per-task stopping condition. A heap
+Future for an integer result stores simple owner-thread state inline when it has no run or
+execution context. A shared handle,
 observer or full completion record promotes that state without changing the Future's identity or
 observation status. Shared Future state and its ownership control block share one allocation.
 Final host-thread release transfers
 state destruction to the scheduler owner before releasing that allocation. Folded activations
-occupy tail storage in their managed result object. Queued work owns their destruction and the
-activation's roots keep the result allocation and program live until then. A Future first
-registers as an external resource when the owner publishes it as a host handle.
+occupy tail storage in their managed result object. Queued work owns their destruction on execution
+or cancellation. The activation's roots keep the result allocation and program live until then.
+A Future first registers as an external resource when the owner publishes it as a host handle.
+When a private zero-delay timer releases workers whose integer results feed a single `Future.wait`
+without cleanup, the timer uses the ordinary event heap. The plan preserves each worker resume,
+each aggregate input and the final await. The caller receives a pending Future as soon as the
+timer is registered.
 
-An entry caller that consumes only completion may execute an error-free linear async schedule
-with an empty queue. The descriptor retains the logical stack budget and every queue boundary.
-The caller checks control requests at each boundary and materializes the remaining continuation
-when a request needs observation. Existing queued work uses the ordinary Future entry and FIFO
-pump. Ordinary calls publish distinct Future objects with their canonical payload types.
+An entry caller that consumes only completion may collapse an error-free linear async schedule
+after checking the logical and physical stack budget. Schedules that enqueue work require an empty
+microtask and checkpoint queue. A single control-request read gates the whole private schedule.
+Pending requests and observable queue boundaries use the ordinary Future entry and FIFO pump.
+Ordinary calls publish distinct Future objects with their canonical payload types.
 
 The execution registers its exception root when it publishes an exception envelope, and releases
 that root when ownership transfers to a catch handler, execution aborts, or the execution ends.

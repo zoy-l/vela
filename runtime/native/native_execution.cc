@@ -1,19 +1,24 @@
 #include "runtime/native/native_execution.h"
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
 
+#include "base/execution_limits.h"
 #include "base/execution_status.h"
 #include "runtime/isolate/external_resources.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
-#include "runtime/native/native_await.h"
+#include "runtime/native/native_async.h"
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_dispatch.h"
+#include "runtime/native/native_image.h"
+#include "runtime/native/native_stack.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
@@ -83,6 +88,23 @@ ExecutionResult Complete(NativeExecution& execution, std::expected<Value, Execut
   return CompleteFailure(execution, result.error());
 }
 
+std::optional<Value> TryCompletePrivateAsync(NativeExecution& execution,
+                                             const NativeFunctionDescription& target) {
+  const auto* plan = target.awaited;
+  if (plan == nullptr || execution.frame_count() > kMaxCallFrames - plan->maximum_depth ||
+      !HasNativeStackBudget(execution.stack_limit())) {
+    return std::nullopt;
+  }
+  if (plan->steps.size != 0 && !execution.isolate().scheduler().CanDrainPrivateMicrotasks()) {
+    return std::nullopt;
+  }
+  // 空队列里的纯计划没有运行中间动作，整个完成可归于同一次控制请求读取。
+  if (execution.control_state().requests->load(std::memory_order_relaxed) != 0) {
+    return std::nullopt;
+  }
+  return Value::Integer(plan->value);
+}
+
 }  // namespace
 
 [[clang::always_inline]] ExecutionResult ExecuteNativeFunction(NativeInstance& instance,
@@ -94,13 +116,14 @@ ExecutionResult Complete(NativeExecution& execution, std::expected<Value, Execut
 
 ExecutionResult ExecuteNativeFunctionForAwait(NativeInstance& instance, std::uint32_t function) {
   NativeExecution execution(instance);
-  const auto functions = instance.image().functions.values();
-  if (function < functions.size()) {
-    if (const auto awaited = internal::TryInvokeAwaitedAsync(execution, functions[function])) {
-      return Complete(execution, *awaited);
-    }
+  const auto* target = internal::FindNamedNativeFunction(instance, function);
+  if (target == nullptr) {
+    return CompleteFailure(execution, ExecutionStatus::InvalidEntry);
   }
-  return Complete(execution, InvokeNativeFunction(execution, function));
+  if (const auto completed = TryCompletePrivateAsync(execution, *target)) {
+    return Complete(execution, *completed);
+  }
+  return Complete(execution, internal::InvokeNamedNativeFunction(execution, function, *target, {}));
 }
 
 ExecutionResult ExecuteNativeCallable(NativeInstance& instance,

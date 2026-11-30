@@ -1,6 +1,7 @@
 #include "runtime/value/value_io.h"
 
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -19,6 +20,15 @@ namespace {
 
 constexpr int kMinimumFixedExponent = -6;
 constexpr int kMaximumFixedExponent = 21;
+constexpr auto kDecimalPowers = [] {
+  constexpr std::size_t kDecimalWidths = 20;
+  constexpr std::uint64_t kDecimalBase = 10;
+  std::array<std::uint64_t, kDecimalWidths> powers{1};
+  for (std::size_t index = 1; index < powers.size(); ++index) {
+    powers[index] = powers[index - 1] * kDecimalBase;
+  }
+  return powers;
+}();
 
 template <class T>
 std::string_view FormatNumber(T value, std::span<char, kScalarTextCapacity> buffer) {
@@ -140,7 +150,19 @@ std::size_t ScalarTextLength(Value value) {
 }
 
 std::size_t ScalarTextLength(std::int64_t value) {
-  return NumberTextLength(value);
+  const auto negative = value < 0;
+  const auto bits = static_cast<std::uint64_t>(value);
+  const auto magnitude = negative ? std::uint64_t{0} - bits : bits;
+  if (magnitude == 0) {
+    return 1;
+  }
+  // bit_width * log10(2) 给出相邻的两个候选位数，再用十进制边界决定精确长度。
+  constexpr std::uint64_t kLog10TwoNumerator = 1233;
+  constexpr std::uint64_t kLog10TwoDenominator = 4096;
+  const auto bits_used = static_cast<std::uint64_t>(std::bit_width(magnitude));
+  const auto digits = bits_used * kLog10TwoNumerator / kLog10TwoDenominator;
+  return digits + static_cast<std::size_t>(magnitude >= kDecimalPowers[digits]) +
+         static_cast<std::size_t>(negative);
 }
 
 std::size_t ScalarTextLength(double value) {

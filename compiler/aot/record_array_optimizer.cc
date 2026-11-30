@@ -26,32 +26,23 @@ namespace {
 
 using Kind = frontend::TypeDescriptor::Kind;
 
-struct ValueUse final {
-  std::size_t instruction;
-  ir::RegisterId reg;
-};
-
 struct RecordAnalysis final {
   ir::FunctionFlow flow;
-  std::vector<std::vector<ValueUse>> uses;
+  std::vector<std::vector<ir::OriginUse>> uses;
   std::vector<std::size_t> borrow_barriers;
 };
 
 RecordAnalysis AnalyzeRecords(const ir::Function& function,
                               std::span<const ir::Function> functions) {
+  auto flow = ir::AnalyzeFunctionFlow(function, functions);
+  auto uses = ir::FindOriginUses(function, flow);
   RecordAnalysis analysis{
-      .flow = ir::AnalyzeFunctionFlow(function, functions),
-      .uses = std::vector<std::vector<ValueUse>>(function.instructions.size()),
+      .flow = std::move(flow),
+      .uses = std::move(uses),
       .borrow_barriers = {0},
   };
-  const auto& flow = analysis.flow;
   for (std::size_t index = 0; index < function.instructions.size(); ++index) {
     const auto& instruction = function.instructions[index];
-    ir::ForEachUse(instruction, flow.accesses[index], [&](ir::RegisterId reg) {
-      if (const auto source = flow.values.OriginDefinition(reg)) {
-        analysis.uses[*source].push_back({.instruction = index, .reg = reg});
-      }
-    });
     const auto barrier =
         ir::IsBackJump(instruction, index) || instruction.opcode == Opcode::Return ||
         (instruction.opcode != Opcode::GetField && instruction.opcode != Opcode::SetField &&
@@ -284,7 +275,7 @@ bool IsNonEscapingArrayUse(const ir::Program& program,
                            std::size_t function_index,
                            const RecordAnalysis& analysis,
                            const RecordArray& array,
-                           const ValueUse& use) {
+                           const ir::OriginUse& use) {
   const auto& function = program.functions[function_index];
   const auto& instruction = function.instructions[use.instruction];
   const auto reg = use.reg;

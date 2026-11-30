@@ -92,6 +92,7 @@ inline constexpr std::string_view kNativeSuspendSymbol = "vela_native_v1_suspend
 inline constexpr std::string_view kNativeScalarAwaitReturnSymbol =
     "vela_native_v1_scalar_await_return";
 inline constexpr std::string_view kNativeFoldedAsyncSymbol = "vela_native_v1_folded_async";
+inline constexpr std::string_view kNativeFoldedTimerAsyncSymbol = "vela_native_v1_folded_timer_async";
 inline constexpr std::string_view kNativeThrowSymbol = "vela_native_v1_throw";
 inline constexpr std::string_view kNativeTypeTestSymbol = "vela_native_v1_type_test";
 inline constexpr std::string_view kNativeWriteBarrierSymbol = "vela_native_v1_write_barrier";
