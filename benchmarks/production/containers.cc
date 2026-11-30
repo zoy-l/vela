@@ -20,6 +20,7 @@
 #include <benchmark/benchmark.h>
 
 #include "benchmarks/production/allocation.h"
+#include "benchmarks/production/checksum.h"
 #include "benchmarks/production/contract.h"
 #include "benchmarks/production/measurement.h"
 
@@ -89,12 +90,8 @@ class OrderedMap final {
 template <class Map, class Project>
 static std::int64_t MapChecksum(const Map& map, Project project) {
   const auto& entries = map.entries();
-  auto total = static_cast<std::int64_t>(entries.size());
-  std::int64_t rank = 0;
-  for (const auto& [key, value] : entries) {
-    total += ++rank * project(value);
-  }
-  return total;
+  return RankedChecksum(entries, static_cast<std::int64_t>(entries.size()),
+                        [&](const auto& entry) { return project(entry.second); });
 }
 
 template <Kind Kernel, bool Counted>
@@ -169,11 +166,7 @@ class ContainerReference final {
         }
       }
     }
-    auto total = static_cast<std::int64_t>(result.size());
-    for (std::size_t index = 0; index < result.size(); ++index) {
-      total += static_cast<std::int64_t>(index + 1) * result[index];
-    }
-    return total;
+    return RankedChecksum(result, static_cast<std::int64_t>(result.size()));
   }
 
   std::int64_t SearchIntegers() {
@@ -276,20 +269,14 @@ class ContainerReference final {
 };
 
 template <Kind Kernel>
+struct ContainerKernel final {
+  template <bool Counted>
+  using Reference = ContainerReference<Kernel, Counted>;
+};
+
+template <Kind Kernel>
 static void MeasureContainer(benchmark::State& state, const Case& problem, const Options& options) {
-  if (options.measurement == Measurement::Allocations) {
-    AllocationLedger ledger;
-    const AllocationScope scope(ledger);
-    ContainerReference<Kernel, true> reference(problem);
-    RunReference<Measurement::Allocations>(state, problem, reference, options);
-  } else {
-    ContainerReference<Kernel, false> reference(problem);
-    if (options.measurement == Measurement::Latency) {
-      RunReference<Measurement::Latency>(state, problem, reference, options);
-    } else {
-      RunReference<Measurement::Throughput>(state, problem, reference, options);
-    }
-  }
+  MeasureReference<ContainerKernel<Kernel>::template Reference>(state, problem, options);
 }
 
 void RunContainers(benchmark::State& state, const Case& problem, const Options& options) {

@@ -23,12 +23,12 @@ not imply its complement on false: `value != null && value > 0` proves non-null
 only when true. Negative type tests narrow only when the remaining type can be
 represented.
 
-An initializer supplies the type of an unannotated local. For an annotated
-local, an initializer or later assignment of a non-null value can establish
-non-nullness of the declared type. Access to members of a more specific nominal
-type requires a type test or cast. Reassignment invalidates dependent condition
-aliases. Calls and `await` invalidate facts about mutable captures. Proofs do
-not cross closure bodies or acquire guarantees from virtual implementations.
+An initializer supplies the type of an unannotated local. Access to members of a
+more specific nominal type requires a type test or cast. Reassignment
+invalidates dependent condition aliases. Proofs belong to the function body
+that establishes them. Virtual dispatch uses the declared method contract.
+See [nullable types](language_basics.md#nullable-types) for the effects of
+assignments, calls and suspension on flow facts.
 
 ## Generic calls and shared constraints
 

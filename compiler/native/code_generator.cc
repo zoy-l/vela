@@ -57,6 +57,7 @@
 #include "compiler/ir/ir.h"
 #include "compiler/native/array_analysis.h"
 #include "compiler/native/array_reduction_optimizer.h"
+#include "compiler/native/async_failure_optimizer.h"
 #include "compiler/native/borrow_analysis.h"
 #include "compiler/native/call_loop_optimizer.h"
 #include "compiler/native/call_targets.h"
@@ -1494,6 +1495,11 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
     PlanRecursiveExpansion(output, program, index, *emitted, *declarations, placement, tier);
   }
   output.function_metrics = std::move(metrics);
+  if (optimization == NativeOptimization::Release &&
+      IsClosedLinkedProgram(program.native_mode, placement) &&
+      debugging == NativeDebugging::Safepoints && escape == EscapeOptimization::Enabled) {
+    FoldAsyncFailureRecovery(module, program, field_targets, *declarations);
+  }
   if (!host_plan.needed.empty()) {
     FinalizeHostEntries(module, program, host_plan, declarations->optimized);
   }

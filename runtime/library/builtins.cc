@@ -258,7 +258,6 @@ Result ExecuteBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& h
     case Builtin::SetIntersection:
     case Builtin::SetDifference:
       return ExecuteCollectionBuiltin(builtin, arguments, heap);
-    case Builtin::StringCodePoints:
     case Builtin::StringGraphemes:
     case Builtin::StringGraphemeLength:
     case Builtin::StringGraphemeSlice:

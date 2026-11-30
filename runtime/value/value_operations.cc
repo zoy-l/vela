@@ -80,7 +80,7 @@ bool IsEqualObject(const HeapObject& left, const HeapObject& right) noexcept {
 
 std::expected<Value, ExecutionStatus> ConcatenateValues(Heap& heap, Value left, Value right) {
   if (left.IsString() && right.IsString()) {
-    return AllocatedValue(heap.AllocateString(left.AsString()->value(), right.AsString()->value()));
+    return AllocatedValue(heap.ConcatenateStrings(*left.AsString(), *right.AsString()));
   }
   const std::array parts{left, right};
   const auto string = heap.JoinValues(parts);

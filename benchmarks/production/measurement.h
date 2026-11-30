@@ -168,4 +168,22 @@ void RunReference(benchmark::State& state,
   state.counters["expected_result"] = static_cast<double>(problem.expected);
 }
 
+template <template <bool> class Reference>
+void MeasureReference(benchmark::State& state, const Case& problem, const Options& options) {
+  const auto measurement = options.measurement;
+  if (measurement == Measurement::Allocations) {
+    AllocationLedger ledger;
+    const AllocationScope scope(ledger);
+    Reference<true> reference(problem);
+    RunReference<Measurement::Allocations>(state, problem, reference, options);
+    return;
+  }
+  Reference<false> reference(problem);
+  if (measurement == Measurement::Latency) {
+    RunReference<Measurement::Latency>(state, problem, reference, options);
+  } else {
+    RunReference<Measurement::Throughput>(state, problem, reference, options);
+  }
+}
+
 }  // namespace vela::benchmarks::production

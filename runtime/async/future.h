@@ -99,6 +99,10 @@ struct FutureResult final {
 // Future 的状态只允许由所属 Isolate 线程推进；Complete 可由宿主线程安全投递。
 class Future final {
   struct SharedState;
+  struct StateAllocation;
+  struct StateDeleter;
+  template <class T>
+  struct StateAllocator;
   struct Observer;
 
  public:
@@ -110,6 +114,8 @@ class Future final {
   Future& operator=(Future&& other) noexcept;
   // 堆对象与挂起回调使用内部句柄；它们的值由可达的 Future 对象精确追踪。
   [[nodiscard]] Future Internal() const;
+  [[nodiscard]] static Future PendingInternal(FutureScheduler& scheduler);
+  // 由所属线程把脚本状态发布为宿主句柄；发布后的句柄可由宿主线程复制和释放。
   [[nodiscard]] Future Rooted() const;
   // 运行时队列和完成端点的临时强根；参与 GC，但不要求宿主在 Reload 前手动释放。
   [[nodiscard]] Future Retained() const;
@@ -170,6 +176,9 @@ class Future final {
  private:
   static void TraceState(const SharedState& initial, Heap& heap) noexcept;
   enum class Rooting : std::uint8_t { External, Traced, Retained };
+  Future(FutureScheduler* scheduler, Rooting rooting);
+  [[nodiscard]] static std::shared_ptr<SharedState> AllocateState();
+  void RegisterExternal() const noexcept;
   void Retain() noexcept;
   void Unroot() noexcept;
   void ReportUnhandledError() const;
@@ -348,6 +357,10 @@ class FutureScheduler final {
   FutureScheduler& operator=(FutureScheduler&&) = delete;
 
   void PostMicrotask(absl::AnyInvocable<void()> task);
+  // 仅所属线程在当前微任务内使用；排队续延及调用者的逐任务边界都具有优先权。
+  [[nodiscard]] bool CanContinueMicrotask() const noexcept {
+    return microtasks_.empty() && !has_microtask_boundary_ && (run_ == nullptr || !run_->closed);
+  }
   [[nodiscard]] std::optional<ExecutionContext> context() const noexcept { return context_; }
   void SetExecutionContext(std::optional<ExecutionContext> context) noexcept { context_ = context; }
   [[nodiscard]] std::uint64_t NewErrorIdentity() noexcept {
@@ -442,6 +455,7 @@ class FutureScheduler final {
   std::size_t suspended_frames_ = 0;
   std::size_t saved_state_bytes_ = 0;
   std::deque<Task> microtasks_;
+  bool has_microtask_boundary_ = false;
   std::deque<Task> checkpoints_;
   std::vector<Event> events_;
   std::uint64_t next_sequence_ = 0;

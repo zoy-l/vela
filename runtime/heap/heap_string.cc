@@ -27,7 +27,7 @@
 namespace vela::runtime {
 namespace {
 
-constexpr std::size_t kInitialMutableStringCapacity = 64;
+constexpr std::size_t kInitialStringCapacity = 64;
 enum class TextContext : std::uint8_t { Interpolation, ArrayElement };
 
 constexpr std::size_t kInlineFormattedParts = 8;
@@ -45,6 +45,11 @@ std::optional<std::size_t> SeparatorBytes(std::size_t count, std::string_view se
 
 std::span<char> StringStorage(StringObject& string, std::size_t length) noexcept {
   return {StorageAfter<char>(string), length};
+}
+
+std::size_t PreferredStringCapacity(std::size_t capacity) noexcept {
+  return std::max(kInitialStringCapacity,
+                  capacity + std::min(capacity, kMaximumStringLength - capacity));
 }
 
 std::expected<std::string_view, StringJoinError>
@@ -127,13 +132,15 @@ std::expected<StringObject*, StringJoinError> JoinFormatted(std::size_t count,
 }  // namespace
 
 StringObject* Heap::AllocateStringStorage(StringSize size) noexcept {
-  const auto length = size.bytes;
-  if (length > kMaximumStringLength) {
+  if (size.bytes > kMaximumStringLength) {
     return nullptr;
   }
+  const auto length = static_cast<std::size_t>(size.bytes);
   const auto requested_size = sizeof(StringObject) + length;
-  MaybeCollect(requested_size);
-  const auto allocation = AllocateRaw(requested_size);
+  const auto preferred_size = sizeof(StringObject) + std::max(length, size.preferred_capacity);
+  MaybeCollect(preferred_size);
+  // 额外容量是优化。即使拿不到预留空间，也可以尝试分配当前结果所需的大小。
+  const auto allocation = AllocateRaw(requested_size, preferred_size);
   if (allocation.memory == nullptr) {
     return nullptr;
   }
@@ -159,22 +166,43 @@ StringObject* Heap::AllocateString(std::string_view text, std::size_t code_point
   return string;
 }
 
-StringObject* Heap::AllocateString(std::string_view first, std::string_view second) noexcept {
-  if (first.size() > kMaximumStringLength || second.size() > kMaximumStringLength - first.size()) {
-    return nullptr;
-  }
-  const auto length = first.size() + second.size();
+StringObject* Heap::ConcatenateStrings(const StringObject& first,
+                                       const StringObject& second) noexcept {
+  return AllocateConcatenatedString(first.value(), second.value(),
+                                    first.length() + second.length());
+}
+
+StringObject* Heap::AllocateConcatenatedString(std::string_view first,
+                                               std::string_view second,
+                                               std::size_t code_points,
+                                               std::size_t preferred_capacity) noexcept {
+  const auto first_size = first.size();
+  const auto length = static_cast<std::uint64_t>(first_size) + second.size();
   auto* string = AllocateStringStorage({
       .bytes = length,
-      .code_points = Utf8Length(first) + Utf8Length(second),
+      .code_points = code_points,
+      .preferred_capacity = preferred_capacity,
   });
-  if (string == nullptr) {
-    return nullptr;
+  if (string != nullptr) {
+    const auto bytes = StringStorage(*string, static_cast<std::size_t>(length));
+    std::ranges::copy(first, bytes.begin());
+    std::ranges::copy(second, bytes.subspan(first_size).begin());
   }
-  const auto bytes = StringStorage(*string, length);
-  std::ranges::copy(first, bytes.begin());
-  std::ranges::copy(second, bytes.subspan(first.size()).begin());
   return string;
+}
+
+StringObject* Heap::GrowPrivateString(const StringObject& prefix,
+                                      const StringObject& suffix) noexcept {
+  const auto prefix_text = prefix.value();
+  const auto used = prefix_text.size();
+  const auto text = suffix.value();
+  const auto appended_bytes = text.size();
+  // 小块首次分配已经按 size class 对齐。大块从片段长度开始预留，避免下次追加立即重分配。
+  const auto reserve = used != 0 || appended_bytes > kSizeClasses.back() - sizeof(StringObject);
+  const auto preferred_capacity =
+      reserve ? PreferredStringCapacity(used == 0 ? appended_bytes : used) : std::size_t{0};
+  return AllocateConcatenatedString(prefix_text, text, prefix.length() + suffix.length(),
+                                    preferred_capacity);
 }
 
 StringObject* Heap::ReplaceStringBytes(const StringObject& source,
@@ -363,11 +391,7 @@ std::expected<std::span<char>, ExecutionStatus> Heap::AppendStringStorage(
   const auto new_length = length + count;
   auto& buffer = *StorageAfter<internal::MutableStringStorage>(builder);
   if (new_length > buffer.capacity) {
-    const auto capacity = std::max({
-        new_length,
-        kInitialMutableStringCapacity,
-        std::min(kMaximumStringLength, buffer.capacity * 2),
-    });
+    const auto capacity = std::max(new_length, PreferredStringCapacity(buffer.capacity));
     MaybeCollect(capacity);
     auto* memory = static_cast<char*>(AllocateExternal(capacity, buffer.capacity));
     if (memory == nullptr) {

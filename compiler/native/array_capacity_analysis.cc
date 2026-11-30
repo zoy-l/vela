@@ -20,8 +20,6 @@ struct CapacityLoop final {
   std::size_t latch;
   std::size_t step_begin;
   std::size_t preheader_block;
-  std::size_t header_block;
-  std::size_t latch_block;
   ir::RegisterId bound;
 };
 
@@ -52,25 +50,6 @@ class CapacityAnalysis final {
   [[nodiscard]] const ir::Instruction* Definition(ir::RegisterId reg) const {
     const auto position = register_flow_.OriginDefinition(reg);
     return position ? &function_->instructions[*position] : nullptr;
-  }
-
-  [[nodiscard]] bool HasSingleEntry(const CapacityLoop& loop) const {
-    const auto& blocks = graph_.blocks;
-    if (blocks[loop.header_block].begin != loop.header ||
-        blocks[loop.preheader_block].end != loop.header ||
-        std::ranges::any_of(blocks[loop.header_block].predecessors, [&](const auto predecessor) {
-          return predecessor != loop.preheader_block && predecessor != loop.latch_block;
-        })) {
-      return false;
-    }
-    for (auto block = loop.header_block + 1; block <= loop.latch_block; ++block) {
-      for (const auto predecessor : blocks[block].predecessors) {
-        if (predecessor < loop.header_block || predecessor > loop.latch_block) {
-          return false;
-        }
-      }
-    }
-    return true;
   }
 
   [[nodiscard]] std::optional<CapacityLoop> MatchLoop(std::size_t latch) const {
@@ -110,20 +89,17 @@ class CapacityAnalysis final {
       return std::nullopt;
     }
     const auto increment_amount_position = static_cast<std::size_t>(increment_amount - code.data());
-    const CapacityLoop loop{
+    const auto preheader = ir::FindSingleEntryLoopPreheader(graph_, header, latch);
+    if (!preheader || graph_.instruction_blocks[*definitions.first] != *preheader) {
+      return std::nullopt;
+    }
+    return CapacityLoop{
         .header = header,
         .latch = latch,
         .step_begin = std::min(increment_position, increment_amount_position),
-        .preheader_block = graph_.instruction_blocks[header - 1],
-        .header_block = graph_.instruction_blocks[header],
-        .latch_block = graph_.instruction_blocks[latch],
+        .preheader_block = *preheader,
         .bound = *bound,
     };
-    if (graph_.instruction_blocks[*definitions.first] != loop.preheader_block ||
-        !HasSingleEntry(loop)) {
-      return std::nullopt;
-    }
-    return loop;
   }
 
   [[nodiscard]] std::optional<std::size_t> FindPush(const CapacityLoop& loop) const {

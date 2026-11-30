@@ -83,6 +83,7 @@ enum class Opcode : std::uint8_t {
   SetRecordField,
   PushRecord,
   Return,
+  AppendPrivateString,
 };
 
 [[nodiscard]] constexpr bool IsJumpOpcode(Opcode opcode) noexcept {

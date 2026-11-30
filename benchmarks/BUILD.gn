@@ -204,10 +204,10 @@ executable("vela_benchmarks") {
     "liveness_benchmark.cc",
     "mock_benchmark.cc",
     "native_analysis_benchmark.cc",
+    "reactive_list_benchmark.cc",
+    "reactivity_benchmark.cc",
     "reflection_benchmark.cc",
     "reflection_benchmark.h",
-    "reactivity_benchmark.cc",
-    "reactive_list_benchmark.cc",
     "reflection_cpp_benchmark.cc",
     "regexp_benchmark.cc",
     "repl_benchmark.cc",
@@ -259,6 +259,7 @@ action("production_native_inputs") {
   testonly = true
   script = "//tools/production_benchmarks.py"
   inputs = [
+    "//compiler/test_support/async_failure.vela",
     "//tools/aot_benchmarks.py",
     "//tools/production_cases.py",
     "//tools/production_json_cases.py",
@@ -322,6 +323,7 @@ executable("vela_production_benchmarks") {
     "production/arrays.h",
     "production/async.cc",
     "production/async.h",
+    "production/checksum.h",
     "production/churn.cc",
     "production/churn.h",
     "production/collections.cc",

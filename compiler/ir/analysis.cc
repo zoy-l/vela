@@ -51,23 +51,29 @@ std::vector<RegisterDefinition> FindRegisterDefinitions(const Function& function
   }
   for (std::size_t index = 0; index < function.instructions.size(); ++index) {
     const auto& instruction = function.instructions[index];
-    const auto define = [&](RegisterId reg) {
+    ForEachDefinition(instruction, accesses[index], [&](RegisterId reg) {
       auto& definition = definitions[reg];
       if (!definition.first) {
         definition.first = index;
       }
       definition.last = index;
       ++definition.count;
-    };
-    if (accesses[index].defines_value) {
-      define(instruction.dst);
-    }
-    if (instruction.struct_receiver &&
-        instruction.struct_receiver->kind == StructReceiver::Kind::Local) {
-      define(instruction.struct_receiver->receiver);
-    }
+    });
   }
   return definitions;
+}
+
+std::vector<RegisterUse> FindRegisterUses(const Function& function,
+                                          std::span<const RegisterAccess> accesses) {
+  std::vector<RegisterUse> uses(function.register_count);
+  for (std::size_t index = 0; index < function.instructions.size(); ++index) {
+    ForEachUse(function.instructions[index], accesses[index], [&](RegisterId reg) {
+      auto& use = uses[reg];
+      ++use.count;
+      use.last_instruction = index;
+    });
+  }
+  return uses;
 }
 
 namespace {
@@ -238,6 +244,7 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::GreaterInt:
     case Opcode::GreaterEqualInt:
     case Opcode::StringConcat:
+    case Opcode::AppendPrivateString:
     case Opcode::EqualString:
     case Opcode::NotEqualString:
     case Opcode::GetIndex:
@@ -349,6 +356,43 @@ FlowGraph BuildFlowGraph(const Function& function) {
     }
   }
   return graph;
+}
+
+FunctionFlow AnalyzeFunctionFlow(const Function& function, std::span<const Function> functions) {
+  auto accesses = AnalyzeRegisterAccesses(function, functions);
+  auto values = AnalyzeRegisterFlow(function, accesses);
+  return {
+      .accesses = std::move(accesses),
+      .values = std::move(values),
+      .graph = BuildFlowGraph(function),
+  };
+}
+
+std::optional<std::size_t> FindSingleEntryLoopPreheader(const FlowGraph& graph,
+                                                        std::size_t header,
+                                                        std::size_t backedge) {
+  if (header == 0 || header >= backedge) {
+    return std::nullopt;
+  }
+  const auto& indices = graph.instruction_blocks;
+  const auto& blocks = graph.blocks;
+  const auto preheader = indices[header - 1];
+  const auto header_block = indices[header];
+  const auto latch = indices[backedge];
+  const auto& entry = blocks[header_block];
+  if (entry.begin != header || entry.predecessors.size() != 2 ||
+      !std::ranges::contains(entry.predecessors, preheader) ||
+      !std::ranges::contains(entry.predecessors, latch)) {
+    return std::nullopt;
+  }
+  for (auto index = header_block + 1; index <= latch; ++index) {
+    if (std::ranges::any_of(blocks[index].predecessors, [&](const auto predecessor) {
+          return predecessor < header_block || predecessor > latch;
+        })) {
+      return std::nullopt;
+    }
+  }
+  return preheader;
 }
 
 std::vector<std::uint8_t> FindReachableBlocks(const FlowGraph& graph) {
@@ -708,6 +752,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
       }
       return {.may_fail = true, .reads_state = true};
     case Opcode::StringConcat:
+    case Opcode::AppendPrivateString:
     case Opcode::StringInterpolate:
     case Opcode::NewArray:
     case Opcode::NewDynamicArray:

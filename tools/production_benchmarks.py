@@ -5,20 +5,25 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
-from aot_benchmarks import compile_workloads, native_image_declaration
-from production_cases import DECLARATIONS, container_cases
-from production_json_cases import DECLARATIONS as JSON_DECLARATIONS, json_cases
-from production_json_more_cases import json_more_cases
-from production_async_cases import DECLARATIONS as ASYNC_DECLARATIONS, async_cases
-from production_churn_cases import DECLARATIONS as CHURN_DECLARATIONS, CLEANUP, churn_cases
-from production_collection_cases import DECLARATIONS as COLLECTION_DECLARATIONS, collection_cases
-from production_array_cases import DECLARATIONS as ARRAY_DECLARATIONS, array_cases
-from production_string_cases import DECLARATIONS as STRING_DECLARATIONS, string_cases
+# GN can run this script from the build directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.aot_benchmarks import compile_workloads, native_image_declaration
+from tools.production_cases import DECLARATIONS, container_cases
+from tools.production_json_cases import DECLARATIONS as JSON_DECLARATIONS, json_cases
+from tools.production_json_more_cases import json_more_cases
+from tools.production_async_cases import DECLARATIONS as ASYNC_DECLARATIONS, async_cases
+from tools.production_churn_cases import DECLARATIONS as CHURN_DECLARATIONS, CLEANUP, churn_cases
+from tools.production_collection_cases import DECLARATIONS as COLLECTION_DECLARATIONS, collection_cases
+from tools.production_array_cases import DECLARATIONS as ARRAY_DECLARATIONS, array_cases
+from tools.production_string_cases import DECLARATIONS as STRING_DECLARATIONS, string_cases
 
 
 def cases() -> list[dict]:
-    return container_cases() + collection_cases() + array_cases() + string_cases() + json_cases() + json_more_cases() + async_cases() + churn_cases()
+    return (container_cases() + collection_cases() + array_cases() + string_cases() + json_cases() +
+            json_more_cases() + async_cases() + churn_cases())
 
 
 def cpp_string(value: str) -> str:
@@ -28,9 +33,17 @@ def cpp_string(value: str) -> str:
 def generate(compiler: Path, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
     records = cases()
-    definitions = [DECLARATIONS, JSON_DECLARATIONS, ASYNC_DECLARATIONS, CHURN_DECLARATIONS, COLLECTION_DECLARATIONS, ARRAY_DECLARATIONS, STRING_DECLARATIONS,
-                   "let jsonSource: string = '';",
-                   CLEANUP]
+    definitions = [
+        DECLARATIONS,
+        JSON_DECLARATIONS,
+        ASYNC_DECLARATIONS,
+        CHURN_DECLARATIONS,
+        COLLECTION_DECLARATIONS,
+        ARRAY_DECLARATIONS,
+        STRING_DECLARATIONS,
+        "let jsonSource: string = '';",
+        CLEANUP,
+    ]
     exports = ['cleanupNone', 'cleanupRing', 'cleanupCollections', 'cleanupTasks']
     for index, case in enumerate(records):
         definitions.append(case.get('declarations', ''))

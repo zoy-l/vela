@@ -12,17 +12,25 @@ let seedValue: int = 0;
 """
 
 
+def ranked_total(values) -> int:
+    return sum(rank * value for rank, value in enumerate(values, 1))
+
+
+def make_case(name: str, size: int, expected: int, *, setup: str = '', **details) -> dict:
+    return dict(name=name, size=size, expected=expected, setup=setup, **details)
+
+
 def container_cases() -> list[dict]:
     cases = []
     def add(name: str, kind: str, size: int, expected: int, setup: str, body: str) -> None:
-        cases.append(dict(name='containers/' + name, kind=kind, size=size,
-                          expected=expected, setup=setup, body=body))
+        cases.append(make_case('containers/' + name, size, expected,
+                               kind=kind, setup=setup, body=body))
 
     setup = ('integers = []; seedValue = seed; integers.reserve(size); '
              'for (let i = 0; i < size; i++) { integers.push(seed + i); }')
     for count in (64, 4096):
         kept = [SEED + index for index in range(count) if (SEED + index) % 2 == 0]
-        expected = len(kept) + sum((index + 1) * value for index, value in enumerate(kept))
+        expected = len(kept) + ranked_total(kept)
         add(f'filter/{count}', 'Filter', count, expected, setup,
             'const result = integers.filter(value => value % 2 == 0); '
             'let total = result.length; '
@@ -80,7 +88,7 @@ def container_cases() -> list[dict]:
             entries.append(text + ': ' + value)
         arguments = {'MapDynamic': 'dynamic, dynamic', 'MapNested': 'string, int[]'}.get(kind, 'int, int')
         projected = {'MapDynamic': 'value as int', 'MapNested': 'value[0]'}.get(kind, 'value')
-        expected = len(final) + sum(rank * value for rank, value in enumerate(final.values(), 1))
+        expected = len(final) + ranked_total(final.values())
         add('map/' + name, kind, count, expected, '',
             f'const map: Map<{arguments}> = {{' + ', '.join(entries) + '}; '
             'let total = map.size; let rank = 0; '

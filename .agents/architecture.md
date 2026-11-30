@@ -230,6 +230,13 @@ range. Reusing an empty page discards its obsolete free-slot chain and decommits
 live slots never move or lose their backing storage. Page growth reports allocation failure before
 publishing a slot, and incremental collection continues to budget complete page retirement.
 
+Independent Heap blocks above the pooled size range and through 32 KiB are reusable by exact
+allocation size. Managed objects and external buffers share the same free blocks. Those blocks
+remain committed, while their byte count leaves the live allocation budget when they are freed.
+Each Heap can retain up to twice the smaller of its minimum and the default GC threshold. A
+collection cycle without an eligible allocation retires the cached blocks incrementally, and Heap
+destruction releases all remaining cached storage.
+
 ### Struct values and receiver locations
 
 The frontend distinguishes structs from reference classes and resolves each concrete struct to
@@ -462,6 +469,18 @@ reentrant parent frames, stack bounds, argument roots, result conversion and err
 host version handles root closed as well as reloadable programs and block stopping until released;
 internal closed async activations continue to rely on their managed object graph.
 
+Release closed linked code may fold bounded, constant async failure recovery whose intermediate
+futures and exception payloads remain private. The proof retains each FIFO microtask boundary,
+typed catch and source trace, and excludes captures, state access, overlapping pending tasks and
+general error handlers. The ordinary entry handles pending entry requests and insufficient logical
+depth. Folded continuations retain their instance and result through exact roots, process control
+requests at queue boundaries and honor the pump caller's per-task stopping condition. Future state
+and its shared ownership control block share one allocation. Final host-thread release transfers
+state destruction to the scheduler owner before releasing that allocation. Folded activations
+occupy tail storage in their managed result object. Queued work owns their destruction and the
+activation's roots keep the result allocation and program live until then. A Future first
+registers as an external resource when the owner publishes it as a host handle.
+
 The execution registers its exception root when it publishes an exception envelope, and releases
 that root when ownership transfers to a catch handler, execution aborts, or the execution ends.
 
@@ -639,6 +658,12 @@ slots proven readonly by the shared global analysis. Every derivation must reach
 root or null; an unknown definition invalidates its entire copy chain. Parameters, mutable-global
 loads, field reads and recovery materialization do not acquire this proof, and async frames retain
 their ordinary roots.
+
+Closed linked AOT can append into a string accumulator whose intermediate values stay private
+throughout the loop. The first nonempty append allocates owned storage. Generated code updates the
+bytes and lengths in place when that storage has room. Growth retains both operands across GC and
+reports allocation failure at the original append instruction.
+
 Initialization depth is owned by `NativeControlState`; generated construction boundaries and runtime
 scopes update that same counter, including failure cleanup, so publication cannot expose partial
 construction.
@@ -670,18 +695,21 @@ before subsequent collecting operations. This temporary follows the ordinary aux
 budget and heap-frame path; it is not shared with lazy initialization or failure envelopes.
 
 Untagged integer arrays carry a conservative storage fact when every element is a nonnegative
-31-bit integer. Zero-initialized arrays establish this fact; runtime writes can only weaken it,
-and slices and splices transfer only facts already held by their sources. Exposing a mutable
+31-bit integer. Zero-initialized arrays and `codePoints()` snapshots establish this fact. Native
+code and the host API decode code points directly into a new array before publishing it. Slices and
+splices transfer only facts already held by their sources. Exposing a mutable
 `Heap::IntegerElements` view permanently makes that array's fact unknown, including after clearing
 or later narrow writes. Generated element writes and inline pushes invalidate the fact unless the
-complete alias group's static element proof already guarantees the same range. Bounded checked
-array reductions may use a certified range and narrow initial sum without rescanning element bits.
-Trials validate `0 <= start < bound <= length` against the same array's dominating length load,
-including variable-start chunks. A checked fallback is marked after one trial so later optimization
-passes cannot stack repeated scans within the same unpolled budget. Proven-safe trials commit
-the final field writes and invariant root or execution descriptors only after validation.
-Unknown ranges retain their full scan and checked failure path; all polling budgets, completed
-field-write prefixes and error positions remain intact.
+complete alias group's static element proof already guarantees the same range.
+
+Bounded integer reductions validate `0 <= start < bound <= length` against the same array's current
+length. A certified array sum uses the initial value's range to prove that every prefix fits.
+A certified sum weighted by the one-based index checks the remaining accumulator capacity against
+the maximum weight and the chunk length. The original checked loop handles unproven weighted sums.
+Unweighted sums may try a bounded scan when the certified path is unavailable. Later passes cannot
+repeat a scan within the same polling budget. Proven-safe reductions commit final field writes and
+invariant root or execution descriptors after validation. The checked paths preserve completed
+field-write prefixes and report overflow at the original instruction.
 
 Closed linked AOT may stage scalar double field writes within an innermost loop that has one normal
 iteration path and no successful calls, collection or observation. Runtime disjointness guards cover

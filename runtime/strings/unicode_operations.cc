@@ -15,7 +15,6 @@
 #include "base/utf8.h"
 #include "runtime/heap/heap.h"
 #include "runtime/strings/string.h"
-#include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
 
@@ -55,22 +54,6 @@ std::expected<std::size_t, ExecutionStatus> WalkGraphemes(std::string_view text,
     }
   }
   return count;
-}
-
-Result FillCodePoints(const StringObject& string, HeapObject& array) {
-  const auto numbers = Heap::IntegerElements(array);
-  if (!numbers || string.length() != numbers->size()) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  std::size_t offset = 0;
-  std::size_t index = 0;
-  const auto text = string.value();
-  while (offset < text.size()) {
-    const auto decoded = DecodeUtf8Prefix(text.substr(offset));
-    (*numbers)[index++] = static_cast<std::int64_t>(decoded.value);
-    offset += decoded.width;
-  }
-  return Value::Object(&array);
 }
 
 Result GraphemeSlice(std::string_view text, std::span<const Value> arguments, Heap& heap) {
@@ -147,9 +130,6 @@ Result ExecuteUnicodeBuiltin(Builtin builtin, std::span<const Value> arguments, 
   auto* object = target.AsObjectOrNull();
   if (object == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
-  }
-  if (builtin == Builtin::StringCodePoints) {
-    return FillCodePoints(*receiver.AsString(), *object);
   }
   return heap.FillGraphemes(*object, text).transform([target] { return target; });
 }

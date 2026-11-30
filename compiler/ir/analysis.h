@@ -119,6 +119,15 @@ struct RegisterDefinition final {
 [[nodiscard]] std::vector<RegisterDefinition> FindRegisterDefinitions(
     const Function& function,
     std::span<const RegisterAccess> accesses);
+
+struct RegisterUse final {
+  std::size_t count = 0;
+  std::size_t last_instruction = 0;
+};
+
+[[nodiscard]] std::vector<RegisterUse> FindRegisterUses(const Function& function,
+                                                        std::span<const RegisterAccess> accesses);
+
 struct RegisterFlow final {
   std::vector<RegisterDefinition> definitions;
   // 单定义 Move 链归并到同一来源；覆写和无入口来源的环不产生 origin。
@@ -130,6 +139,19 @@ struct RegisterFlow final {
                                                std::span<const RegisterAccess> accesses);
 [[nodiscard]] RegisterId ReadOperand(const Instruction& instruction, Operand operand);
 void WriteOperand(Instruction& instruction, Operand operand, RegisterId value);
+
+template <typename Visitor>
+void ForEachDefinition(const Instruction& instruction,
+                       const RegisterAccess& access,
+                       const Visitor& visitor) {
+  if (access.defines_value) {
+    visitor(instruction.dst);
+  }
+  if (instruction.struct_receiver &&
+      instruction.struct_receiver->kind == StructReceiver::Kind::Local) {
+    visitor(instruction.struct_receiver->receiver);
+  }
+}
 
 template <typename Visitor>
 void ForEachUse(const Instruction& instruction,
@@ -169,12 +191,24 @@ struct FlowGraph final {
   std::vector<std::size_t> instruction_blocks;
 };
 
+struct FunctionFlow final {
+  std::vector<RegisterAccess> accesses;
+  RegisterFlow values;
+  FlowGraph graph;
+};
+
 struct BlockLiveness final {
   RegisterSet live_in;
   RegisterSet live_out;
 };
 
 [[nodiscard]] FlowGraph BuildFlowGraph(const Function& function);
+[[nodiscard]] FunctionFlow AnalyzeFunctionFlow(const Function& function,
+                                               std::span<const Function> functions);
+// 区间内只有一个从紧邻前置块进入的入口，且回边回到首个基本块。
+[[nodiscard]] std::optional<std::size_t> FindSingleEntryLoopPreheader(const FlowGraph& graph,
+                                                                      std::size_t header,
+                                                                      std::size_t backedge);
 [[nodiscard]] std::vector<std::uint8_t> FindReachableBlocks(const FlowGraph& graph);
 [[nodiscard]] std::vector<BlockLiveness> AnalyzeLiveness(
     const Function& function,

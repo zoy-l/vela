@@ -31,39 +31,35 @@ struct ValueUse final {
   ir::RegisterId reg;
 };
 
-struct FunctionFlow final {
-  std::vector<ir::RegisterAccess> accesses;
-  ir::RegisterFlow values;
-  ir::FlowGraph graph;
+struct RecordAnalysis final {
+  ir::FunctionFlow flow;
   std::vector<std::vector<ValueUse>> uses;
   std::vector<std::size_t> borrow_barriers;
 };
 
-FunctionFlow AnalyzeFunction(const ir::Function& function,
-                             std::span<const ir::Function> functions) {
-  auto accesses = ir::AnalyzeRegisterAccesses(function, functions);
-  auto values = ir::AnalyzeRegisterFlow(function, accesses);
-  FunctionFlow flow{
-      .accesses = std::move(accesses),
-      .values = std::move(values),
-      .graph = ir::BuildFlowGraph(function),
+RecordAnalysis AnalyzeRecords(const ir::Function& function,
+                              std::span<const ir::Function> functions) {
+  RecordAnalysis analysis{
+      .flow = ir::AnalyzeFunctionFlow(function, functions),
       .uses = std::vector<std::vector<ValueUse>>(function.instructions.size()),
       .borrow_barriers = {0},
   };
+  const auto& flow = analysis.flow;
   for (std::size_t index = 0; index < function.instructions.size(); ++index) {
     const auto& instruction = function.instructions[index];
     ir::ForEachUse(instruction, flow.accesses[index], [&](ir::RegisterId reg) {
       if (const auto source = flow.values.OriginDefinition(reg)) {
-        flow.uses[*source].push_back({.instruction = index, .reg = reg});
+        analysis.uses[*source].push_back({.instruction = index, .reg = reg});
       }
     });
     const auto barrier =
         ir::IsBackJump(instruction, index) || instruction.opcode == Opcode::Return ||
         (instruction.opcode != Opcode::GetField && instruction.opcode != Opcode::SetField &&
          ir::AnalyzeEffects(function, instruction).MayCollectOnSuccess());
-    flow.borrow_barriers.push_back(flow.borrow_barriers.back() + static_cast<std::size_t>(barrier));
+    analysis.borrow_barriers.push_back(analysis.borrow_barriers.back() +
+                                       static_cast<std::size_t>(barrier));
   }
-  return flow;
+  return analysis;
 }
 
 struct RecordArray final {
@@ -145,21 +141,21 @@ bool IsArrayOrigin(const ir::Function& function,
 }
 
 bool HasFieldOnlyUses(const ir::Function& function,
-                      const FunctionFlow& flow,
+                      const RecordAnalysis& analysis,
                       std::size_t origin,
                       const ir::Class& type) {
   auto last = origin;
-  const auto block = flow.graph.instruction_blocks[origin];
-  for (const auto& use : flow.uses[origin]) {
+  const auto block = analysis.flow.graph.instruction_blocks[origin];
+  for (const auto& use : analysis.uses[origin]) {
     const auto index = use.instruction;
     const auto reg = use.reg;
     const auto& instruction = function.instructions[index];
-    if (index <= origin || flow.graph.instruction_blocks[index] != block) {
+    if (index <= origin || analysis.flow.graph.instruction_blocks[index] != block) {
       return false;
     }
     last = std::max(last, index);
     const auto move = instruction.opcode == Opcode::Move && instruction.lhs == reg &&
-                      flow.values.OriginDefinition(instruction.dst) == origin;
+                      analysis.flow.values.OriginDefinition(instruction.dst) == origin;
     const auto field = instruction.index < type.field_types.size() &&
                        ((instruction.opcode == Opcode::GetField && instruction.lhs == reg) ||
                         (instruction.opcode == Opcode::SetField && instruction.dst == reg));
@@ -168,29 +164,29 @@ bool HasFieldOnlyUses(const ir::Function& function,
     }
   }
   // 队列动作可在安全点重入并改变数组；元素借用不能跨回边、返回轮询或运行时调用。
-  return flow.borrow_barriers[last + 1] == flow.borrow_barriers[origin + 1];
+  return analysis.borrow_barriers[last + 1] == analysis.borrow_barriers[origin + 1];
 }
 
 bool HasExclusiveInitializedUses(const ir::Program& program,
                                  const ir::Function& function,
-                                 const FunctionFlow& flow,
+                                 const RecordAnalysis& analysis,
                                  std::size_t source,
                                  const RecordArray& array,
                                  std::size_t push) {
   const auto& appended = function.instructions[push];
-  const auto block = flow.graph.instruction_blocks[source];
+  const auto block = analysis.flow.graph.instruction_blocks[source];
   const auto& type = program.classes[array.type];
   std::vector<bool> initialized(type.field_types.size());
-  for (const auto& use : flow.uses[source]) {
+  for (const auto& use : analysis.uses[source]) {
     const auto index = use.instruction;
     const auto reg = use.reg;
     const auto& instruction = function.instructions[index];
-    if (index <= source || index > push || flow.graph.instruction_blocks[index] != block) {
+    if (index <= source || index > push || analysis.flow.graph.instruction_blocks[index] != block) {
       return false;
     }
     switch (instruction.opcode) {
       case Opcode::Move:
-        if (flow.values.OriginDefinition(instruction.dst) != source) {
+        if (analysis.flow.values.OriginDefinition(instruction.dst) != source) {
           return false;
         }
         break;
@@ -222,17 +218,18 @@ bool HasExclusiveInitializedUses(const ir::Program& program,
 
 bool IsUniqueRecordInput(const ir::Program& program,
                          const ir::Function& function,
-                         const FunctionFlow& flow,
+                         const RecordAnalysis& analysis,
                          std::size_t push,
                          const RecordArray& array) {
-  const auto source = flow.values.OriginDefinition(function.instructions[push].lhs + 1);
+  const auto source = analysis.flow.values.OriginDefinition(function.instructions[push].lhs + 1);
   if (!source || *source >= push) {
     return false;
   }
   const auto& allocation = function.instructions[*source];
   return allocation.opcode == Opcode::NewInstance && allocation.index == array.type &&
-         flow.graph.instruction_blocks[push] == flow.graph.instruction_blocks[*source] &&
-         HasExclusiveInitializedUses(program, function, flow, *source, array, push);
+         analysis.flow.graph.instruction_blocks[push] ==
+             analysis.flow.graph.instruction_blocks[*source] &&
+         HasExclusiveInitializedUses(program, function, analysis, *source, array, push);
 }
 
 bool IsArrayUse(const ir::Instruction& instruction, ir::RegisterId reg) {
@@ -260,7 +257,7 @@ bool IsArrayUse(const ir::Instruction& instruction, ir::RegisterId reg) {
 }
 
 bool IsReadOnlyBorrow(const ir::Function& function,
-                      const FunctionFlow& flow,
+                      const RecordAnalysis& analysis,
                       std::size_t function_index,
                       const RecordArray& array) {
   // 读取者不跨未知调用、惰性初始化或结构写入保存元素。GC 不移动数组数据。
@@ -272,7 +269,7 @@ bool IsReadOnlyBorrow(const ir::Function& function,
       return true;
     }
     if (instruction.opcode == Opcode::BuiltinCall &&
-        IsArrayOrigin(function, flow.values, function_index, array, instruction.lhs)) {
+        IsArrayOrigin(function, analysis.flow.values, function_index, array, instruction.lhs)) {
       const auto builtin = static_cast<Builtin>(instruction.index);
       if (!IsArrayMetadataRead(builtin)) {
         return false;
@@ -285,18 +282,18 @@ bool IsReadOnlyBorrow(const ir::Function& function,
 
 bool IsNonEscapingArrayUse(const ir::Program& program,
                            std::size_t function_index,
-                           const FunctionFlow& flow,
+                           const RecordAnalysis& analysis,
                            const RecordArray& array,
                            const ValueUse& use) {
   const auto& function = program.functions[function_index];
   const auto& instruction = function.instructions[use.instruction];
   const auto reg = use.reg;
-  if (!IsArrayOrigin(function, flow.values, function_index, array, reg)) {
+  if (!IsArrayOrigin(function, analysis.flow.values, function_index, array, reg)) {
     return true;
   }
   if (instruction.opcode == Opcode::Move) {
     return instruction.lhs == reg &&
-           IsArrayOrigin(function, flow.values, function_index, array, instruction.dst);
+           IsArrayOrigin(function, analysis.flow.values, function_index, array, instruction.dst);
   }
   if (instruction.opcode == Opcode::Return && function_index == array.initializer) {
     return instruction.dst == reg;
@@ -305,16 +302,16 @@ bool IsNonEscapingArrayUse(const ir::Program& program,
     return false;
   }
   if (instruction.opcode == Opcode::GetIndex) {
-    return flow.values.OriginDefinition(instruction.dst) == use.instruction &&
-           HasFieldOnlyUses(function, flow, use.instruction, program.classes[array.type]);
+    return analysis.flow.values.OriginDefinition(instruction.dst) == use.instruction &&
+           HasFieldOnlyUses(function, analysis, use.instruction, program.classes[array.type]);
   }
   return !ir::IsBuiltinCall(instruction, Builtin::ArrayPush) ||
-         IsUniqueRecordInput(program, function, flow, use.instruction, array);
+         IsUniqueRecordInput(program, function, analysis, use.instruction, array);
 }
 
 bool CanPackFunction(const ir::Program& program,
                      std::size_t function_index,
-                     const FunctionFlow& flow,
+                     const RecordAnalysis& analysis,
                      const RecordArray& array) {
   const auto& function = program.functions[function_index];
   bool used = function_index == array.initializer;
@@ -327,15 +324,15 @@ bool CanPackFunction(const ir::Program& program,
     }
     if (instruction.opcode == Opcode::GetGlobal && instruction.index == array.global) {
       used = true;
-      if (flow.values.OriginDefinition(instruction.dst) != index) {
+      if (analysis.flow.values.OriginDefinition(instruction.dst) != index) {
         return false;
       }
     }
     bool valid = true;
     reads |= instruction.opcode == Opcode::GetIndex &&
-             IsArrayOrigin(function, flow.values, function_index, array, instruction.lhs);
-    ir::ForEachUse(instruction, flow.accesses[index], [&](ir::RegisterId reg) {
-      valid &= IsNonEscapingArrayUse(program, function_index, flow, array,
+             IsArrayOrigin(function, analysis.flow.values, function_index, array, instruction.lhs);
+    ir::ForEachUse(instruction, analysis.flow.accesses[index], [&](ir::RegisterId reg) {
+      valid &= IsNonEscapingArrayUse(program, function_index, analysis, array,
                                      {.instruction = index, .reg = reg});
     });
     if (!valid) {
@@ -343,7 +340,7 @@ bool CanPackFunction(const ir::Program& program,
     }
   }
   return !used || (ir::CanAnalyzeSynchronousFunction(function) &&
-                   (!reads || IsReadOnlyBorrow(function, flow, function_index, array)));
+                   (!reads || IsReadOnlyBorrow(function, analysis, function_index, array)));
 }
 
 template <class ElementPredicate>
@@ -359,16 +356,16 @@ void RewriteElementTypes(ir::Function& function,
 }
 
 void RewriteFunction(ir::Function& function,
-                     const FunctionFlow& flow,
+                     const RecordAnalysis& analysis,
                      std::size_t function_index,
                      const RecordArray& array,
                      std::uint32_t array_type) {
   const auto original = function.instructions;
   const auto is_element = [&](const ir::Instruction& instruction) {
     return instruction.opcode == Opcode::GetIndex &&
-           IsArrayOrigin(function, flow.values, function_index, array, instruction.lhs);
+           IsArrayOrigin(function, analysis.flow.values, function_index, array, instruction.lhs);
   };
-  RewriteElementTypes(function, flow.values, is_element);
+  RewriteElementTypes(function, analysis.flow.values, is_element);
   for (std::size_t index = 0; index < original.size(); ++index) {
     auto& instruction = function.instructions[index];
     const auto& source = original[index];
@@ -376,14 +373,14 @@ void RewriteFunction(ir::Function& function,
       instruction.opcode = Opcode::CheckRecordIndex;
       instruction.array_type = array_type;
     } else if (ir::IsBuiltinCall(source, Builtin::ArrayPush) &&
-               IsArrayOrigin(function, flow.values, function_index, array, source.lhs)) {
+               IsArrayOrigin(function, analysis.flow.values, function_index, array, source.lhs)) {
       instruction.opcode = Opcode::PushRecord;
       instruction.rhs = source.lhs + 1;
       instruction.array_type = array_type;
     } else if (source.opcode == Opcode::GetField || source.opcode == Opcode::SetField) {
       const auto reading = source.opcode == Opcode::GetField;
       const auto receiver = reading ? source.lhs : source.dst;
-      const auto origin = flow.values.OriginDefinition(receiver);
+      const auto origin = analysis.flow.values.OriginDefinition(receiver);
       if (!origin || !is_element(original[*origin])) {
         continue;
       }
@@ -433,10 +430,10 @@ void PackPrivateRecordArrays(ir::Program& program) {
   if (candidates.empty()) {
     return;
   }
-  std::vector<FunctionFlow> flows;
+  std::vector<RecordAnalysis> flows;
   flows.reserve(program.functions.size());
   for (const auto& function : program.functions) {
-    flows.push_back(AnalyzeFunction(function, program.functions));
+    flows.push_back(AnalyzeRecords(function, program.functions));
   }
   for (const auto& array : candidates) {
     bool eligible = true;

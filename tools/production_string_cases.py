@@ -7,6 +7,10 @@ UNIT = 'Aße\u0301中😀 ΟΣ İ👩\u200d💻'
 CLUSTERS = ['A', 'ß', 'e\u0301', '中', '😀', ' ', 'Ο', 'Σ', ' ', 'İ', '👩\u200d💻']
 
 
+def concatenate_parts(parts: str) -> str:
+    return "let result = ''; " + f'for (const piece in {parts}) {{ result += piece; }}'
+
+
 def text_checksum(text):
     return len(text.encode()) + len(text) + sum((index + 1) * ord(value) for index, value in enumerate(text))
 
@@ -18,7 +22,7 @@ def string_cases():
         setup = ('extendedText = ' + json.dumps(text, ensure_ascii=False) + '; textPieces = []; '
                  f'for (let i = 0; i < {count}; i++) {{ textPieces.push({json.dumps(UNIT, ensure_ascii=False)}); }}')
         cases = [
-            ('concat', 'Concat', "let result = ''; for (const piece in textPieces) { result += piece; } ", text),
+            ('concat', 'Concat', concatenate_parts('textPieces') + ' ', text),
             ('interpolation', 'Interpolation', "const result = 'prefix_${extendedText}_suffix'; ", 'prefix_' + text + '_suffix'),
             ('join', 'Join', "const result = textPieces.join('|'); ", '|'.join([UNIT] * count)),
             ('builder', 'Builder', 'const builder = String(); for (const piece in textPieces) { builder.append(piece); } const result = builder.toString(); ', text),

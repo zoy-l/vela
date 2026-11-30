@@ -1,11 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
 
 #include "base/execution_status.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_image.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
@@ -19,6 +21,18 @@ struct NativeResumeState final {
   std::uint32_t instruction = 0;
 };
 using NativeResumeEntry = std::uint8_t (*)(NativeExecution*, NativeResumeState*) noexcept;
+
+inline constexpr std::size_t kNativeFoldedAsyncTraceCapacity = 16;
+
+struct NativeFoldedAsyncPlan final {
+  NativeTable<NativeTable<TracePosition>> steps;
+  std::int64_t value = 0;
+  std::uint32_t function = 0;
+};
+
+extern "C" std::uint8_t vela_native_v1_folded_async(NativeExecution* execution,
+                                                    const NativeFoldedAsyncPlan* plan,
+                                                    HeapObject** result);
 
 [[nodiscard]] std::expected<Value, ExecutionStatus> ExecuteNativeDynamicAsync(
     NativeExecution& execution,

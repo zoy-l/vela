@@ -403,6 +403,8 @@ source_set("native") {
     "native/array_reduction_optimizer.cc",
     "native/array_reduction_optimizer.h",
     "native/async_emitter.cc",
+    "native/async_failure_optimizer.cc",
+    "native/async_failure_optimizer.h",
     "native/borrow_analysis.cc",
     "native/borrow_analysis.h",
     "native/byte_emitter.cc",
@@ -793,6 +795,8 @@ source_set("aot") {
     "aot/reachability.h",
     "aot/record_array_optimizer.cc",
     "aot/record_array_optimizer.h",
+    "aot/string_append_optimizer.cc",
+    "aot/string_append_optimizer.h",
   ]
   public_deps = [ ":native" ]
   deps = [
@@ -819,16 +823,33 @@ source_set("aot_driver") {
   ]
 }
 
+generated_file("async_failure_test_source") {
+  testonly = true
+  outputs = [ "$target_gen_dir/async_failure_source.h" ]
+  contents = [
+    "#pragma once",
+    "#include <string_view>",
+    "namespace vela::compiler::test {",
+    "inline constexpr std::string_view kAsyncFailureSource = R\"VELA(" +
+        read_file("test_support/async_failure.vela", "string") + ")VELA\";",
+    "}",
+    "",
+  ]
+}
+
 executable("vela_aot_tests") {
   testonly = true
+  include_dirs = [ root_gen_dir ]
   sources = [
     "aot/native_compiler_unittest.cc",
     "aot/reachability_unittest.cc",
     "aot/record_array_optimizer_unittest.cc",
     "aot/repeated_field_unittest.cc",
+    "aot/string_append_optimizer_unittest.cc",
     "native/array_analysis_unittest.cc",
     "native/array_capacity_analysis_unittest.cc",
     "native/array_reduction_optimizer_unittest.cc",
+    "native/async_failure_optimizer_unittest.cc",
     "native/call_loop_optimizer_unittest.cc",
     "native/call_targets_unittest.cc",
     "native/closed_array_analysis_unittest.cc",
@@ -851,6 +872,7 @@ executable("vela_aot_tests") {
   ]
   deps = [
     ":aot",
+    ":async_failure_test_source",
     ":native_pass_test_support",
     ":preparation_test_support",
     ":reflection_test_support",

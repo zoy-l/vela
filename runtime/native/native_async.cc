@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include "base/async_operation.h"
 #include "base/execution_status.h"
 #include "runtime/async/async_state.h"
+#include "runtime/async/execution_context.h"
 #include "runtime/async/future.h"
 #include "runtime/async/future_composition.h"
 #include "runtime/async/future_operations.h"
@@ -25,9 +27,11 @@
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_call.h"
+#include "runtime/native/native_control.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
 #include "runtime/native/native_version.h"
+#include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
 
@@ -82,8 +86,8 @@ std::expected<Value, ExecutionStatus> AllocateSuspensionResult(NativeExecution& 
                                                                std::uint32_t function) {
   auto& isolate = execution.isolate();
   auto& heap = isolate.heap();
-  Future future(&isolate.scheduler());
-  const auto allocated = AllocatedValue(heap.AllocateFuture(future));
+  auto future = Future::PendingInternal(isolate.scheduler());
+  const auto allocated = AllocatedValue(heap.AllocateFuture(std::move(future)));
   if (!allocated) {
     return allocated;
   }
@@ -94,6 +98,36 @@ struct SuspensionPoint final {
   NativeResumeEntry entry = nullptr;
   std::uint32_t instruction = 0;
 };
+
+class SuspendedFrameRegistration final {
+ public:
+  SuspendedFrameRegistration(FutureScheduler& scheduler, std::size_t bytes) noexcept
+      : scheduler_(&scheduler), bytes_(bytes) {
+    scheduler.AddSuspendedFrame(bytes);
+  }
+  ~SuspendedFrameRegistration() { scheduler_->RemoveSuspendedFrame(bytes_); }
+  SuspendedFrameRegistration(const SuspendedFrameRegistration&) = delete;
+  SuspendedFrameRegistration& operator=(const SuspendedFrameRegistration&) = delete;
+  SuspendedFrameRegistration(SuspendedFrameRegistration&&) = delete;
+  SuspendedFrameRegistration& operator=(SuspendedFrameRegistration&&) = delete;
+
+ private:
+  FutureScheduler* scheduler_;
+  std::size_t bytes_;
+};
+
+enum class ResumeFailure : std::uint8_t { Stopped, Published };
+
+ResumeFailure PublishResumeFailure(NativeExecution& execution,
+                                   Future& output,
+                                   ExecutionStatus status) {
+  if (status == ExecutionStatus::ExecutionStopped) {
+    return ResumeFailure::Stopped;
+  }
+  CompleteFutureError(execution.isolate(), output, execution.ExceptionPayload(),
+                      execution.FailureDiagnostic(status));
+  return ResumeFailure::Published;
+}
 
 }  // namespace
 
@@ -108,16 +142,12 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
       : isolate_(&isolate),
         point_(point),
         values_(capacity + kSuspensionReferences),
-        version_(*instance.AsObject(), function, std::nullopt, point.instruction) {
+        version_(*instance.AsObject(), function, std::nullopt, point.instruction),
+        registration_(isolate.scheduler(),
+                      sizeof(NativeSuspendedFrame) + (values_.capacity() * sizeof(Value))) {
     Reference(SuspensionReference::Instance) = instance;
     Reference(SuspensionReference::Output) = output;
-    isolate.scheduler().AddSuspendedFrame(SavedBytes());
   }
-  ~NativeSuspendedFrame() { isolate_->scheduler().RemoveSuspendedFrame(SavedBytes()); }
-  NativeSuspendedFrame(const NativeSuspendedFrame&) = delete;
-  NativeSuspendedFrame& operator=(const NativeSuspendedFrame&) = delete;
-  NativeSuspendedFrame(NativeSuspendedFrame&&) = delete;
-  NativeSuspendedFrame& operator=(NativeSuspendedFrame&&) = delete;
 
   void Resume(const FutureResult& completion) {
     version_.SetExecuting();
@@ -130,16 +160,14 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
         .instruction = point_.instruction,
     };
     const auto status = static_cast<ExecutionStatus>(point_.entry(&execution, &state));
-    if (status == ExecutionStatus::ExecutionStopped) {
-      result().KeepAlive({});
-      std::ranges::fill(values_, Value::Null());
-      return;
-    }
     if (status == ExecutionStatus::Returned) {
       return;
     }
-    CompleteFutureError(*isolate_, result(), execution.ExceptionPayload(),
-                        execution.FailureDiagnostic(status));
+    auto& output = result();
+    if (PublishResumeFailure(execution, output, status) == ResumeFailure::Stopped) {
+      output.KeepAlive({});
+      std::ranges::fill(values_, Value::Null());
+    }
   }
 
   void Start(std::uint32_t instruction, Value source, std::span<const NativeValue> saved) {
@@ -185,13 +213,11 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
   [[nodiscard]] Value& Reference(SuspensionReference slot) noexcept {
     return std::span(values_).last<kSuspensionReferences>()[static_cast<std::size_t>(slot)];
   }
-  [[nodiscard]] std::size_t SavedBytes() const noexcept {
-    return sizeof(NativeSuspendedFrame) + (values_.capacity() * sizeof(Value));
-  }
   Isolate* isolate_;
   SuspensionPoint point_;
   std::vector<Value> values_;
   NativeFunctionRoot version_;
+  SuspendedFrameRegistration registration_;
 };
 
 namespace {
@@ -214,14 +240,8 @@ class ScalarAwaitReturn final {
         references_(references),
         value_(value),
         stack_limit_(stack_limit),
-        roots_(isolate.heap(), references_.data(), references_.size(), std::nullopt) {
-    isolate.scheduler().AddSuspendedFrame(sizeof(ScalarAwaitReturn));
-  }
-  ~ScalarAwaitReturn() { isolate_->scheduler().RemoveSuspendedFrame(sizeof(ScalarAwaitReturn)); }
-  ScalarAwaitReturn(const ScalarAwaitReturn&) = delete;
-  ScalarAwaitReturn& operator=(const ScalarAwaitReturn&) = delete;
-  ScalarAwaitReturn(ScalarAwaitReturn&&) = delete;
-  ScalarAwaitReturn& operator=(ScalarAwaitReturn&&) = delete;
+        roots_(isolate.heap(), references_.data(), references_.size(), std::nullopt),
+        registration_(isolate.scheduler(), sizeof(ScalarAwaitReturn)) {}
 
   void Resume() {
     if (HasScalarAwaitStackBudget(stack_limit_)) {
@@ -242,6 +262,88 @@ class ScalarAwaitReturn final {
   Value value_;
   std::uintptr_t stack_limit_;
   RootRange roots_;
+  SuspendedFrameRegistration registration_;
+};
+
+class FoldedAsyncFrame final {
+ public:
+  enum class Progress : std::uint8_t { Pending, Completed };
+  struct Destroy final {
+    void operator()(FoldedAsyncFrame* frame) const noexcept { std::destroy_at(frame); }
+  };
+  using Owned = std::unique_ptr<FoldedAsyncFrame, Destroy>;
+
+  FoldedAsyncFrame(NativeExecution& execution, const NativeFoldedAsyncPlan& plan, Value output)
+      : isolate_(&execution.isolate()),
+        plan_(&plan),
+        references_{execution.instance().state().front(), output},
+        roots_(isolate_->heap(), references_.data(), references_.size(), std::nullopt),
+        registration_(isolate_->scheduler(), sizeof(FoldedAsyncFrame)) {}
+
+  static void Enqueue(Owned frame) {
+    auto& scheduler = frame->isolate_->scheduler();
+    scheduler.PostMicrotask([frame = std::move(frame)] mutable {
+      if (frame->Advance() == Progress::Pending) {
+        Enqueue(std::move(frame));
+      }
+    });
+  }
+
+ private:
+  Progress Advance() {
+    auto& scheduler = isolate_->scheduler();
+    const auto& control = isolate_->native_control().state();
+    const auto limit = CurrentNativeStackLimit(control);
+    ExecutionStatus stack_status = ExecutionStatus::StackOverflow;
+    if (!limit) {
+      stack_status = limit.error();
+    } else if (HasScalarAwaitStackBudget(*limit)) {
+      stack_status = ExecutionStatus::Returned;
+    }
+    const auto* requests = control.requests;
+    while (true) {
+      if ((requests->load(std::memory_order_relaxed) != 0 ||
+           stack_status != ExecutionStatus::Returned) &&
+          ObserveStep(stack_status) != ExecutionStatus::Returned) {
+        return Progress::Completed;
+      }
+      if (++step_ == plan_->steps.size) {
+        std::ignore = future().Complete(Value::Integer(plan_->value));
+        return Progress::Completed;
+      }
+      if (!scheduler.CanContinueMicrotask()) {
+        return Progress::Pending;
+      }
+    }
+  }
+
+  [[clang::noinline]] ExecutionStatus ObserveStep(ExecutionStatus stack_status) {
+    auto instance = NativeInstance::Borrow(*references_[0].AsObject());
+    NativeExecution execution(instance);
+    auto& output = future();
+    const ExecutionContextScope context(isolate_->scheduler(), output.creation_context());
+    const auto trace = plan_->steps.values()[step_].values();
+    const bool stack_available = stack_status == ExecutionStatus::Returned;
+    std::array<NativeTraceFrame, kNativeFoldedAsyncTraceCapacity> frames;
+    const NativeTraceScope scope(execution, frames, stack_available ? trace.first(1) : trace);
+    const auto status = stack_available ? isolate_->native_control().ProcessSafepoint(&execution)
+                                        : execution.HandleFailure(stack_status);
+    if (status != ExecutionStatus::Returned) {
+      PublishResumeFailure(execution, output, status);
+    }
+    return status;
+  }
+
+  [[nodiscard]] Future& future() const noexcept {
+    return *Heap::GetFuture(*references_[1].AsObject());
+  }
+
+  Isolate* isolate_;
+  const NativeFoldedAsyncPlan* plan_;
+  std::array<Value, 2> references_;
+  std::size_t step_ = 0;
+  RootRange roots_;
+  SuspendedFrameRegistration registration_;
 };
 
 std::expected<Value, ExecutionStatus> Suspend(NativeExecution& execution,
@@ -394,6 +496,32 @@ extern "C" std::uint8_t vela_native_v1_scalar_await_return(NativeExecution* exec
   // 标量尾 await 仍经过一个相同的微任务边界；队列独占续延并持有其两个精确根。
   isolate.scheduler().PostMicrotask([frame = std::move(frame)] { frame->Resume(); });
   return StoreNativeResult(result, output);
+}
+
+extern "C" std::uint8_t vela_native_v1_folded_async(NativeExecution* execution,
+                                                    const NativeFoldedAsyncPlan* plan,
+                                                    HeapObject** result) {
+  auto& isolate = execution->isolate();
+  auto future = Future::PendingInternal(isolate.scheduler());
+  const auto allocated =
+      AllocatedValue(isolate.heap().AllocateFuture(std::move(future), sizeof(FoldedAsyncFrame)));
+  if (!allocated) {
+    return ToNativeStatus(execution->HandleLeafFailure(plan->steps.values().back().values().front(),
+                                                       allocated.error(), {}));
+  }
+  const auto bound = BindResult(*execution, plan->function, *allocated);
+  if (!bound) {
+    return ToNativeStatus(bound.error());
+  }
+  const auto output = *bound;
+  auto* object = output.AsObject();
+  auto* state = Heap::GetFuture(*object);
+  // 队列销毁激活；激活持有结果对象和镜像根，根覆盖尾部存储的借用期。
+  FoldedAsyncFrame::Owned frame(
+      std::construct_at(StorageAfter<FoldedAsyncFrame>(*state), *execution, *plan, output));
+  FoldedAsyncFrame::Enqueue(std::move(frame));
+  *result = object;
+  return ToNativeStatus(ExecutionStatus::Returned);
 }
 
 extern "C" void vela_native_v1_resuspend(NativeResumeState* state,

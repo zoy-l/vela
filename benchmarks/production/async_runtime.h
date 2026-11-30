@@ -151,9 +151,9 @@ class Task final {
   void await_suspend(std::coroutine_handle<> continuation) noexcept {
     handle_.promise().continuation = continuation;
   }
-  [[nodiscard]] Result await_resume() const noexcept { return handle_.promise().value; }
+  [[nodiscard]] Result await_resume() noexcept { return std::move(handle_.promise().value); }
   [[nodiscard]] bool IsDone() const noexcept { return handle_.done(); }
-  [[nodiscard]] Result value() const noexcept { return handle_.promise().value; }
+  [[nodiscard]] const Result& value() const noexcept { return handle_.promise().value; }
 
  private:
   Handle handle_;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -12,6 +13,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/heap/host_memory.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/strings/string.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -252,6 +254,63 @@ TEST(HeapAllocationTest, ExternalResourcePressureDoesNotRetainUnusedObjectPages)
   EXPECT_EQ(heap.object_count(), 0U);
   EXPECT_EQ(heap.allocated_bytes(), kExternalBytes);
   EXPECT_EQ(heap.committed_bytes(), kExternalBytes);
+}
+
+TEST(HeapAllocationTest, ReusesLargeObjectStorageForAnExternalArray) {
+  constexpr std::size_t kBlockBytes = 8192U;
+  const ArrayLayout layout{.element = {.kind = ValueKind::Integer}};
+  Heap heap;
+  const std::string text(kBlockBytes - sizeof(StringObject), 'x');
+  const auto* string = heap.AllocateString(text);
+  ASSERT_NE(string, nullptr);
+  const auto address = std::bit_cast<std::uintptr_t>(string);
+  heap.Collect();
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), kBlockBytes);
+
+  heap.SetAllocationLimit(kBlockBytes - 1U);
+  EXPECT_EQ(heap.AllocateString(text), nullptr);
+  EXPECT_EQ(heap.committed_bytes(), kBlockBytes);
+  heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+  heap.ResetAllocationStatistics();
+  auto* array = heap.AllocateArray(layout, kBlockBytes / sizeof(std::int64_t));
+  ASSERT_NE(array, nullptr);
+  const auto elements = Heap::IntegerElements(*array);
+  ASSERT_TRUE(elements);
+  EXPECT_EQ(std::bit_cast<std::uintptr_t>(elements->data()), address);
+  EXPECT_EQ(elements->front(), 0);
+  EXPECT_EQ(elements->back(), 0);
+  EXPECT_EQ(heap.allocation_statistics().count, 2U);
+  heap.Collect();
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), kBlockBytes + internal::kHeapBlockCommitGranularity);
+  heap.Collect();
+  EXPECT_EQ(heap.committed_bytes(), internal::kHeapBlockCommitGranularity);
+}
+
+TEST(HeapAllocationTest, LargeBlockCacheIsBoundedAndRetiresThroughIncrementalSweep) {
+  constexpr std::size_t kMinimumThreshold = 10240U;
+  constexpr std::size_t kPayloadBytes = 8192U;
+  Heap heap(kMinimumThreshold, GcScheduling::kHostDriven);
+  std::array<void*, 4> storage{};
+  for (auto& block : storage) {
+    block = heap.AllocateNative(kPayloadBytes);
+    ASSERT_NE(block, nullptr);
+  }
+  const auto block_bytes = heap.allocated_bytes() / storage.size();
+  heap.FinishCollection();
+  for (auto* block : storage) {
+    heap.FreeNative(block);
+  }
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), 2U * block_bytes);
+
+  heap.StartCollection();
+  heap.Step(1U);
+  EXPECT_EQ(heap.committed_bytes(), block_bytes);
+  EXPECT_TRUE(heap.IsCollecting());
+  heap.FinishCollection();
+  EXPECT_EQ(heap.committed_bytes(), 0U);
 }
 
 TEST(HeapAllocationTest, BudgetRejectsManagedAndExternalAllocationsWithoutChangingAccounting) {

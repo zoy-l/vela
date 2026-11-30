@@ -235,7 +235,8 @@ class Heap final {
   [[nodiscard]] static std::uint32_t NativeFunctionIndex(const HeapObject& callable) noexcept {
     return callable.length;
   }
-  [[nodiscard]] HeapObject* AllocateFuture(Future future) noexcept;
+  // 尾部存储只由持有 Future 根的原生激活借用和析构。
+  [[nodiscard]] HeapObject* AllocateFuture(Future future, std::size_t tail_bytes = 0) noexcept;
   [[nodiscard]] static Future* GetFuture(HeapObject& object) noexcept;
   [[nodiscard]] HeapObject* AllocateCompleter(Future future) noexcept;
   [[nodiscard]] static Future* GetCompleter(HeapObject& object) noexcept;
@@ -353,8 +354,12 @@ class Heap final {
   // 内部操作已计算合法 UTF-8 的码点数；复用该事实，避免对同一结果重复扫描。
   [[nodiscard]] StringObject* AllocateString(std::string_view text,
                                              std::size_t code_points) noexcept;
-  [[nodiscard]] StringObject* AllocateString(std::string_view first,
-                                             std::string_view second) noexcept;
+  // 两个输入在可能触发 GC 的分配期间须保根。
+  [[nodiscard]] StringObject* ConcatenateStrings(const StringObject& first,
+                                                 const StringObject& second) noexcept;
+  // 前缀为空或现有容量不足时分配新结果。两个输入在 GC 中须保根。
+  [[nodiscard]] StringObject* GrowPrivateString(const StringObject& prefix,
+                                                const StringObject& suffix) noexcept;
   // source 与 inserted 须保根；start/end 已验证为 source 的有序 UTF-8 字节边界。
   [[nodiscard]] StringObject* ReplaceStringBytes(const StringObject& source,
                                                  std::size_t start,
@@ -364,6 +369,9 @@ class Heap final {
   [[nodiscard]] StringObject* AllocateScalarString(Value value) noexcept;
   [[nodiscard]] StringObject* ConvertStringCase(StringObject& source,
                                                 StringCase conversion) noexcept;
+  // layout 必须是 int[]，分配期间由调用者保活输入字符串和布局。
+  [[nodiscard]] HeapObject* AllocateCodePoints(const ArrayLayout& layout,
+                                               const StringObject& string) noexcept;
   // text 须为合法 UTF-8；输入及目标须保根，string 数组长度须等于 grapheme 数量。
   [[nodiscard]] std::expected<void, ExecutionStatus> FillGraphemes(HeapObject& array,
                                                                    std::string_view text);
@@ -578,6 +586,10 @@ class Heap final {
     std::uint32_t size = 0;
     std::uint8_t size_class = 0;
   };
+  struct BlockClass final {
+    std::size_t bytes = 0;
+    std::size_t index = 0;
+  };
 
   template <class Initialize>
   [[nodiscard]] HeapObject* AllocateObject(ObjectKind kind,
@@ -585,31 +597,38 @@ class Heap final {
                                            const Initialize& initialize) noexcept;
   template <class T>
   [[nodiscard]] HeapObject* AllocateNativeObject(ObjectKind kind, T payload) noexcept;
-  [[nodiscard]] HeapObject* AllocateFutureObject(ObjectKind kind, Future future) noexcept;
+  [[nodiscard]] HeapObject* AllocateFutureObject(ObjectKind kind,
+                                                 Future future,
+                                                 std::size_t tail_bytes = 0) noexcept;
   template <ObjectKind kind, class T>
   [[nodiscard]] static T* NativeOf(const HeapObject& object) noexcept {
     return object.kind == kind ? static_cast<T*>(object.native_payload()) : nullptr;
   }
 
-  [[nodiscard]] Allocation AllocateRaw(std::size_t requested_size) noexcept;
+  [[nodiscard]] Allocation AllocateRaw(std::size_t requested_size,
+                                       std::size_t preferred_size = 0) noexcept;
+  [[nodiscard]] Allocation AllocateBlock(BlockClass block) noexcept;
+  [[nodiscard]] void* AcquireBlockStorage(BlockClass block) noexcept;
+  void ReleaseBlockStorage(void* storage, BlockClass block) noexcept;
   [[nodiscard]] static std::size_t BlockCapacity(std::size_t class_index) noexcept;
   [[nodiscard]] void* AllocatePooledBlock(std::size_t class_index) noexcept;
+  [[nodiscard]] void* AllocateLargeBlock(std::size_t bytes) noexcept;
   void ReleasePooledBlock(void* memory, std::size_t class_index) noexcept;
+  void ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept;
   void Publish(HeapObject& object, const Allocation& allocation) noexcept;
   void ReleaseRaw(HeapObject& object) noexcept;
   void DiscardHostConstruction(HeapObject& object) noexcept;
-  void ReleaseBlock(const Allocation& allocation) noexcept;
   void RecordAllocation(std::size_t bytes) noexcept;
   // 调用者在分配边界推进 GC；replaced_bytes 只抵扣本次即将替换的已计费存储。
   [[nodiscard]] void* AllocateExternal(std::size_t bytes, std::size_t replaced_bytes = 0) noexcept;
   void ReleaseExternalStorage(void* storage, std::size_t bytes) noexcept;
-  [[nodiscard]] static std::pair<std::size_t, std::size_t> SelectBlockClass(
-      std::size_t requested_size) noexcept;
+  [[nodiscard]] static BlockClass SelectBlockClass(std::size_t requested_size) noexcept;
   [[nodiscard]] bool ShouldCollect(std::size_t next_size) const noexcept;
   [[nodiscard]] bool CanAllocate(std::size_t bytes) const noexcept;
   void MaybeCollect(std::size_t next_size) noexcept;
   void FinishSweep() noexcept;
   std::size_t ReleaseExcessCachedPages(std::size_t work_budget) noexcept;
+  std::size_t ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept;
   void DestroyAll() noexcept;
   [[nodiscard]] InstanceStorage* AllocateInstanceStorage(std::uint32_t count) noexcept;
   void ReleaseInstanceStorage(InstanceStorage& storage) noexcept;
@@ -617,9 +636,15 @@ class Heap final {
   void UnregisterInstance(HeapObject& object, InstanceStorage& storage) noexcept;
   void ReleaseReloadableInstance(HeapObject& object) noexcept;
   struct StringSize final {
-    std::size_t bytes;
-    std::size_t code_points;
+    std::uint64_t bytes = 0;
+    std::size_t code_points = 0;
+    std::size_t preferred_capacity = 0;
   };
+  [[nodiscard]] StringObject* AllocateConcatenatedString(
+      std::string_view first,
+      std::string_view second,
+      std::size_t code_points,
+      std::size_t preferred_capacity = 0) noexcept;
   [[nodiscard]] StringObject* AllocateStringStorage(StringSize size) noexcept;
   // receiver 为本 Heap 的数组，value 已按元素类型验证；两者在可能扩容的 GC 中保根。
   [[nodiscard]] std::expected<void, ArrayAccessError> GrowArray(HeapObject& array,
@@ -627,9 +652,10 @@ class Heap final {
   void ReleaseMutableString(HeapObject& object) noexcept;
   void MarkArray(HeapObject& array) noexcept;
   void ReleaseArray(HeapObject& array) noexcept;
+  template <class Initialize>
   [[nodiscard]] HeapObject* AllocateArrayStorage(const ArrayLayout& layout,
                                                  std::size_t length,
-                                                 std::span<const std::byte> contents) noexcept;
+                                                 const Initialize& initialize) noexcept;
   [[nodiscard]] std::expected<void, ArrayAccessError> ReserveArrayStorage(
       HeapObject& array,
       std::size_t capacity) noexcept;
@@ -678,6 +704,21 @@ class Heap final {
   std::array<BlockPage*, kSizeClasses.size()> empty_pages_{};
   std::size_t pooled_live_bytes_ = 0;
 
+  // 独立分配的中型块按原请求大小复用，避免改变活跃字节及分配限额的口径。
+  static constexpr auto kLargestCachedBlock = std::size_t{32} * 1024U;
+  static constexpr auto kLargeBlockBinBytes = kSizeClasses.back();
+  static constexpr std::size_t LargeBlockBin(std::size_t bytes) noexcept {
+    return ((bytes - 1U) / kLargeBlockBinBytes) - 1U;
+  }
+  struct CachedLargeBlock final {
+    CachedLargeBlock* next;
+    std::size_t bytes;
+  };
+  std::array<CachedLargeBlock*, (kLargestCachedBlock / kLargeBlockBinBytes) - 1U>
+      cached_large_blocks_{};
+  std::size_t cached_large_bytes_ = 0;
+  bool allocated_cacheable_block_ = false;
+
   std::size_t object_count_ = 0;
   std::size_t allocated_bytes_ = 0;
   HeapAllocationStatistics allocation_statistics_;
@@ -686,7 +727,8 @@ class Heap final {
   std::size_t allocation_limit_ = std::numeric_limits<std::size_t>::max();
   std::uint64_t allocation_count_limit_ = std::numeric_limits<std::uint64_t>::max();
   std::size_t gc_threshold_ = 0;
-  std::size_t minimum_gc_threshold_ = 0;
+  const std::size_t minimum_gc_threshold_;
+  const std::size_t large_block_cache_budget_;
   const GcScheduling gc_scheduling_;
   GcBarrierState barrier_state_;
   // Heap 析构体先释放所有包装，弱索引随后释放其自身预算。

@@ -103,6 +103,35 @@ TEST(IsolateLifecycleTest, UnboundFutureIsRegisteredWhenItBindsToTheIsolate) {
   EXPECT_TRUE(isolate.TryStop());
 }
 
+TEST(IsolateLifecycleTest, InternalFutureRegistersOnceWhenPublishedToTheHost) {
+  Isolate isolate;
+  auto pending = Future::PendingInternal(isolate.scheduler());
+  ASSERT_TRUE(isolate.ReloadBlockers().empty());
+  std::uint64_t identity = 0;
+  {
+    const auto host = pending.Rooted();
+    std::optional<Future> copy(host);
+    const auto resources = isolate.ReloadBlockers();
+    ASSERT_EQ(resources.size(), 1U);
+    EXPECT_EQ(resources.front().kind, ExternalResourceKind::Future);
+    EXPECT_EQ(resources.front().references, 2U);
+    identity = resources.front().identity;
+    copy.reset();
+    const auto remaining = isolate.ReloadBlockers();
+    ASSERT_EQ(remaining.size(), 1U);
+    EXPECT_EQ(remaining.front().references, 1U);
+  }
+  ASSERT_TRUE(isolate.ReloadBlockers().empty());
+  {
+    const auto host = pending.Rooted();
+    const auto resources = isolate.ReloadBlockers();
+    ASSERT_EQ(resources.size(), 1U);
+    EXPECT_EQ(resources.front().identity, identity);
+    EXPECT_EQ(resources.front().references, 1U);
+  }
+  EXPECT_TRUE(isolate.TryStop());
+}
+
 TEST(IsolateLifecycleTest, PendingEndpointClosesAndReleasesReferencesWithoutBlockingStop) {
   Isolate isolate;
   auto marker = std::make_shared<int>(0);

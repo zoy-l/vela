@@ -19,6 +19,24 @@ inline constexpr std::uint32_t kSupplementaryFirst = 0x10000;
 inline constexpr unsigned kSurrogatePayloadBits = 10;
 inline constexpr std::uint32_t kContinuationTag = 0x80;
 inline constexpr std::uint32_t kContinuationMask = 0xC0;
+inline constexpr std::uint32_t kContinuationPayload = 0x3F;
+inline constexpr unsigned kContinuationBits = 6;
+
+namespace internal {
+inline constexpr std::uint32_t kUtf8ThreeByteLead = 0xe0;
+inline constexpr std::uint32_t kUtf8FourByteLead = 0xf0;
+
+// 多字节首字节由 width 个 1 和一个 0 开头，剩下的低位为载荷。
+[[nodiscard]] constexpr std::uint32_t Utf8LeadPayload(std::uint32_t width) noexcept {
+  constexpr std::uint32_t kByteMask = 0xff;
+  return kByteMask >> (width + 1U);
+}
+
+[[nodiscard]] constexpr std::uint32_t AccumulateUtf8Payload(std::uint32_t point,
+                                                            char byte) noexcept {
+  return (point << kContinuationBits) | (static_cast<std::uint8_t>(byte) & kContinuationPayload);
+}
+}  // namespace internal
 
 [[nodiscard]] constexpr bool IsContinuationByte(char byte) noexcept {
   return (static_cast<std::uint8_t>(byte) & kContinuationMask) == kContinuationTag;
@@ -27,12 +45,10 @@ inline constexpr std::uint32_t kContinuationMask = 0xC0;
 // 输入边界已保证合法 UTF-8；只分类首字节，不解码后续载荷。
 [[nodiscard]] constexpr std::uint32_t Utf8SequenceWidth(char byte) noexcept {
   constexpr std::uint8_t kTwoByteLead = 0xc0;
-  constexpr std::uint8_t kThreeByteLead = 0xe0;
-  constexpr std::uint8_t kFourByteLead = 0xf0;
   const auto first = static_cast<std::uint8_t>(byte);
   return 1U + static_cast<std::uint32_t>(first >= kTwoByteLead) +
-         static_cast<std::uint32_t>(first >= kThreeByteLead) +
-         static_cast<std::uint32_t>(first >= kFourByteLead);
+         static_cast<std::uint32_t>(first >= internal::kUtf8ThreeByteLead) +
+         static_cast<std::uint32_t>(first >= internal::kUtf8FourByteLead);
 }
 
 struct Utf8Point final {
@@ -41,7 +57,30 @@ struct Utf8Point final {
 };
 
 // 内部文本已通过输入边界验证；Decode 输入非空，Encode 输出至少有编码宽度个字节。
-[[nodiscard]] Utf8Point DecodeUtf8Prefix(std::string_view text) noexcept;
+[[nodiscard]] inline Utf8Point DecodeUtf8Prefix(std::string_view text) noexcept {
+  const auto lead = text.front();
+  const auto first = static_cast<std::uint8_t>(lead);
+  if (first < kContinuationTag) {
+    return {.value = first, .width = 1};
+  }
+  const auto width = Utf8SequenceWidth(lead);
+  auto point = first & internal::Utf8LeadPayload(width);
+  for (std::size_t index = 1; index < width; ++index) {
+    point = internal::AccumulateUtf8Payload(point, text[index]);
+  }
+  return {.value = point, .width = width};
+}
+
+// 按顺序遍历已验证文本的 Unicode 码点。输出存储由调用方管理。
+template <class Visitor>
+void ForEachUtf8CodePoint(std::string_view text, const Visitor& visit) {
+  while (!text.empty()) {
+    const auto point = DecodeUtf8Prefix(text);
+    visit(point.value);
+    text.remove_prefix(point.width);
+  }
+}
+
 [[nodiscard]] constexpr std::size_t Utf8EncodedWidth(std::uint32_t point) noexcept {
   constexpr std::uint32_t kAsciiLimit = 0x80;
   constexpr std::uint32_t kTwoByteLimit = 0x800;

@@ -307,6 +307,23 @@ class NativeExecution final {
   void SetException(Value exception) noexcept;
 };
 
+// positions 按栈顶到栈底排列；调用者的 frames 存储必须覆盖整个作用域。
+class NativeTraceScope final {
+ public:
+  NativeTraceScope(NativeExecution& execution,
+                   std::span<NativeTraceFrame> frames,
+                   std::span<const TracePosition> positions) noexcept;
+  ~NativeTraceScope();
+  NativeTraceScope(const NativeTraceScope&) = delete;
+  NativeTraceScope& operator=(const NativeTraceScope&) = delete;
+  NativeTraceScope(NativeTraceScope&&) = delete;
+  NativeTraceScope& operator=(NativeTraceScope&&) = delete;
+
+ private:
+  NativeExecution* execution_;
+  std::size_t count_;
+};
+
 [[nodiscard]] bool CanReenterNativeProgram(const NativeExecution* parent,
                                            const CodeIdentity& identity) noexcept;
 

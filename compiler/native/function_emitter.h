@@ -367,6 +367,7 @@ class FunctionEmitter final {
   void EmitBorrowedCollectionBuiltin(const ir::Instruction& instruction,
                                      Builtin builtin,
                                      llvm::Value* collection);
+  void EmitPrivateStringAppend(const ir::Instruction& instruction);
   void EmitLocatedMapBuiltin(const ir::Instruction& instruction, Builtin builtin, llvm::Value* map);
   std::expected<void, std::string> EmitBuiltin(const ir::Instruction& instruction);
   std::expected<void, std::string> EmitReference(const ir::Instruction& instruction);

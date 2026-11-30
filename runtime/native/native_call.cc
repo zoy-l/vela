@@ -705,23 +705,16 @@ ExecutionStatus MaterializeHostContext(NativeExecution& execution,
   if (context.trace_count == 0) {
     return static_cast<ExecutionStatus>(status);
   }
+  std::array<TracePosition, kNativeHostTraceCapacity> positions;
+  const auto trace = std::span(positions).first(context.trace_count);
+  std::ranges::transform(std::span(context.trace).first(context.trace_count), trace.begin(),
+                         DecodeNativeTracePosition);
   std::array<NativeTraceFrame, kNativeHostTraceCapacity> frames;
-  for (std::uint32_t index = 0; index < context.trace_count; ++index) {
-    const auto position = DecodeNativeTracePosition(context.trace[context.trace_count - index - 1]);
-    auto& frame = frames[index];
-    execution.MaterializeFrame(frame, position.function);
-    frame.position.instruction = position.instruction;
-  }
+  const NativeTraceScope scope(execution, frames, trace);
   const auto observe = status == kNativeHostObserve || status == kNativeHostEnter;
-  auto result = observe ? static_cast<ExecutionStatus>(vela_native_v3_safepoint(&execution))
-                        : static_cast<ExecutionStatus>(status);
-  if (!observe || result != ExecutionStatus::Returned) {
-    result = execution.HandleFailure(result);
-  }
-  for (std::uint32_t index = 0; index < context.trace_count; ++index) {
-    execution.Exit();
-  }
-  return result;
+  const auto result = observe ? static_cast<ExecutionStatus>(vela_native_v3_safepoint(&execution))
+                              : static_cast<ExecutionStatus>(status);
+  return observe && result == ExecutionStatus::Returned ? result : execution.HandleFailure(result);
 }
 
 std::expected<Value, ExecutionStatus> CompleteInvocation(

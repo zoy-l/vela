@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <type_traits>
 
 #include <absl/container/flat_hash_map.h>
@@ -87,5 +88,8 @@ class CountingAllocator final {
 
 template <class T, bool Counted>
 using Allocator = std::conditional_t<Counted, CountingAllocator<T>, std::allocator<T>>;
+
+template <bool Counted>
+using CountedString = std::basic_string<char, std::char_traits<char>, Allocator<char, Counted>>;
 
 }  // namespace vela::benchmarks::production

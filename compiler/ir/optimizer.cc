@@ -417,22 +417,18 @@ void FuseTemporaryStrings(Function& function, std::span<const Function> function
   if (std::ranges::none_of(function.instructions, IsTemporaryString)) {
     return;
   }
-  std::vector<std::size_t> definitions(function.register_count);
-  std::vector<std::size_t> uses(function.register_count);
-  std::vector<std::size_t> consumers(function.register_count);
-  for (std::size_t reg = 0; reg < function.parameter_count; ++reg) {
-    definitions.at(reg) = 1;
-  }
   auto& code = function.instructions;
+  std::vector<std::size_t> definitions(function.register_count);
+  std::ranges::fill(std::span(definitions).first(function.parameter_count), 1U);
+  std::vector<RegisterUse> uses(function.register_count);
   for (std::size_t index = 0; index < code.size(); ++index) {
-    const auto& instruction = code.at(index);
+    const auto& instruction = code[index];
     const auto access = AnalyzeRegisters(instruction, functions);
-    if (access.defines_value) {
-      ++definitions.at(instruction.dst);
-    }
+    ForEachDefinition(instruction, access, [&](RegisterId reg) { ++definitions[reg]; });
     ForEachUse(instruction, access, [&](RegisterId reg) {
-      ++uses.at(reg);
-      consumers.at(reg) = index;
+      auto& use = uses[reg];
+      ++use.count;
+      use.last_instruction = index;
     });
   }
   using Kind = frontend::TypeDescriptor::Kind;
@@ -442,9 +438,9 @@ void FuseTemporaryStrings(Function& function, std::span<const Function> function
     }
     std::vector<RegisterId> path;
     auto reg = producer.dst;
-    while (definitions.at(reg) == 1 && uses.at(reg) == 1) {
+    while (definitions[reg] == 1 && uses[reg].count == 1) {
       path.push_back(reg);
-      auto& consumer = code.at(consumers.at(reg));
+      auto& consumer = code[uses[reg].last_instruction];
       if (consumer.opcode == Opcode::Move) {
         reg = consumer.dst;
         continue;

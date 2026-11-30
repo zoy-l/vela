@@ -375,12 +375,11 @@ TEST(NativeHostTest, RepeatedScalarValueAwaitAllocatesOnlyTheResultFuture) {
   EXPECT_EQ(future.result().value.AsInteger(), 42);
   // 标量 Future.value 已融合到 await；整次激活只分配一个结果 Future。
   EXPECT_EQ(isolate.heap().object_count() - baseline, 1U);
-  EXPECT_EQ(isolate.scheduler().suspended_frame_count(), 0U);
-  EXPECT_EQ(isolate.scheduler().saved_state_bytes(), 0U);
+  ExpectNoSuspendedFrames(isolate.scheduler());
 }
 
 TEST(NativeHostTest, ScalarTailAwaitKeepsMicrotaskOrderRootsAndPendingRequests) {
-  for (const auto mode : {0, 1, 2}) {
+  for (const auto mode : kAsyncControlProbes) {
     SCOPED_TRACE(mode);
     Isolate isolate(1);
     RegisterComposition(isolate);
@@ -394,28 +393,17 @@ TEST(NativeHostTest, ScalarTailAwaitKeepsMicrotaskOrderRootsAndPendingRequests) 
     std::int64_t order = 0;
     bool collected = false;
     future->ObserveResult([&order](const FutureResult&) { order = order * 10 + 2; });
-    isolate.scheduler().PostMicrotask([&order] { order = order * 10 + 1; });
-    if (mode == 1) {
-      ASSERT_TRUE(isolate.native_control().ScheduleSafepoint([&] {
-        collected = true;
-        isolate.heap().Collect();
-      }));
-    } else if (mode == 2) {
-      isolate.native_control().RequestStop();
-    }
+    PostAsyncOrder(isolate.scheduler(), order, 1, 1);
+    ASSERT_NO_FATAL_FAILURE(ScheduleAsyncControl(isolate, mode, collected));
     ASSERT_EQ(isolate.scheduler().PumpOne(), FuturePumpStep::Executed);
     ExpectFutureAnswer(isolate, *future);
     EXPECT_EQ(order, 12);
-    if (mode == 1) {
+    if (mode == AsyncControlProbe::Collect) {
       EXPECT_FALSE(collected);
       EXPECT_EQ(isolate.native_control().ProcessSafepoint(), ExecutionStatus::Returned);
       EXPECT_TRUE(collected);
-    } else if (mode == 2) {
+    } else if (mode == AsyncControlProbe::Stop) {
       EXPECT_EQ(isolate.native_control().Poll(), ExecutionStatus::ExecutionStopped);
-    }
-    if (mode != 0) {
-      EXPECT_EQ(isolate.scheduler().suspended_frame_count(), 0U);
-      EXPECT_EQ(isolate.scheduler().saved_state_bytes(), 0U);
     }
   }
 }
@@ -439,6 +427,7 @@ TEST(NativeHostTest, CompositionRetainsCallbackFutureAcrossHostCompletionAndGc) 
 
 TEST(NativeHostTest, UnreachableCompositionGraphsReleaseCallbacksAndSuspensions) {
   for (const auto operation : {31, 32, 34, 47}) {
+    SCOPED_TRACE(operation);
     Isolate isolate(1);
     RegisterComposition(isolate);
     const auto baseline = isolate.heap().object_count();
@@ -452,10 +441,7 @@ TEST(NativeHostTest, UnreachableCompositionGraphsReleaseCallbacksAndSuspensions)
       if (operation == 32 || operation == 47) { ASSERT_EQ(isolate.scheduler().PumpOne(), FuturePumpStep::Executed); }
       EXPECT_GT(isolate.scheduler().suspended_frame_count(), 0U);
     }
-    isolate.heap().Collect();
-    EXPECT_EQ(isolate.scheduler().suspended_frame_count(), 0U) << operation;
-    EXPECT_EQ(isolate.scheduler().saved_state_bytes(), 0U) << operation;
-    EXPECT_EQ(isolate.heap().object_count(), baseline) << operation;
+    ExpectAsyncCleanup(isolate, baseline);
   }
 }
 

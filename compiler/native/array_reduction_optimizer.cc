@@ -63,6 +63,7 @@ struct ReductionState final {
   llvm::Value* increment = nullptr;
   llvm::Value* sum = nullptr;
   llvm::Value* element = nullptr;
+  llvm::Value* product = nullptr;
 };
 
 struct ArrayReduction final {
@@ -70,9 +71,8 @@ struct ArrayReduction final {
   llvm::PHINode* index = nullptr;
   llvm::PHINode* total = nullptr;
   llvm::BinaryOperator* increment = nullptr;
-  llvm::IntrinsicInst* update = nullptr;
-  llvm::ExtractValueInst* sum = nullptr;
-  llvm::ExtractValueInst* overflow = nullptr;
+  CheckedUpdate sum{};
+  std::optional<CheckedUpdate> product;
   llvm::GetElementPtrInst* address = nullptr;
   llvm::LoadInst* element = nullptr;
   llvm::IntrinsicInst* reversed = nullptr;
@@ -85,14 +85,15 @@ struct ArrayReduction final {
   llvm::SmallVector<std::pair<llvm::CondBrInst*, StridedBounds>, 2> guards;
   std::uint64_t limit = 0;
 
-  [[nodiscard]] std::array<std::pair<llvm::Value*, llvm::Value*>, 5> ExitMapping(
+  [[nodiscard]] std::array<std::pair<llvm::Value*, llvm::Value*>, 6> ExitMapping(
       const ReductionState& replacement = {}) const {
     return std::to_array<std::pair<llvm::Value*, llvm::Value*>>({
         {index, replacement.index},
         {total, replacement.total},
         {increment, replacement.increment},
-        {sum, replacement.sum},
+        {sum.value, replacement.sum},
         {element, replacement.element},
+        {product ? product->value : nullptr, replacement.product},
     });
   }
 };
@@ -120,17 +121,12 @@ std::optional<ArrayReduction> MatchReductionPhis(ArrayReduction reduction) {
       reduction.increment = increment;
       continue;
     }
-    auto* sum = llvm::dyn_cast<llvm::ExtractValueInst>(incoming);
-    if (sum == nullptr || sum->getNumIndices() != 1 || sum->getIndices().front() != 0) {
-      return std::nullopt;
-    }
-    auto* update = llvm::dyn_cast<llvm::IntrinsicInst>(sum->getAggregateOperand());
-    if (update == nullptr || update->getIntrinsicID() != llvm::Intrinsic::sadd_with_overflow) {
+    const auto update = MatchCheckedUpdate(incoming, loop, {llvm::Intrinsic::sadd_with_overflow});
+    if (!update) {
       return std::nullopt;
     }
     reduction.total = &phi;
-    reduction.sum = sum;
-    reduction.update = update;
+    reduction.sum = *update;
   }
   if (count != 2 || reduction.index == nullptr || reduction.total == nullptr) {
     return std::nullopt;
@@ -165,21 +161,7 @@ std::optional<ArrayReduction> MatchReductionExits(ArrayReduction reduction) {
   }
   reduction.bound = bound;
   reduction.normal_exit = branch->getSuccessor(1 - continuing);
-  for (auto* user : reduction.update->users()) {
-    if (user == reduction.sum) {
-      continue;
-    }
-    auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(user);
-    if (extract == nullptr || extract->getNumIndices() != 1 || extract->getIndices().front() != 1 ||
-        reduction.overflow != nullptr) {
-      return std::nullopt;
-    }
-    reduction.overflow = extract;
-  }
-  auto* checked = llvm::dyn_cast<llvm::CondBrInst>(reduction.update->getParent()->getTerminator());
-  if (reduction.overflow == nullptr || checked == nullptr ||
-      checked->getCondition() != reduction.overflow || loop.contains(checked->getSuccessor(0)) ||
-      checked->getSuccessor(1) != latch) {
+  if (reduction.sum.ready != latch) {
     return std::nullopt;
   }
   return reduction;
@@ -198,26 +180,53 @@ llvm::BinaryOperator* MatchByteOffset(llvm::Value* value, const llvm::PHINode& i
   return shifted || multiplied ? offset : nullptr;
 }
 
-std::optional<ArrayReduction> MatchNativeArrayStorage(ArrayReduction reduction,
-                                                      const ArrayLengths& lengths,
-                                                      llvm::DominatorTree& dominators) {
-  auto& loop = *reduction.loop;
-  auto* left = reduction.update->getArgOperand(0);
-  auto* term = reduction.update->getArgOperand(1);
+llvm::LoadInst* MatchReductionTerm(ArrayReduction& reduction) {
+  const auto& loop = *reduction.loop;
+  auto* left = reduction.sum.call->getArgOperand(0);
+  auto* term = reduction.sum.call->getArgOperand(1);
   if (term == reduction.total) {
     std::swap(left, term);
+  }
+  if (left != reduction.total) {
+    return nullptr;
+  }
+  const auto product = MatchCheckedUpdate(term, loop, {llvm::Intrinsic::smul_with_overflow});
+  if (product) {
+    if (product->branch->getParent() != loop.getHeader() ||
+        product->ready != reduction.sum.branch->getParent()) {
+      return nullptr;
+    }
+    auto* left_factor = product->call->getArgOperand(0);
+    auto* right_factor = product->call->getArgOperand(1);
+    if (right_factor == reduction.increment) {
+      std::swap(left_factor, right_factor);
+    }
+    if (left_factor != reduction.increment) {
+      return nullptr;
+    }
+    reduction.product = product;
+    term = right_factor;
   }
   if (auto* reversed = llvm::dyn_cast<llvm::IntrinsicInst>(term);
       reversed != nullptr && reversed->getIntrinsicID() == llvm::Intrinsic::bswap) {
     reduction.reversed = reversed;
     term = reversed->getArgOperand(0);
   }
-  auto* element = llvm::dyn_cast<llvm::LoadInst>(term);
-  if (left != reduction.total || element == nullptr || !element->isSimple() ||
+  return llvm::dyn_cast<llvm::LoadInst>(term);
+}
+
+std::optional<ArrayReduction> MatchNativeArrayStorage(ArrayReduction reduction,
+                                                      const ArrayLengths& lengths,
+                                                      llvm::DominatorTree& dominators) {
+  auto& loop = *reduction.loop;
+  auto* element = MatchReductionTerm(reduction);
+  if (element == nullptr || !element->isSimple() ||
       !element->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits) ||
-      !loop.contains(element) ||
-      element->getMetadata(llvm::LLVMContext::MD_tbaa) !=
-          NativeMemoryTag(element->getContext(), MemoryRegion::Elements)) {
+      !loop.contains(element)) {
+    return std::nullopt;
+  }
+  if (element->getMetadata(llvm::LLVMContext::MD_tbaa) !=
+      NativeMemoryTag(element->getContext(), MemoryRegion::Elements)) {
     return std::nullopt;
   }
   auto* address = llvm::dyn_cast<llvm::GetElementPtrInst>(element->getPointerOperand());
@@ -237,6 +246,9 @@ std::optional<ArrayReduction> MatchNativeArrayStorage(ArrayReduction reduction,
     }
   } else if (stride.getFixedValue() != sizeof(std::int64_t) ||
              address->getOperand(1) != reduction.index || reduction.reversed != nullptr) {
+    return std::nullopt;
+  }
+  if (reduction.product && (reduction.byte_offset != nullptr || reduction.reversed != nullptr)) {
     return std::nullopt;
   }
   std::int64_t data_offset = 0;
@@ -309,16 +321,25 @@ std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction,
                                                      llvm::DominatorTree& dominators) {
   auto& loop = *reduction.loop;
   llvm::SmallPtrSet<const llvm::Value*, kInlineReductionValues> allowed{
-      reduction.update,
-      reduction.overflow,
       reduction.address,
-      reduction.update->getParent()->getTerminator(),
       loop.getLoopLatch()->getTerminator(),
       llvm::cast<llvm::CondBrInst>(loop.getLoopLatch()->getTerminator())->getCondition(),
   };
+  const auto allow_update = [&](const CheckedUpdate& update) {
+    allowed.insert(update.call);
+    allowed.insert(update.overflow);
+    allowed.insert(update.branch);
+    allowed.insert(update.branch->getCondition());
+  };
+  allow_update(reduction.sum);
+  if (reduction.product) {
+    allow_update(*reduction.product);
+  }
   const auto exit_values = reduction.ExitMapping();
   for (const auto& value : exit_values) {
-    allowed.insert(value.first);
+    if (value.first != nullptr) {
+      allowed.insert(value.first);
+    }
   }
   if (reduction.reversed != nullptr) {
     allowed.insert(reduction.reversed);
@@ -369,8 +390,8 @@ std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction,
       })) {
     return std::nullopt;
   }
-  // 最坏路径先扫描再归约，两次遍历共同消费同一个免轮询预算。
-  reduction.limit = NativePollBudget(instructions) / 2;
+  // 普通求和的未知范围路径可能先扫描再执行原循环，两个阶段共用免轮询预算。
+  reduction.limit = NativePollBudget(instructions) / (reduction.product ? 1 : 2);
   if (reduction.limit == 0) {
     return std::nullopt;
   }
@@ -386,7 +407,7 @@ std::optional<ArrayReduction> MatchReduction(llvm::Loop& loop,
       llvm::findOptionMDForLoop(&loop, kNativeArrayReductionFallbackMetadata) != nullptr) {
     return std::nullopt;
   }
-  auto reduction = MatchReductionPhis({.loop = &loop, .stores = {}, .guards = {}});
+  auto reduction = MatchReductionPhis({.loop = &loop, .product = {}, .stores = {}, .guards = {}});
   if (!reduction) {
     return std::nullopt;
   }
@@ -442,13 +463,14 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
       reduction.reversed == nullptr
           ? static_cast<llvm::Value*>(loaded)
           : body.CreateIntrinsic(llvm::Intrinsic::bswap, {body.getInt64Ty()}, {loaded});
+  auto* next = body.CreateNUWAdd(index, body.getInt64(1));
+  auto* term = reduction.product ? body.CreateMul(value, next) : value;
   // 未验证时使用模加法；即使值超出窄域，丢弃的投机结果也不能产生 poison。
-  auto* sum = body.CreateAdd(total, value);
+  auto* sum = body.CreateAdd(total, term);
   llvm::Value* combined = nullptr;
   if (bits != nullptr) {
     combined = body.CreateOr(bits, value);
   }
-  auto* next = body.CreateNUWAdd(index, body.getInt64(1));
   auto* continued = body.CreateCondBr(body.CreateICmpNE(next, reduction.bound), trial,
                                       certified ? commit : validate);
   index->addIncoming(next, trial);
@@ -482,7 +504,6 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
     reduction.total->addIncoming(initial, validate);
   }
   llvm::IRBuilder<> committed(commit);
-  // 总项数不超过 uint32 length 加一个初值；31 位非负项的全部 int64 前缀均安全。
   // 只在全部前缀求和均安全后提交最终字段值和根清空；原错误路径保留逐项写入顺序。
   for (auto* store : reduction.stores) {
     auto* stored =
@@ -498,6 +519,7 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
       .increment = next,
       .sum = sum,
       .element = loaded,
+      .product = term,
   });
   const std::span mapped(exit_mapping);
   for (auto& phi : reduction.normal_exit->phis()) {
@@ -535,6 +557,14 @@ llvm::Value* CopyGuardInput(llvm::Value* value,
   return clone;
 }
 
+llvm::Value* WeightedPrefixBudget(llvm::IRBuilder<>& builder, llvm::Value* initial) {
+  auto* nonnegative =
+      builder.CreateBinaryIntrinsic(llvm::Intrinsic::smax, initial, builder.getInt64(0));
+  auto* headroom =
+      builder.CreateSub(builder.getInt64(std::numeric_limits<std::int64_t>::max()), nonnegative);
+  return builder.CreateUDiv(headroom, builder.getInt64(runtime::internal::kNonnegative31Mask));
+}
+
 void EmitTrials(const ArrayReduction& reduction) {
   auto& loop = *reduction.loop;
   auto* header = loop.getHeader();
@@ -545,11 +575,12 @@ void EmitTrials(const ArrayReduction& reduction) {
       llvm::BasicBlock::Create(function->getContext(), "array.sum.range", function, header);
   auto* start = reduction.index->getIncomingValueForBlock(preheader);
   auto* initial = reduction.total->getIncomingValueForBlock(preheader);
-  // 在修改循环入口前完成两个克隆；匹配结果及原 PHI 的前驱仍然有效。
+  // 在修改循环入口前生成试算路径，保留匹配时的 PHI 前驱以读取初值。
   auto* certified = reduction.byte_offset == nullptr
                         ? EmitTrial(reduction, dispatch, ReductionRange::Certified)
                         : nullptr;
-  auto* scanned = EmitTrial(reduction, dispatch, ReductionRange::Scan);
+  auto* scanned =
+      reduction.product ? nullptr : EmitTrial(reduction, dispatch, ReductionRange::Scan);
   llvm::IRBuilder<> guard(old_entry);
   auto* distance = guard.CreateSub(reduction.bound, start);
   auto* nonempty = guard.CreateICmpULT(start, reduction.bound);
@@ -579,6 +610,17 @@ void EmitTrials(const ArrayReduction& reduction) {
     return;
   }
   auto* narrow = HasNonnegative31ArrayRange(select, reduction.array);
+  if (reduction.product) {
+    // 距离和终点均在 uint32 长度内，权重上界的乘积不会超出 uint64。
+    // 每项非负且权重至多为终点，用正向余量同时证明乘法和所有求和前缀安全。
+    auto* weight = select.CreateMul(distance, reduction.bound);
+    auto* fits = select.CreateICmpULE(weight, WeightedPrefixBudget(select, initial));
+    select.CreateCondBr(select.CreateAnd(narrow, fits), certified, header);
+    reduction.index->addIncoming(start, dispatch);
+    reduction.total->addIncoming(initial, dispatch);
+    return;
+  }
+  // 总项数不超过 uint32 length 加一个初值，31 位非负项的全部 int64 前缀均安全。
   auto* safe_initial =
       select.CreateICmpULE(initial, select.getInt64(runtime::internal::kNonnegative31Mask));
   select.CreateCondBr(select.CreateAnd(narrow, safe_initial), certified, scanned);

@@ -60,9 +60,19 @@ Result<void> UnicodeArray(HandleScope& scope,
     return std::unexpected(Error::FromStatus(type.error()));
   }
   const runtime::RootRange type_root(heap, std::span(&*type, 1));
-  const auto length = runtime::ExecuteBuiltin(
-      builtin == Builtin::StringCodePoints ? Builtin::StringLength : Builtin::StringGraphemeLength,
-      std::span(&text, 1), heap);
+  if (builtin == Builtin::StringCodePoints) {
+    if (!text.IsString()) {
+      return std::unexpected(Error::FromStatus(ExecutionStatus::TypeError));
+    }
+    auto* points = heap.AllocateCodePoints(*type->array, *text.AsString());
+    if (points == nullptr) {
+      return std::unexpected(Error::FromStatus(ExecutionStatus::OutOfMemory));
+    }
+    StoreHostResult(heap, output, runtime::Value::Object(points));
+    return {};
+  }
+  const auto length = runtime::ExecuteBuiltin(Builtin::StringGraphemeLength, std::span(&text, 1),
+                                               heap);
   if (!length) {
     return std::unexpected(Error::FromStatus(length.error()));
   }
@@ -94,7 +104,7 @@ Result<void> ExecuteHostBuiltin(HandleScope& scope,
     const runtime::ArrayLayout* layout = nullptr;
     runtime::TypeConstraint contract;
     std::optional<runtime::RootRange> type_root;
-    if (HasRegExpArrayLayout(builtin)) {
+    if (HasBuiltinResultArrayLayout(builtin)) {
       const auto type = OutputArrayType(isolate, builtin);
       if (!type) {
         return std::unexpected(Error::FromStatus(type.error()));

@@ -1246,6 +1246,8 @@ non-nullness of the declared type. Access to members of a more specific nominal
 type requires a type test or cast. Reassignment invalidates dependent condition
 aliases. Calls and `await` invalidate facts about mutable captures. Proofs do
 not cross closure bodies or acquire guarantees from virtual implementations.
+See [nullable types](language_basics.md#nullable-types) for the effects of
+assignments, calls and suspension on flow facts.
 
 ## Generic calls and shared constraints
 

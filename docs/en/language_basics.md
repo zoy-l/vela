@@ -80,15 +80,15 @@ An array literal may use its expected element type, including null elements.
 
 Non-null checks promote local variables and parameters on applicable paths.
 The analysis understands `== null`, `!= null`, operand reversal, logical
-negation, short-circuit `&&`/`||`, and guard returns. Local `let` and `const`
-initializers follow the same rule as later assignments: a statically non-null
-value establishes a non-null fact; a nullable or dynamic value cannot prove it.
-An assignment replaces the previous fact. Calls that may modify a captured mutable
-local invalidate its fact. Promotion does not change the declared type, so an
-`int?` local can still be assigned null and can still use `??`.
-Captured locals without assignments preserve their facts across calls. Mutable
-captures share storage; owner assignments also invalidate captured facts across
-calls and suspension because an asynchronous closure can resume after them.
+negation, short-circuit `&&`/`||`, and guard returns. A statically non-null
+initializer or assignment establishes a flow fact, and each assignment
+replaces the previous fact. The declared type stays the same, so an `int?`
+local still accepts null and supports `??`.
+
+Facts for captured locals survive calls and suspension when the binding has no
+assignments. Assignments anywhere in the lexical scope invalidate the facts at
+those boundaries. Mutable captures share storage, so an assignment in the owning
+function can affect an asynchronous closure before it resumes.
 Branches intersect facts at joins. Loops and switches conservatively discard
 facts for locals they may write. Loop backedges and continue paths cannot
 reuse a fact that a previous iteration could invalidate.

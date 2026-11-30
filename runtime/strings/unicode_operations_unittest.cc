@@ -2,12 +2,13 @@
 #include <cstdint>
 #include <expected>
 #include <string>
-#include <tuple>
+#include <string_view>
 
 #include "gtest/gtest.h"
 
 #include "base/builtin.h"
 #include "base/execution_status.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/strings/string.h"
@@ -18,7 +19,7 @@
 namespace vela::runtime {
 namespace {
 
-class UnicodeDestinationTest : public testing::TestWithParam<std::tuple<Builtin, std::uint32_t>> {};
+class UnicodeDestinationTest : public testing::TestWithParam<std::uint32_t> {};
 
 TEST_P(UnicodeDestinationTest, RejectsWrongLengthBeforeChangingAnyElement) {
   Isolate isolate(1);
@@ -26,28 +27,56 @@ TEST_P(UnicodeDestinationTest, RejectsWrongLengthBeforeChangingAnyElement) {
   std::array<Value, 2> arguments;
   RootRange roots(heap, arguments.data(), arguments.size());
   arguments.front() = Value::String(heap.AllocateString("aé"));
-  const auto [builtin, length] = GetParam();
-  const auto kind = builtin == Builtin::StringCodePoints ? ValueKind::Integer : ValueKind::String;
-  const auto* layout = isolate.CreateArrayLayout({.element = {.kind = kind}});
+  const auto length = GetParam();
+  const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::String}});
   auto* array = heap.AllocateArray(*layout, length);
   ASSERT_NE(array, nullptr);
   arguments.back() = Value::Object(array);
-  EXPECT_EQ(ExecuteUnicodeBuiltin(builtin, arguments, heap),
+  EXPECT_EQ(ExecuteUnicodeBuiltin(Builtin::StringGraphemes, arguments, heap),
             std::unexpected(ExecutionStatus::TypeError));
   const auto first = heap.GetElement(*array, 0);
   ASSERT_TRUE(first);
-  if (builtin == Builtin::StringCodePoints) {
-    EXPECT_EQ(first->AsInteger(), 0);
-  } else {
-    EXPECT_TRUE(first->IsNull());
-  }
+  EXPECT_TRUE(first->IsNull());
 }
 
 INSTANTIATE_TEST_SUITE_P(ShortAndLong,
                          UnicodeDestinationTest,
-                         testing::Combine(testing::Values(Builtin::StringCodePoints,
-                                                          Builtin::StringGraphemes),
-                                          testing::Values(std::uint32_t{1}, std::uint32_t{3})));
+                         testing::Values(std::uint32_t{1}, std::uint32_t{3}));
+
+TEST(UnicodeOperationsTest, CodePointSnapshotsPublishIndependentCertifiedArrays) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  std::array<Value, 3> values;
+  const RootRange roots(heap, values.data(), values.size());
+  constexpr char kText[] = "a\0中😀!";
+  auto* text = heap.AllocateString(std::string_view(kText, sizeof(kText) - 1U));
+  ASSERT_NE(text, nullptr);
+  values.front() = Value::String(text);
+  const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::Integer}});
+  auto* first = heap.AllocateCodePoints(*layout, *text);
+  ASSERT_NE(first, nullptr);
+  values[1] = Value::Object(first);
+  auto* second = heap.AllocateCodePoints(*layout, *text);
+  ASSERT_NE(second, nullptr);
+  values.back() = Value::Object(second);
+  heap.Collect();
+
+  constexpr std::array<std::int64_t, 5> kPoints{'a', 0, 0x4E2D, 0x1F600, '!'};
+  for (auto* array : {first, second}) {
+    EXPECT_EQ(heap.ArrayLength(*array), kPoints.size());
+    EXPECT_EQ(internal::ArrayBuffer(*array).integer_range,
+              internal::IntegerArrayRange::Nonnegative31);
+    for (std::uint32_t index = 0; index < kPoints.size(); ++index) {
+      const auto point = heap.GetElement(*array, index);
+      ASSERT_TRUE(point);
+      EXPECT_EQ(point->AsInteger(), kPoints[index]);
+    }
+  }
+  ASSERT_TRUE(heap.SetElement(*first, 0, Value::Integer(-1)));
+  const auto unchanged = heap.GetElement(*second, 0);
+  ASSERT_TRUE(unchanged);
+  EXPECT_EQ(unchanged->AsInteger(), 'a');
+}
 
 TEST(UnicodeOperationsTest, GraphemeSliceUsesClusterBoundariesAndValidatesEnd) {
   Heap heap;

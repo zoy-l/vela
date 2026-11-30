@@ -103,6 +103,17 @@ llvm::Value* MakeOptional(Builder& builder,
                           const SourceType& type);
 void MarkInvariant(llvm::LoadInst& load);
 void SetTypedArguments(std::span<llvm::Function* const> entries, const ir::Function& source);
+struct NativeStackReservation final {
+  std::size_t additional_frames = 0;
+  std::uint64_t bytes = 0;
+};
+struct NativeStackState final {
+  llvm::Value* depth = nullptr;
+  llvm::Value* limit_address = nullptr;
+};
+llvm::Value* HasNativeStackBudget(Builder& builder,
+                                  NativeStackState stack,
+                                  NativeStackReservation reservation = {});
 llvm::Value* NativeRequestAddress(Builder& builder, llvm::Value* control);
 llvm::Value* LoadNativeRequestBits(Builder& builder, llvm::Value* requests_address);
 llvm::Value* LoadNativeRequests(Builder& builder, llvm::Value* control);
