@@ -717,12 +717,14 @@ void Future::ObserveAdditionalManagedAwait(ManagedFutureAwait& await) const {
   } else if (state.first_awaiter == nullptr && state.waiters.empty()) {
     state.first_awaiter = &await;
   } else {
-    state.waiters.push_back({.callback = {},
-                             .references = {},
-                             .context = {},
-                             .run = {},
-                             .subscription = {},
-                             .managed = &await});
+    state.waiters.push_back({
+        .callback = {},
+        .references = {},
+        .context = {},
+        .run = {},
+        .subscription = {},
+        .managed = &await,
+    });
   }
 }
 
@@ -811,9 +813,11 @@ std::expected<void, FutureCompletionError> Future::Complete(::vela::runtime::Val
 
 std::expected<void, FutureCompletionError> Future::CompleteInteger(std::int64_t value) {
   if (local_isolate_ == nullptr) [[unlikely]] {
-    return Settle({.state = FutureState::Succeeded,
-                   .value = ::vela::runtime::Value::Integer(value),
-                   .diagnostic = {}});
+    return Settle({
+        .state = FutureState::Succeeded,
+        .value = ::vela::runtime::Value::Integer(value),
+        .diagnostic = {},
+    });
   }
   if (rooting_ == Rooting::LocalSucceeded) {
     return std::unexpected(FutureCompletionError::AlreadyCompleted);

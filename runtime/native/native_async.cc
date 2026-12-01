@@ -110,6 +110,11 @@ struct AwaitSource final {
   Future* future = nullptr;
 };
 
+AwaitSource DecodeAwaitSource(const NativeValue& source) {
+  const auto value = DecodeNativeValue(source);
+  return {.value = value, .future = AsFuture(value)};
+}
+
 class SuspendedFrameRegistration final {
  public:
   SuspendedFrameRegistration(FutureScheduler& scheduler, std::size_t bytes) noexcept
@@ -786,11 +791,9 @@ extern "C" std::uint8_t vela_native_v1_suspend(NativeExecution* execution,
                                                std::uint64_t count,
                                                std::uint64_t capacity,
                                                NativeValue* result) {
-  const auto input = DecodeNativeValue(*source);
   return StoreNativeResult(
-      result,
-      Suspend(*execution, function, {.entry = entry, .instruction = instruction},
-              {.value = input, .future = AsFuture(input)}, std::span(saved, count), capacity));
+      result, Suspend(*execution, function, {.entry = entry, .instruction = instruction},
+                      DecodeAwaitSource(*source), std::span(saved, count), capacity));
 }
 
 extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* execution,
@@ -955,9 +958,7 @@ extern "C" void vela_native_v1_resuspend(NativeResumeState* state,
                                          const NativeValue* source,
                                          const NativeValue* saved,
                                          std::uint64_t count) {
-  const auto input = DecodeNativeValue(*source);
-  state->frame->Suspend(instruction, {.value = input, .future = AsFuture(input)},
-                        std::span(saved, count));
+  state->frame->Suspend(instruction, DecodeAwaitSource(*source), std::span(saved, count));
 }
 
 extern "C" std::uint8_t vela_native_v1_resume_return(NativeExecution* execution,

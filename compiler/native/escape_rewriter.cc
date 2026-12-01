@@ -398,9 +398,9 @@ bool IsSmallIntegerArray(const ir::Program& program, const ir::Instruction& inst
 }
 
 std::optional<std::size_t> ScalarArraySlot(std::span<const ir::Instruction> code,
+                                           std::size_t size,
                                            const ir::RegisterFlow& flow,
-                                           ir::RegisterId index,
-                                           std::size_t size) {
+                                           ir::RegisterId index) {
   const auto origin = flow.OriginDefinition(index);
   if (!origin || code[*origin].opcode != Opcode::LoadInt) {
     return std::nullopt;
@@ -437,17 +437,60 @@ std::optional<std::vector<ScalarArrayUse>> PlanScalarArray(std::span<const ir::I
       return std::nullopt;
     }
     const auto slot =
-        ScalarArraySlot(code, flow, reading ? instruction.rhs : instruction.lhs, size);
+        ScalarArraySlot(code, size, flow, reading ? instruction.rhs : instruction.lhs);
     if (!slot || (reading && !initialized[*slot])) {
       return std::nullopt;
     }
     initialized[*slot] = true;
-    edits.push_back(
-        {.instruction = use.instruction,
-         .action = reading ? ScalarArrayUse::Action::Read : ScalarArrayUse::Action::Write,
-         .slot = *slot});
+    edits.push_back({
+        .instruction = use.instruction,
+        .action = reading ? ScalarArrayUse::Action::Read : ScalarArrayUse::Action::Write,
+        .slot = *slot,
+    });
   }
   return edits;
+}
+
+void RewriteScalarArrayUses(
+    EscapePlan& plan,
+    std::span<const std::pair<std::size_t, std::vector<ScalarArrayUse>>> arrays) {
+  auto& function = plan.function.Rewrite();
+  auto& code = function.instructions;
+  auto original = std::exchange(code, {});
+  auto origins = std::exchange(plan.origins, {});
+  std::vector<std::uint8_t> discarded(original.size());
+  for (const auto& [allocation, edits] : arrays) {
+    discarded[allocation] = 1;
+    const auto first = function.register_count;
+    const auto count = static_cast<ir::RegisterId>(original[allocation].immediate);
+    function.register_count += count;
+    function.value_types.insert(function.value_types.end(), count,
+                                {
+                                    .kind = frontend::TypeDescriptor::Kind::Int,
+                                    .name = frontend::kIntTypeName,
+                                });
+    for (const auto& edit : edits) {
+      const auto slot = first + static_cast<ir::RegisterId>(edit.slot);
+      auto& instruction = original[edit.instruction];
+      if (edit.action == ScalarArrayUse::Action::Discard) {
+        discarded[edit.instruction] = 1;
+      } else {
+        const auto read = edit.action == ScalarArrayUse::Action::Read;
+        instruction = {
+            .opcode = Opcode::Move,
+            .dst = read ? instruction.dst : slot,
+            .lhs = read ? slot : instruction.rhs,
+            .location = instruction.location,
+        };
+      }
+    }
+  }
+  for (std::size_t index = 0; index < original.size(); ++index) {
+    if (discarded[index] == 0) {
+      code.push_back(std::move(original[index]));
+      plan.origins.push_back(origins[index]);
+    }
+  }
 }
 
 }  // namespace
@@ -478,39 +521,9 @@ void ScalarReplaceAsyncArrays(EscapePlan& plan, const ir::Program& program) {
   if (arrays.empty()) {
     return;
   }
+  RewriteScalarArrayUses(plan, arrays);
   auto& function = plan.function.Rewrite();
   auto& code = function.instructions;
-  auto original = std::exchange(code, {});
-  auto origins = std::exchange(plan.origins, {});
-  std::vector<std::uint8_t> discarded(original.size());
-  for (const auto& [allocation, edits] : arrays) {
-    discarded[allocation] = 1;
-    const auto first = function.register_count;
-    const auto count = static_cast<ir::RegisterId>(original[allocation].immediate);
-    function.register_count += count;
-    function.value_types.insert(
-        function.value_types.end(), count,
-        {.kind = frontend::TypeDescriptor::Kind::Int, .name = frontend::kIntTypeName});
-    for (const auto& edit : edits) {
-      const auto slot = first + static_cast<ir::RegisterId>(edit.slot);
-      auto& instruction = original[edit.instruction];
-      if (edit.action == ScalarArrayUse::Action::Discard) {
-        discarded[edit.instruction] = 1;
-      } else {
-        const auto read = edit.action == ScalarArrayUse::Action::Read;
-        instruction = {.opcode = Opcode::Move,
-                       .dst = read ? instruction.dst : slot,
-                       .lhs = read ? slot : instruction.rhs,
-                       .location = instruction.location};
-      }
-    }
-  }
-  for (std::size_t index = 0; index < original.size(); ++index) {
-    if (discarded[index] == 0) {
-      code.push_back(std::move(original[index]));
-      plan.origins.push_back(origins[index]);
-    }
-  }
   // await 切开局部副本传播。单定义整数及其副本跨该边界仍有同一个来源。
   const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
   const auto values = ir::AnalyzeRegisterFlow(function, accesses);

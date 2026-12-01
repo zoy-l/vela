@@ -624,7 +624,7 @@ class Heap final {
   template <class T>
   [[nodiscard]] HeapObject* AllocateNativeObject(ObjectKind kind, T payload) noexcept;
   [[nodiscard]] HeapObject* AllocateFutureObject(ObjectKind kind, Future&& future) noexcept;
-  enum class FutureStorage : std::uint32_t { Plain, Frame, CompleterView };
+  enum class FutureStorage : std::uint8_t { Plain, Frame, CompleterView };
   [[nodiscard]] static bool IsCompleterView(const HeapObject& object) noexcept {
     return object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::CompleterView);
   }

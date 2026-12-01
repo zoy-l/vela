@@ -112,6 +112,9 @@ failure boundaries, and [Development Workflow](development_workflow.md) for exec
   comparisons.
 - Preserve externally fixed native ABI and LLVM override signatures. Keep parameter roles explicit
   in generated C entries and ORC callbacks; use strong types in internal interfaces.
+- `performance-enum-size` excludes only `runtime::NativeAwaitCompletion`: its 32-bit representation
+  is the `completion` field in the LLVM `await.plan` ABI. Keep the generated and C++ field widths
+  identical; ordinary internal enums still use the smallest suitable underlying type.
 - Centralize protocol keys shared between modules as `inline constexpr std::string_view` constants.
   Use `inline constexpr const char*` initialized from a string literal for LLVM loop metadata
   names consumed by its C-string interface, which requires a terminating NUL.

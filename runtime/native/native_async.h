@@ -6,6 +6,7 @@
 #include <span>
 
 #include "base/execution_status.h"
+#include "runtime/async/future.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 #include "runtime/value/value.h"
@@ -24,6 +25,7 @@ struct NativeResumeState final {
 };
 using NativeResumeEntry = std::uint8_t (*)(NativeExecution*, NativeResumeState*) noexcept;
 
+// completion 保持 32 位，与生成的 LLVM await.plan 的 i32 字段一致。
 enum class NativeAwaitCompletion : std::uint32_t { Resume, ConstantInteger };
 
 struct NativeManagedAwaitPlan final {

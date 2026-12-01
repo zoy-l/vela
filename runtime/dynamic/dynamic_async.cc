@@ -15,7 +15,6 @@
 #include "runtime/isolate/isolate.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
-#include "runtime/value/value_operations.h"
 
 namespace vela::runtime {
 namespace {
