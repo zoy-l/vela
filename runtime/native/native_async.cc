@@ -30,6 +30,7 @@
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
+#include "runtime/native/native_program_state.h"
 #include "runtime/native/native_stack.h"
 #include "runtime/native/native_version.h"
 #include "runtime/value/object.h"
@@ -104,6 +105,11 @@ struct SuspensionPoint final {
   std::uint32_t instruction = 0;
 };
 
+struct AwaitSource final {
+  Value value;
+  Future* future = nullptr;
+};
+
 class SuspendedFrameRegistration final {
  public:
   SuspendedFrameRegistration(FutureScheduler& scheduler, std::size_t bytes) noexcept
@@ -160,9 +166,11 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
     NativeExecution execution(instance);
     NativeResumeState state{
         .saved = Saved().data(),
-        .completion = &completion,
+        .failure = completion.state == FutureState::Failed ? &completion : nullptr,
         .frame = this,
         .instruction = point_.instruction,
+        .output = &result(),
+        .value = completion.value,
     };
     const auto status = static_cast<ExecutionStatus>(point_.entry(&execution, &state));
     if (status == ExecutionStatus::Returned) {
@@ -175,8 +183,8 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
     }
   }
 
-  void Suspend(std::uint32_t instruction, Value source, std::span<const NativeValue> saved) {
-    Save(instruction, source, saved);
+  void Suspend(std::uint32_t instruction, AwaitSource source, std::span<const NativeValue> saved) {
+    Save(instruction, source.value, saved);
     // 别名共享持有激活及其固定 vector，排队的 RootRange 始终指向同一存储。
     // 激活只保存 Future 的托管指针，不能反向持有强 Future 句柄形成 C++ 所有权环。
     std::shared_ptr<std::vector<Value>> references(shared_from_this(), &values_);
@@ -186,11 +194,11 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
     }
     // references 已覆盖回调执行期，回调借用激活，无需重复持有同一个控制块。
     auto resume = [this](const FutureResult& completion) { Resume(completion); };
-    if (const auto* future = AsFuture(source); future != nullptr) {
+    if (const auto* future = source.future; future != nullptr) {
       // 当前激活和排队监听器覆盖源对象的借用期，无需额外创建宿主根句柄。
       future->ObserveResult(resume, std::move(references));
     } else {
-      RootFutureValue(*isolate_, source).ObserveResult(resume, std::move(references));
+      RootFutureValue(*isolate_, source.value).ObserveResult(resume, std::move(references));
     }
   }
 
@@ -324,7 +332,7 @@ class IntegerFieldSleep final {
 
   void Start(HeapObject& output) {
     auto& scheduler = isolate_->scheduler();
-    if (scheduler.CanPostUnscopedTimer()) {
+    if (scheduler.IsUnscoped()) {
       scheduler.PostManagedImmediateTimer(output, &Fire, &Discard);
     } else {
       std::ignore =
@@ -556,7 +564,7 @@ class FoldedAsyncFrame final {
 std::expected<Value, ExecutionStatus> Suspend(NativeExecution& execution,
                                               std::uint32_t function,
                                               SuspensionPoint point,
-                                              Value source,
+                                              AwaitSource source,
                                               std::span<const NativeValue> saved,
                                               std::size_t capacity) {
   auto& isolate = execution.isolate();
@@ -574,6 +582,41 @@ std::expected<Value, ExecutionStatus> Suspend(NativeExecution& execution,
 
 }  // namespace
 
+ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() const {
+  auto& future = *Heap::GetFuture(*output);
+  if (plan->completion != NativeAwaitCompletion::ConstantInteger ||
+      future.local_isolate_ == nullptr || !input->succeeded_value()) {
+    return Completion::NeedsResume;
+  }
+  const auto& control = future.local_isolate_->native_control().state();
+  const auto limit = CachedNativeStackLimit(control);
+  if (control.requests->load(std::memory_order_relaxed) != 0 ||
+      limit == NativeControlState::kUnknownStackLimit ||
+      !HasNativeStackBudget(limit + plan->stack_reservation)) {
+    return Completion::NeedsResume;
+  }
+  std::ignore = future.CompleteInteger(plan->integer);
+  return Completion::Completed;
+}
+
+void ManagedFutureAwait::Resume() const {
+  auto& future = *Heap::GetFuture(*output);
+  const auto value = input->succeeded_value();
+  auto instance = NativeInstance::BorrowRooted(*program);
+  auto execution = NativeExecution::ResumeInScheduler(instance);
+  NativeResumeState state{
+      .saved = saved.data(),
+      .failure = value ? nullptr : &input->result(),
+      .instruction = DecodeNativeTracePosition(plan->position).instruction,
+      .output = &future,
+      .value = value.value_or(Value::Null()),
+  };
+  const auto status = static_cast<ExecutionStatus>(plan->resume(&execution, &state));
+  if (status != ExecutionStatus::Returned) [[unlikely]] {
+    std::ignore = PublishResumeFailure(execution, future, status);
+  }
+}
+
 std::expected<Value, ExecutionStatus> ExecuteNativeDynamicAsync(NativeExecution& execution,
                                                                 std::span<const Value> arguments) {
   const auto selector = arguments[3];
@@ -587,6 +630,23 @@ std::expected<Value, ExecutionStatus> ExecuteNativeDynamicAsync(NativeExecution&
   return ExecuteDynamicAsyncOperation(
       execution.isolate(), DescribeFutureCall(execution, operation, arguments),
       instance.layouts().types, NativeFutureCallbacks(instance), diagnostic);
+}
+
+extern "C" HeapObject* vela_native_v1_new_completer(NativeExecution* execution,
+                                                    std::uint32_t type) {
+  const auto* signature = execution->instance().layouts().types[type].signature;
+  return execution->isolate().heap().AllocateCompleter(signature);
+}
+
+extern "C" HeapObject* vela_native_v1_completer_future(NativeExecution* execution,
+                                                       HeapObject* producer) {
+  return execution->isolate().heap().AllocateCompleterView(*producer);
+}
+
+extern "C" std::uint8_t vela_native_v1_complete_integer(HeapObject* producer, std::int64_t value) {
+  const auto status = Heap::GetCompleter(*producer)->CompleteInteger(value);
+  return ToNativeStatus(status ? ExecutionStatus::Returned
+                               : FutureCompletionStatus(status.error()));
 }
 
 extern "C" std::uint8_t vela_native_v1_new_future(NativeExecution* execution,
@@ -726,9 +786,66 @@ extern "C" std::uint8_t vela_native_v1_suspend(NativeExecution* execution,
                                                std::uint64_t count,
                                                std::uint64_t capacity,
                                                NativeValue* result) {
+  const auto input = DecodeNativeValue(*source);
   return StoreNativeResult(
-      result, Suspend(*execution, function, {.entry = entry, .instruction = instruction},
-                      DecodeNativeValue(*source), std::span(saved, count), capacity));
+      result,
+      Suspend(*execution, function, {.entry = entry, .instruction = instruction},
+              {.value = input, .future = AsFuture(input)}, std::span(saved, count), capacity));
+}
+
+extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* execution,
+                                                       const NativeManagedAwaitPlan* plan,
+                                                       HeapObject* source,
+                                                       const NativeValue* saved,
+                                                       HeapObject** result) {
+  auto& isolate = execution->isolate();
+  auto& scheduler = isolate.scheduler();
+  const auto position = DecodeNativeTracePosition(plan->position);
+  Future* future = nullptr;
+  if (source != nullptr) {
+    future = Heap::GetFuture(*source);
+    if (future == nullptr) {
+      future = Heap::GetCompleter(*source);
+    }
+  }
+  if (!scheduler.IsUnscoped() || future == nullptr ||
+      !future->CanObserveManagedAwait(isolate, scheduler)) [[unlikely]] {
+    const SuspensionPoint point{.entry = plan->resume, .instruction = position.instruction};
+    const auto input = source == nullptr ? Value::Null() : Value::Object(source);
+    const auto output =
+        Suspend(*execution, position.function, point, {.value = input, .future = future},
+                std::span(saved, plan->saved), plan->saved);
+    if (!output) {
+      return ToNativeStatus(output.error());
+    }
+    *result = output->AsObject();
+    return ToNativeStatus(ExecutionStatus::Returned);
+  }
+  auto& heap = isolate.heap();
+  const auto* signature = AsyncResultType(*execution, position.function).signature;
+  auto* output = heap.AllocateManagedFutureFrame(
+      scheduler, *signature, ManagedFutureAwait::Bytes(plan->saved),
+      [&](HeapObject& anchor, ManagedFutureAwait& storage) {
+        const auto input = std::span(saved, plan->saved);
+        const auto destination = std::span(StorageAfter<Value>(storage), input.size());
+        for (std::size_t index = 0; index < input.size(); ++index) {
+          std::construct_at(&destination[index], DecodeNativeValue(input[index]));
+        }
+        std::construct_at(&storage, ManagedFutureAwait{
+                                        .output = &anchor,
+                                        .program = execution->instance().state().front().AsObject(),
+                                        .source = source,
+                                        .input = future,
+                                        .plan = plan,
+                                        .saved = destination,
+                                    });
+      });
+  if (output == nullptr) [[unlikely]] {
+    return ToNativeStatus(ExecutionStatus::OutOfMemory);
+  }
+  future->ObserveManagedAwait(*StorageAfter<ManagedFutureAwait>(*Heap::GetFuture(*output)));
+  *result = output;
+  return ToNativeStatus(ExecutionStatus::Returned);
 }
 
 extern "C" std::uint8_t vela_native_v1_suspend_sleep(NativeExecution* execution,
@@ -838,7 +955,9 @@ extern "C" void vela_native_v1_resuspend(NativeResumeState* state,
                                          const NativeValue* source,
                                          const NativeValue* saved,
                                          std::uint64_t count) {
-  state->frame->Suspend(instruction, DecodeNativeValue(*source), std::span(saved, count));
+  const auto input = DecodeNativeValue(*source);
+  state->frame->Suspend(instruction, {.value = input, .future = AsFuture(input)},
+                        std::span(saved, count));
 }
 
 extern "C" std::uint8_t vela_native_v1_resume_return(NativeExecution* execution,
@@ -846,7 +965,7 @@ extern "C" std::uint8_t vela_native_v1_resume_return(NativeExecution* execution,
                                                      std::uint32_t function,
                                                      const NativeValue* payload) {
   const auto value = DecodeNativeValue(*payload);
-  auto& result = state->frame->result();
+  auto& result = *state->output;
   auto* nested = AsFuture(value);
   // 直接返回 Future 时仍验证绑定，并保留语言规定的 adoption 边界。
   if (nested != nullptr) {
@@ -864,11 +983,15 @@ extern "C" std::uint8_t vela_native_v1_resume_return(NativeExecution* execution,
 extern "C" std::uint8_t vela_native_v1_resume_outcome(NativeExecution* execution,
                                                       NativeResumeState* state,
                                                       NativeValue* result) {
-  const auto& completion = *state->completion;
-  state->frame->ReleaseSaved();
-  return completion.state == FutureState::Succeeded
-             ? StoreNativeResult(result, completion.value)
-             : ToNativeStatus(execution->RestoreFutureError(completion));
+  if (state->frame != nullptr) {
+    state->frame->ReleaseSaved();
+  }
+  return state->failure == nullptr ? StoreNativeResult(result, state->value)
+                                   : ToNativeStatus(execution->RestoreFutureError(*state->failure));
+}
+
+extern "C" void vela_native_v1_resume_integer(NativeResumeState* state, std::int64_t value) {
+  std::ignore = state->output->CompleteInteger(value);
 }
 
 }  // namespace vela::runtime

@@ -217,12 +217,32 @@ HeapObject* Heap::AllocateFutureObject(ObjectKind kind, Future&& future) noexcep
   });
 }
 
-HeapObject* Heap::AllocateCompleter(Future future) noexcept {
-  return AllocateFutureObject(ObjectKind::Completer, std::move(future));
+void Heap::ReleaseFutureFrame(HeapObject& output) noexcept {
+  auto& future = *StorageAfter<Future>(output);
+  auto& frame = *StorageAfter<ManagedFutureAwait>(future);
+  output.auxiliary_length = static_cast<std::uint32_t>(FutureStorage::Plain);
+  future.SetFrameOwner(nullptr);
+  isolate_->scheduler().RemoveSuspendedFrame(ManagedFutureAwait::Bytes(frame.saved.size()));
+  std::destroy_at(&frame);
 }
 
-Future* Heap::GetCompleter(HeapObject& object) noexcept {
-  return object.kind == ObjectKind::Completer ? StorageAfter<Future>(object) : nullptr;
+HeapObject* Heap::AllocateCompleter(const TypeSignature* signature) noexcept {
+  assert(isolate_ != nullptr);
+  auto& isolate = *isolate_;
+  return AllocateObject(
+      ObjectKind::Completer, sizeof(HeapObject) + sizeof(Future), [&](HeapObject& object) {
+        ::new (StorageAfter<Future>(object)) Future(isolate, isolate.scheduler(), std::nullopt);
+        object.SetTypeMetadata(signature);
+      });
+}
+
+HeapObject* Heap::AllocateCompleterView(HeapObject& producer) noexcept {
+  return AllocateObject(
+      ObjectKind::Future, sizeof(HeapObject) + sizeof(HeapObject*), [&](HeapObject& object) {
+        std::construct_at(StorageAfter<HeapObject*>(object), &producer);
+        object.SetTypeMetadata(producer.future_signature());
+        object.auxiliary_length = static_cast<std::uint32_t>(FutureStorage::CompleterView);
+      });
 }
 
 HeapObject* Heap::AllocateTimer(Timer timer) noexcept {
@@ -396,7 +416,9 @@ void Heap::AppendExternalRoots(std::vector<ExternalResourceInfo>& result) const 
 void Heap::MarkRoots() noexcept {
   local_handles_.Trace();
   if (isolate_ != nullptr) {
-    isolate_->scheduler().TraceManagedTimers(*this);
+    const auto& scheduler = isolate_->scheduler();
+    scheduler.TraceManagedTimers(*this);
+    scheduler.TraceManagedMicrotasks(*this);
   }
   for (auto* frame = native_stack_roots_; frame != nullptr; frame = frame->previous) {
     for (const Value value : std::span(frame->values, frame->count)) {
@@ -473,9 +495,10 @@ void Heap::TraceMarkedObject(HeapObject& object) noexcept {
       return;
     }
   } else if (IsLeafObject(object.kind) ||
-             (object.kind == ObjectKind::Future &&
-              StorageAfter<Future>(object)->local_isolate_ != nullptr)) {
-    // 局部 Future 载荷只含整数或未发布的结果，原生激活拥有自己的根。
+             (object.kind == ObjectKind::Future && object.auxiliary_length == 0 &&
+              StorageAfter<Future>(object)->local_isolate_ != nullptr &&
+              StorageAfter<Future>(object)->local_awaiter_ == nullptr)) {
+    // 只含标量状态的 Future 无需进入灰队列。
     return;
   }
   object.gray_next = gray_;
@@ -511,9 +534,23 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
       return;
     }
     case ObjectKind::Future:
-    case ObjectKind::Completer:
-      StorageAfter<Future>(object)->Trace(*this);
+    case ObjectKind::Completer: {
+      if (IsCompleterView(object)) {
+        MarkObject(CompleterViewOwner(object));
+        return;
+      }
+      const auto& future = *StorageAfter<Future>(object);
+      future.Trace(*this);
+      if (object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::Frame)) {
+        const auto& frame = *StorageAfter<ManagedFutureAwait>(future);
+        MarkObject(*frame.program);
+        MarkObject(*frame.source);
+        for (const auto value : frame.saved) {
+          MarkValue(value);
+        }
+      }
       return;
+    }
     case ObjectKind::Exception:
       MarkObject(*ExceptionData::From(object).payload);
       return;
@@ -610,13 +647,13 @@ Heap::Allocation Heap::AllocateBlock(BlockClass block) noexcept {
 }
 
 void* Heap::AcquireBlockStorage(BlockClass block) noexcept {
-  return block.index < kSizeClasses.size() ? AllocatePooledBlock(block.index)
+  return block.index < kSizeClasses.size() ? AllocatePooledBlock(block)
                                            : AllocateLargeBlock(block.bytes);
 }
 
 void Heap::ReleaseBlockStorage(void* storage, BlockClass block) noexcept {
   if (block.index < kSizeClasses.size()) {
-    ReleasePooledBlock(storage, block.index);
+    ReleasePooledBlock(storage, block);
   } else {
     ReleaseLargeBlock(storage, block.bytes);
   }
@@ -674,90 +711,110 @@ std::size_t Heap::BlockCapacity(std::size_t class_index) noexcept {
   return kCapacities[class_index];
 }
 
-void* Heap::AllocatePooledBlock(std::size_t class_index) noexcept {
-  const auto block_size = kSizeClasses[class_index];
-  const auto page_storage = [](BlockPage* page) {
-    return std::span(std::as_writable_bytes(std::span(page, 1)).data(),
-                     internal::kHeapBlockPageBytes);
-  };
-  auto& available = available_pages_[class_index];
-  auto* page = available;
-  if (page == nullptr) {
-    const auto initial_bytes = CommittedHeapPageBytes(sizeof(BlockPage) + block_size);
-    page = empty_pages_[class_index];
-    if (page != nullptr) {
-      internal::UnlinkIntrusive(*page, &BlockPage::next, &BlockPage::previous_link);
-      // 空页已经没有任何存活槽。丢弃旧空闲链并退还尾部提交，新的小工作集从页首开始。
-      page->free_blocks = nullptr;
-      page->initialized = 0;
-      if (page->committed > initial_bytes) {
-        const auto unused = page->committed - initial_bytes;
-        const auto tail = page_storage(page).subspan(initial_bytes);
-        internal::DecommitHeapBlockPage(tail.data(), unused);
-        page->committed = initial_bytes;
-        committed_bytes_ -= unused;
-      }
-    } else {
-      auto* memory = internal::ReserveHeapBlockPage();
+[[clang::noinline]] Heap::BlockPage* Heap::OpenBlockPage(BlockClass block) noexcept {
+  const auto initial_bytes = CommittedHeapPageBytes(sizeof(BlockPage) + block.bytes);
+  auto* page = empty_pages_[block.index];
+  if (page != nullptr) {
+    internal::UnlinkIntrusive(*page, &BlockPage::next, &BlockPage::previous_link);
+    // 空页不含活槽；重新开放已提交前缀，按新工作集逐步提交尾部。
+    page->free_blocks = nullptr;
+    page->initialized = 0;
+    if (page->committed > initial_bytes) {
+      const auto unused = page->committed - initial_bytes;
+      const auto storage =
+          std::span(std::as_writable_bytes(std::span(page, 1)).data(), page->committed);
+      internal::DecommitHeapBlockPage(storage.subspan(initial_bytes).data(), unused);
+      page->committed = initial_bytes;
+      committed_bytes_ -= unused;
+    }
+  } else {
+    auto* memory = internal::ReserveHeapBlockPage();
+    if (memory == nullptr) {
+      return nullptr;
+    }
+    if (internal::CommitHeapBlockPage(memory, initial_bytes) !=
+        internal::HeapPageCommit::Committed) {
+      internal::ReleaseHeapBlockPage(memory);
+      return nullptr;
+    }
+    page = std::construct_at(static_cast<BlockPage*>(memory));
+    page->committed = initial_bytes;
+    committed_bytes_ += initial_bytes;
+  }
+  internal::PrependIntrusive(*page, available_pages_[block.index], &BlockPage::next,
+                             &BlockPage::previous_link);
+  return page;
+}
+
+[[clang::noinline]] void* Heap::ExtendBlockPage(BlockPage& page,
+                                                std::size_t offset,
+                                                std::size_t size) noexcept {
+  // 批量增长提交前缀，避免密集分配逐个触发同一池页的系统调用。
+  constexpr auto page_bytes = internal::kHeapBlockPageBytes;
+  const auto growth = std::min(page.committed * 2U, page_bytes);
+  const auto committed = std::max(CommittedHeapPageBytes(offset + size), growth);
+  const auto extra_bytes = committed - page.committed;
+  const auto storage = std::span(std::as_writable_bytes(std::span(&page, 1)).data(), page_bytes);
+  const auto tail = storage.subspan(page.committed, extra_bytes);
+  if (internal::CommitHeapBlockPage(tail.data(), tail.size()) !=
+      internal::HeapPageCommit::Committed) {
+    return nullptr;
+  }
+  page.committed = committed;
+  committed_bytes_ += extra_bytes;
+  return storage.subspan(offset).data();
+}
+
+void* Heap::AllocatePooledBlock(BlockClass block) noexcept {
+  auto* page = available_pages_[block.index];
+  if (page == nullptr) [[unlikely]] {
+    page = OpenBlockPage(block);
+    if (page == nullptr) {
+      return nullptr;
+    }
+  }
+  const auto block_size = block.bytes;
+  void* memory = nullptr;
+  if (auto* free = page->free_blocks) {
+    page->free_blocks = free->next;
+    memory = free;
+    std::destroy_at(free);
+  } else {
+    const auto offset = sizeof(BlockPage) + (page->initialized * block_size);
+    const auto committed = page->committed;
+    if (offset + block_size > committed) [[unlikely]] {
+      memory = ExtendBlockPage(*page, offset, block_size);
       if (memory == nullptr) {
         return nullptr;
       }
-      if (internal::CommitHeapBlockPage(memory, initial_bytes) !=
-          internal::HeapPageCommit::Committed) {
-        internal::ReleaseHeapBlockPage(memory);
-        return nullptr;
-      }
-      page = std::construct_at(static_cast<BlockPage*>(memory));
-      page->committed = initial_bytes;
-      committed_bytes_ += initial_bytes;
+    } else {
+      const auto storage = std::span(std::as_writable_bytes(std::span(page, 1)).data(), committed);
+      memory = storage.subspan(offset).data();
     }
-    internal::PrependIntrusive(*page, available, &BlockPage::next, &BlockPage::previous_link);
-  }
-  void* memory = nullptr;
-  if (auto* block = page->free_blocks) {
-    page->free_blocks = block->next;
-    memory = block;
-    std::destroy_at(block);
-  } else {
-    const auto storage = page_storage(page);
-    const auto required_bytes = sizeof(BlockPage) + ((page->initialized + 1U) * block_size);
-    if (required_bytes > page->committed) [[unlikely]] {
-      // 批量增长提交前缀，避免密集分配逐个触发同一池页的系统调用。
-      const auto growth = std::min(page->committed * 2U, internal::kHeapBlockPageBytes);
-      const auto committed = std::max(CommittedHeapPageBytes(required_bytes), growth);
-      const auto extra_bytes = committed - page->committed;
-      const auto tail = storage.subspan(page->committed, extra_bytes);
-      if (internal::CommitHeapBlockPage(tail.data(), tail.size()) !=
-          internal::HeapPageCommit::Committed) {
-        return nullptr;
-      }
-      page->committed = committed;
-      committed_bytes_ += extra_bytes;
-    }
-    memory = storage.subspan(sizeof(BlockPage) + (page->initialized * block_size)).data();
     ++page->initialized;
   }
   ++page->used;
   pooled_live_bytes_ += block_size;
-  if (page->used == BlockCapacity(class_index)) {
+  if (page->used == BlockCapacity(block.index)) [[unlikely]] {
     internal::UnlinkIntrusive(*page, &BlockPage::next, &BlockPage::previous_link);
   }
   return memory;
 }
 
-void Heap::ReleasePooledBlock(void* memory, std::size_t class_index) noexcept {
+void Heap::ReleasePooledBlock(void* memory, BlockClass block) noexcept {
   constexpr auto page_bytes = internal::kHeapBlockPageBytes;
-  pooled_live_bytes_ -= kSizeClasses[class_index];
+  pooled_live_bytes_ -= block.bytes;
+  const auto class_index = block.index;
   const auto address = std::bit_cast<std::uintptr_t>(memory) & ~(page_bytes - 1U);
   auto* page = std::bit_cast<BlockPage*>(address);
   const auto capacity = BlockCapacity(class_index);
-  if (page->used == capacity) {
+  if (page->used == capacity) [[unlikely]] {
     internal::PrependIntrusive(*page, available_pages_[class_index], &BlockPage::next,
                                &BlockPage::previous_link);
   }
   page->free_blocks = std::construct_at(static_cast<FreeBlock*>(memory), page->free_blocks);
   --page->used;
-  if (page->used == 0U) {
+  if (page->used == 0U) [[unlikely]] {
     internal::UnlinkIntrusive(*page, &BlockPage::next, &BlockPage::previous_link);
     internal::PrependIntrusive(*page, empty_pages_[class_index], &BlockPage::next,
                                &BlockPage::previous_link);
@@ -765,7 +822,8 @@ void Heap::ReleasePooledBlock(void* memory, std::size_t class_index) noexcept {
 }
 
 void Heap::ReleaseRaw(HeapObject& object) noexcept {
-  if (isolate_ != nullptr) {
+  if ((object.kind == ObjectKind::Instance || object.kind == ObjectKind::ReactiveList) &&
+      object.length != 0 && isolate_ != nullptr) {
     isolate_->reactivity().ForgetSources(object);
   }
   const auto block_size = object.allocation_size;
@@ -798,7 +856,12 @@ void Heap::ReleaseRaw(HeapObject& object) noexcept {
       break;
     case ObjectKind::Future:
     case ObjectKind::Completer: {
-      std::destroy_at(StorageAfter<Future>(object));
+      if (object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::Frame)) {
+        ReleaseFutureFrame(object);
+      }
+      if (!IsCompleterView(object)) {
+        std::destroy_at(StorageAfter<Future>(object));
+      }
       break;
     }
     case ObjectKind::Exception: {
@@ -844,20 +907,16 @@ Heap::BlockClass Heap::SelectBlockClass(std::size_t requested_size) noexcept {
   return {.bytes = kSizeClasses[class_index], .index = class_index};
 }
 
-bool Heap::ShouldCollect(std::size_t next_size) const noexcept {
-  return next_size > gc_threshold_ || allocated_bytes_ > gc_threshold_ - next_size;
-}
-
 bool Heap::CanAllocate(std::size_t bytes) const noexcept {
   return allocation_statistics_.count < allocation_count_limit_ && bytes <= allocation_limit_ &&
          allocated_bytes_ <= allocation_limit_ - bytes;
 }
 
-void Heap::MaybeCollect(std::size_t next_size) noexcept {
-  if (!IsCollecting() && ShouldCollect(next_size)) {
+void Heap::AdvanceAllocationCollection() noexcept {
+  if (!IsCollecting()) {
     StartCollection();
   }
-  if (IsCollecting() && gc_scheduling_ == GcScheduling::kAutomatic) {
+  if (gc_scheduling_ == GcScheduling::kAutomatic) {
     Step(kAutomaticWork);
   }
 }

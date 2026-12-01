@@ -89,4 +89,6 @@ struct EscapePlan final {
                                      NativeCodeTier tier = NativeCodeTier::Baseline,
                                      std::span<const std::optional<ir::ClassId>> borrowable = {});
 
+void ScalarReplaceAsyncArrays(EscapePlan& plan, const ir::Program& program);
+
 }  // namespace vela::compiler::native

@@ -59,6 +59,10 @@ struct alignas(std::max_align_t) Future::SharedState final {
     std::optional<ExecutionContext> context;
     std::shared_ptr<FutureTaskRun> run;
     std::weak_ptr<FutureObservation::State> subscription;
+    ManagedFutureAwait* managed = nullptr;
+    [[nodiscard]] bool IsVacant() const {
+      return managed == nullptr && !callback && subscription.expired();
+    }
   };
   void CancelWaiter(std::size_t index);
   void ReindexWaiters();
@@ -68,6 +72,8 @@ struct alignas(std::max_align_t) Future::SharedState final {
   FutureResult completion{.value = Value::Null(), .diagnostic = {}};
   enum class ErrorObservation : std::uint8_t { Unobserved, ReportedUnhandled, Observed };
   ErrorObservation error_observation = ErrorObservation::Unobserved;
+  ManagedFutureAwait* first_awaiter = nullptr;
+  HeapObject* frame_owner = nullptr;
   std::vector<Waiter> waiters;
   std::size_t cancelled_waiters = 0;
   FutureScheduler* scheduler = nullptr;
@@ -235,9 +241,7 @@ void Future::SharedState::CancelWaiter(std::size_t index) {
     return;
   }
   // 取消槽达到一半才稳定压缩，保留登记顺序，并把重复取消的成本摊到新增槽上。
-  std::erase_if(waiters, [](const Waiter& waiter) {
-    return !waiter.callback && waiter.subscription.expired();
-  });
+  std::erase_if(waiters, [](const Waiter& waiter) { return waiter.IsVacant(); });
   ReindexWaiters();
 }
 
@@ -300,7 +304,7 @@ void FutureScheduler::CloseRunFutures(FutureTaskRun& run) {
     // 先移交被撤销回调，再压缩索引；捕获对象的析构可能取消同一个 Future 的其它观察。
     std::vector<Future::SharedState::Waiter> retired;
     std::erase_if(state->waiters, [&run, &retired](Future::SharedState::Waiter& waiter) {
-      if (waiter.run.get() == &run || (!waiter.callback && waiter.subscription.expired())) {
+      if (waiter.run.get() == &run || waiter.IsVacant()) {
         retired.push_back(std::move(waiter));
         return true;
       }
@@ -379,6 +383,13 @@ void Future::SetSharedInteger(std::int64_t value) const noexcept {
   shared.completion_requested.store(true, std::memory_order_relaxed);
 }
 
+void Future::SetFrameOwner(HeapObject* owner) noexcept {
+  has_frame_ = owner != nullptr;
+  if (state_ != nullptr) {
+    state_->frame_owner = owner;
+  }
+}
+
 const std::shared_ptr<Future::SharedState>& Future::ShareState() const {
   if (local_isolate_ != nullptr) {
     auto& isolate = *local_isolate_;
@@ -386,6 +397,10 @@ const std::shared_ptr<Future::SharedState>& Future::ShareState() const {
     state_->scheduler = &isolate.scheduler();
     state_->heap = &isolate.heap();
     state_->root.Attach(isolate.heap());
+    state_->first_awaiter = std::exchange(local_awaiter_, nullptr);
+    if (has_frame_) {
+      state_->frame_owner = StorageAfter<ManagedFutureAwait>(*this)->output;
+    }
     if (rooting_ == Rooting::LocalSucceeded) {
       SetSharedInteger(local_integer_);
     } else if (rooting_ == Rooting::LocalObserved) {
@@ -463,6 +478,7 @@ Future& Future::operator=(const Future& other) {
 Future::Future(Future&& other) noexcept
     : state_(std::move(other.state_)),
       local_isolate_(std::exchange(other.local_isolate_, nullptr)),
+      local_awaiter_(std::exchange(other.local_awaiter_, nullptr)),
       local_integer_(other.local_integer_),
       rooting_(other.rooting_) {}
 
@@ -471,6 +487,7 @@ Future& Future::operator=(Future&& other) noexcept {
     Release();
     state_ = std::move(other.state_);
     local_isolate_ = std::exchange(other.local_isolate_, nullptr);
+    local_awaiter_ = std::exchange(other.local_awaiter_, nullptr);
     local_integer_ = other.local_integer_;
     rooting_ = other.rooting_;
   }
@@ -550,7 +567,9 @@ Future Future::Error(::vela::runtime::Value error, FutureScheduler* scheduler) {
 }
 
 void Future::Trace(Heap& heap) const noexcept {
-  if (state_ != nullptr) {
+  if (local_awaiter_ != nullptr) {
+    heap.MarkObject(*local_awaiter_->output);
+  } else if (state_ != nullptr) {
     TraceState(*state_, heap);
   }
 }
@@ -559,6 +578,9 @@ void Future::TraceState(const SharedState& initial, Heap& heap) noexcept {
   const auto* state = &initial;
   std::shared_ptr<SharedState> adopted;
   while (state != nullptr) {
+    if (state->frame_owner != nullptr) {
+      heap.MarkObject(*state->frame_owner);
+    }
     if (state->completion.state != FutureState::Pending) {
       heap.MarkValue(state->completion.value);
     }
@@ -567,7 +589,13 @@ void Future::TraceState(const SharedState& initial, Heap& heap) noexcept {
         heap.MarkValue(value);
       }
     }
+    if (const auto* awaiter = state->first_awaiter) {
+      heap.MarkObject(*awaiter->output);
+    }
     for (const auto& waiter : state->waiters) {
+      if (const auto* awaiter = waiter.managed) {
+        heap.MarkObject(*awaiter->output);
+      }
       if (waiter.references != nullptr) {
         for (const auto value : *waiter.references) {
           heap.MarkValue(value);
@@ -673,6 +701,31 @@ void Future::MarkObserved() const noexcept {
   }
 }
 
+bool Future::CanObserveSharedAwait(const FutureScheduler& scheduler) const noexcept {
+  return state_->scheduler == &scheduler && state_->heap != nullptr;
+}
+
+void Future::ObserveAdditionalManagedAwait(ManagedFutureAwait& await) const {
+  if (local_isolate_ != nullptr && rooting_ == Rooting::LocalSucceeded) {
+    local_isolate_->scheduler().PostManagedMicrotask(await);
+    return;
+  }
+  auto& state = *ShareState();
+  MarkObserved();
+  if (state.completion.state != FutureState::Pending) {
+    state.scheduler->PostManagedMicrotask(await);
+  } else if (state.first_awaiter == nullptr && state.waiters.empty()) {
+    state.first_awaiter = &await;
+  } else {
+    state.waiters.push_back({.callback = {},
+                             .references = {},
+                             .context = {},
+                             .run = {},
+                             .subscription = {},
+                             .managed = &await});
+  }
+}
+
 void Future::ObserveResult(absl::AnyInvocable<void(const FutureResult&)> callback,
                            std::shared_ptr<std::vector<::vela::runtime::Value>> references) const {
   auto& state = *ShareState();
@@ -751,14 +804,26 @@ void Future::NotifyObserver(absl::AnyInvocable<void(const FutureResult&)> callba
 
 std::expected<void, FutureCompletionError> Future::Complete(::vela::runtime::Value value) {
   if (local_isolate_ != nullptr && value.IsInteger()) {
-    if (rooting_ == Rooting::LocalSucceeded) {
-      return std::unexpected(FutureCompletionError::AlreadyCompleted);
-    }
-    local_integer_ = value.AsInteger();
-    rooting_ = Rooting::LocalSucceeded;
-    return {};
+    return CompleteInteger(value.AsInteger());
   }
   return Settle({.state = FutureState::Succeeded, .value = value, .diagnostic = {}});
+}
+
+std::expected<void, FutureCompletionError> Future::CompleteInteger(std::int64_t value) {
+  if (local_isolate_ == nullptr) [[unlikely]] {
+    return Settle({.state = FutureState::Succeeded,
+                   .value = ::vela::runtime::Value::Integer(value),
+                   .diagnostic = {}});
+  }
+  if (rooting_ == Rooting::LocalSucceeded) {
+    return std::unexpected(FutureCompletionError::AlreadyCompleted);
+  }
+  local_integer_ = value;
+  rooting_ = Rooting::LocalSucceeded;
+  if (auto* awaiter = std::exchange(local_awaiter_, nullptr)) {
+    local_isolate_->scheduler().PostManagedMicrotask(*awaiter);
+  }
+  return {};
 }
 
 std::expected<void, FutureCompletionError> Future::CompleteError(::vela::runtime::Value error) {
@@ -855,8 +920,13 @@ void Future::Publish(FutureResult result) {
   }
   auto waiters = std::move(state_->waiters);
   state_->cancelled_waiters = 0;
+  if (auto* awaiter = std::exchange(state_->first_awaiter, nullptr)) {
+    state_->scheduler->PostManagedMicrotask(*awaiter);
+  }
   for (auto& waiter : waiters) {
-    if (const auto observation = waiter.subscription.lock()) {
+    if (auto* awaiter = waiter.managed) {
+      state_->scheduler->PostManagedMicrotask(*awaiter);
+    } else if (const auto observation = waiter.subscription.lock()) {
       observation->waiter_index.reset();
       if (observation->future) {
         observation->Enqueue();

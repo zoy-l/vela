@@ -16,11 +16,29 @@ class NativeSuspendedFrame;
 // 固定 ABI 视图；存储由整次 async 激活持有，恢复调用只借用完成结果。
 struct NativeResumeState final {
   Value* saved = nullptr;
-  const FutureResult* completion = nullptr;
+  const FutureResult* failure = nullptr;
   NativeSuspendedFrame* frame = nullptr;
   std::uint32_t instruction = 0;
+  Future* output = nullptr;
+  Value value;
 };
 using NativeResumeEntry = std::uint8_t (*)(NativeExecution*, NativeResumeState*) noexcept;
+
+enum class NativeAwaitCompletion : std::uint32_t { Resume, ConstantInteger };
+
+struct NativeManagedAwaitPlan final {
+  NativeResumeEntry resume = nullptr;
+  std::uint64_t position = 0;
+  std::uint32_t saved = 0;
+  NativeAwaitCompletion completion = NativeAwaitCompletion::Resume;
+  std::int64_t integer = 0;
+  std::uint64_t stack_reservation = 0;
+};
+
+extern "C" HeapObject* vela_native_v1_new_completer(NativeExecution* execution, std::uint32_t type);
+extern "C" HeapObject* vela_native_v1_completer_future(NativeExecution* execution,
+                                                       HeapObject* producer);
+extern "C" std::uint8_t vela_native_v1_complete_integer(HeapObject* producer, std::int64_t value);
 
 inline constexpr std::size_t kNativeFoldedAsyncTraceCapacity = 16;
 
@@ -90,6 +108,11 @@ extern "C" std::uint8_t vela_native_v1_suspend(NativeExecution* execution,
                                                std::uint64_t count,
                                                std::uint64_t capacity,
                                                NativeValue* result);
+extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* execution,
+                                                       const NativeManagedAwaitPlan* plan,
+                                                       HeapObject* source,
+                                                       const NativeValue* saved,
+                                                       HeapObject** result);
 extern "C" std::uint8_t vela_native_v1_suspend_sleep(NativeExecution* execution,
                                                      std::uint32_t function,
                                                      NativeResumeEntry entry,
@@ -119,6 +142,7 @@ extern "C" std::uint8_t vela_native_v1_resume_return(NativeExecution* execution,
                                                      NativeResumeState* state,
                                                      std::uint32_t function,
                                                      const NativeValue* payload);
+extern "C" void vela_native_v1_resume_integer(NativeResumeState* state, std::int64_t value);
 extern "C" std::uint8_t vela_native_v1_resume_outcome(NativeExecution* execution,
                                                       NativeResumeState* state,
                                                       NativeValue* result);

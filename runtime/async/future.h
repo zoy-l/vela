@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <semaphore>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -30,6 +31,7 @@
 
 namespace vela::runtime {
 
+class Future;
 class FutureScheduler;
 class Completer;
 class Heap;
@@ -40,6 +42,7 @@ class FutureObservation;
 struct FutureTaskRun;
 class FutureRunScope;
 class ReactiveContext;
+struct NativeManagedAwaitPlan;
 
 enum class FutureState : std::uint8_t { Pending, Succeeded, Failed };
 enum class FutureCompletionError : std::uint8_t {
@@ -95,6 +98,24 @@ struct FutureResult final {
   FutureState state = FutureState::Pending;
   Value value;
   FutureDiagnostic diagnostic;
+};
+
+// 续延位于结果对象中；源和排队任务在各自负责的阶段保活该对象。
+struct ManagedFutureAwait final {
+  enum class Completion : std::uint8_t { NeedsResume, Completed };
+
+  HeapObject* output = nullptr;
+  HeapObject* program = nullptr;
+  HeapObject* source = nullptr;
+  Future* input = nullptr;
+  const NativeManagedAwaitPlan* plan = nullptr;
+  std::span<Value> saved;
+
+  [[nodiscard]] static constexpr std::size_t Bytes(std::size_t count) noexcept {
+    return sizeof(ManagedFutureAwait) + (count * sizeof(Value));
+  }
+  [[nodiscard]] Completion CompleteConstant() const;
+  void Resume() const;
 };
 
 // Future 的状态只允许由所属 Isolate 线程推进；Complete 可由宿主线程安全投递。
@@ -166,6 +187,21 @@ class Future final {
   void MarkObserved() const noexcept;
   void ObserveResult(absl::AnyInvocable<void(const FutureResult&)> callback,
                      std::shared_ptr<std::vector<::vela::runtime::Value>> references = {}) const;
+  [[nodiscard]] bool CanObserveManagedAwait(const Isolate& isolate,
+                                            const FutureScheduler& scheduler) const noexcept {
+    return local_isolate_ != nullptr ? local_isolate_ == &isolate
+                                     : CanObserveSharedAwait(scheduler);
+  }
+  // 结果对象及其帧刚由 Heap 发布，登记期间不推进 GC。
+  void ObserveManagedAwait(ManagedFutureAwait& await) const {
+    if (local_isolate_ != nullptr && rooting_ != Rooting::LocalSucceeded &&
+        local_awaiter_ == nullptr) [[likely]] {
+      local_awaiter_ = &await;
+      rooting_ = Rooting::LocalObserved;
+      return;
+    }
+    ObserveAdditionalManagedAwait(await);
+  }
   // 可取消的宿主观察。其根由返回能力持有，Future 对象图只借用观察者控制状态。
   [[nodiscard]] std::expected<FutureObservation, ExecutionStatus> SubscribeResult(
       absl::AnyInvocable<void(const FutureResult&)> callback) const;
@@ -173,6 +209,7 @@ class Future final {
   // 所属线程同步检查 adoption；跨线程返回投递是否成功，adoption 失败发布为 Future 错误。
   // 跨线程传入的堆值必须属于该 Isolate，且在所属线程接收前持续保根。
   [[nodiscard]] std::expected<void, FutureCompletionError> Complete(::vela::runtime::Value value);
+  [[nodiscard]] std::expected<void, FutureCompletionError> CompleteInteger(std::int64_t value);
   [[nodiscard]] std::expected<void, FutureCompletionError> CompleteError(
       ::vela::runtime::Value error);
   [[nodiscard]] std::expected<void, FutureCompletionError> CompleteError(
@@ -190,6 +227,7 @@ class Future final {
   [[nodiscard]] std::expected<void, ExecutionStatus> Bind(FutureScheduler& scheduler, Heap& heap);
 
  private:
+  friend struct ManagedFutureAwait;
   static void TraceState(const SharedState& initial, Heap& heap) noexcept;
   enum class Rooting : std::uint8_t {
     External,
@@ -206,6 +244,9 @@ class Future final {
   void InitializeShared(FutureScheduler* scheduler);
   void InitializeManagedShared(Isolate& isolate, std::optional<std::int64_t> value);
   void SetSharedInteger(std::int64_t value) const noexcept;
+  void SetFrameOwner(HeapObject* owner) noexcept;
+  [[nodiscard]] bool CanObserveSharedAwait(const FutureScheduler& scheduler) const noexcept;
+  void ObserveAdditionalManagedAwait(ManagedFutureAwait& await) const;
   [[nodiscard]] const std::shared_ptr<SharedState>& ShareState() const;
   [[nodiscard]] Future Copy() const;
   [[nodiscard]] std::optional<::vela::runtime::Value> SharedSucceededValue() const noexcept;
@@ -236,8 +277,10 @@ class Future final {
   [[nodiscard]] Heap& heap() const noexcept;
   mutable std::shared_ptr<SharedState> state_;
   mutable Isolate* local_isolate_ = nullptr;
+  mutable ManagedFutureAwait* local_awaiter_ = nullptr;
   std::int64_t local_integer_ = 0;
   mutable Rooting rooting_ = Rooting::External;
+  bool has_frame_ = false;
 };
 
 // 一次主程序的任务归属；关闭后只释放捕获资源，不恢复脚本续延。
@@ -420,9 +463,17 @@ class FutureScheduler final {
 
   void PostMicrotask(absl::AnyInvocable<void()> task);
   template <class Action>
-  void PostMicrotaskOnOwner(Action&& action) {
-    if (run_ == nullptr && !context_ && !HasMicrotasks()) {
+  void PostUnscopedMicrotask(Action&& action) {
+    if (HasMicrotasks()) {
+      microtasks_.emplace_back(std::nullopt, nullptr, std::forward<Action>(action));
+    } else {
       first_microtask_.emplace(std::forward<Action>(action));
+    }
+  }
+  template <class Action>
+  void PostMicrotaskOnOwner(Action&& action) {
+    if (IsUnscoped()) {
+      PostUnscopedMicrotask(std::forward<Action>(action));
     } else if (run_ == nullptr || !run_->closed) {
       microtasks_.emplace_back(context_, run_, std::forward<Action>(action));
     }
@@ -466,8 +517,7 @@ class FutureScheduler final {
                  std::make_shared<Timer::OwnedState<Action>>(
                      Timer::Access::Scheduler, std::forward<Arguments>(arguments)...));
   }
-  // 绑定堆的调度器可直接排队无运行归属或上下文的未发布回调。
-  [[nodiscard]] bool CanPostUnscopedTimer() const noexcept { return run_ == nullptr && !context_; }
+  [[nodiscard]] bool IsUnscoped() const noexcept { return run_ == nullptr && !context_; }
   using ManagedTimerAction = void (*)(HeapObject&);
   using ManagedTimerDiscard = void (*)(HeapObject&) noexcept;
   void PostManagedImmediateTimer(HeapObject& anchor,
@@ -539,8 +589,12 @@ class FutureScheduler final {
   [[nodiscard]] bool HasReactiveWork() const noexcept;
   void DrainMicrotasks(const std::function<bool()>& pending);
   [[nodiscard]] bool HasMicrotasks() const noexcept {
-    return first_microtask_ || !microtasks_.empty();
+    return first_managed_microtask_ != nullptr || first_microtask_ || !microtasks_.empty();
   }
+  void PostManagedMicrotask(ManagedFutureAwait& await);
+  void TraceManagedMicrotasks(Heap& heap) const noexcept;
+  void DiscardMicrotasks() noexcept;
+  void ExecuteManagedMicrotask(const ManagedFutureAwait& await);
   [[nodiscard]] Timer ScheduleTimer(std::chrono::milliseconds delay,
                                     std::chrono::milliseconds interval,
                                     std::shared_ptr<Timer::State> state);
@@ -575,15 +629,17 @@ class FutureScheduler final {
     std::optional<ExecutionContext> context;
     std::shared_ptr<FutureTaskRun> run;
     absl::AnyInvocable<void()> action;
+    ManagedFutureAwait* managed = nullptr;
   };
   struct Checkpoint final {
     Task task;
     std::size_t count = 1;
   };
   void ExecuteTask(Task task);
+  template <class Action>
   void ExecuteAction(const std::optional<ExecutionContext>& context,
                      std::shared_ptr<FutureTaskRun> task_run,
-                     absl::AnyInvocable<void()>& action);
+                     Action action);
   [[nodiscard]] FuturePumpStep PumpNext(FuturePumpMode mode, const std::function<bool()>& pending);
   // 等待或移除已取消事件后没有执行结果，需要重新选择事件。
   [[nodiscard]] std::optional<FuturePumpStep> PumpDeadline(FuturePumpMode mode,
@@ -599,6 +655,7 @@ class FutureScheduler final {
   std::size_t suspended_frames_ = 0;
   std::size_t saved_state_bytes_ = 0;
   // 无运行归属的队首任务内联保存，后续任务依旧按 FIFO 进入队列。
+  ManagedFutureAwait* first_managed_microtask_ = nullptr;
   std::optional<absl::AnyInvocable<void()>> first_microtask_;
   std::deque<Task> microtasks_;
   bool has_microtask_boundary_ = false;

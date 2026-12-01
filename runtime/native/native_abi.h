@@ -228,6 +228,8 @@ class NativeExecution final {
   explicit NativeExecution(NativeInstance& instance) noexcept;
   // parent 只借用同步重入的外层执行；其逻辑帧必须覆盖此对象的整个生命周期。
   NativeExecution(NativeInstance& instance, const NativeExecution* parent) noexcept;
+  // 调度器 pump 的 Execution 登记覆盖整个恢复调用。
+  [[nodiscard]] static NativeExecution ResumeInScheduler(NativeInstance& instance) noexcept;
   ~NativeExecution();
   NativeExecution(const NativeExecution&) = delete;
   NativeExecution& operator=(const NativeExecution&) = delete;
@@ -283,6 +285,10 @@ class NativeExecution final {
   friend class NativeInstanceScope;
   friend class NativeDispatch;
   friend struct NativeMemoryLayout;
+  enum class Registration : std::uint8_t { Own, Scheduler };
+  NativeExecution(NativeInstance& instance,
+                  const NativeExecution* parent,
+                  Registration registration) noexcept;
   NativeInstance* instance_;
   NativeContext context_;
   NativeControlState* control_state_;

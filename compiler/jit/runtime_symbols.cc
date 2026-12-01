@@ -85,6 +85,10 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewFutureSymbol, &runtime::vela_native_v1_new_future);
   bind(runtime::kNativeSleepSymbol, &runtime::vela_native_v1_sleep);
   bind(runtime::kNativeAsyncCallSymbol, &runtime::vela_native_v1_async_call);
+  bind(runtime::kNativeNewCompleterSymbol, &runtime::vela_native_v1_new_completer);
+  bind(runtime::kNativeCompleterFutureSymbol, &runtime::vela_native_v1_completer_future);
+  bind(runtime::kNativeCompleteIntegerSymbol, &runtime::vela_native_v1_complete_integer);
+  bind(runtime::kNativeResumeIntegerSymbol, &runtime::vela_native_v1_resume_integer);
   bind(runtime::kNativeAsyncReturnSymbol, &runtime::vela_native_v1_async_return);
   bind(runtime::kNativeAsyncErrorSymbol, &runtime::vela_native_v1_async_error);
   bind(runtime::kNativeSuspendSymbol, &runtime::vela_native_v1_suspend);

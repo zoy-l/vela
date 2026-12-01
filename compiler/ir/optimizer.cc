@@ -252,6 +252,11 @@ std::optional<Constant> Evaluate(const Instruction& instruction, const Constants
       return instruction.immediate != 0;
     case Opcode::LoadInt:
       return instruction.immediate;
+    case Opcode::SubInt:
+      if (instruction.lhs == instruction.rhs) {
+        return std::int64_t{0};
+      }
+      break;
     default:
       break;
   }

@@ -241,10 +241,25 @@ class Heap final {
                                                   const TypeSignature* signature = nullptr,
                                                   std::size_t tail_bytes = 0) noexcept;
   [[nodiscard]] static Future* GetFuture(HeapObject& object) noexcept {
-    return object.kind == ObjectKind::Future ? StorageAfter<Future>(object) : nullptr;
+    if (object.kind != ObjectKind::Future) {
+      return nullptr;
+    }
+    return IsCompleterView(object) ? StorageAfter<Future>(CompleterViewOwner(object))
+                                   : StorageAfter<Future>(object);
   }
-  [[nodiscard]] HeapObject* AllocateCompleter(Future future) noexcept;
-  [[nodiscard]] static Future* GetCompleter(HeapObject& object) noexcept;
+  // 初始化器在 GC 发布之前构造单次 await 的尾部帧及其保存值。
+  template <class Initialize>
+  [[nodiscard]] HeapObject* AllocateManagedFutureFrame(FutureScheduler& scheduler,
+                                                       const TypeSignature& signature,
+                                                       std::size_t tail_bytes,
+                                                       const Initialize& initialize) noexcept;
+  void ReleaseFutureFrame(HeapObject& output) noexcept;
+  [[nodiscard]] HeapObject* AllocateCompleter(const TypeSignature* signature) noexcept;
+  // 调用方在分配期间保活 producer；新视图拥有到 producer 的托管边。
+  [[nodiscard]] HeapObject* AllocateCompleterView(HeapObject& producer) noexcept;
+  [[nodiscard]] static Future* GetCompleter(HeapObject& object) noexcept {
+    return object.kind == ObjectKind::Completer ? StorageAfter<Future>(object) : nullptr;
+  }
   [[nodiscard]] HeapObject* AllocateTimer(Timer timer) noexcept;
   [[nodiscard]] static Timer* GetTimer(HeapObject& object) noexcept;
   [[nodiscard]] HeapObject* AllocateCancellationToken(CancellationToken token) noexcept;
@@ -609,6 +624,13 @@ class Heap final {
   template <class T>
   [[nodiscard]] HeapObject* AllocateNativeObject(ObjectKind kind, T payload) noexcept;
   [[nodiscard]] HeapObject* AllocateFutureObject(ObjectKind kind, Future&& future) noexcept;
+  enum class FutureStorage : std::uint32_t { Plain, Frame, CompleterView };
+  [[nodiscard]] static bool IsCompleterView(const HeapObject& object) noexcept {
+    return object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::CompleterView);
+  }
+  [[nodiscard]] static HeapObject& CompleterViewOwner(HeapObject& object) noexcept {
+    return **StorageAfter<HeapObject*>(object);
+  }
   template <ObjectKind kind, class T>
   [[nodiscard]] static T* NativeOf(const HeapObject& object) noexcept {
     return object.kind == kind ? static_cast<T*>(object.native_payload()) : nullptr;
@@ -620,9 +642,14 @@ class Heap final {
   [[nodiscard]] void* AcquireBlockStorage(BlockClass block) noexcept;
   void ReleaseBlockStorage(void* storage, BlockClass block) noexcept;
   [[nodiscard]] static std::size_t BlockCapacity(std::size_t class_index) noexcept;
-  [[nodiscard]] void* AllocatePooledBlock(std::size_t class_index) noexcept;
+  struct BlockPage;
+  [[nodiscard]] BlockPage* OpenBlockPage(BlockClass block) noexcept;
+  [[nodiscard]] void* ExtendBlockPage(BlockPage& page,
+                                      std::size_t offset,
+                                      std::size_t size) noexcept;
+  [[nodiscard]] void* AllocatePooledBlock(BlockClass block) noexcept;
   [[nodiscard]] void* AllocateLargeBlock(std::size_t bytes) noexcept;
-  void ReleasePooledBlock(void* memory, std::size_t class_index) noexcept;
+  void ReleasePooledBlock(void* memory, BlockClass block) noexcept;
   void ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept;
   void Publish(HeapObject& object, const Allocation& allocation) noexcept;
   void ReleaseRaw(HeapObject& object) noexcept;
@@ -632,9 +659,15 @@ class Heap final {
   [[nodiscard]] void* AllocateExternal(std::size_t bytes, std::size_t replaced_bytes = 0) noexcept;
   void ReleaseExternalStorage(void* storage, std::size_t bytes) noexcept;
   [[nodiscard]] static BlockClass SelectBlockClass(std::size_t requested_size) noexcept;
-  [[nodiscard]] bool ShouldCollect(std::size_t next_size) const noexcept;
   [[nodiscard]] bool CanAllocate(std::size_t bytes) const noexcept;
-  void MaybeCollect(std::size_t next_size) noexcept;
+  void AdvanceAllocationCollection() noexcept;
+  void MaybeCollect(std::size_t next_size) noexcept {
+    const auto threshold = gc_threshold_;
+    if (IsCollecting() || next_size > threshold || allocated_bytes_ > threshold - next_size)
+        [[unlikely]] {
+      AdvanceAllocationCollection();
+    }
+  }
   void FinishSweep() noexcept;
   std::size_t ReleaseExcessCachedPages(std::size_t work_budget) noexcept;
   std::size_t ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept;
@@ -781,6 +814,24 @@ HeapObject* Heap::AllocateObject(ObjectKind kind,
   initialize(*object);
   Publish(*object, allocation);
   return object;
+}
+
+template <class Initialize>
+HeapObject* Heap::AllocateManagedFutureFrame(FutureScheduler& scheduler,
+                                             const TypeSignature& signature,
+                                             std::size_t tail_bytes,
+                                             const Initialize& initialize) noexcept {
+  return AllocateObject(ObjectKind::Future, sizeof(HeapObject) + sizeof(Future) + tail_bytes,
+                        [&](HeapObject& output) {
+                          auto& future = *::new (StorageAfter<Future>(output))
+                                             Future(*isolate_, scheduler, std::nullopt);
+                          output.SetTypeMetadata(&signature);
+                          output.auxiliary_length =
+                              static_cast<std::uint32_t>(FutureStorage::Frame);
+                          future.has_frame_ = true;
+                          initialize(output, *StorageAfter<ManagedFutureAwait>(future));
+                          scheduler.AddSuspendedFrame(tail_bytes);
+                        });
 }
 
 template <class T>

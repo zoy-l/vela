@@ -5,19 +5,24 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 
 #include "base/async_operation.h"
 #include "base/builtin.h"
 #include "base/execution_status.h"
+#include "base/integer_arithmetic.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
 #include "compiler/ir/analysis.h"
@@ -73,6 +78,15 @@ void FunctionEmitter::EmitAsyncFailure(llvm::Value* status) {
 
 void FunctionEmitter::EmitAsyncReturn(const ir::Instruction& instruction) {
   if (IsResuming()) {
+    const auto& type = source_.value_types[instruction.dst];
+    if (type.kind == Kind::Int && !type.nullable) {
+      auto complete =
+          module_.getOrInsertFunction(runtime::kNativeResumeIntegerSymbol, builder_.getVoidTy(),
+                                      builder_.getPtrTy(), builder_.getInt64Ty());
+      builder_.CreateCall(complete, {ResumeState(), Payload(instruction.dst)});
+      Finish(Status(builder_, ExecutionStatus::Returned));
+      return;
+    }
     auto helper = module_.getOrInsertFunction(
         runtime::kNativeResumeReturnSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
         builder_.getPtrTy(), builder_.getInt32Ty(), builder_.getPtrTy());
@@ -104,7 +118,7 @@ void FunctionEmitter::EmitAsyncReturn(const ir::Instruction& instruction) {
 
 namespace {
 
-bool IsTimerOperation(const ir::Instruction& instruction, AsyncOperation operation) {
+bool IsAsyncOperation(const ir::Instruction& instruction, AsyncOperation operation) {
   return instruction.opcode == Opcode::AsyncCall &&
          instruction.index == static_cast<std::uint32_t>(operation);
 }
@@ -130,7 +144,7 @@ std::optional<std::size_t> FindPrivatelyCancelledTimer(std::span<const ir::Instr
                                                        std::span<const std::uint8_t> safepoints,
                                                        std::size_t index) {
   const auto& cancel = code[index];
-  if (!IsTimerOperation(cancel, AsyncOperation::TimerCancel) || uses[cancel.dst].count != 0 ||
+  if (!IsAsyncOperation(cancel, AsyncOperation::TimerCancel) || uses[cancel.dst].count != 0 ||
       !CanCombineTimerInstruction(cancel, safepoints[index])) {
     return std::nullopt;
   }
@@ -140,7 +154,7 @@ std::optional<std::size_t> FindPrivatelyCancelledTimer(std::span<const ir::Instr
     return std::nullopt;
   }
   const auto& factory = code[*start];
-  if (!IsTimerOperation(factory, AsyncOperation::TimerAfter) || uses[factory.dst].count != 1 ||
+  if (!IsAsyncOperation(factory, AsyncOperation::TimerAfter) || uses[factory.dst].count != 1 ||
       !CanCombineTimerInstruction(factory, safepoints[*start])) {
     return std::nullopt;
   }
@@ -161,8 +175,8 @@ void FunctionEmitter::PlanTimerHandles() {
     return;
   }
   const auto is_timer_factory = [](const ir::Instruction& instruction) {
-    return IsTimerOperation(instruction, AsyncOperation::TimerAfter) ||
-           IsTimerOperation(instruction, AsyncOperation::TimerPeriodic);
+    return IsAsyncOperation(instruction, AsyncOperation::TimerAfter) ||
+           IsAsyncOperation(instruction, AsyncOperation::TimerPeriodic);
   };
   const auto& code = source_.instructions;
   if (std::ranges::none_of(code, is_timer_factory)) {
@@ -176,7 +190,7 @@ void FunctionEmitter::PlanTimerHandles() {
     if (is_timer_factory(instruction) && uses[instruction.dst].count == 0) {
       const auto delay = flow.values.OriginDefinition(instruction.lhs);
       const auto& callback = source_.value_types[instruction.lhs + 1];
-      const auto immediate = IsTimerOperation(instruction, AsyncOperation::TimerAfter) && delay &&
+      const auto immediate = IsAsyncOperation(instruction, AsyncOperation::TimerAfter) && delay &&
                              code[*delay].opcode == Opcode::LoadInt &&
                              code[*delay].immediate == 0 && callback.kind == Kind::Function;
       timer_handle_actions_[index] =
@@ -295,6 +309,202 @@ bool FunctionEmitter::TryEmitSleepIntegerField(llvm::Value* function, llvm::Valu
   return true;
 }
 
+namespace {
+
+bool HasManagedAwaitResult(const ir::Program& program, const ir::Function& function) {
+  const auto& signature = function.signature;
+  if (!function.is_async || !function.handlers.empty() || !signature || !signature->result) {
+    return false;
+  }
+  const auto& layouts = program.layouts;
+  const auto& result = layouts.types[*signature->result];
+  if (result.kind != layout::Type::Kind::Future || result.nullable) {
+    return false;
+  }
+  const auto& payload = layouts.signatures[result.index].result;
+  return payload && payload->kind == layout::Type::Kind::Int && !payload->nullable;
+}
+
+std::optional<std::size_t> FindSingleManagedAwait(const ir::Program& program,
+                                                  const ir::Function& function) {
+  if (!HasManagedAwaitResult(program, function)) {
+    return std::nullopt;
+  }
+  std::optional<std::size_t> await;
+  const auto& code = function.instructions;
+  for (std::size_t index = 0; index < code.size(); ++index) {
+    const auto& instruction = code[index];
+    if (ir::IsBackJump(instruction, index)) {
+      return std::nullopt;
+    }
+    if (instruction.opcode == Opcode::Await) {
+      const auto& input = function.value_types[instruction.lhs];
+      if (await || input.kind != Kind::Future || input.nullable) {
+        return std::nullopt;
+      }
+      await = index;
+    }
+  }
+  return await;
+}
+
+bool CanBorrowAwaitParameter(const ir::Program& program,
+                             const ir::Function& callee,
+                             ir::RegisterId parameter) {
+  const auto await = FindSingleManagedAwait(program, callee);
+  if (!await) {
+    return false;
+  }
+  const auto accesses = ir::AnalyzeRegisterAccesses(callee, program.functions);
+  const auto flow = ir::AnalyzeRegisterFlow(callee, accesses);
+  const auto& code = callee.instructions;
+  if (flow.origins[code[*await].lhs] != parameter) {
+    return false;
+  }
+  for (std::size_t index = 0; index < code.size(); ++index) {
+    const auto& instruction = code[index];
+    if (index == *await ||
+        (instruction.opcode == Opcode::Move && flow.origins[instruction.dst] == parameter)) {
+      continue;
+    }
+    bool observed = false;
+    ir::ForEachUse(instruction, accesses[index],
+                   [&](ir::RegisterId reg) { observed |= flow.origins[reg] == parameter; });
+    if (observed) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<std::int64_t> FindConstantResume(const ir::Function& function,
+                                               std::size_t await,
+                                               std::span<const std::size_t> rematerialized) {
+  const auto code = std::span(function.instructions);
+  const auto tail = code.subspan(await + 1);
+  if (tail.empty() || tail.back().opcode != Opcode::Return) {
+    return std::nullopt;
+  }
+  std::vector<std::optional<std::int64_t>> values(function.register_count);
+  for (const auto position : rematerialized) {
+    const auto& literal = code[position];
+    if (literal.opcode == Opcode::LoadInt) {
+      values[literal.dst] = literal.immediate;
+    }
+  }
+  for (const auto& instruction : tail.first(tail.size() - 1)) {
+    auto& result = values[instruction.dst];
+    switch (instruction.opcode) {
+      case Opcode::LoadInt:
+        result = instruction.immediate;
+        break;
+      case Opcode::Move: {
+        const auto& type = function.value_types[instruction.dst];
+        if (type.kind != Kind::Int || type.nullable) {
+          return std::nullopt;
+        }
+        result = values[instruction.lhs];
+        break;
+      }
+      case Opcode::AddInt:
+      case Opcode::SubInt:
+      case Opcode::MulInt:
+      case Opcode::DivInt: {
+        const auto left = values[instruction.lhs];
+        const auto right = values[instruction.rhs];
+        if (!left || !right) {
+          return std::nullopt;
+        }
+        const auto computed = EvaluateIntegerArithmetic(instruction.opcode, *left, *right);
+        if (!computed) {
+          return std::nullopt;
+        }
+        result = *computed;
+        break;
+      }
+      default:
+        return std::nullopt;
+    }
+  }
+  return values[tail.back().dst];
+}
+
+}  // namespace
+
+bool FunctionEmitter::CanUseManagedAwait(const ir::Instruction& instruction) const {
+  return IsClosedLinkedProgram(program_.native_mode, placement_) && roots_.bounded_polls &&
+         instruction.opcode == Opcode::Await &&
+         FindSingleManagedAwait(program_, source_) == instruction_index_;
+}
+
+void FunctionEmitter::PlanCompleterFutureViews() {
+  const auto is_view = [](const ir::Instruction& instruction) {
+    return IsAsyncOperation(instruction, AsyncOperation::CompleterFuture);
+  };
+  const auto& code = source_.instructions;
+  if (!IsClosedLinkedProgram(program_.native_mode, placement_) || !roots_.bounded_polls ||
+      std::ranges::none_of(code, is_view)) {
+    return;
+  }
+  const auto flow = ir::AnalyzeFunctionFlow(source_, program_.functions);
+  const auto all_uses = ir::FindOriginUses(source_, flow);
+  borrowed_future_views_.resize(code.size());
+  for (std::size_t index = 0; index < code.size(); ++index) {
+    if (!is_view(code[index]) || flow.values.OriginDefinition(code[index].dst) != index) {
+      continue;
+    }
+    const auto& uses = all_uses[index];
+    const auto consumer = std::ranges::find_if(uses, [&](const auto& use) {
+      return code[use.instruction].opcode != Opcode::Move ||
+             flow.values.OriginDefinition(code[use.instruction].dst) != index;
+    });
+    if (consumer == uses.end() || std::next(consumer) != uses.end()) {
+      continue;
+    }
+    const auto& call = code[consumer->instruction];
+    if (call.opcode != Opcode::Call || consumer->reg < call.lhs) {
+      continue;
+    }
+    const auto& callee = program_.functions[call.index];
+    const auto parameter = consumer->reg - call.lhs;
+    if (parameter < callee.parameter_count &&
+        CanBorrowAwaitParameter(program_, callee, parameter)) {
+      borrowed_future_views_[index] = 1;
+    }
+  }
+}
+
+void FunctionEmitter::EmitManagedAwait(const ir::Instruction& instruction, std::size_t saved) {
+  using runtime::NativeAwaitCompletion;
+  const auto value = saved == 0 ? FindConstantResume(source_, instruction_index_,
+                                                     roots_.rematerialized[instruction_index_])
+                                : std::nullopt;
+  const auto completion =
+      value ? NativeAwaitCompletion::ConstantInteger : NativeAwaitCompletion::Resume;
+  auto* pointer = builder_.getPtrTy();
+  auto* word = builder_.getInt32Ty();
+  auto* wide = builder_.getInt64Ty();
+  auto* type = llvm::StructType::get(module_.getContext(), {pointer, wide, word, word, wide, wide});
+  auto* configured = llvm::ConstantStruct::get(
+      type, {
+                generated_[function_index_].resume,
+                builder_.getInt64(TracePosition()),
+                builder_.getInt32(static_cast<std::uint32_t>(saved)),
+                builder_.getInt32(static_cast<std::uint32_t>(completion)),
+                builder_.getInt64(static_cast<std::uint64_t>(value.value_or(0))),
+                builder_.getInt64(kMaximumNativeStackBytes),
+            });
+  auto* plan = new llvm::GlobalVariable(module_, type, true, llvm::GlobalValue::PrivateLinkage,
+                                        configured, "await.plan");
+  auto helper =
+      module_.getOrInsertFunction(runtime::kNativeSuspendManagedSymbol, builder_.getInt8Ty(),
+                                  pointer, pointer, pointer, pointer, pointer);
+  auto* input = Reference(instruction.lhs);
+  CheckStatus(builder_.CreateCall(helper, {body_->getArg(0), plan, input, arguments_, result_}));
+  builder_.CreateStore(builder_.CreateLoad(pointer, result_), Output());
+  Finish(Status(builder_, ExecutionStatus::Returned));
+}
+
 void FunctionEmitter::EmitAwait(const ir::Instruction& instruction) {
   auto* function = builder_.getInt32(static_cast<std::uint32_t>(function_index_));
   auto* origin = builder_.getInt32(static_cast<std::uint32_t>(origins_[instruction_index_]));
@@ -324,6 +534,10 @@ void FunctionEmitter::EmitAwait(const ir::Instruction& instruction) {
                                                });
     CheckStatus(status);
     StoreAsyncResult();
+    return;
+  }
+  if (!IsResuming() && CanUseManagedAwait(instruction)) {
+    EmitManagedAwait(instruction, saved.size());
     return;
   }
   auto* source = Pack(Encode(instruction.lhs), saved.size());
@@ -380,6 +594,41 @@ void FunctionEmitter::EmitAwait(const ir::Instruction& instruction) {
   StoreAsyncResult();
 }
 
+void FunctionEmitter::EmitResumeValue(const ir::Instruction& instruction, llvm::Value* state) {
+  auto* pointer = builder_.getPtrTy();
+  auto emit_outcome = [&] {
+    auto outcome = module_.getOrInsertFunction(runtime::kNativeResumeOutcomeSymbol,
+                                               builder_.getInt8Ty(), pointer, pointer, pointer);
+    CheckStatus(builder_.CreateCall(outcome, {body_->getArg(0), state, result_}));
+    Unpack(instruction.dst);
+  };
+  if (!CanUseManagedAwait(instruction)) {
+    emit_outcome();
+    return;
+  }
+  auto& context = module_.getContext();
+  auto* frame =
+      builder_.CreateLoad(pointer, ByteAddress(state, offsetof(runtime::NativeResumeState, frame)));
+  auto* failure = builder_.CreateLoad(
+      pointer, ByteAddress(state, offsetof(runtime::NativeResumeState, failure)));
+  auto* direct = llvm::BasicBlock::Create(context, "resume.value", body_);
+  auto* observed = llvm::BasicBlock::Create(context, "resume.outcome", body_);
+  auto* completed = llvm::BasicBlock::Create(context, "resume.ready", body_);
+  builder_.CreateCondBr(
+      builder_.CreateAnd(builder_.CreateIsNull(frame), builder_.CreateIsNull(failure)), direct,
+      observed);
+  builder_.SetInsertPoint(observed);
+  emit_outcome();
+  builder_.CreateBr(completed);
+  builder_.SetInsertPoint(direct);
+  const auto& type = source_.value_types[instruction.dst];
+  auto* value = builder_.CreateLoad(
+      NativeRecordType(context), ByteAddress(state, offsetof(runtime::NativeResumeState, value)));
+  Store(instruction.dst, DecodeValue(builder_, value, type), type);
+  builder_.CreateBr(completed);
+  builder_.SetInsertPoint(completed);
+}
+
 void FunctionEmitter::EmitResumeDispatch() {
   auto* state = ResumeState();
   auto* instruction = builder_.CreateLoad(
@@ -413,13 +662,45 @@ void FunctionEmitter::EmitResumeDispatch() {
       }
     }
     // 活动引用先进入当前帧根，再清空挂起快照；错误恢复也可能触发 GC。
-    auto outcome =
-        module_.getOrInsertFunction(runtime::kNativeResumeOutcomeSymbol, builder_.getInt8Ty(),
-                                    builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
-    CheckStatus(builder_.CreateCall(outcome, {body_->getArg(0), state, result_}));
-    Unpack(source.dst);
+    EmitResumeValue(source, state);
     builder_.CreateBr(blocks_.at(index + 1));
   }
+}
+
+void FunctionEmitter::EmitTypedCompleter(const ir::Instruction& instruction,
+                                         AsyncOperation operation) {
+  auto* context = body_->getArg(0);
+  auto* pointer = builder_.getPtrTy();
+  if (operation == AsyncOperation::CompleterComplete) {
+    auto* producer = Reference(instruction.lhs);
+    CheckReference(producer);
+    const auto complete =
+        module_.getOrInsertFunction(runtime::kNativeCompleteIntegerSymbol, builder_.getInt8Ty(),
+                                    pointer, builder_.getInt64Ty());
+    CheckStatus(builder_.CreateCall(complete, {producer, Payload(instruction.lhs + 1)}));
+    Store(instruction.dst, builder_.getFalse(), source_.value_types[instruction.dst]);
+    return;
+  }
+  llvm::CallInst* created = nullptr;
+  if (operation == AsyncOperation::NewCompleter) {
+    const auto create = module_.getOrInsertFunction(runtime::kNativeNewCompleterSymbol, pointer,
+                                                    pointer, builder_.getInt32Ty());
+    const auto type = static_cast<std::uint32_t>(instruction.immediate);
+    created = builder_.CreateCall(create, {context, builder_.getInt32(type)});
+  } else {
+    auto* producer = Reference(instruction.lhs);
+    CheckReference(producer);
+    if (!borrowed_future_views_.empty() && borrowed_future_views_[instruction_index_] != 0) {
+      // 唯一的观察是已知函数内的 await，直接传递 producer 的托管引用。
+      Store(instruction.dst, producer, source_.value_types[instruction.dst]);
+      return;
+    }
+    const auto future = module_.getOrInsertFunction(runtime::kNativeCompleterFutureSymbol, pointer,
+                                                    pointer, pointer);
+    created = builder_.CreateCall(future, {context, producer});
+  }
+  Check(builder_.CreateIsNotNull(created), ExecutionStatus::OutOfMemory);
+  Store(instruction.dst, created, source_.value_types[instruction.dst]);
 }
 
 void FunctionEmitter::EmitAsyncInstruction(const ir::Instruction& instruction) {
@@ -444,6 +725,14 @@ void FunctionEmitter::EmitAsyncInstruction(const ir::Instruction& instruction) {
     }
     case Opcode::AsyncCall: {
       const auto operation = static_cast<AsyncOperation>(instruction.index);
+      if (operation == AsyncOperation::NewCompleter ||
+          operation == AsyncOperation::CompleterFuture ||
+          (operation == AsyncOperation::CompleterComplete &&
+           source_.value_types[instruction.lhs + 1].kind == Kind::Int &&
+           !source_.value_types[instruction.lhs + 1].nullable)) {
+        EmitTypedCompleter(instruction, operation);
+        return;
+      }
       const auto action = timer_handle_actions_.empty() ? TimerHandleAction::Publish
                                                         : timer_handle_actions_[instruction_index_];
       if (action == TimerHandleAction::PostImmediate) {

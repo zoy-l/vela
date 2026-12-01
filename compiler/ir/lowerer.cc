@@ -18,6 +18,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "base/async_operation.h"
 #include "base/builtin.h"
 #include "base/callable.h"
 #include "base/native_program_mode.h"
@@ -851,13 +852,18 @@ Lowerer::LoweredValue Lowerer::LowerExpression(const frontend::Expression& expre
   if ((value.type.kind == Kind::Future || value.type.kind == Kind::Completer) &&
       (expression.kind == Expression::Kind::Call || expression.kind == Expression::Kind::Member ||
        expression.kind == Expression::Kind::Await)) {
-    const auto type = RegisterRuntimeType(value.type);
-    const auto identity = EmitTemporary(
-        {.opcode = Opcode::LoadInt, .immediate = type, .location = expression.location});
-    const auto result = AllocateRegister(expression.location);
-    const std::array arguments{value.reg, identity};
-    EmitBuiltinCall(Builtin::BindRuntimeType, result, arguments, expression.location);
-    value.reg = result;
+    const auto async = model_.async_calls.find(&expression);
+    if (async == model_.async_calls.end() ||
+        (async->second.operation != AsyncOperation::NewCompleter &&
+         async->second.operation != AsyncOperation::CompleterFuture)) {
+      const auto type = RegisterRuntimeType(value.type);
+      const auto identity = EmitTemporary(
+          {.opcode = Opcode::LoadInt, .immediate = type, .location = expression.location});
+      const auto result = AllocateRegister(expression.location);
+      const std::array arguments{value.reg, identity};
+      EmitBuiltinCall(Builtin::BindRuntimeType, result, arguments, expression.location);
+      value.reg = result;
+    }
   }
   const auto conversion = model_.checked_conversions.find(&expression);
   if (conversion != model_.checked_conversions.end()) {

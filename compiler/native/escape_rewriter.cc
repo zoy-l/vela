@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -6,12 +7,14 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include "base/layout_description.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
+#include "compiler/ir/optimizer.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/escape_dataflow.h"
 namespace vela::compiler::native::internal {
@@ -378,3 +381,148 @@ void RewriteEscapes(EscapePlan& plan,
   ScalarRewriter(plan, program, live).Run(graph, blocks, accesses, allocations);
 }
 }  // namespace vela::compiler::native::internal
+
+namespace vela::compiler::native {
+namespace {
+
+constexpr std::size_t kMaxScalarArraySize = 8;
+
+bool IsSmallIntegerArray(const ir::Program& program, const ir::Instruction& instruction) {
+  if (instruction.opcode != Opcode::NewArray || instruction.immediate <= 0 ||
+      !std::cmp_less_equal(instruction.immediate, kMaxScalarArraySize)) {
+    return false;
+  }
+  const auto& layouts = program.layouts;
+  const auto& element = layouts.arrays[layouts.array_types[instruction.index]].element;
+  return element.kind == layout::Type::Kind::Int && !element.nullable;
+}
+
+std::optional<std::size_t> ScalarArraySlot(std::span<const ir::Instruction> code,
+                                           const ir::RegisterFlow& flow,
+                                           ir::RegisterId index,
+                                           std::size_t size) {
+  const auto origin = flow.OriginDefinition(index);
+  if (!origin || code[*origin].opcode != Opcode::LoadInt) {
+    return std::nullopt;
+  }
+  const auto slot = code[*origin].immediate;
+  return slot >= 0 && std::cmp_less(slot, size) ? std::optional(static_cast<std::size_t>(slot))
+                                                : std::nullopt;
+}
+
+struct ScalarArrayUse final {
+  enum class Action : std::uint8_t { Discard, Read, Write };
+  std::size_t instruction;
+  Action action;
+  std::size_t slot = 0;
+};
+
+std::optional<std::vector<ScalarArrayUse>> PlanScalarArray(std::span<const ir::Instruction> code,
+                                                           const ir::RegisterFlow& flow,
+                                                           std::span<const ir::OriginUse> uses,
+                                                           std::size_t allocation) {
+  const auto size = static_cast<std::size_t>(code[allocation].immediate);
+  std::array<bool, kMaxScalarArraySize> initialized{};
+  std::vector<ScalarArrayUse> edits;
+  for (const auto& use : uses) {
+    const auto& instruction = code[use.instruction];
+    if (instruction.opcode == Opcode::Move &&
+        flow.OriginDefinition(instruction.dst) == allocation) {
+      edits.push_back({.instruction = use.instruction, .action = ScalarArrayUse::Action::Discard});
+      continue;
+    }
+    const auto reading = instruction.opcode == Opcode::GetIndex && use.reg == instruction.lhs;
+    const auto writing = instruction.opcode == Opcode::SetIndex && use.reg == instruction.dst;
+    if (!reading && !writing) {
+      return std::nullopt;
+    }
+    const auto slot =
+        ScalarArraySlot(code, flow, reading ? instruction.rhs : instruction.lhs, size);
+    if (!slot || (reading && !initialized[*slot])) {
+      return std::nullopt;
+    }
+    initialized[*slot] = true;
+    edits.push_back(
+        {.instruction = use.instruction,
+         .action = reading ? ScalarArrayUse::Action::Read : ScalarArrayUse::Action::Write,
+         .slot = *slot});
+  }
+  return edits;
+}
+
+}  // namespace
+
+void ScalarReplaceAsyncArrays(EscapePlan& plan, const ir::Program& program) {
+  const auto& source = plan.function.get();
+  if (!source.is_async || !source.handlers.empty() || !plan.borrowed_calls.empty() ||
+      std::ranges::any_of(
+          source.instructions,
+          [](const auto& instruction) { return IsJumpOpcode(instruction.opcode); }) ||
+      std::ranges::none_of(source.instructions, [&](const auto& instruction) {
+        return IsSmallIntegerArray(program, instruction);
+      })) {
+    return;
+  }
+  const auto flow = ir::AnalyzeFunctionFlow(source, program.functions);
+  const auto uses = ir::FindOriginUses(source, flow);
+  std::vector<std::pair<std::size_t, std::vector<ScalarArrayUse>>> arrays;
+  for (std::size_t index = 0; index < source.instructions.size(); ++index) {
+    const auto& instruction = source.instructions[index];
+    if (IsSmallIntegerArray(program, instruction) &&
+        flow.values.OriginDefinition(instruction.dst) == index) {
+      if (auto edits = PlanScalarArray(source.instructions, flow.values, uses[index], index)) {
+        arrays.emplace_back(index, std::move(*edits));
+      }
+    }
+  }
+  if (arrays.empty()) {
+    return;
+  }
+  auto& function = plan.function.Rewrite();
+  auto& code = function.instructions;
+  auto original = std::exchange(code, {});
+  auto origins = std::exchange(plan.origins, {});
+  std::vector<std::uint8_t> discarded(original.size());
+  for (const auto& [allocation, edits] : arrays) {
+    discarded[allocation] = 1;
+    const auto first = function.register_count;
+    const auto count = static_cast<ir::RegisterId>(original[allocation].immediate);
+    function.register_count += count;
+    function.value_types.insert(
+        function.value_types.end(), count,
+        {.kind = frontend::TypeDescriptor::Kind::Int, .name = frontend::kIntTypeName});
+    for (const auto& edit : edits) {
+      const auto slot = first + static_cast<ir::RegisterId>(edit.slot);
+      auto& instruction = original[edit.instruction];
+      if (edit.action == ScalarArrayUse::Action::Discard) {
+        discarded[edit.instruction] = 1;
+      } else {
+        const auto read = edit.action == ScalarArrayUse::Action::Read;
+        instruction = {.opcode = Opcode::Move,
+                       .dst = read ? instruction.dst : slot,
+                       .lhs = read ? slot : instruction.rhs,
+                       .location = instruction.location};
+      }
+    }
+  }
+  for (std::size_t index = 0; index < original.size(); ++index) {
+    if (discarded[index] == 0) {
+      code.push_back(std::move(original[index]));
+      plan.origins.push_back(origins[index]);
+    }
+  }
+  // await 切开局部副本传播。单定义整数及其副本跨该边界仍有同一个来源。
+  const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+  const auto values = ir::AnalyzeRegisterFlow(function, accesses);
+  for (auto& instruction : code) {
+    if (instruction.opcode == Opcode::SubInt) {
+      const auto left = values.origins[instruction.lhs];
+      if (left && left == values.origins[instruction.rhs]) {
+        instruction.rhs = instruction.lhs;
+      }
+    }
+  }
+  ir::Optimize(function, program.functions, &plan.origins);
+}
+
+}  // namespace vela::compiler::native

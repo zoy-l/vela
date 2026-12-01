@@ -158,13 +158,7 @@ std::expected<Value, ExecutionStatus> ExecuteDynamicAsyncOperation(
     if (!checked) {
       return std::unexpected(checked.error());
     }
-    const auto value = ExecuteAsyncState(operation, call.values, isolate, completion_error);
-    if (!value || operation != AsyncOperation::CompleterFuture) {
-      return value;
-    }
-    auto future = type;
-    future.object_kind = ObjectKind::Future;
-    return BindValueType(*value, future);
+    return ExecuteAsyncState(operation, call.values, isolate, completion_error);
   }
   if ((type.object_kind == ObjectKind::Timer && operation == AsyncOperation::TimerCancel) ||
       (type.object_kind == ObjectKind::CancellationToken &&

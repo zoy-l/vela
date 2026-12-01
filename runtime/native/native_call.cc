@@ -972,7 +972,7 @@ std::expected<Value, ExecutionStatus> ScheduleNativeTimer(const NativeInstance& 
   auto& heap = isolate.heap();
   const auto interval = periodic ? duration : std::chrono::milliseconds::zero();
   if (publication == TimerHandlePublication::Discard) {
-    if (duration.count() == 0 && scheduler.CanPostUnscopedTimer()) {
+    if (duration.count() == 0 && scheduler.IsUnscoped()) {
       scheduler.PostManagedImmediateTimer(*callable.AsObject(), &InvokeImmediateTimer);
     } else {
       scheduler.PostOwnedTimer<NativeTimerCallback>(duration, interval, heap, callable, *callback);
@@ -1001,7 +1001,7 @@ extern "C" std::uint8_t vela_native_v1_post_immediate_timer(NativeExecution* exe
     return ToNativeStatus(ExecutionStatus::TypeError);
   }
   auto& scheduler = isolate.scheduler();
-  if (scheduler.CanPostUnscopedTimer()) [[likely]] {
+  if (scheduler.IsUnscoped()) [[likely]] {
     scheduler.PostManagedImmediateTimer(*callable, &InvokeImmediateTimer);
   } else {
     NativeResolvedCallable callback;

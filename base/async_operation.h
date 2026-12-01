@@ -65,7 +65,6 @@ enum class AsyncOperation : std::uint8_t {
 
 [[nodiscard]] constexpr bool IsAsyncStateOperation(AsyncOperation operation) noexcept {
   switch (operation) {
-    case AsyncOperation::NewCompleter:
     case AsyncOperation::CompleterFuture:
     case AsyncOperation::CompleterIsCompleted:
     case AsyncOperation::CompleterComplete:

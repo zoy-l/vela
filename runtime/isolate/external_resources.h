@@ -54,8 +54,13 @@ class ExternalResources final {
 class ExternalResource final {
  public:
   ExternalResource() = default;
-  ExternalResource(ExternalResources& owner, ExternalResourceKind kind) noexcept : references_(1) {
-    Attach(owner, kind);
+  ExternalResource(ExternalResources& owner, ExternalResourceKind kind) noexcept
+      : ExternalResource(&owner, kind) {}
+  ExternalResource(ExternalResources* owner, ExternalResourceKind kind) noexcept {
+    if (owner != nullptr) {
+      references_.store(1, std::memory_order_relaxed);
+      Attach(*owner, kind);
+    }
   }
   ~ExternalResource() {
     internal::UnlinkIntrusive(*this, &ExternalResource::next_, &ExternalResource::previous_link_);

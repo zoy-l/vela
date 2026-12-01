@@ -95,6 +95,11 @@ inline constexpr std::string_view kNativeScheduleCancelledTimerSymbol =
     "vela_native_v1_schedule_cancelled_timer";
 inline constexpr std::string_view kNativeSuspendSymbol = "vela_native_v1_suspend";
 inline constexpr std::string_view kNativeSuspendSleepSymbol = "vela_native_v1_suspend_sleep";
+inline constexpr std::string_view kNativeSuspendManagedSymbol = "vela_native_v1_suspend_managed";
+inline constexpr std::string_view kNativeNewCompleterSymbol = "vela_native_v1_new_completer";
+inline constexpr std::string_view kNativeCompleterFutureSymbol = "vela_native_v1_completer_future";
+inline constexpr std::string_view kNativeCompleteIntegerSymbol = "vela_native_v1_complete_integer";
+inline constexpr std::string_view kNativeResumeIntegerSymbol = "vela_native_v1_resume_integer";
 inline constexpr std::string_view kNativeSuspendSleepIntegerFieldSymbol =
     "vela_native_v1_suspend_sleep_integer_field";
 inline constexpr std::string_view kNativeScalarAwaitReturnSymbol =

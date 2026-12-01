@@ -282,7 +282,6 @@ void FunctionEmitter::EmitFrameEntry() {
     return storage;
   };
   llvm::Value* resources = nullptr;
-  llvm::Value* root_range = nullptr;
   llvm::Value* stack_roots_head = nullptr;
   llvm::Value* previous_stack_roots = nullptr;
   const bool on_stack = frame_bytes_ <= kMaximumNativeStackBytes;
@@ -293,25 +292,17 @@ void FunctionEmitter::EmitFrameEntry() {
     root_slots_ = allocate(roots_.count * sizeof(runtime::Value), alignof(runtime::Value));
   } else if (on_stack && roots_.count != 0) {
     root_slots_ = allocate(roots_.count * sizeof(runtime::Value), alignof(runtime::Value));
-    if (!source_.is_async) {
-      using runtime::NativeStackRoots;
-      auto* frame = allocate(sizeof(NativeStackRoots), alignof(NativeStackRoots));
-      auto* head = builder_.CreateLoad(
-          pointer, ByteAddress(execution, NativeMemoryLayout::kExecutionStackRoots));
-      MarkInvariant(*head);
-      stack_roots_head_ = head;
-      stack_roots_frame_ = frame;
-      delayed_root_registration_ = CanDelayRootRegistration();
-      if (!delayed_root_registration_) {
-        previous_stack_roots = LinkStackRoots();
-        stack_roots_head = head;
-      }
-    } else {
-      root_range = allocate(sizeof(runtime::RootRange), alignof(runtime::RootRange));
-      auto enter = module_.getOrInsertFunction(
-          runtime::kNativeRootsEnterSymbol, builder_.getVoidTy(), pointer, pointer, word, pointer);
-      builder_.CreateCall(enter,
-                          {execution, root_slots_, builder_.getInt64(roots_.count), root_range});
+    using runtime::NativeStackRoots;
+    auto* frame = allocate(sizeof(NativeStackRoots), alignof(NativeStackRoots));
+    auto* head = builder_.CreateLoad(
+        pointer, ByteAddress(execution, NativeMemoryLayout::kExecutionStackRoots));
+    MarkInvariant(*head);
+    stack_roots_head_ = head;
+    stack_roots_frame_ = frame;
+    delayed_root_registration_ = !source_.is_async && CanDelayRootRegistration();
+    if (!delayed_root_registration_) {
+      previous_stack_roots = LinkStackRoots();
+      stack_roots_head = head;
     }
   } else if (!on_stack) {
     resources = allocate(sizeof(runtime::NativeFrame), alignof(runtime::NativeFrame));
@@ -352,10 +343,6 @@ void FunctionEmitter::EmitFrameEntry() {
   if (stack_roots_head != nullptr) {
     auto* restore_roots = cleanup.CreateStore(previous_stack_roots, stack_roots_head);
     restore_roots->setMetadata(llvm::LLVMContext::MD_tbaa, MemoryTag(MemoryRegion::StackRoots));
-  } else if (root_range != nullptr) {
-    auto exit =
-        module_.getOrInsertFunction(runtime::kNativeRootsExitSymbol, cleanup.getVoidTy(), pointer);
-    cleanup.CreateCall(exit, {root_range});
   } else if (resources != nullptr) {
     auto release = module_.getOrInsertFunction(runtime::kNativeFrameReleaseSymbol,
                                                cleanup.getVoidTy(), pointer);
@@ -526,7 +513,7 @@ llvm::Value* FunctionEmitter::LinkStackRoots() {
   using runtime::NativeStackRoots;
   auto* frame = stack_roots_frame_;
   auto* previous = LoadMemory(builder_.getPtrTy(), stack_roots_head_, MemoryRegion::StackRoots);
-  // 同步帧和重载恢复按栈序退出，共用 Heap 的 LIFO 根链。
+  // 同步执行和每次 async 原生片段按栈序退出，共用 Heap 的 LIFO 根链。
   // 首次挂链前清空全部槽，随后每个实际 GC 边界只保存其活动值。
   static_assert(static_cast<std::uint8_t>(runtime::ValueKind::Null) == 0);
   builder_.CreateMemSet(root_slots_, builder_.getInt8(0), roots_.count * sizeof(runtime::Value),

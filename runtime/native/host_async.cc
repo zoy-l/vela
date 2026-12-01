@@ -52,9 +52,8 @@ Result<void> CompletionResult(std::expected<void, runtime::FutureCompletionError
 Result<void> CreateHostCompleter(HandleScope& scope,
                                  runtime::TypeConstraint type,
                                  runtime::Value& output) {
-  auto& isolate = scope.isolate();
-  runtime::Future future(&isolate.scheduler());
-  return PublishFuture(scope, isolate.heap().AllocateCompleter(std::move(future)), type, output);
+  return PublishFuture(scope, scope.isolate().heap().AllocateCompleter(type.signature), type,
+                       output);
 }
 
 Result<runtime::FutureCompletionEndpoint> CreateHostCompletion(HandleScope& scope,
@@ -123,8 +122,7 @@ Result<void> WaitHostFuture(HandleScope& scope,
 Result<void> GetHostFuture(HandleScope& scope, runtime::Value completer, runtime::Value& output) {
   auto& object = *completer.AsObject();
   const auto* signature = runtime::Heap::TypeOf(completer).signature;
-  return PublishFuture(scope,
-                       scope.isolate().heap().AllocateFuture(*runtime::Heap::GetCompleter(object)),
+  return PublishFuture(scope, scope.isolate().heap().AllocateCompleterView(object),
                        {
                            .kind = runtime::ValueKind::Object,
                            .object_kind = runtime::ObjectKind::Future,

@@ -82,8 +82,7 @@ void FutureScheduler::Shutdown() {
   completion_endpoints_.clear();
   ReceiveMessages();
   host_events_.clear();
-  first_microtask_.reset();
-  microtasks_.clear();
+  DiscardMicrotasks();
   checkpoints_.clear();
   for (auto next = NextTimerQueue(); next != TimerQueue::Empty; next = NextTimerQueue()) {
     if (next == TimerQueue::Managed) {
@@ -187,6 +186,42 @@ void FutureScheduler::PostMicrotask(absl::AnyInvocable<void()> task) {
     return;
   }
   PostInRun(std::move(task), nullptr);
+}
+
+void FutureScheduler::PostManagedMicrotask(ManagedFutureAwait& await) {
+  if (HasMicrotasks()) {
+    microtasks_.push_back({.context = {}, .run = {}, .action = {}, .managed = &await});
+  } else {
+    first_managed_microtask_ = &await;
+  }
+  if (heap_->IsCollecting()) {
+    const auto value = Value::Object(await.output);
+    heap_->WriteRootBarrier(std::span(&value, 1));
+  }
+}
+
+void FutureScheduler::TraceManagedMicrotasks(Heap& heap) const noexcept {
+  if (const auto* first = first_managed_microtask_) {
+    heap.MarkObject(*first->output);
+  }
+  for (const auto& task : microtasks_) {
+    if (const auto* await = task.managed) {
+      heap.MarkObject(*await->output);
+    }
+  }
+}
+
+void FutureScheduler::DiscardMicrotasks() noexcept {
+  if (const auto* first = std::exchange(first_managed_microtask_, nullptr)) {
+    heap_->ReleaseFutureFrame(*first->output);
+  }
+  for (auto& task : microtasks_) {
+    if (const auto* await = std::exchange(task.managed, nullptr)) {
+      heap_->ReleaseFutureFrame(*await->output);
+    }
+  }
+  first_microtask_.reset();
+  microtasks_.clear();
 }
 
 void FutureScheduler::EnqueueObservedErrorCheckpoints(std::uint32_t count) {
@@ -336,7 +371,7 @@ FutureScheduler::EventTime FutureScheduler::NextEventTime(std::chrono::milliseco
 void FutureScheduler::PostManagedImmediateTimer(HeapObject& anchor,
                                                 ManagedTimerAction action,
                                                 ManagedTimerDiscard discard) {
-  assert(IsOwnerThread() && heap_ != nullptr && CanPostUnscopedTimer());
+  assert(IsOwnerThread() && heap_ != nullptr && IsUnscoped());
   auto& timers = managed_timers_;
   if (timers.size() == timers.capacity() && first_managed_timer_ > 0 &&
       first_managed_timer_ >= timers.size() / 2) {
@@ -374,19 +409,48 @@ void FutureScheduler::FireManagedTimer(const std::function<bool()>& pending) {
   NativeStackRoots roots{.values = &anchor, .count = 1, .previous = *head};
   // 出队与挂链之间没有分配；队列发布时已经执行了本引用的写屏障。
   *head = &roots;
-  absl::AnyInvocable<void()> action = [&timer] { timer.action(*timer.anchor); };
-  ExecuteAction({}, {}, action);
+  ExecuteAction({}, {}, [&timer] { timer.action(*timer.anchor); });
   *head = roots.previous;
   DrainMicrotasks(pending);
 }
 
-void FutureScheduler::ExecuteTask(Task task) {
-  ExecuteAction(task.context, std::move(task.run), task.action);
+void FutureScheduler::ExecuteManagedMicrotask(const ManagedFutureAwait& await) {
+  auto& output = *await.output;
+  const auto unscoped = IsUnscoped();
+  // Completing a local integer Future only publishes state and enqueues its observer.
+  if (unscoped && await.CompleteConstant() == ManagedFutureAwait::Completion::Completed) {
+    heap_->ReleaseFutureFrame(output);
+    return;
+  }
+  const auto anchor = Value::Object(&output);
+  auto** head = heap_->native_stack_roots_head();
+  NativeStackRoots roots{.values = &anchor, .count = 1, .previous = *head};
+  // 队列迁移到活动根链期间不执行分配，回调退出后立即注销帧。
+  *head = &roots;
+  if (unscoped) [[likely]] {
+    // 托管续延只来自绑定了堆和响应式上下文的 Isolate。
+    const ReactiveTaskScope reactive(*reactivity_);
+    await.Resume();
+    context_.reset();
+  } else {
+    ExecuteAction({}, {}, [&await] { await.Resume(); });
+  }
+  heap_->ReleaseFutureFrame(output);
+  *head = roots.previous;
 }
 
+void FutureScheduler::ExecuteTask(Task task) {
+  if (task.managed != nullptr) {
+    ExecuteManagedMicrotask(*task.managed);
+  } else {
+    ExecuteAction(task.context, std::move(task.run), [&task] { task.action(); });
+  }
+}
+
+template <class Action>
 void FutureScheduler::ExecuteAction(const std::optional<ExecutionContext>& context,
                                     std::shared_ptr<FutureTaskRun> task_run,
-                                    absl::AnyInvocable<void()>& action) {
+                                    Action action) {
   if (task_run != nullptr && task_run->closed) {
     return;
   }
@@ -431,7 +495,9 @@ void FutureScheduler::DrainCheckpoint(const std::function<bool()>& pending) {
 void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
   const auto previous_boundary = std::exchange(has_microtask_boundary_, static_cast<bool>(pending));
   while ((HasMicrotasks() || HasCheckpoint() || HasReactiveWork()) && (!pending || pending())) {
-    if (first_microtask_) {
+    if (first_managed_microtask_ != nullptr) {
+      ExecuteManagedMicrotask(*std::exchange(first_managed_microtask_, nullptr));
+    } else if (first_microtask_) {
       auto action = std::move(*first_microtask_);
       first_microtask_.reset();
       ExecuteTask({.context = {}, .run = {}, .action = std::move(action)});
@@ -527,7 +593,7 @@ void FutureScheduler::Fire(Event event, const std::function<bool()>& pending) {
   auto& state = *event.state;
   auto callback = std::move(state.callback);
   if (callback && !state.cancelled.load()) {
-    ExecuteAction(state.context, state.run, callback);
+    ExecuteAction(state.context, state.run, [&callback] { callback(); });
     DrainMicrotasks(pending);
   }
   if (event.interval.count() > 0 && !state.cancelled.load() &&

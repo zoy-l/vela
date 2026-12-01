@@ -814,7 +814,12 @@ std::expected<void, std::string> FunctionEmitter::EmitInstructionBlock(std::size
     boundary_ready_ = Poll();
   }
   if (runtime_calls_[index] != 0) {
-    PrepareRuntimeCall();
+    if (kind_ == NativeEntryKind::Initial && CanUseManagedAwait(instruction)) {
+      // 挂起只构造并登记续延，不同步调用用户代码。错误分支负责登记原生追踪位置。
+      StoreRoots(index);
+    } else {
+      PrepareRuntimeCall();
+    }
   }
   if (instruction.construction) {
     BeginConstruction();
@@ -977,6 +982,7 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   CacheCollectionStorage();
   CacheRuntimeCalls();
   PlanTimerHandles();
+  PlanCompleterFutureViews();
   PlanDirectSleepAwaits();
   CacheFixedArrayStorage();
   CacheGlobals();
@@ -1222,6 +1228,10 @@ NativeFunctionAnalysis PlanFunctionAnalysis(
     std::span<const std::uint8_t> readonly_globals,
     std::span<const std::optional<ir::ClassId>> borrowable) {
   auto escape = PlanEscapes(program, function_index, optimization, tier, borrowable);
+  if (program.native_mode == NativeProgramMode::Closed &&
+      debugging == NativeDebugging::Safepoints && optimization == EscapeOptimization::Enabled) {
+    ScalarReplaceAsyncArrays(escape, program);
+  }
   auto roots = EscapeRoots(program, function_index, escape, debugging, readonly_globals);
   return {.escape = std::move(escape), .roots = std::move(roots)};
 }

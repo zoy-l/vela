@@ -25,7 +25,7 @@ std::expected<Value, ExecutionStatus> ExecuteCompleter(AsyncOperation operation,
     return std::unexpected(ExecutionStatus::TypeError);
   }
   if (operation == AsyncOperation::CompleterFuture) {
-    return AllocatedValue(isolate.heap().AllocateFuture(*completer));
+    return AllocatedValue(isolate.heap().AllocateCompleterView(*first.AsObject()));
   }
   if (operation == AsyncOperation::CompleterIsCompleted) {
     return Value::Boolean(completer->IsCompleted());
@@ -53,9 +53,6 @@ std::expected<Value, ExecutionStatus> ExecuteAsyncState(AsyncOperation operation
                                                         Isolate& isolate,
                                                         const FutureDiagnostic& error) {
   auto& heap = isolate.heap();
-  if (operation == AsyncOperation::NewCompleter) {
-    return AllocatedValue(heap.AllocateCompleter(Future(&isolate.scheduler())));
-  }
   if (operation == AsyncOperation::NewCancellationToken) {
     return AllocatedValue(heap.AllocateCancellationToken(CancellationToken()));
   }

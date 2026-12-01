@@ -362,6 +362,7 @@ struct HeapObject final {
   std::uint32_t length = 0;
   // 字符串逻辑长度、内联实例的物理字段数或新构造 Host 的内联载荷字节数。
   // 外部 unique/shared Host 为零，内联 Host 不再重复核算这段载荷的外部预算。
+  // Future 记录普通载荷、尾部原生激活或 Completer 视图的存储形态。
   std::uint32_t auxiliary_length = 0;
   // kind 区分互斥的元数据；与 Value 一样以对象表示保存，避免 inactive union 读取。
   // 字符串仅在此保存整数位置，GC 不将其视为引用。其他 kind 的原生载荷指针
@@ -384,7 +385,7 @@ struct HeapObject final {
   // ValueSlots 拥有 Value 数组；NativeProgram 拥有 NativeProgramState；ByteData 借用
   // 其保根 ByteArray 中的固定字节地址；ReactiveDependency 借用稳定源记录。
   // 其他 kind 不使用。
-  // Future、Completer 和 Timer 的内部句柄位于对象头之后；实例字段块与 callable 环境互斥。
+  // Future、Completer 和 Timer 的内部载荷位于对象头之后；实例字段块与 callable 环境互斥。
   // Heap 按 kind 追踪引用并销毁其拥有的存储。
   void SetNativePayload(void* payload) noexcept { SetTypeMetadata(payload); }
   [[nodiscard]] void* native_payload() const noexcept {

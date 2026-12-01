@@ -154,15 +154,17 @@ Lowerer::LoweredValue Lowerer::LowerAsyncCall(const frontend::Expression& expres
     });
   }
   const auto result = AllocateRegister(expression.location);
+  const auto& type = model_.expression_types.at(&expression);
   Emit({
       .opcode = Opcode::AsyncCall,
       .dst = result,
       .lhs = base,
       .index = static_cast<std::uint32_t>(operation),
+      .immediate = operation == AsyncOperation::NewCompleter ? RegisterRuntimeType(type) : 0,
       .location = expression.location,
   });
   FinishNullSafe(null_jump, result, expression.location);
-  return {.reg = result, .type = model_.expression_types.at(&expression)};
+  return {.reg = result, .type = type};
 }
 
 }  // namespace vela::ir

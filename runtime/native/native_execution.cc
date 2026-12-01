@@ -27,12 +27,23 @@ namespace vela::runtime {
 
 [[clang::always_inline]] NativeExecution::NativeExecution(NativeInstance& instance,
                                                           const NativeExecution* parent) noexcept
+    : NativeExecution(instance, parent, Registration::Own) {}
+
+NativeExecution NativeExecution::ResumeInScheduler(NativeInstance& instance) noexcept {
+  return {instance, nullptr, Registration::Scheduler};
+}
+
+[[clang::always_inline]] NativeExecution::NativeExecution(NativeInstance& instance,
+                                                          const NativeExecution* parent,
+                                                          Registration registration) noexcept
     : instance_(&instance),
       context_(instance.isolate(), *this),
       control_state_(&isolate().native_control().state()),
       barrier_state_(&isolate().heap().barrier_state()),
       stack_roots_(isolate().heap().native_stack_roots_head()),
-      execution_resource_(isolate().external_resources(), ExternalResourceKind::Execution) {
+      execution_resource_(
+          registration == Registration::Own ? &isolate().external_resources() : nullptr,
+          ExternalResourceKind::Execution) {
   const auto limit = CurrentNativeStackLimit(*control_state_);
   if (parent != nullptr) {
     current_frame_ = parent->current_frame_;
