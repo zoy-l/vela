@@ -276,6 +276,10 @@ extern "C" std::uint8_t vela_native_v1_collection_has(const HeapObject* collecti
   return Heap::HasTypedCollectionKey(*collection, DecodeNativeValue(*key)) ? 1 : 0;
 }
 
+extern "C" std::uint32_t vela_native_v1_collection_size(const HeapObject* collection) noexcept {
+  return *Heap::CollectionLength(*collection);
+}
+
 extern "C" std::uint8_t vela_native_v1_integer_collection_has(const HeapObject* collection,
                                                               std::int64_t key) noexcept {
   return Heap::HasTypedCollectionKey(*collection, key) ? 1 : 0;

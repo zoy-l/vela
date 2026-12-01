@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -17,6 +18,7 @@
 #include <absl/hash/hash.h>
 
 #include "base/execution_status.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
@@ -351,6 +353,31 @@ void LinkTail(CollectionStorage& storage, const Table& table, std::uint32_t entr
   storage.tail = entry;
 }
 
+void CopyOrderedElements(const CollectionStorage& storage,
+                         const ArrayLayout& layout,
+                         std::span<const std::byte> source,
+                         std::span<std::byte> target) noexcept {
+  // 条目只向物理尾部追加，活跃链的索引严格递增；首尾覆盖 size 项即为连续区间。
+  const auto stride = layout.element_size();
+  if (storage.tail - storage.head + 1 == storage.size) {
+    std::memmove(target.data(), source.subspan(storage.head * stride).data(), target.size());
+  } else if (layout.value_layout != nullptr || layout.record_fields != 0) {
+    std::size_t offset = 0;
+    for (auto entry = storage.head; entry != kEmpty; entry = storage.table.next[entry]) {
+      std::memmove(target.subspan(offset).data(), source.subspan(entry * stride).data(), stride);
+      offset += stride;
+    }
+  } else {
+    VisitElementStorage(layout, source, [&]<class T>(std::span<const T> elements) {
+      const auto output = ElementSlots<T>(target);
+      std::uint32_t index = 0;
+      for (auto entry = storage.head; entry != kEmpty; entry = storage.table.next[entry]) {
+        output[index++] = elements[entry];
+      }
+    });
+  }
+}
+
 }  // namespace
 
 HeapObject* Heap::AllocateCollection(const CollectionLayout& layout) noexcept {
@@ -375,10 +402,13 @@ std::expected<void, ExecutionStatus> Heap::GrowCollection(HeapObject& object) no
   }
   const auto buffer = LayoutFor(layout, capacity);
   const auto bytes = buffer.bytes;
-  MaybeCollect(bytes);
-  auto* memory = static_cast<std::byte*>(AllocateExternal(bytes, current.bytes));
-  if (memory == nullptr) {
-    return std::unexpected(ExecutionStatus::OutOfMemory);
+  auto* memory = current.data;
+  if (capacity != current.capacity) {
+    MaybeCollect(bytes);
+    memory = static_cast<std::byte*>(AllocateExternal(bytes, current.bytes));
+    if (memory == nullptr) {
+      return std::unexpected(ExecutionStatus::OutOfMemory);
+    }
   }
   CollectionStorage replacement{
       .mutation = current.mutation,
@@ -388,17 +418,22 @@ std::expected<void, ExecutionStatus> Heap::GrowCollection(HeapObject& object) no
       .capacity = capacity,
   };
   const auto& target = replacement.table;
+  if (current.size != 0) {
+    const auto& source = current.table;
+    CopyOrderedElements(current, layout.keys, source.keys,
+                        target.keys.first(current.size * layout.keys.element_size()));
+    if (layout.values) {
+      CopyOrderedElements(current, *layout.values, source.values,
+                          target.values.first(current.size * layout.values->element_size()));
+    }
+  }
   std::ranges::fill(target.buckets, kEmpty);
   if (current.size != 0) {
     const auto& source = current.table;
-    for (auto entry = current.head; entry != kEmpty; entry = source.next[entry]) {
+    for (auto entry = current.head; entry != kEmpty;) {
+      // 原地压实时目标索引不大于源索引；先保存后继，避免 LinkTail 覆盖当前链接。
+      const auto following = source.next[entry];
       const auto next = replacement.used++;
-      StoreElementStorage(layout.keys, target.keys, next,
-                          LoadElementStorage(layout.keys, source.keys, entry));
-      if (layout.values) {
-        StoreElementStorage(*layout.values, target.values, next,
-                            LoadElementStorage(*layout.values, source.values, entry));
-      }
       const auto hash = source.hashes[entry];
       target.hashes[next] = hash;
       const auto mask = static_cast<std::uint32_t>(target.buckets.size() - 1);
@@ -409,9 +444,12 @@ std::expected<void, ExecutionStatus> Heap::GrowCollection(HeapObject& object) no
       target.buckets[bucket] = next;
       LinkTail(replacement, target, next);
       ++replacement.size;
+      entry = following;
     }
   }
-  ReleaseExternalStorage(current.data, current.bytes);
+  if (memory != current.data) {
+    ReleaseExternalStorage(current.data, current.bytes);
+  }
   current = replacement;
   return {};
 }
@@ -778,7 +816,16 @@ std::expected<void, ExecutionStatus> Heap::CopyCollection(
     return {};
   }
   const auto& table = storage.table;
-  const auto elements = projection == CollectionProjection::Keys ? table.keys : table.values;
+  const std::span<const std::byte> elements =
+      projection == CollectionProjection::Keys ? table.keys : table.values;
+  const auto& target_layout = *array.array_layout();
+  if (target_layout == *element_layout) {
+    const auto target = internal::ElementBytes(array, target_layout, storage.size);
+    CopyOrderedElements(storage, target_layout, elements, target);
+    internal::ArrayBuffer(array).integer_range = internal::IntegerArrayRange::Unknown;
+    WriteBarrier(array, target_layout, target);
+    return {};
+  }
   std::uint32_t index = 0;
   for (auto entry = storage.head; entry != kEmpty; entry = table.next[entry]) {
     const auto value = LoadElementStorage(*element_layout, elements, entry);

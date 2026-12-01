@@ -1882,22 +1882,31 @@ export func sum(values: int[]): int {
   }
 }
 
-TEST(NativeCompilerTest, UsesReadonlyTypedMembershipForMapsAndSets) {
+TEST(NativeCompilerTest, UsesReadonlyTypedQueriesForMapsAndSets) {
   const auto prepared = Prepare(R"(
 export func mapHas(map: Map<int, int>, key: int): bool { return map.has(key); }
 export func setHas(set: Set<int>, key: int): bool { return set.has(key); }
 export func stringHas(set: Set<string>, key: string): bool { return set.has(key); }
 export func nullableHas(set: Set<int?>, key: int?): bool { return set.has(key); }
 export func dynamicHas(set: Set<dynamic>, key: dynamic): bool { return set.has(key); }
+export func mapSize(map: Map<int, int>): int { return map.size; }
+export func setSize(set: Set<int>): int { return set.size; }
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
-  const auto result =
-      Compile(prepared.program,
-              {
-                  .optimization = NativeOptimization::None,
-                  .exports = {"mapHas", "setHas", "stringHas", "nullableHas", "dynamicHas"},
-                  .preserve_ir = true,
-              });
+  const auto result = Compile(prepared.program, {
+                                                    .optimization = NativeOptimization::None,
+                                                    .exports =
+                                                        {
+                                                            "mapHas",
+                                                            "setHas",
+                                                            "stringHas",
+                                                            "nullableHas",
+                                                            "dynamicHas",
+                                                            "mapSize",
+                                                            "setSize",
+                                                        },
+                                                    .preserve_ir = true,
+                                                });
   ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
   llvm::LLVMContext context;
   const auto module = ParseModule(result->llvm_ir, context);
@@ -1906,6 +1915,7 @@ export func dynamicHas(set: Set<dynamic>, key: dynamic): bool { return set.has(k
            runtime::kNativeCollectionHasSymbol,
            runtime::kNativeIntegerCollectionHasSymbol,
            runtime::kNativeStringCollectionHasSymbol,
+           runtime::kNativeCollectionSizeSymbol,
        }) {
     const auto* helper = module->getFunction(symbol);
     ASSERT_NE(helper, nullptr) << symbol;
@@ -2002,21 +2012,32 @@ export func dynamicGet(map: Map<dynamic, int>, key: dynamic): int? { return map.
   EXPECT_FALSE(integers->hasParamAttribute(1, llvm::Attribute::ReadOnly));
 }
 
-TEST(NativeCompilerTest, ImportsRuntimeQueriesOnlyIntoLinkedReleaseCode) {
+TEST(NativeCompilerTest, ImportsRuntimeCollectionHelpersOnlyIntoLinkedReleaseCode) {
   const auto prepared = Prepare(R"(
 export func hasInt(set: Set<int>, key: int): bool { return set.has(key); }
 export func hasString(set: Set<string>, key: string): bool { return set.has(key); }
 export func getInt(map: Map<int, int>, key: int): int? { return map.get(key); }
 export func getString(map: Map<string, string>, key: string): string? { return map.get(key); }
+export func setInt(map: Map<int, int>, key: int, value: int): void { map.set(key, value); }
+export func setString(map: Map<string, string>, key: string, value: string): void { map.set(key, value); }
+export func size(set: Set<int>): int { return set.size; }
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
-    const auto result =
-        Compile(prepared.program, {
-                                      .exports = {"hasInt", "hasString", "getInt", "getString"},
-                                      .preserve_ir = true,
-                                      .placement = placement,
-                                  });
+    const auto result = Compile(prepared.program, {
+                                                      .exports =
+                                                          {
+                                                              "hasInt",
+                                                              "hasString",
+                                                              "getInt",
+                                                              "getString",
+                                                              "setInt",
+                                                              "setString",
+                                                              "size",
+                                                          },
+                                                      .preserve_ir = true,
+                                                      .placement = placement,
+                                                  });
     ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
     llvm::LLVMContext context;
     const auto module = ParseModule(result->llvm_ir, context);
@@ -2026,6 +2047,8 @@ export func getString(map: Map<string, string>, key: string): string? { return m
              runtime::kNativeStringCollectionHasSymbol,
              runtime::kNativeIntegerMapGetSymbol,
              runtime::kNativeStringMapGetSymbol,
+             runtime::kNativeMapSetSymbol,
+             runtime::kNativeCollectionSizeSymbol,
          }) {
       const auto* helper = module->getFunction(name);
       if (placement == NativeCodePlacement::Linked) {

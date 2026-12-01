@@ -27,6 +27,7 @@ inline constexpr std::string_view kNativeStringMapGetSymbol = "vela_native_v1_st
 inline constexpr std::string_view kNativeStructMapGetSymbol = "vela_native_v1_struct_map_get";
 inline constexpr std::string_view kNativeMapSetSymbol = "vela_native_v11_map_set";
 inline constexpr std::string_view kNativeCollectionHasSymbol = "vela_native_v1_collection_has";
+inline constexpr std::string_view kNativeCollectionSizeSymbol = "vela_native_v1_collection_size";
 inline constexpr std::string_view kNativeIntegerCollectionHasSymbol =
     "vela_native_v1_integer_collection_has";
 inline constexpr std::string_view kNativeStringCollectionHasSymbol =

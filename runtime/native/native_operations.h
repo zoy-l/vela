@@ -103,6 +103,8 @@ extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
                                                 const NativeValue* value) noexcept;
 extern "C" std::uint8_t vela_native_v1_collection_has(const HeapObject* collection,
                                                       const NativeValue* key) noexcept;
+// Typed IR 保证非空集合；只读取长度，不分配或修改集合。
+extern "C" std::uint32_t vela_native_v1_collection_size(const HeapObject* collection) noexcept;
 extern "C" std::uint8_t vela_native_v1_integer_collection_has(const HeapObject* collection,
                                                               std::int64_t key) noexcept;
 extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* collection,

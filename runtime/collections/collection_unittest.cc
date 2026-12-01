@@ -9,6 +9,7 @@
 #include "base/inline_layout.h"
 #include "gtest/gtest.h"
 
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/value/object.h"
@@ -44,6 +45,7 @@ class OrderedCollectionTest : public testing::Test {
 
   HeapObject& map() { return *map_.AsObject(); }
   Heap& heap() { return isolate_.heap(); }
+  Isolate& isolate() { return isolate_; }
 
   void ExpectInteger(Value key, std::int64_t expected) {
     const auto value = Heap::GetCollectionValue(map(), key);
@@ -92,6 +94,85 @@ TEST_F(OrderedCollectionTest, PreservesOrderAcrossGrowthDeletionAndReinsertion) 
             Insertion::Existing);
   ASSERT_NO_FATAL_FAILURE(ExpectInteger(Value::Integer(1), 42));
   VerifySnapshotOrder();
+}
+
+TEST_F(OrderedCollectionTest, SnapshotsCopyContiguousMiddleAndSparseEntriesIndependently) {
+  ASSERT_NO_FATAL_FAILURE(InsertEntries());
+  constexpr auto kHalf = kEntryCount / 2;
+  auto& collection = map();
+  for (std::uint32_t index = 0; index < kHalf; ++index) {
+    ASSERT_EQ(Heap::RemoveCollection(collection, Value::Integer(index)), Removal::Removed);
+  }
+  const auto* integers = isolate().CreateArrayLayout({.element = {.kind = ValueKind::Integer}});
+  std::array<Value, 2> snapshots;
+  const RootRange roots(heap(), snapshots.data(), snapshots.size());
+  snapshots[0] = Value::Object(heap().AllocateArray(*integers, kHalf));
+  ASSERT_NE(snapshots[0].AsObject(), nullptr);
+  ASSERT_TRUE(
+      heap().CopyCollection(collection, *snapshots[0].AsObject(), CollectionProjection::Values));
+  ASSERT_TRUE(heap().StoreMapValue(collection, Value::Integer(kHalf), Value::Integer(-1)));
+  ASSERT_EQ(Heap::RemoveCollection(collection, Value::Integer(kHalf + 1)), Removal::Removed);
+  snapshots[1] = Value::Object(heap().AllocateArray(*integers, kHalf - 1));
+  ASSERT_NE(snapshots[1].AsObject(), nullptr);
+  ASSERT_TRUE(
+      heap().CopyCollection(collection, *snapshots[1].AsObject(), CollectionProjection::Keys));
+  for (std::uint32_t index = 0; index < kHalf; ++index) {
+    EXPECT_EQ(heap().GetElement(*snapshots[0].AsObject(), index)->AsInteger(),
+              kHalf + index + 1000);
+  }
+  for (std::uint32_t index = 0; index < kHalf - 1; ++index) {
+    EXPECT_EQ(heap().GetElement(*snapshots[1].AsObject(), index)->AsInteger(),
+              kHalf + index + (index == 0 ? 0 : 1));
+  }
+}
+
+TEST_F(OrderedCollectionTest, SnapshotPreservesWideIntegersAndConvertsDifferentLayouts) {
+  constexpr auto kWide = std::numeric_limits<std::int64_t>::max();
+  auto& collection = map();
+  ASSERT_TRUE(heap().InsertCollection(collection, Value::Integer(-1), Value::Integer(kWide)));
+  const auto* integers = isolate().CreateArrayLayout({.element = {.kind = ValueKind::Integer}});
+  const auto* dynamic =
+      isolate().CreateArrayLayout({.element = {.category = TypeConstraint::Category::Dynamic}});
+  std::array<Value, 2> snapshots;
+  const RootRange roots(heap(), snapshots.data(), snapshots.size());
+  snapshots[0] = Value::Object(heap().AllocateArray(*integers, 1));
+  snapshots[1] = Value::Object(heap().AllocateArray(*dynamic, 1));
+  ASSERT_NE(snapshots[0].AsObject(), nullptr);
+  ASSERT_NE(snapshots[1].AsObject(), nullptr);
+  auto& scalar = *snapshots[0].AsObject();
+  ASSERT_TRUE(heap().CopyCollection(collection, scalar, CollectionProjection::Values));
+  EXPECT_EQ(heap().GetElement(scalar, 0)->AsInteger(), kWide);
+  EXPECT_EQ(internal::ArrayBuffer(scalar).integer_range, internal::IntegerArrayRange::Unknown);
+  ASSERT_TRUE(
+      heap().CopyCollection(collection, *snapshots[1].AsObject(), CollectionProjection::Keys));
+  EXPECT_EQ(heap().GetElement(*snapshots[1].AsObject(), 0)->AsInteger(), -1);
+}
+
+TEST_F(OrderedCollectionTest, CompactsExistingCapacityWithoutAllocatingAndInvalidatesIterators) {
+  ASSERT_NO_FATAL_FAILURE(InsertEntries());
+  constexpr std::uint32_t kStride = 4;
+  auto& collection = map();
+  for (std::uint32_t index = 0; index < kEntryCount; ++index) {
+    if (index % kStride != 0) {
+      ASSERT_EQ(Heap::RemoveCollection(collection, Value::Integer(index)), Removal::Removed);
+    }
+  }
+  auto iterator = Heap::IterateCollection(collection);
+  ASSERT_TRUE(iterator);
+  constexpr auto kRemaining = (kEntryCount / kStride) + 1;
+  const auto* integers = isolate().CreateArrayLayout({.element = {.kind = ValueKind::Integer}});
+  const auto snapshot = Value::Object(heap().AllocateArray(*integers, kRemaining));
+  ASSERT_NE(snapshot.AsObject(), nullptr);
+  const RootRange root(heap(), &snapshot, 1);
+  heap().SetAllocationCountLimit(0);
+  ASSERT_EQ(heap().InsertCollection(collection, Value::Integer(kEntryCount), Value::Integer(42)),
+            Insertion::Inserted);
+  EXPECT_EQ(iterator->Next().error(), ExecutionStatus::ConcurrentModification);
+  ASSERT_TRUE(heap().CopyCollection(collection, *snapshot.AsObject(), CollectionProjection::Keys));
+  for (std::uint32_t index = 0; index < kRemaining; ++index) {
+    EXPECT_EQ(heap().GetElement(*snapshot.AsObject(), index)->AsInteger(), index * kStride);
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectInteger(Value::Integer(kEntryCount), 42));
 }
 
 TEST(OrderedStringMapTest, LocatedUpdatesPreserveEqualStringsNullableValuesAndGrowthUnderGc) {
@@ -516,6 +597,46 @@ TEST(CollectionTest, TracesLiveEntriesAndReclaimsRemovedCyclesAndBuffers) {
 }
 
 class CollectionBarrierTest : public testing::TestWithParam<GcPhase> {};
+
+TEST_P(CollectionBarrierTest, SnapshotsPublishReferencesBeforeTheSourceIsCleared) {
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateCollectionLayout({
+      .keys = {.element = {.kind = ValueKind::String}},
+      .values = ArrayLayout{.element = {.kind = ValueKind::String}},
+  });
+  const auto* strings = isolate.CreateArrayLayout({.element = {.kind = ValueKind::String}});
+  std::array<Value, 3> values;
+  const RootRange roots(heap, values.data(), values.size());
+  values[0] = Value::Object(heap.AllocateCollection(*layout));
+  values[1] = Value::Object(heap.AllocateArray(*strings, 1));
+  values[2] = Value::Object(heap.AllocateArray(*strings, 1));
+  ASSERT_NE(values[0].AsObject(), nullptr);
+  ASSERT_NE(values[1].AsObject(), nullptr);
+  ASSERT_NE(values[2].AsObject(), nullptr);
+  const auto key = Value::String(heap.AllocateString("snapshot-key"));
+  Value value;
+  {
+    const RootRange key_root(heap, &key, 1);
+    value = Value::String(heap.AllocateString("snapshot-value"));
+    ASSERT_TRUE(heap.InsertCollection(*values[0].AsObject(), key, value));
+  }
+  heap.StartCollection();
+  if (GetParam() == GcPhase::Sweep) {
+    heap.Step(heap.object_count() + 1);
+  }
+  ASSERT_EQ(heap.phase(), GetParam());
+  auto& collection = *values[0].AsObject();
+  ASSERT_TRUE(heap.CopyCollection(collection, *values[1].AsObject(), CollectionProjection::Keys));
+  ASSERT_TRUE(heap.CopyCollection(collection, *values[2].AsObject(), CollectionProjection::Values));
+  ASSERT_TRUE(Heap::ClearCollection(collection));
+  values[0] = Value::Null();
+  heap.FinishCollection();
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 4U);
+  EXPECT_EQ(heap.GetElement(*values[1].AsObject(), 0)->AsString(), key.AsString());
+  EXPECT_EQ(heap.GetElement(*values[2].AsObject(), 0)->AsString(), value.AsString());
+}
 
 class SetCombinationTest : public testing::TestWithParam<SetOperation> {};
 

@@ -117,6 +117,7 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeStructMapGetSymbol, &runtime::vela_native_v1_struct_map_get);
   bind(runtime::kNativeMapSetSymbol, &runtime::vela_native_v11_map_set);
   bind(runtime::kNativeCollectionHasSymbol, &runtime::vela_native_v1_collection_has);
+  bind(runtime::kNativeCollectionSizeSymbol, &runtime::vela_native_v1_collection_size);
   bind(runtime::kNativeIntegerCollectionHasSymbol, &runtime::vela_native_v1_integer_collection_has);
   bind(runtime::kNativeStringCollectionHasSymbol, &runtime::vela_native_v1_string_collection_has);
   bind(runtime::kNativeStructCollectionHasSymbol, &runtime::vela_native_v1_struct_collection_has);

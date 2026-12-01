@@ -676,6 +676,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::MapGet:
     case Builtin::MapSet:
     case Builtin::CollectionHas:
+    case Builtin::CollectionSize:
       EmitCollectionBuiltin(instruction, builtin);
       return {};
     case Builtin::ArrayReserve: {

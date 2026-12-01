@@ -222,6 +222,14 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
 void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin) {
   auto* map = Reference(instruction.lhs);
   CheckReference(map);
+  if (builtin == Builtin::CollectionSize) {
+    auto size = module_.getOrInsertFunction(runtime::kNativeCollectionSizeSymbol,
+                                            builder_.getInt32Ty(), builder_.getPtrTy());
+    llvm::cast<llvm::Function>(size.getCallee())->setMemoryEffects(llvm::MemoryEffects::readOnly());
+    auto* length = builder_.CreateZExt(builder_.CreateCall(size, {map}), builder_.getInt64Ty());
+    Store(instruction.dst, length, {.kind = Kind::Int, .name = frontend::kIntTypeName});
+    return;
+  }
   if (ir::HasBorrowedCollectionKey(source_, instruction)) {
     EmitBorrowedCollectionBuiltin(instruction, builtin, map);
     return;

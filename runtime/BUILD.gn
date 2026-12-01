@@ -384,9 +384,11 @@ action("runtime_helpers_bitcode") {
   foreach(root,
           [
             "vela_native_v1_integer_collection_has",
+            "vela_native_v1_collection_size",
             "vela_native_v1_string_collection_has",
             "vela_native_v1_integer_map_get",
             "vela_native_v1_string_map_get",
+            "vela_native_v11_map_set",
             "vela_native_v1_call_nullary",
             "vela_native_v1_call_dispatched_nullary",
             "vela_native_v1_read_computed",

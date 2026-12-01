@@ -704,9 +704,17 @@ the map and key have unchanged single-definition origins, and every intervening 
 access, allocation and user calls. Existing untagged integer entries can then be written directly;
 insertions retain the normal allocation, GC, iteration-order and failure behavior.
 
-Linked Release AOT imports selected integer/string Map reads, Map/Set membership queries,
-nullary callable dispatch, reactive reads, signal writes and fixed update closures from the same
-runtime C++ sources.
+Ordered collections append entries at increasing physical indices and keep only live entries in
+their insertion-order chain. Growth and snapshots copy matching element representations directly;
+snapshots publish reference leaves through the array write barrier and invalidate uncertified
+integer-range facts. Capacity-preserving compaction reuses the existing buffer without allocation,
+copies entries toward its beginning before rebuilding links and buckets, and retains the structural
+mutation contract. Snapshot arrays own independent storage; different destination layouts retain
+their element conversion and validation.
+
+Linked Release AOT imports selected integer/string Map reads, typed Map writes, collection sizes,
+Map/Set membership queries, nullary callable dispatch, reactive reads, signal writes and fixed
+update closures from the same runtime C++ sources.
 `runtime:runtime_helpers_bitcode` derives their bitcode from the
 runtime compilation database and tracks compiler and header dependencies. `compiler/native`
 validates the build identity, target layout and helper signatures before importing the definitions;

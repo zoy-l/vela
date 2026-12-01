@@ -20,6 +20,29 @@ namespace {
 
 class CollectionLanguageTest : public testing::TestWithParam<std::string_view> {};
 
+TEST(CollectionSizeTest, ObservesInsertionsReplacementDeletionGrowthAndClear) {
+  test::ExpectRunAnswer(R"(
+func main(): int {
+  const map = Map<int, int>();
+  const set = Set<int>();
+  if (map.size != 0 || set.size != 0) { return 0; }
+  for (let i = 0; i < 257; i++) {
+    map.set(i, i); set.add(i);
+    if (map.size != i + 1 || set.size != i + 1) { return 0; }
+    map.set(i, 42); set.add(i);
+    if (map.size != i + 1 || set.size != i + 1) { return 0; }
+  }
+  for (let i = 0; i < 257; i++) {
+    map.delete(i); set.delete(i);
+    if (map.size != 256 - i || set.size != 256 - i) { return 0; }
+  }
+  map.set(42, 42); set.add(42);
+  map.clear(); set.clear();
+  return map.size == 0 && set.size == 0 ? 42 : 0;
+}
+)");
+}
+
 TEST(CollectionScalarMembershipTest, PreservesNullableAndDynamicKeyKinds) {
   test::ExpectRunAnswer(R"(
 func main(): int {
