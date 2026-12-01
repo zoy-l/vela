@@ -1,9 +1,11 @@
 #include "compiler/native/native_values.h"
+#include "compiler/native/call_targets.h"
 #include "compiler/native/compile_options.h"
 #include "compiler/native/function_emitter.h"
 #include "compiler/native/struct_values.h"
 #include "runtime/native/native_symbols.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -30,6 +32,7 @@
 #include <llvm/IR/Type.h>
 #include <llvm/Support/AtomicOrdering.h>
 #include <llvm/Support/ModRef.h>
+#include <yyjson.h>
 
 #include "base/execution_limits.h"
 #include "base/execution_status.h"
@@ -48,6 +51,7 @@
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_image.h"
+#include "runtime/native/native_json_materialization.h"
 #include "runtime/native/native_memory_layout.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -923,6 +927,129 @@ bool CanUseNullaryCall(const ir::Function& source, const ir::Instruction& instru
   return instruction.index == 0 && type.kind == Kind::Function && !type.nullable;
 }
 
+namespace {
+
+llvm::Value* JSONScalarArgument(Builder& builder,
+                                llvm::Value* token,
+                                llvm::Value* materialization,
+                                const SourceType& type,
+                                std::size_t reference) {
+  const auto address = [&](std::size_t offset) {
+    return builder.CreateConstGEP1_64(builder.getInt8Ty(), token, offset);
+  };
+  llvm::Value* value = nullptr;
+  switch (type.kind) {
+    case Kind::Int:
+      value = builder.CreateLoad(builder.getInt64Ty(), address(offsetof(yyjson_val, uni)));
+      break;
+    case Kind::Double:
+      value = builder.CreateLoad(builder.getDoubleTy(), address(offsetof(yyjson_val, uni)));
+      break;
+    case Kind::Bool: {
+      auto* tag = builder.CreateLoad(builder.getInt64Ty(), address(offsetof(yyjson_val, tag)));
+      value = builder.CreateICmpNE(builder.CreateAnd(tag, builder.getInt64(YYJSON_SUBTYPE_TRUE)),
+                                   builder.getInt64(0));
+      break;
+    }
+    case Kind::String: {
+      auto* function = builder.GetInsertBlock()->getParent();
+      auto* module = function->getParent();
+      const auto helper =
+          module->getOrInsertFunction(runtime::kNativeJSONArgumentStringSymbol, builder.getPtrTy(),
+                                      builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty());
+      value = builder.CreateCall(helper, {materialization, token, builder.getInt64(reference)});
+      auto* status = builder.CreateSelect(builder.CreateIsNotNull(value),
+                                          Status(builder, ExecutionStatus::Returned),
+                                          Status(builder, ExecutionStatus::OutOfMemory));
+      ReturnOnFailure(builder, *function, status);
+      break;
+    }
+    default:
+      std::unreachable();
+  }
+  return HasValidity(type) ? MakeOptional(builder, builder.getTrue(), value, type) : value;
+}
+
+llvm::Value* JSONConstructorArgument(Builder& builder,
+                                     llvm::Value* token,
+                                     llvm::Value* materialization,
+                                     const ir::JSONDecodeParameter& parameter,
+                                     const SourceType& type,
+                                     std::size_t reference) {
+  if (!type.nullable) {
+    return JSONScalarArgument(builder, token, materialization, type, reference);
+  }
+  auto* function = builder.GetInsertBlock()->getParent();
+  auto& context = builder.getContext();
+  auto* empty = llvm::BasicBlock::Create(context, "json.argument.null", function);
+  auto* present = llvm::BasicBlock::Create(context, "json.argument.present", function);
+  auto* merge = llvm::BasicBlock::Create(context, "json.argument.ready", function);
+  if (parameter.optional) {
+    auto* supplied = llvm::BasicBlock::Create(context, "json.argument.supplied", function);
+    builder.CreateCondBr(builder.CreateIsNotNull(token), supplied, empty);
+    builder.SetInsertPoint(supplied);
+  }
+  auto* tag = builder.CreateLoad(
+      builder.getInt64Ty(),
+      builder.CreateConstGEP1_64(builder.getInt8Ty(), token, offsetof(yyjson_val, tag)));
+  auto* is_null = builder.CreateICmpEQ(builder.CreateAnd(tag, builder.getInt64(YYJSON_TYPE_MASK)),
+                                       builder.getInt64(YYJSON_TYPE_NULL));
+  builder.CreateCondBr(is_null, empty, present);
+  builder.SetInsertPoint(empty);
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(present);
+  auto* decoded = JSONScalarArgument(builder, token, materialization, type, reference);
+  auto* decoded_block = builder.GetInsertBlock();
+  builder.CreateBr(merge);
+  builder.SetInsertPoint(merge);
+  auto* result = builder.CreatePHI(ValueType(context, type), 2);
+  result->addIncoming(llvm::Constant::getNullValue(result->getType()), empty);
+  result->addIncoming(decoded, decoded_block);
+  return result;
+}
+
+}  // namespace
+
+llvm::Function* EmitValidatedJSONConstructor(llvm::Module& module,
+                                             const ir::Program& program,
+                                             const ir::JSONDecodePlan& plan,
+                                             const GeneratedFunction& function) {
+  const auto name = function.entry->getName().str() + ".validated_json";
+  if (auto* existing = module.getFunction(name)) {
+    return existing;
+  }
+  auto* pointer = llvm::PointerType::getUnqual(module.getContext());
+  auto* signature = llvm::FunctionType::get(llvm::Type::getInt8Ty(module.getContext()),
+                                            {pointer, pointer, pointer, pointer}, false);
+  auto* entry = llvm::Function::Create(signature, llvm::GlobalValue::InternalLinkage, name, module);
+  entry->addFnAttr(llvm::Attribute::AlwaysInline);
+  const auto& source = program.functions[plan.constructor];
+  Builder builder(llvm::BasicBlock::Create(module.getContext(), "entry", entry));
+  // 固定结果槽必须位于入口；内联到对象循环后不能变成逐元素扩张的动态栈分配。
+  auto* result = builder.CreateAlloca(ValueType(module.getContext(), source.return_type));
+  std::vector<llvm::Value*> arguments{entry->getArg(0)};
+  std::vector<llvm::Value*> presence;
+  std::size_t reference = 0;
+  for (std::size_t index = 0; index < plan.parameters.size(); ++index) {
+    const auto& parameter = plan.parameters[index];
+    const auto& type = source.value_types[index];
+    auto* address = builder.CreateConstGEP1_64(
+        builder.getInt8Ty(), entry->getArg(2),
+        index * sizeof(runtime::NativeJSONArgument) + offsetof(runtime::NativeJSONArgument, value));
+    auto* token = builder.CreateLoad(pointer, address);
+    presence.push_back(parameter.optional ? builder.CreateIsNotNull(token) : builder.getTrue());
+    arguments.push_back(
+        JSONConstructorArgument(builder, token, entry->getArg(1), parameter, type, reference));
+    reference += static_cast<std::size_t>(type.kind == Kind::String);
+  }
+  arguments.insert(arguments.end(), presence.begin(), presence.end());
+  arguments.push_back(result);
+  auto* status = builder.CreateCall(function.body, arguments);
+  ReturnWrapperResult(builder, *entry, program, source.return_type,
+                      {.result = result, .status = status, .destination = entry->getArg(3)});
+  return entry;
+}
+
 void EmitWrapper(llvm::Module& module,
                  const ir::Program& program,
                  std::uint32_t function_index,
@@ -933,8 +1060,40 @@ void EmitWrapper(llvm::Module& module,
   const auto& source = program.functions[function_index];
   const auto nullary = contract == NativeEntryContract::Nullary;
   const auto external = contract != NativeEntryContract::Reflection;
+  const auto json_constructor =
+      std::ranges::any_of(program.json_decode_plans,
+                          [&](const auto& plan) { return plan.constructor == function_index; });
+  const auto json_initializer =
+      ir::CanAnalyzeSynchronousFunction(source) &&
+      source.instructions.size() <= kMaximumInlineInstructions &&
+      std::ranges::none_of(source.instructions,
+                           [](const auto& instruction) {
+                             return instruction.opcode == Opcode::Call ||
+                                    instruction.opcode == Opcode::CallIndirect ||
+                                    instruction.opcode == Opcode::CallVirtual ||
+                                    instruction.opcode == Opcode::AsyncCall;
+                           }) &&
+      std::ranges::any_of(program.json_decode_plans, [&](const auto& plan) {
+        return plan.constructor != kInvalidFunctionTarget &&
+               std::ranges::any_of(program.functions[plan.constructor].instructions,
+                                   [&](const auto& instruction) {
+                                     return instruction.opcode == Opcode::Call &&
+                                            instruction.index == function_index;
+                                   });
+      });
+  if (json_initializer && IsClosedLinkedProgram(program.native_mode, placement)) {
+    // 有界初始化体内联到构造工厂，保留全局惰性初始化、错误前缀和栈预算的完整检查。
+    function.body->removeFnAttr(llvm::Attribute::NoInline);
+    function.body->addFnAttr(llvm::Attribute::AlwaysInline);
+  }
+  if (json_constructor && IsClosedLinkedProgram(program.native_mode, placement)) {
+    // 构造工厂由 JSON 物化循环逐对象调用；在其装箱入口内消除宽 typed 参数的二次传递。
+    function.body->removeFnAttr(llvm::Attribute::NoInline);
+    function.body->addFnAttr(llvm::Attribute::AlwaysInline);
+  }
   if (contract == NativeEntryContract::External &&
-      IsClosedLinkedProgram(program.native_mode, placement) && source.native_symbol.empty()) {
+      IsClosedLinkedProgram(program.native_mode, placement) && source.native_symbol.empty() &&
+      !json_constructor) {
     auto* adapter = ExternalAdapter(module, program, source, function);
     auto* entry = function.entry;
     Builder builder(llvm::BasicBlock::Create(module.getContext(), "entry", entry));

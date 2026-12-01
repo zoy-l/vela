@@ -20,7 +20,6 @@
 namespace vela::runtime {
 namespace {
 
-constexpr std::uint8_t kStopRequested = 1U << 0U;
 constexpr std::uint8_t kQueuedAction = 1U << 1U;
 constexpr std::uint8_t kPendingPublication = 1U << 2U;
 constexpr std::uint8_t kDebuggerAttached = 1U << 3U;
@@ -31,7 +30,7 @@ NativeSafepointEndpoint::NativeSafepointEndpoint(std::shared_ptr<NativeSafepoint
     : queue_(std::move(queue)) {}
 
 void NativeSafepointEndpoint::RequestStop() const noexcept {
-  queue_->requests.fetch_or(kStopRequested, std::memory_order_release);
+  queue_->requests.fetch_or(kNativeStopRequested, std::memory_order_release);
   const std::scoped_lock lock(queue_->mutex);
   queue_->closed = true;
   if (const auto wakeup = queue_->wakeup.lock()) {
@@ -98,10 +97,6 @@ void NativeControl::SetDebugger(NativeDebugger* debugger) noexcept {
 
 void NativeControl::RequestStop() const noexcept {
   endpoint().RequestStop();
-}
-
-bool NativeControl::HasHostBorrow() const noexcept {
-  return queue_->control.host_borrows != 0;
 }
 
 void NativeControl::EnterInitialization() noexcept {
@@ -178,10 +173,6 @@ ExecutionStatus NativeControl::ProcessSafepoint(NativeExecution* execution) {
   return Poll();
 }
 
-bool NativeControl::IsStopRequested() const noexcept {
-  return (queue_->requests.load(std::memory_order_acquire) & kStopRequested) != 0;
-}
-
 NativeInitializationScope::NativeInitializationScope(NativeControl& control) noexcept
     : control_(&control) {
   control_->EnterInitialization();
@@ -191,18 +182,13 @@ NativeInitializationScope::~NativeInitializationScope() {
   control_->ExitInitialization();
 }
 
-ExecutionStatus NativeControl::Poll() const noexcept {
-  return IsStopRequested() && !HasHostBorrow() ? ExecutionStatus::ExecutionStopped
-                                               : ExecutionStatus::Returned;
-}
-
 bool NativeControl::CanProcessSafepoint() const noexcept {
   return !IsStopRequested() && !HasHostBorrow() && !processing_;
 }
 
 bool NativeControl::HasReadySafepoint() const noexcept {
   const auto requests = queue_->requests.load(std::memory_order_acquire);
-  return (requests & kStopRequested) == 0 && !HasHostBorrow() && !processing_ &&
+  return (requests & kNativeStopRequested) == 0 && !HasHostBorrow() && !processing_ &&
          ((requests & kQueuedAction) != 0 ||
           ((requests & kPendingPublication) != 0 && !IsInitializing()));
 }

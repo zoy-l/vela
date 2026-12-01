@@ -156,5 +156,10 @@ void EmitWrapper(llvm::Module& module,
                  llvm::Constant* image,
                  NativeCodePlacement placement,
                  NativeEntryContract contract);
+// 仅供完整 schema 校验后的 JSON 物化调用；保留原构造工厂的全部副作用与失败边。
+llvm::Function* EmitValidatedJSONConstructor(llvm::Module& module,
+                                             const ir::Program& program,
+                                             const ir::JSONDecodePlan& plan,
+                                             const GeneratedFunction& function);
 
 }  // namespace vela::compiler::native

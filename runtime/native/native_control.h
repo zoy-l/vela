@@ -23,6 +23,8 @@ class NativeExecution;
 class NativeDebugger;
 enum class NativeSafepointError : std::uint8_t { AlreadyPending, Stopped };
 
+inline constexpr std::uint8_t kNativeStopRequested = 1U << 0U;
+
 // 请求地址随队列固定；借用深度只由 Isolate 线程读写，生成代码与运行时共用这一状态。
 struct NativeControlState final {
   static constexpr auto kUnknownStackLimit = std::numeric_limits<std::uintptr_t>::max();
@@ -102,9 +104,14 @@ class NativeControl final {
   void RequestStop() const noexcept;
   void EnterInitialization() noexcept;
   void ExitInitialization() noexcept;
-  [[nodiscard]] ExecutionStatus Poll() const noexcept;
-  [[nodiscard]] bool HasHostBorrow() const noexcept;
-  [[nodiscard]] bool IsStopRequested() const noexcept;
+  [[nodiscard]] ExecutionStatus Poll() const noexcept {
+    return IsStopRequested() && !HasHostBorrow() ? ExecutionStatus::ExecutionStopped
+                                                 : ExecutionStatus::Returned;
+  }
+  [[nodiscard]] bool HasHostBorrow() const noexcept { return queue_->control.host_borrows != 0; }
+  [[nodiscard]] bool IsStopRequested() const noexcept {
+    return (queue_->requests.load(std::memory_order_acquire) & kNativeStopRequested) != 0;
+  }
   [[nodiscard]] bool HasReadySafepoint() const noexcept;
   [[nodiscard]] bool CanPublish() const noexcept;
   [[nodiscard]] bool IsInitializing() const noexcept;

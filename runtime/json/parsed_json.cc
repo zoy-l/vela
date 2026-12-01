@@ -1,7 +1,10 @@
 #include "runtime/json/parsed_json.h"
 
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -20,6 +23,14 @@
 
 namespace vela::runtime {
 namespace {
+
+std::size_t ParseStorageWords(std::size_t source_size) {
+  const auto bytes = yyjson_read_max_memory_usage(source_size, YYJSON_READ_NOFLAG);
+  if (bytes == 0) {
+    return std::numeric_limits<std::size_t>::max();
+  }
+  return (bytes + YYJSON_PADDING_SIZE + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
+}
 
 std::size_t TokenEnd(std::string_view source, std::size_t cursor) {
   const auto first = source[cursor++];
@@ -52,16 +63,29 @@ JsonRuntimeError WithErrorPath(JsonRuntimeError error, std::string_view source, 
 
 }  // namespace
 
-ParsedJSON::ParsedJSON(JsonDocument document, Heap& heap)
-    : document_(std::move(document)),
-      root_(document_.root()),
-      nodes_(heap, size()),
-      members_(heap, (size() * 2) + 1) {}
+ParsedJSONStorage::ParsedJSONStorage(Heap& heap, std::size_t source_size)
+    : heap_(&heap), storage_(heap, ParseStorageWords(source_size)) {
+  if (storage_.IsAllocated()) {
+    const auto bytes = std::as_writable_bytes(storage_.values());
+    yyjson_alc_pool_init(&allocator_, bytes.data(), bytes.size());
+  }
+}
 
-std::expected<std::unique_ptr<ParsedJSON>, JsonRuntimeError> ParsedJSON::Parse(
-    std::string_view source,
-    Heap& heap) {
-  auto document = ReadJSONDocument(source, heap);
+ParsedJSON::ParsedJSON(JsonDocument document, std::string_view source, Heap& heap)
+    : document_(std::move(document)), root_(document_.root()), source_(source), heap_(&heap) {}
+
+std::expected<ParsedJSON, JsonRuntimeError> ParsedJSON::Parse(std::string_view source,
+                                                              ParsedJSONStorage& storage) {
+  auto& heap = storage.heap();
+  if (!storage.IsAllocated()) {
+    return std::unexpected(JsonRuntimeError{
+        .status = ExecutionStatus::OutOfMemory,
+        .message = "JSON parse storage allocation failed",
+        .expected = {},
+        .actual = {},
+    });
+  }
+  auto document = ReadJSONDocument(source, storage.allocator(), YYJSON_READ_BIGNUM_AS_RAW);
   if (!document) {
     auto error = document.error();
     if (error.status == ExecutionStatus::JsonDecodeError) {
@@ -69,71 +93,95 @@ std::expected<std::unique_ptr<ParsedJSON>, JsonRuntimeError> ParsedJSON::Parse(
     }
     return std::unexpected(std::move(error));
   }
-  std::unique_ptr<ParsedJSON> parsed(new (std::nothrow) ParsedJSON(std::move(*document), heap));
-  if (parsed == nullptr || !parsed->nodes_.IsAllocated() || !parsed->members_.IsAllocated()) {
-    return std::unexpected(JsonRuntimeError{
-        .status = ExecutionStatus::OutOfMemory,
-        .message = "JSON index allocation failed",
-        .expected = {},
-        .actual = {},
-    });
-  }
-  if (auto indexed = parsed->Index(source); !indexed) {
+  ParsedJSON parsed(std::move(*document), source, heap);
+  if (auto indexed = parsed.ValidateNumbers(); !indexed) {
     return std::unexpected(WithErrorPath(std::move(indexed.error()), source, heap));
   }
   return parsed;
 }
 
 std::size_t ParsedJSON::Offset(const yyjson_val* value) const noexcept {
-  return nodes_.values()[static_cast<std::size_t>(value - root_)].offset;
+  const auto ordinal = static_cast<std::size_t>(value - root_);
+  std::size_t cursor = 0;
+  for (std::size_t index = 0; index <= ordinal; ++index) {
+    cursor = source_.find_first_not_of(" \t\n\r,:]}", cursor);
+    if (index == ordinal) {
+      return cursor;
+    }
+    cursor = TokenEnd(source_, cursor);
+  }
+  std::unreachable();
 }
 
 Value ParsedJSON::Number(const yyjson_val* value) const noexcept {
-  return nodes_.values()[static_cast<std::size_t>(value - root_)].number;
+  return yyjson_is_int(value) ? Value::Integer(yyjson_get_sint(value))
+                              : Value::Double(yyjson_get_real(value));
 }
 
 std::size_t ParsedJSON::Slot(const yyjson_val* object, std::string_view key) const noexcept {
-  const auto members = members_.values();
-  auto slot = absl::HashOf(object, key) % members.size();
+  const auto members = members_->values();
+  const auto mask = members.size() - 1;
+  auto slot = absl::HashOf(object, key) & mask;
   while (members[slot].object != nullptr &&
          (members[slot].object != object ||
           std::string_view(yyjson_get_str(members[slot].key), yyjson_get_len(members[slot].key)) !=
               key)) {
-    slot = (slot + 1) % members.size();
+    slot = (slot + 1) & mask;
   }
   return slot;
 }
 
 yyjson_val* ParsedJSON::Field(const yyjson_val* object, std::string_view key) const noexcept {
-  return members_.values()[Slot(object, key)].value;
+  return members_->values()[Slot(object, key)].value;
 }
 
 bool ParsedJSON::IsFirstKey(const yyjson_val* object, const yyjson_val* key) const noexcept {
-  return members_.values()[Slot(object, {yyjson_get_str(key), yyjson_get_len(key)})].key == key;
+  return members_->values()[Slot(object, {yyjson_get_str(key), yyjson_get_len(key)})].key == key;
 }
 
-std::expected<void, JsonRuntimeError> ParsedJSON::Index(std::string_view source) {
-  const auto nodes = nodes_.values();
-  const auto members = members_.values();
-  std::uninitialized_value_construct_n(nodes.data(), nodes.size());
-  std::uninitialized_value_construct_n(members.data(), members.size());
-  std::size_t cursor = 0;
-  const std::span tokens(root_, nodes.size());
-  for (std::size_t index = 0; index < nodes.size(); ++index) {
-    cursor = source.find_first_not_of(" \t\n\r,:]}", cursor);
-    auto& metadata = nodes[index];
-    metadata.offset = cursor;
-    cursor = TokenEnd(source, cursor);
-    auto* value = &tokens[index];
-    if (yyjson_is_raw(value)) {
-      const auto number = ReadJSONNumber({yyjson_get_raw(value), yyjson_get_len(value)});
-      if (!number) {
-        auto error = number.error();
-        error.offset = metadata.offset;
-        return std::unexpected(std::move(error));
-      }
-      metadata.number = *number;
+std::expected<void, JsonRuntimeError> ParsedJSON::ValidateNumbers() const {
+  for (auto& token : std::span(root_, size())) {
+    auto* value = &token;
+    if (yyjson_is_raw(value) ||
+        (yyjson_is_uint(value) &&
+         yyjson_get_uint(value) >
+             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) {
+      const auto integer =
+          !yyjson_is_raw(value) ||
+          std::string_view(yyjson_get_raw(value), yyjson_get_len(value)).find_first_of(".eE") ==
+              std::string_view::npos;
+      return std::unexpected(JsonRuntimeError{
+          .offset = Offset(value),
+          .message = integer ? "JSON integer exceeds signed 64-bit range"
+                             : "JSON number exceeds finite double range",
+          .kind = JsonRuntimeError::Kind::NumberOutOfRange,
+          .expected = {},
+          .actual = {},
+      });
     }
+  }
+  return {};
+}
+
+std::expected<void, JsonRuntimeError> ParsedJSON::IndexFields() {
+  if (members_ != nullptr) {
+    return {};
+  }
+  auto storage = std::unique_ptr<NativeBuffer<Member, 16>>(
+      new (std::nothrow) NativeBuffer<Member, 16>(*heap_, std::bit_ceil(size())));
+  if (storage == nullptr || !storage->IsAllocated()) {
+    return std::unexpected(JsonRuntimeError{
+        .status = ExecutionStatus::OutOfMemory,
+        .message = "JSON field index allocation failed",
+        .expected = {},
+        .actual = {},
+    });
+  }
+  members_ = std::move(storage);
+  const auto members = members_->values();
+  std::uninitialized_value_construct_n(members.data(), members.size());
+  for (auto& token : std::span(root_, size())) {
+    auto* value = &token;
     if (yyjson_is_obj(value)) {
       auto iterator = yyjson_obj_iter_with(value);
       while (auto* key = yyjson_obj_iter_next(&iterator)) {

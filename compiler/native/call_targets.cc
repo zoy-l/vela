@@ -214,6 +214,17 @@ std::vector<std::size_t> FunctionCallees(const ir::Function& function,
     }
   }
   ForEachDirectCallee(function, direct, [&](std::size_t callee) { callees.push_back(callee); });
+  for (const auto& instruction : function.instructions) {
+    if (ir::IsBuiltinCall(instruction, Builtin::JsonPrivateSafeParse)) {
+      for (const auto node :
+           ir::JSONDecodeClosure(program, static_cast<std::uint32_t>(instruction.immediate))) {
+        const auto target = program.json_decode_plans[node].constructor;
+        if (target != kInvalidFunctionTarget) {
+          callees.push_back(target);
+        }
+      }
+    }
+  }
   SortUnique(callees);
   return callees;
 }
@@ -448,9 +459,8 @@ bool CanInlineSmallFunction(const ir::Function& function) {
 bool CanUseStructLeaf(const ir::Function& function, NativeDebugging debugging) {
   if (debugging != NativeDebugging::Safepoints || !function.struct_receiver ||
       !CanInlineSmallFunction(function) || !IsScalar(function.return_type) ||
-      !std::ranges::all_of(function.value_types, [](const auto& type) {
-        return ManagedSlotCount(type) == 0;
-      })) {
+      !std::ranges::all_of(function.value_types,
+                           [](const auto& type) { return ManagedSlotCount(type) == 0; })) {
     return false;
   }
   for (std::size_t index = 0; index < function.instructions.size(); ++index) {

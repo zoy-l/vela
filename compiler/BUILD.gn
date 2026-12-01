@@ -570,7 +570,10 @@ source_set("native_image_data") {
   ]
   sources += [ "native/native_image_codec.cc" ]
   include_dirs = [ root_gen_dir ]
-  deps = [ "//runtime:native_build_identity" ]
+  deps = [
+    "//runtime:native_build_identity",
+    "//third_party:yyjson",
+  ]
   public_deps = [
     ":ir",
     "//runtime",
@@ -788,6 +791,7 @@ source_set("aot") {
     "aot/ascii_string_optimizer.h",
     "aot/json_record_optimizer.cc",
     "aot/json_record_optimizer.h",
+    "aot/json_result_optimizer.cc",
     "aot/json_view_optimizer.cc",
     "aot/native_call_optimizer.cc",
     "aot/native_call_optimizer.h",

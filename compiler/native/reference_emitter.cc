@@ -649,6 +649,11 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::JsonPrivateRead:
       EmitJsonViewRead(instruction);
       return {};
+    case Builtin::JsonPrivateSafeParse:
+    case Builtin::JsonPrivateResultRead:
+    case Builtin::JsonPrivateErrorCompare:
+      EmitPrivateJSONResult(instruction);
+      return {};
     case Builtin::ArrayLength:
     case Builtin::ArrayCapacity:
     case Builtin::ArrayMutation:

@@ -1,10 +1,19 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 #include "base/type_kind.h"
 
 namespace vela {
+
+[[nodiscard]] constexpr std::uint32_t JSONFieldHash(std::string_view name) noexcept {
+  std::uint32_t hash = 2166136261U;
+  for (const auto byte : name) {
+    hash = (hash ^ static_cast<std::uint8_t>(byte)) * 16777619U;
+  }
+  return hash;
+}
 
 enum class JsonReadOperation : std::uint8_t {
   CastArray,
@@ -72,6 +81,19 @@ enum class JSONDecodeKind : std::uint8_t {
   Array,
   Map,
   Class,
+};
+
+enum class JsonResultRead : std::uint8_t {
+  Result,
+  Success,
+  Value,
+  Error,
+  Code,
+  Path,
+  Expected,
+  Actual,
+  Offset,
+  Message,
 };
 
 }  // namespace vela

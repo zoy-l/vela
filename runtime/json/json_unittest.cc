@@ -216,10 +216,12 @@ TEST(ParsedJSONTest, IndexesEscapedDuplicateKeysAndEveryTokenWithoutManagedValue
   const auto baseline = heap.allocated_bytes();
   constexpr std::string_view kSource = R"({"\u0061":1,"display.name":["😀",false],"a":42,"":null})";
   {
-    const auto parsed = ParsedJSON::Parse(kSource, heap);
+    ParsedJSONStorage storage(heap, kSource.size());
+    auto parsed = ParsedJSON::Parse(kSource, storage);
     ASSERT_TRUE(parsed) << parsed.error().message;
     EXPECT_EQ(heap.object_count(), 0U);
-    auto& document = **parsed;
+    auto& document = *parsed;
+    ASSERT_TRUE(document.IndexFields());
     const auto* number = document.Field(document.root(), "a");
     ASSERT_NE(number, nullptr);
     EXPECT_EQ(document.Number(number).AsInteger(), 42);
@@ -233,13 +235,34 @@ TEST(ParsedJSONTest, IndexesEscapedDuplicateKeysAndEveryTokenWithoutManagedValue
   EXPECT_EQ(heap.allocated_bytes(), baseline);
 }
 
+TEST(ParsedJSONTest, InlineArenaAvoidsHeapAllocationAndExternalArenaRespectsTheBudget) {
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  heap.SetAllocationLimit(heap.allocated_bytes());
+  constexpr std::string_view kSmall = "[42]";
+  ParsedJSONStorage inline_storage(heap, kSmall.size());
+  const auto parsed = ParsedJSON::Parse(kSmall, inline_storage);
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  EXPECT_EQ(parsed->Number(yyjson_arr_get(parsed->root(), 0)).AsInteger(), 42);
+  EXPECT_EQ(heap.allocation_statistics().count, 0U);
+
+  const auto large = '[' + std::string(4096, ' ') + "42]";
+  ParsedJSONStorage external_storage(heap, large.size());
+  const auto rejected = ParsedJSON::Parse(large, external_storage);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().status, ExecutionStatus::OutOfMemory);
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+}
+
 TEST(ParsedJSONTest, ChecksOverwrittenNumericTokensBeforeDiscardingDuplicateValues) {
   Isolate isolate;
   constexpr std::string_view kSource = R"({"a":1e9999,"a":42})";
-  const auto parsed = ParsedJSON::Parse(kSource, isolate.heap());
+  ParsedJSONStorage storage(isolate.heap(), kSource.size());
+  const auto parsed = ParsedJSON::Parse(kSource, storage);
   ASSERT_FALSE(parsed);
   EXPECT_EQ(parsed.error().kind, JsonRuntimeError::Kind::NumberOutOfRange);
   EXPECT_EQ(parsed.error().offset, kSource.find("1e9999"));
+  EXPECT_EQ(parsed.error().message, "JSON number exceeds finite double range");
   EXPECT_EQ(parsed.error().path, "$.a");
   EXPECT_EQ(isolate.heap().allocated_bytes(), 0U);
 }
@@ -247,7 +270,8 @@ TEST(ParsedJSONTest, ChecksOverwrittenNumericTokensBeforeDiscardingDuplicateValu
 TEST(ParsedJSONTest, LocatesSyntaxErrorsInTheKnownStructuralPrefix) {
   Isolate isolate(1);
   constexpr std::string_view kSource = R"({"display\u002ename":[0,{"value":truX}]})";
-  const auto parsed = ParsedJSON::Parse(kSource, isolate.heap());
+  ParsedJSONStorage storage(isolate.heap(), kSource.size());
+  const auto parsed = ParsedJSON::Parse(kSource, storage);
   ASSERT_FALSE(parsed);
   EXPECT_EQ(parsed.error().kind, JsonRuntimeError::Kind::Syntax);
   EXPECT_EQ(parsed.error().path, "$[\"display.name\"][1].value");
@@ -259,9 +283,10 @@ TEST(ParsedJSONTest, IndexesDeepInputWithoutCppRecursionAndReleasesAllNativeStor
   constexpr std::size_t kDepth = 5000;
   const auto source = std::string(kDepth, '[') + "42" + std::string(kDepth, ']');
   {
-    const auto parsed = ParsedJSON::Parse(source, isolate.heap());
+    ParsedJSONStorage storage(isolate.heap(), source.size());
+    const auto parsed = ParsedJSON::Parse(source, storage);
     ASSERT_TRUE(parsed);
-    EXPECT_EQ((*parsed)->size(), kDepth + 1);
+    EXPECT_EQ(parsed->size(), kDepth + 1);
   }
   EXPECT_EQ(isolate.heap().allocated_bytes(), 0U);
 }

@@ -229,6 +229,9 @@ void Reachability::VisitFunction(const ir::Function& function, TypeExposure expo
         break;
       case Opcode::BuiltinCall:
         switch (static_cast<Builtin>(instruction.index)) {
+          case Builtin::JsonPrivateSafeParse:
+            Mark(NodeKind::JSONPlan, static_cast<std::uint32_t>(instruction.immediate));
+            break;
           case Builtin::DynamicMemberGet:
           case Builtin::DynamicMemberSet:
           case Builtin::DynamicIndexPlace:
@@ -667,6 +670,9 @@ void Reachability::Prune(ir::Program& program, std::optional<std::uint32_t>& mai
       function.instructions.front().immediate = *function.json_decode_plan;
     }
     for (auto& instruction : function.instructions) {
+      if (ir::IsBuiltinCall(instruction, Builtin::JsonPrivateSafeParse)) {
+        instruction.immediate = plan_mapping.at(static_cast<std::uint32_t>(instruction.immediate));
+      }
       if (instruction.opcode == Opcode::Call) {
         instruction.index = mapping.at(instruction.index);
       }

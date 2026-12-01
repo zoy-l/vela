@@ -308,8 +308,7 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           text_,    text_,    table_,   table_,   pointer_, pointer_,
           pointer_, pointer_, pointer_, pointer_, wide_,    word_,
           word_,    word_,    word_,    word_,    word_,    function_identity_,
-          pointer_,
-          pointer_,
+          pointer_, pointer_,
       }),
       std::array{
           offsetof(NativeFunctionDescription, name),
@@ -377,24 +376,32 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           offsetof(NativeMemberDescription, kind),
           offsetof(NativeMemberDescription, read_only),
       });
+  auto* json_byte = llvm::Type::getInt8Ty(context_);
   json_parameter_ = RecordType<NativeJSONDecodeParameter>(
-      "vela.json.parameter", std::to_array<llvm::Type*>({text_, word_, word_}),
+      "vela.json.parameter",
+      std::to_array<llvm::Type*>({text_, word_, json_byte, json_byte, json_byte, json_byte}),
       std::array{
           offsetof(NativeJSONDecodeParameter, name),
           offsetof(NativeJSONDecodeParameter, node),
           offsetof(NativeJSONDecodeParameter, optional),
+          offsetof(NativeJSONDecodeParameter, validation_mask),
+          offsetof(NativeJSONDecodeParameter, validation_tag),
+          offsetof(NativeJSONDecodeParameter, nullable),
       });
   json_plan_ = RecordType<NativeJSONDecodePlan>(
       "vela.json.plan",
-      std::to_array<llvm::Type*>(
-          {text_, table_, llvm::Type::getInt8Ty(context_), word_, word_, word_}),
+      std::to_array<llvm::Type*>({text_, table_, table_, llvm::Type::getInt8Ty(context_), word_,
+                                  word_, word_, word_, word_}),
       std::array{
           offsetof(NativeJSONDecodePlan, name),
           offsetof(NativeJSONDecodePlan, parameters),
+          offsetof(NativeJSONDecodePlan, parameter_lookup),
           offsetof(NativeJSONDecodePlan, kind),
           offsetof(NativeJSONDecodePlan, type),
           offsetof(NativeJSONDecodePlan, element),
           offsetof(NativeJSONDecodePlan, constructor),
+          offsetof(NativeJSONDecodePlan, scalar_parameters),
+          offsetof(NativeJSONDecodePlan, reference_parameters),
       });
   reflection_type_ = RecordType<NativeReflectionType>(
       "vela.reflection.type",
@@ -838,23 +845,30 @@ std::expected<llvm::Constant*, std::string> ImageEmitter::Emit(const NativeImage
 }
 
 llvm::Constant* ImageEmitter::JSONPlans(std::span<const NativeJSONDecodePlan> plans) {
+  const auto byte = [&](std::uint8_t value) {
+    return llvm::ConstantInt::get(llvm::Type::getInt8Ty(context_), value);
+  };
   std::vector<llvm::Constant*> nodes;
   for (const auto& plan : plans) {
     std::vector<llvm::Constant*> parameters;
     for (const auto& parameter : plan.parameters.values()) {
       parameters.push_back(
-          Record(json_parameter_,
-                 {Text(parameter.name.text()), Word(parameter.node), Word(parameter.optional)}));
+          Record(json_parameter_, {Text(parameter.name.text()), Word(parameter.node),
+                                   byte(parameter.optional), byte(parameter.validation_mask),
+                                   byte(parameter.validation_tag), byte(parameter.nullable)}));
     }
     nodes.push_back(
         Record(json_plan_, {
                                Text(plan.name.text()),
                                Table(json_parameter_, parameters),
+                               Numbers(plan.parameter_lookup.values()),
                                llvm::ConstantInt::get(llvm::Type::getInt8Ty(context_),
                                                       static_cast<std::uint8_t>(plan.kind)),
                                Word(plan.type),
                                Word(plan.element),
                                Word(plan.constructor),
+                               Word(plan.scalar_parameters),
+                               Word(plan.reference_parameters),
                            }));
   }
   return Table(json_plan_, nodes);

@@ -129,7 +129,7 @@ def build(arguments: argparse.Namespace) -> None:
         linked = work / "linked.bc"
         selected = work / "helpers.bc"
         subprocess.run([str(arguments.linker), *map(str, objects), "-o", str(linked)], check=True)
-        subprocess.run([str(arguments.extractor), "--recursive",
+        subprocess.run([str(arguments.extractor), "--recursive", "--keep-const-init",
                         *["--func=" + name for name in arguments.root], str(linked),
                         "-o", str(selected)], check=True)
         content = embedded_header(selected.read_bytes(), arguments.root, arguments.build_identity)

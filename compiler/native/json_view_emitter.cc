@@ -20,6 +20,7 @@
 #include "compiler/ir/ir.h"
 #include "compiler/native/native_values.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_json_result.h"
 #include "runtime/native/native_json_view.h"
 
 namespace vela::compiler::native {
@@ -40,16 +41,32 @@ constexpr std::uint8_t kNumericMask = YYJSON_TYPE_MASK | YYJSON_SUBTYPE_REAL;
 }  // namespace
 
 std::size_t FunctionEmitter::PlanJsonViewStorage() {
+  constexpr auto alignment = runtime::kNativeFrameAlignment;
   if (std::ranges::any_of(source_.instructions, [](const auto& instruction) {
         return ir::IsBuiltinCall(instruction, Builtin::JsonPrivateParse);
       })) {
-    constexpr auto alignment = runtime::kNativeFrameAlignment;
     json_view_bytes_ = ((sizeof(NativeJsonView) + alignment - 1) / alignment) * alignment;
   }
-  return json_view_bytes_;
+  if (std::ranges::any_of(source_.instructions, [](const auto& instruction) {
+        return ir::IsBuiltinCall(instruction, Builtin::JsonPrivateSafeParse);
+      })) {
+    json_result_bytes_ =
+        ((sizeof(runtime::NativeJSONResultStorage) + alignment - 1) / alignment) * alignment;
+  }
+  return json_view_bytes_ + json_result_bytes_;
 }
 
 void FunctionEmitter::InitializeJsonView() {
+  if (json_result_bytes_ != 0) {
+    json_result_ = AllocateAuxiliary(json_result_bytes_);
+    builder_.CreateStore(
+        builder_.getFalse(),
+        ByteAddress(json_result_, offsetof(runtime::NativeJSONResultStorage, active)));
+    Builder cleanup(&*cleanup_->getFirstNonPHIIt());
+    const auto release = module_.getOrInsertFunction(runtime::kNativeJSONResultReleaseSymbol,
+                                                     cleanup.getVoidTy(), cleanup.getPtrTy());
+    cleanup.CreateCall(release, {json_result_});
+  }
   if (json_view_bytes_ == 0) {
     return;
   }
@@ -61,6 +78,90 @@ void FunctionEmitter::InitializeJsonView() {
       module_.getOrInsertFunction(runtime::kNativeJsonReleaseSymbol, cleanup.getVoidTy(),
                                   cleanup.getPtrTy(), cleanup.getPtrTy());
   cleanup.CreateCall(release, {body_->getArg(0), json_view_});
+}
+
+void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) {
+  const auto builtin = static_cast<Builtin>(instruction.index);
+  auto* pointer = builder_.getPtrTy();
+  if (builtin == Builtin::JsonPrivateSafeParse) {
+    CheckInlinedJsonCallDepth();
+    const auto& plans = program_.json_decode_plans;
+    auto plan = static_cast<std::uint32_t>(instruction.immediate);
+    while (plans[plan].kind == JSONDecodeKind::Nullable)
+      plan = plans[plan].element;
+    llvm::Value* constructor = llvm::ConstantPointerNull::get(pointer);
+    if (plans[plan].kind == JSONDecodeKind::Array) {
+      plan = plans[plan].element;
+      while (plans[plan].kind == JSONDecodeKind::Nullable)
+        plan = plans[plan].element;
+      const auto scalar = plans[plan].kind == JSONDecodeKind::Class &&
+                          std::ranges::all_of(plans[plan].parameters, [&](const auto& parameter) {
+                            auto node = parameter.node;
+                            while (plans[node].kind == JSONDecodeKind::Nullable)
+                              node = plans[node].element;
+                            const auto kind = plans[node].kind;
+                            return kind >= JSONDecodeKind::Bool && kind <= JSONDecodeKind::String;
+                          });
+      if (scalar) {
+        const auto& description = plans[plan];
+        constructor = EmitValidatedJSONConstructor(module_, program_, description,
+                                                   generated_[description.constructor]);
+      }
+    }
+    const auto parse = module_.getOrInsertFunction(runtime::kNativeJSONResultParseSymbol,
+                                                   builder_.getInt8Ty(), pointer, pointer, pointer,
+                                                   builder_.getInt32Ty(), pointer, pointer);
+    CheckStatus(builder_.CreateCall(
+        parse, {body_->getArg(0), image_, Reference(instruction.lhs),
+                builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)), constructor,
+                json_result_}));
+    Store(instruction.dst, builder_.CreatePtrToInt(json_result_, builder_.getInt64Ty()),
+          {.kind = Kind::Int, .name = frontend::kIntTypeName});
+    return;
+  }
+  auto* result = builder_.CreateIntToPtr(Payload(instruction.lhs), pointer);
+  if (builtin == Builtin::JsonPrivateResultRead) {
+    const auto operation = static_cast<JsonResultRead>(instruction.immediate);
+    auto* success = builder_.CreateLoad(
+        builder_.getInt1Ty(),
+        ByteAddress(result, offsetof(runtime::NativeJSONResultStorage, success)));
+    if (operation == JsonResultRead::Success) {
+      Store(instruction.dst, success, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+      return;
+    }
+    auto* valid = operation == JsonResultRead::Value ? success : builder_.CreateNot(success);
+    auto* ready = llvm::BasicBlock::Create(module_.getContext(), "json.result.ready", body_);
+    auto* wrong = llvm::BasicBlock::Create(module_.getContext(), "json.result.wrong.arm", body_);
+    builder_.CreateCondBr(valid, ready, wrong);
+    builder_.SetInsertPoint(wrong);
+    const auto read =
+        module_.getOrInsertFunction(runtime::kNativeJSONResultReadSymbol, builder_.getInt8Ty(),
+                                    pointer, pointer, builder_.getInt32Ty(), pointer);
+    CheckStatus(builder_.CreateCall(
+        read, {body_->getArg(0), result,
+               builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)), result_}));
+    builder_.CreateBr(ready);
+    builder_.SetInsertPoint(ready);
+    if (operation == JsonResultRead::Error) {
+      Store(instruction.dst, builder_.CreatePtrToInt(result, builder_.getInt64Ty()),
+            {.kind = Kind::Int, .name = frontend::kIntTypeName});
+    } else {
+      UnpackFrom(instruction.dst,
+                 ByteAddress(result, offsetof(runtime::NativeJSONResultStorage, value)));
+    }
+    return;
+  }
+  const auto compare =
+      module_.getOrInsertFunction(runtime::kNativeJSONResultCompareSymbol, builder_.getInt8Ty(),
+                                  pointer, builder_.getInt32Ty(), pointer);
+  auto* equal = builder_.CreateICmpNE(
+      builder_.CreateCall(
+          compare,
+          {result, builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate >> 1)),
+           Pack(Encode(instruction.rhs), 0)}),
+      builder_.getInt8(0));
+  Store(instruction.dst, (instruction.immediate & 1) != 0 ? builder_.CreateNot(equal) : equal,
+        {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
 }
 
 void FunctionEmitter::CheckInlinedJsonCallDepth() {

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <yyjson.h>
 
 #include "base/callable.h"
 #include "base/declaration.h"
@@ -38,6 +39,22 @@ namespace vela::compiler::native {
 namespace {
 
 static_assert(kInvalidFunctionTarget == runtime::kNoNativeIndex);
+
+std::pair<std::uint8_t, std::uint8_t> ScalarValidationTag(JSONDecodeKind kind) {
+  constexpr auto kNumericMask = YYJSON_TYPE_MASK | YYJSON_SUBTYPE_REAL;
+  switch (kind) {
+    case JSONDecodeKind::Bool:
+      return {YYJSON_TYPE_MASK, YYJSON_TYPE_BOOL};
+    case JSONDecodeKind::Int:
+      return {kNumericMask, YYJSON_TYPE_NUM};
+    case JSONDecodeKind::Double:
+      return {kNumericMask, YYJSON_TYPE_NUM | YYJSON_SUBTYPE_REAL};
+    case JSONDecodeKind::String:
+      return {YYJSON_TYPE_MASK, YYJSON_TYPE_STR};
+    default:
+      return {};
+  }
+}
 
 runtime::NativeTypeDescription Describe(const layout::Type& type) {
   return {
@@ -494,21 +511,47 @@ std::shared_ptr<NativeImageData> NativeImageBuilder::Build() {
   std::vector<runtime::NativeJSONDecodePlan> json_plans;
   for (const auto& plan : program_->json_decode_plans) {
     std::vector<runtime::NativeJSONDecodeParameter> parameters;
+    bool scalar_parameters = plan.kind == JSONDecodeKind::Class;
+    std::uint32_t reference_parameters = 0;
     parameters.reserve(plan.parameters.size());
     for (const auto& parameter : plan.parameters) {
+      auto node = parameter.node;
+      const auto& plans = program_->json_decode_plans;
+      while (plans[node].kind == JSONDecodeKind::Nullable) {
+        node = plans[node].element;
+      }
+      const auto kind = plans[node].kind;
+      const auto [validation_mask, validation_tag] = ScalarValidationTag(kind);
+      scalar_parameters &= kind >= JSONDecodeKind::Bool && kind <= JSONDecodeKind::String;
+      reference_parameters += static_cast<std::uint32_t>(kind == JSONDecodeKind::String);
       parameters.push_back({
           .name = Text(parameter.name),
           .node = parameter.node,
-          .optional = static_cast<std::uint32_t>(parameter.optional),
+          .optional = static_cast<std::uint8_t>(parameter.optional),
+          .validation_mask = validation_mask,
+          .validation_tag = validation_tag,
+          .nullable = static_cast<std::uint8_t>(node != parameter.node),
       });
+    }
+    std::vector<std::uint32_t> lookup(std::bit_ceil(parameters.size() * 2));
+    const auto mask = lookup.size() - 1;
+    for (std::uint32_t index = 0; index < parameters.size(); ++index) {
+      auto slot = JSONFieldHash(parameters[index].name.text()) & mask;
+      while (lookup[slot] != 0) {
+        slot = (slot + 1) & mask;
+      }
+      lookup[slot] = index + 1;
     }
     json_plans.push_back({
         .name = Text(plan.name),
         .parameters = Copy(parameters),
+        .parameter_lookup = Copy(lookup),
         .kind = plan.kind,
         .type = plan.type,
         .element = plan.element,
         .constructor = plan.constructor,
+        .scalar_parameters = static_cast<std::uint32_t>(scalar_parameters),
+        .reference_parameters = reference_parameters,
     });
   }
   image.json_decode_plans = Copy(json_plans);

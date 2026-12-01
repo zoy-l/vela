@@ -37,8 +37,9 @@ struct JsonRuntimeError final {
   };
   Kind kind = Kind::Syntax;
   std::string path = "$";
-  std::optional<std::string> expected;
-  std::optional<std::string> actual;
+  // 类型名借用存活映像，实际类型借用固定词汇；诊断物化时才复制到托管字符串。
+  std::optional<std::string_view> expected;
+  std::optional<std::string_view> actual;
   bool has_offset = true;
 };
 

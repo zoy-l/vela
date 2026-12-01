@@ -34,6 +34,47 @@ bool HasBuiltin(const ir::Program& program, Builtin builtin) {
   });
 }
 
+TEST(PrivateJSONResultTest, BorrowsCompleteDiagnosticsAndKeepsConstructorReachability) {
+  const auto prepared = ir::test::Prepare(R"(
+let calls = 0;
+class Item { value: int; constructor { calls++; } }
+export func read(source: string): int {
+  const result = JSON.safeParse<Item[]>(source);
+  if (result.success) { return calls + result.value[0].value; }
+  const error = result.error;
+  return error.code == 'type_mismatch' && error.path == '$[0].value' &&
+      error.expected == 'int' && error.actual == 'bool' && error.offset == 10 ? 42 : 0;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"read"}, .preserve_ir = true});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonPrivateSafeParse));
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonPrivateErrorCompare));
+  EXPECT_TRUE(std::ranges::any_of(artifact->program.json_decode_plans, [](const auto& plan) {
+    return plan.constructor != kInvalidFunctionTarget;
+  }));
+}
+
+TEST(PrivateJSONResultTest, KeepsEscapingResultsAndRepeatedParseActivationsManaged) {
+  const auto prepared = ir::test::Prepare(R"(
+export func escape(source: string): dynamic { return JSON.safeParse<int>(source); }
+export func repeat(source: string, count: int): int {
+  let total = 0;
+  for (let index = 0; index < count; index++) {
+    const result = JSON.safeParse<int>(source);
+    total += result.success ? result.value : 0;
+  }
+  return total;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"escape", "repeat"}});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_FALSE(HasBuiltin(artifact->program, Builtin::JsonPrivateSafeParse));
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonSafeParse));
+}
+
 TEST(PrivateJsonRecordsTest, CompilesIndexedReadsAndReleasesTheirFrameStorage) {
   const auto source =
       "export func read(values: int[], index: int): int {" + std::string(kBuildRecords) + R"(

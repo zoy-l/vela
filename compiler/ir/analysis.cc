@@ -214,6 +214,14 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
           .argument_count = CallArgumentCount(instruction),
       };
     case Opcode::BuiltinCall:
+      if (IsBuiltinCall(instruction, Builtin::JsonPrivateResultRead) ||
+          IsBuiltinCall(instruction, Builtin::JsonPrivateErrorCompare)) {
+        return {.defines_value = true,
+                .uses = {Field::Left, Field::Right},
+                .use_count = IsBuiltinCall(instruction, Builtin::JsonPrivateErrorCompare)
+                                 ? std::uint8_t{2}
+                                 : std::uint8_t{1}};
+      }
       if (IsBuiltinCall(instruction, Builtin::JsonPrivateRead)) {
         const auto operation = static_cast<JsonReadOperation>(instruction.immediate);
         return {
@@ -818,6 +826,10 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
       switch (builtin) {
         case Builtin::ArrayClear:
           return {.may_fail = true, .reads_state = true, .writes_state = true};
+        case Builtin::JsonPrivateErrorCompare:
+          return {.reads_state = true};
+        case Builtin::JsonPrivateResultRead:
+          return {.may_fail = true, .reads_state = true};
         case Builtin::NumericToInt:
         case Builtin::ScalarTextLength:
         case Builtin::NumericToDouble:

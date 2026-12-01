@@ -142,6 +142,7 @@ std::expected<std::optional<std::uint32_t>, std::string> PrepareNativeProgram(
   if (optimize_private_values) {
     PackPrivateJsonRecords(program);
     BorrowPrivateJsonReads(program);
+    BorrowPrivateJSONResults(program);
   }
   // 按改写后的调用边重新裁剪，去掉失去调用者的 selector、JSON 内建包装和原生入口。
   PruneNativeProgram(program, main);

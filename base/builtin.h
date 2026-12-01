@@ -205,6 +205,9 @@ enum class Builtin : std::uint8_t {
   JsonStringifyIntegerRecords,
   JsonPrivateParse,
   JsonPrivateRead,
+  JsonPrivateSafeParse,
+  JsonPrivateResultRead,
+  JsonPrivateErrorCompare,
   Count,
 };
 
@@ -229,6 +232,8 @@ enum class Builtin : std::uint8_t {
   switch (builtin) {
     case Builtin::NewMutableString:
     case Builtin::JsonPrivateRead:
+    case Builtin::JsonPrivateResultRead:
+    case Builtin::JsonPrivateErrorCompare:
       return 0;
     case Builtin::ScalarToString:
     case Builtin::ReactiveUpdate:
@@ -238,6 +243,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::DynamicArrayOutput:
     case Builtin::JsonParse:
     case Builtin::JsonPrivateParse:
+    case Builtin::JsonPrivateSafeParse:
     case Builtin::JsonStringify:
     case Builtin::DynamicNegate:
     case Builtin::DynamicPlaceRead:

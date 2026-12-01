@@ -253,6 +253,12 @@ std::expected<JsonDocument, JsonRuntimeError> ReadJSONDocument(std::string_view 
       .free = Free,
       .ctx = &heap,
   };
+  return ReadJSONDocument(source, allocator, flags);
+}
+
+std::expected<JsonDocument, JsonRuntimeError> ReadJSONDocument(std::string_view source,
+                                                               const yyjson_alc& allocator,
+                                                               yyjson_read_flag flags) {
   auto document = JsonDocument::Parse(source, flags, &allocator);
   if (!document) {
     const auto& error = document.error();

@@ -455,6 +455,7 @@ class FunctionEmitter final {
   void CheckInlinedJsonCallDepth();
   void EmitJsonViewParse(const ir::Instruction& instruction);
   void EmitJsonViewRead(const ir::Instruction& instruction);
+  void EmitPrivateJSONResult(const ir::Instruction& instruction);
   struct JsonNode final {
     llvm::Value* address;
     llvm::Value* tag;
@@ -596,6 +597,8 @@ class FunctionEmitter final {
   llvm::Value* auxiliary_storage_ = nullptr;
   llvm::Value* json_view_ = nullptr;
   std::size_t json_view_bytes_ = 0;
+  llvm::Value* json_result_ = nullptr;
+  std::size_t json_result_bytes_ = 0;
   std::size_t auxiliary_offset_ = 0;
   std::optional<std::size_t> auxiliary_bytes_;
   std::uint64_t frame_bytes_ = 0;

@@ -25,6 +25,34 @@ namespace {
 
 class TypedJSONProgramTest : public testing::TestWithParam<std::string_view> {};
 
+TEST(TypedJSONExecutionTest, PrivateResultsPreserveDiagnosticsConstructorsAndWrongArmErrors) {
+  test::ExpectReleasedAnswer(R"(
+let calls = 0;
+class Item { value: int; text: string; constructor { calls++; this.value += this.text.length; } }
+func inspect(source: string): int {
+  const result = JSON.safeParse<Item[]>(source);
+  if (result.success) { return calls == 1 && result.value[0].text == 'Vela' ? result.value[0].value : 0; }
+  const error = result.error;
+  return calls == 0 && error.code == 'type_mismatch' && error.path == '$[1].value' &&
+      error.expected == 'int' && error.actual == 'bool' && error.offset == 36 &&
+      error.message == 'JSON value has the wrong type' ? 42 : 0;
+}
+func wrongValue(): int { const result = JSON.safeParse<int>('false'); return result.value; }
+func wrongError(): string { const result = JSON.safeParse<int>('42'); return result.error.code; }
+func main(): int {
+  if (inspect('[{"value":1,"text":"Vela"},{"value":false,"text":"Vela"}]') != 42) { return 0; }
+  if (inspect('[{"value":38,"text":"Vela"}]') != 42) { return 0; }
+  try { wrongValue(); } catch (error: Error) {
+    if (error.code != 'TypeError' || error.message != 'JSON result has no success value') { return 0; }
+    try { wrongError(); } catch (error: Error) {
+      return error.code == 'TypeError' && error.message == 'JSON result has no input error' ? 42 : 0;
+    }
+  }
+  return 0;
+}
+)");
+}
+
 TEST(StructJsonTest, DecodesNestedValuesAndEncodesFlatArraysThroughMethods) {
   test::ExpectRunAnswer(R"(
 struct Position { x: int; y: int; }

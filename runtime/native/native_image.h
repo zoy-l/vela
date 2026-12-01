@@ -258,16 +258,23 @@ struct NativeDeclarationDescription final {
 struct NativeJSONDecodeParameter final {
   NativeText name;
   std::uint32_t node = 0;
-  std::uint32_t optional = 0;
+  std::uint8_t optional = 0;
+  // 标量契约直接匹配 yyjson tag，校验热循环无须再遍历 schema 节点。
+  std::uint8_t validation_mask = 0;
+  std::uint8_t validation_tag = 0;
+  std::uint8_t nullable = 0;
 };
 
 struct NativeJSONDecodePlan final {
   NativeText name;
   NativeTable<NativeJSONDecodeParameter> parameters;
+  NativeTable<std::uint32_t> parameter_lookup;
   JSONDecodeKind kind = JSONDecodeKind::Dynamic;
   std::uint32_t type = 0;
   std::uint32_t element = 0;
   std::uint32_t constructor = kNoNativeIndex;
+  std::uint32_t scalar_parameters = 0;
+  std::uint32_t reference_parameters = 0;
 };
 
 struct NativeReflectionType final {

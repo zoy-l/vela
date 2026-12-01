@@ -135,14 +135,16 @@ auto Fields(Record& value) {
 template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, NativeJSONDecodeParameter>
 auto Fields(Record& value) {
-  return std::tie(value.name, value.node, value.optional);
+  return std::tie(value.name, value.node, value.optional, value.validation_mask,
+                  value.validation_tag, value.nullable);
 }
 
 template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, NativeJSONDecodePlan>
 auto Fields(Record& value) {
-  return std::tie(value.name, value.parameters, value.kind, value.type, value.element,
-                  value.constructor);
+  return std::tie(value.name, value.parameters, value.parameter_lookup, value.kind, value.type,
+                  value.element, value.constructor, value.scalar_parameters,
+                  value.reference_parameters);
 }
 
 template <class Record>

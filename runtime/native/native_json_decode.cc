@@ -1,8 +1,12 @@
 #include "runtime/native/native_json.h"
+#include "runtime/native/native_json_result.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -12,12 +16,14 @@
 #include <string_view>
 #include <utility>
 
-#include <absl/hash/hash.h>
 #include <yyjson.h>
 
 #include "base/builtin.h"
 #include "base/execution_status.h"
 #include "base/json_decode.h"
+#include "runtime/exceptions/error.h"
+#include "runtime/heap/array_storage.h"
+#include "runtime/heap/element_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/heap/native_buffer.h"
 #include "runtime/isolate/isolate.h"
@@ -26,7 +32,6 @@
 #include "runtime/json/json_path.h"
 #include "runtime/json/parsed_json.h"
 #include "runtime/native/native_abi.h"
-#include "runtime/native/native_call.h"
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
@@ -53,6 +58,40 @@ std::string_view Text(const yyjson_val* value) {
   return {yyjson_get_str(value), yyjson_get_len(value)};
 }
 
+template <class Word>
+bool IsEqualJSONPrefix(const char* left, const char* right) {
+  Word left_word;
+  Word right_word;
+  std::memcpy(&left_word, left, sizeof(Word));
+  std::memcpy(&right_word, right, sizeof(Word));
+  return left_word == right_word;
+}
+
+[[clang::always_inline]] bool IsSameFieldName(std::string_view left, std::string_view right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  const auto* left_bytes = left.data();
+  const auto* right_bytes = right.data();
+  // 固定宽度复制可安全处理未对齐文本，避免短 schema 名进入通用 memcmp 调用。
+  switch (left.size()) {
+    case 2:
+      return IsEqualJSONPrefix<std::uint16_t>(left_bytes, right_bytes);
+    case 3:
+      return IsEqualJSONPrefix<std::uint16_t>(left_bytes, right_bytes) &&
+             left_bytes[2] == right_bytes[2];
+    case 4:
+      return IsEqualJSONPrefix<std::uint32_t>(left_bytes, right_bytes);
+    case 5:
+      return IsEqualJSONPrefix<std::uint32_t>(left_bytes, right_bytes) &&
+             left_bytes[4] == right_bytes[4];
+    case 8:
+      return IsEqualJSONPrefix<std::uint64_t>(left_bytes, right_bytes);
+    default:
+      return left == right;
+  }
+}
+
 std::string_view Actual(const ParsedJSON& document, const yyjson_val* value) {
   if (value == nullptr) {
     return "missing";
@@ -63,7 +102,7 @@ std::string_view Actual(const ParsedJSON& document, const yyjson_val* value) {
   if (yyjson_is_bool(value)) {
     return "bool";
   }
-  if (yyjson_is_raw(value)) {
+  if (yyjson_is_num(value)) {
     return document.Number(value).IsInteger() ? "int" : "double";
   }
   if (yyjson_is_str(value)) {
@@ -73,49 +112,103 @@ std::string_view Actual(const ParsedJSON& document, const yyjson_val* value) {
 }
 
 struct DecodeTask final {
-  yyjson_val* value = nullptr;
-  std::uint32_t plan = 0;
-  std::size_t parent = kNoTask;
-  std::size_t first_child = kNoTask;
-  std::size_t last_child = kNoTask;
-  std::size_t next = kNoTask;
+  yyjson_val* value;
+  std::uint32_t plan;
+  std::size_t parent;
+  std::size_t first_child;
+  std::size_t last_child;
+  std::size_t next;
   std::string_view key;
-  std::size_t position = 0;
-  bool array_element = false;
+  std::size_t position;
+  std::size_t parameters;
+  std::size_t parameter_count;
+  bool array_element;
 };
 
-struct ParameterSlot final {
-  std::size_t owner = kNoTask;
-  std::string_view name;
+constexpr DecodeTask kEmptyTask{
+    .value = nullptr,
+    .plan = 0,
+    .parent = kNoTask,
+    .first_child = kNoTask,
+    .last_child = kNoTask,
+    .next = kNoTask,
+    .key = {},
+    .position = 0,
+    .parameters = kNoTask,
+    .parameter_count = 0,
+    .array_element = false,
 };
+
+struct BoundObject final {
+  yyjson_val* value;
+  std::size_t parameters;
+  std::size_t parameter_count;
+};
+
+std::uint32_t NonNullablePlan(std::span<const NativeJSONDecodePlan> plans, std::uint32_t plan) {
+  while (plans[plan].kind == JSONDecodeKind::Nullable) {
+    plan = plans[plan].element;
+  }
+  return plan;
+}
+
+bool IsScalarClass(std::span<const NativeJSONDecodePlan> plans, std::uint32_t plan) {
+  const auto& description = plans[NonNullablePlan(plans, plan)];
+  return description.scalar_parameters != 0;
+}
+
+std::size_t TaskCapacity(std::span<const NativeJSONDecodePlan> plans,
+                         const ParsedJSON& document,
+                         std::uint32_t plan) {
+  const auto& root = plans[NonNullablePlan(plans, plan)];
+  if (IsScalarClass(plans, plan)) {
+    return 2;
+  }
+  if (root.kind == JSONDecodeKind::Array && IsScalarClass(plans, root.element)) {
+    // 标量对象只复用根、当前元素和失败字段三个路径节点。
+    return 3;
+  }
+  return document.size();
+}
 
 // 校验先生成有限值树的后序次序；物化只消费该次序，用户构造调用不递归驱动 JSON 遍历。
 class DecodeSession final {
  public:
-  DecodeSession(NativeExecution& execution, ParsedJSON& document)
+  DecodeSession(NativeExecution& execution,
+                ParsedJSON& document,
+                const NativeImage& image,
+                std::uint32_t plan)
       : execution_(&execution),
         document_(&document),
         heap_(&execution.isolate().heap()),
-        plans_(execution.instance().image().json_decode_plans.values()),
-        tasks_(*heap_, document.size()),
-        order_(*heap_, document.size()),
-        values_(*heap_, document.size()),
-        // 每个对象键至少对应 key/value 两个 token；只登记存在的参数，装载率低于一半。
-        parameters_(*heap_, document.size()) {}
+        image_(&image),
+        plans_(image.json_decode_plans.values()),
+        root_plan_(plan),
+        scalar_array_(plans_[NonNullablePlan(plans_, plan)].kind == JSONDecodeKind::Array &&
+                      IsScalarClass(plans_, plans_[NonNullablePlan(plans_, plan)].element) &&
+                      yyjson_is_arr(document.root())),
+        task_capacity_(TaskCapacity(plans_, document, plan)),
+        tasks_(*heap_, task_capacity_),
+        order_(*heap_, task_capacity_),
+        values_(*heap_, task_capacity_),
+        fields_(*heap_, document.size() / 2),
+        objects_(*heap_, scalar_array_ ? yyjson_arr_size(document.root()) : 0),
+        materialization_{.heap = heap_, .cached_string = {}, .references = {}} {}
 
-  std::expected<void, JsonRuntimeError> Validate(std::uint32_t plan);
-  std::expected<Value, ExecutionStatus> Materialize();
+  std::expected<void, JsonRuntimeError> Validate();
+  std::expected<Value, ExecutionStatus> Materialize(NativeJSONConstructor scalar_constructor);
 
  private:
-  [[nodiscard]] std::uint32_t NonNullablePlan(std::uint32_t plan) const;
-  [[nodiscard]] std::size_t ParameterIndex(std::size_t owner, std::string_view name) const;
+  [[nodiscard]] bool IsMatching(yyjson_val* value, std::uint32_t plan) const;
   void AddChild(std::size_t parent,
                 yyjson_val* value,
                 std::uint32_t plan,
                 std::string_view key,
                 std::size_t position);
   std::expected<void, JsonRuntimeError> ValidateTask(std::size_t index);
-  std::expected<void, JsonRuntimeError> ValidateObject(std::size_t index);
+  std::expected<void, JsonRuntimeError> ValidateObject(std::size_t index,
+                                                       const NativeJSONDecodePlan& plan);
+  std::expected<void, JsonRuntimeError> ValidateScalarArray(const NativeJSONDecodePlan& root);
   std::expected<void, JsonRuntimeError> PopulateChildren(std::size_t index);
   JsonRuntimeError Error(std::size_t index,
                          JsonRuntimeError::Kind kind,
@@ -123,37 +216,42 @@ class DecodeSession final {
                          yyjson_val* token = nullptr);
   std::string Path(std::size_t index);
   std::expected<Value, ExecutionStatus> MaterializeTask(std::size_t index);
-  std::expected<Value, ExecutionStatus> MaterializeClass(std::size_t index);
+  std::expected<Value, ExecutionStatus> MaterializeScalar(yyjson_val* value);
+  std::expected<Value, ExecutionStatus> MaterializeClass(std::size_t index,
+                                                         const NativeJSONDecodePlan& plan,
+                                                         NativeEntry constructor);
   std::expected<Value, ExecutionStatus> MaterializeContainer(std::size_t index);
+  std::expected<Value, ExecutionStatus> MaterializeScalarArray(const NativeJSONDecodePlan& root,
+                                                               NativeJSONConstructor constructor);
+  std::expected<Value, ExecutionStatus> MaterializeCompiledClass(const DecodeTask& task,
+                                                                 const NativeJSONDecodePlan& plan,
+                                                                 NativeJSONConstructor constructor);
 
   NativeExecution* execution_;
   ParsedJSON* document_;
   Heap* heap_;
+  const NativeImage* image_;
   std::span<const NativeJSONDecodePlan> plans_;
-  NativeBuffer<DecodeTask> tasks_;
-  NativeBuffer<std::size_t> order_;
-  NativeBuffer<Value> values_;
-  NativeBuffer<ParameterSlot> parameters_;
+  std::uint32_t root_plan_;
+  bool scalar_array_;
+  std::size_t task_capacity_;
+  NativeBuffer<DecodeTask, 8> tasks_;
+  NativeBuffer<std::size_t, 8> order_;
+  NativeBuffer<Value, 8> values_;
+  NativeBuffer<NativeJSONArgument, 8> fields_;
+  NativeBuffer<BoundObject, 1> objects_;
+  // 物化借用该次调用的一份参数存储；校验只记录已出现构造契约的最大宽度。
+  std::span<NativeValue> arguments_;
+  std::span<NativeJSONArgument> mapped_arguments_;
+  NativeJSONMaterialization materialization_;
+  std::size_t parameter_capacity_ = 0;
+  std::size_t reference_capacity_ = 0;
   RootRange roots_{std::nullopt};
+  RootRange string_root_{std::nullopt};
   std::size_t count_ = 1;
   std::size_t completed_ = 0;
+  std::size_t field_count_ = 0;
 };
-
-std::uint32_t DecodeSession::NonNullablePlan(std::uint32_t plan) const {
-  while (plans_[plan].kind == JSONDecodeKind::Nullable) {
-    plan = plans_[plan].element;
-  }
-  return plan;
-}
-
-std::size_t DecodeSession::ParameterIndex(std::size_t owner, std::string_view name) const {
-  const auto slots = parameters_.values();
-  auto slot = absl::HashOf(owner, name) % slots.size();
-  while (slots[slot].owner != kNoTask && (slots[slot].owner != owner || slots[slot].name != name)) {
-    slot = (slot + 1) % slots.size();
-  }
-  return slot;
-}
 
 void DecodeSession::AddChild(std::size_t parent,
                              yyjson_val* value,
@@ -163,14 +261,14 @@ void DecodeSession::AddChild(std::size_t parent,
   const auto index = count_++;
   const auto tasks = tasks_.values();
   auto& owner = tasks[parent];
-  tasks[index] = {
-      .value = value,
-      .plan = plan,
-      .parent = parent,
-      .key = key,
-      .position = position,
-      .array_element = yyjson_is_arr(owner.value),
-  };
+  auto& child = tasks[index];
+  child = kEmptyTask;
+  child.value = value;
+  child.plan = plan;
+  child.parent = parent;
+  child.key = key;
+  child.position = position;
+  child.array_element = yyjson_is_arr(owner.value);
   if (owner.last_child == kNoTask) {
     owner.first_child = index;
   } else {
@@ -204,7 +302,7 @@ JsonRuntimeError DecodeSession::Error(std::size_t index,
                                       std::optional<std::string_view> key,
                                       yyjson_val* token) {
   const auto& task = tasks_.values()[index];
-  const auto& plan = plans_[NonNullablePlan(task.plan)];
+  const auto& plan = plans_[NonNullablePlan(plans_, task.plan)];
   auto path = Path(index);
   if (key) {
     AppendJSONKey(path, *key);
@@ -212,9 +310,14 @@ JsonRuntimeError DecodeSession::Error(std::size_t index,
   const auto* value = key ? token : task.value;
   const auto* actual_value = value;
   if (kind == JsonRuntimeError::Kind::UnknownField && key) {
-    actual_value = document_->Field(task.value, *key);
+    auto iterator = yyjson_obj_iter_with(task.value);
+    while (auto* field = yyjson_obj_iter_next(&iterator)) {
+      if (Text(field) == *key) {
+        actual_value = yyjson_obj_iter_get_val(field);
+      }
+    }
   }
-  std::optional<std::string> expected;
+  std::optional<std::string_view> expected;
   if (kind == JsonRuntimeError::Kind::TypeMismatch) {
     expected = plans_[task.plan].name.text();
   } else if (kind == JsonRuntimeError::Kind::MissingField && key) {
@@ -225,47 +328,95 @@ JsonRuntimeError DecodeSession::Error(std::size_t index,
       }
     }
   }
-  std::string message = "JSON value has the wrong type";
-  if (kind == JsonRuntimeError::Kind::MissingField) {
-    message = "required JSON field is missing";
-  } else if (kind == JsonRuntimeError::Kind::UnknownField) {
-    message = "unknown JSON field";
-  }
   return {
       .offset = value == nullptr ? 0 : document_->Offset(value),
-      .message = std::move(message),
+      .message = {},
       .kind = kind,
       .path = std::move(path),
-      .expected = std::move(expected),
-      .actual = std::string(Actual(*document_, actual_value)),
+      .expected = expected,
+      .actual = Actual(*document_, actual_value),
       .has_offset = value != nullptr,
   };
 }
 
-std::expected<void, JsonRuntimeError> DecodeSession::ValidateObject(std::size_t index) {
+std::expected<void, JsonRuntimeError> DecodeSession::ValidateObject(
+    std::size_t index,
+    const NativeJSONDecodePlan& plan) {
   const auto& task = tasks_.values()[index];
-  const auto plan_index = NonNullablePlan(task.plan);
-  const auto& plan = plans_[plan_index];
-  for (const auto& parameter : plan.parameters.values()) {
-    const auto name = parameter.name.text();
-    const auto* value = document_->Field(task.value, name);
-    if (parameter.optional == 0 && value == nullptr) {
-      return std::unexpected(Error(index, JsonRuntimeError::Kind::MissingField, name));
-    }
-    if (value != nullptr) {
-      parameters_.values()[ParameterIndex(index, name)] = {.owner = index, .name = name};
-    }
+  const auto parameters = plan.parameters.values();
+  parameter_capacity_ = std::max(parameter_capacity_, parameters.size());
+  reference_capacity_ =
+      std::max(reference_capacity_, static_cast<std::size_t>(plan.reference_parameters));
+  constexpr std::size_t kInlineFields = 64;
+  NativeBuffer<yyjson_val*, kInlineFields> fields(*heap_, parameters.size());
+  if (!fields.IsAllocated()) {
+    return std::unexpected(Oom());
   }
+  const auto supplied = fields.values();
+  std::uninitialized_value_construct_n(supplied.data(), supplied.size());
+  const auto lookup = plan.parameter_lookup.values();
+  const auto mask = lookup.size() - 1;
+  yyjson_val* unknown = nullptr;
+  std::size_t ordinal = 0;
+  bool parameters_in_order = true;
   auto iterator = yyjson_obj_iter_with(task.value);
   while (auto* key = yyjson_obj_iter_next(&iterator)) {
-    if (document_->IsFirstKey(task.value, key) &&
-        parameters_.values()[ParameterIndex(index, Text(key))].owner == kNoTask) {
-      return std::unexpected(Error(index, JsonRuntimeError::Kind::UnknownField, Text(key), key));
+    const auto name = Text(key);
+    // 参数顺序是常见输入的候选；任意重排、重复及未知键仍由同一查找表确定位置。
+    if (ordinal < parameters.size() && IsSameFieldName(parameters[ordinal].name.text(), name)) {
+      supplied[ordinal++] = yyjson_obj_iter_get_val(key);
+      continue;
+    }
+    parameters_in_order = false;
+    ++ordinal;
+    auto slot = JSONFieldHash(name) & mask;
+    while (lookup[slot] != 0 && !IsSameFieldName(parameters[lookup[slot] - 1].name.text(), name)) {
+      slot = (slot + 1) & mask;
+    }
+    const auto position = lookup[slot];
+    if (position != 0) {
+      supplied[position - 1] = yyjson_obj_iter_get_val(key);
+    } else if (unknown == nullptr) {
+      unknown = key;
     }
   }
+  // 完整的顺序映射已经证明每个参数均出现一次；其他映射仍按 schema 顺序报告首个缺项。
+  if (!parameters_in_order || ordinal != parameters.size()) {
+    for (std::size_t position = 0; position < parameters.size(); ++position) {
+      const auto& parameter = parameters[position];
+      if (supplied[position] == nullptr && parameter.optional == 0) {
+        return std::unexpected(
+            Error(index, JsonRuntimeError::Kind::MissingField, parameter.name.text()));
+      }
+    }
+  }
+  if (unknown != nullptr) {
+    return std::unexpected(
+        Error(index, JsonRuntimeError::Kind::UnknownField, Text(unknown), unknown));
+  }
+  if (plan.scalar_parameters != 0) {
+    auto& owner = tasks_.values()[index];
+    owner.parameters = field_count_;
+    const auto bound_fields = fields_.values();
+    for (std::size_t position = 0; position < parameters.size(); ++position) {
+      auto* value = supplied[position];
+      const auto& parameter = parameters[position];
+      if (value != nullptr) {
+        const auto tag = value->tag;
+        if ((tag & parameter.validation_mask) != parameter.validation_tag &&
+            !(parameter.nullable != 0 && yyjson_is_null(value))) {
+          AddChild(index, value, parameter.node, parameter.name.text(), position);
+          return std::unexpected(Error(count_ - 1, JsonRuntimeError::Kind::TypeMismatch));
+        }
+        bound_fields[field_count_++] = {.value = value, .position = position};
+      }
+    }
+    owner.parameter_count = field_count_ - owner.parameters;
+    return {};
+  }
   std::size_t position = 0;
-  for (const auto& parameter : plan.parameters.values()) {
-    if (auto* child = document_->Field(task.value, parameter.name.text())) {
+  for (const auto& parameter : parameters) {
+    if (auto* child = supplied[position]) {
       AddChild(index, child, parameter.node, parameter.name.text(), position);
     }
     ++position;
@@ -275,11 +426,11 @@ std::expected<void, JsonRuntimeError> DecodeSession::ValidateObject(std::size_t 
 
 std::expected<void, JsonRuntimeError> DecodeSession::PopulateChildren(std::size_t index) {
   const auto& task = tasks_.values()[index];
-  const auto plan_index = NonNullablePlan(task.plan);
+  const auto plan_index = NonNullablePlan(plans_, task.plan);
   const auto& plan = plans_[plan_index];
   const auto child_plan = plan.kind == JSONDecodeKind::Dynamic ? plan_index : plan.element;
   if (plan.kind == JSONDecodeKind::Class) {
-    return ValidateObject(index);
+    return ValidateObject(index, plan);
   }
   std::size_t position = 0;
   if (yyjson_is_arr(task.value)) {
@@ -288,6 +439,9 @@ std::expected<void, JsonRuntimeError> DecodeSession::PopulateChildren(std::size_
       AddChild(index, child, child_plan, {}, position++);
     }
   } else if (yyjson_is_obj(task.value)) {
+    if (auto indexed = document_->IndexFields(); !indexed) {
+      return indexed;
+    }
     auto iterator = yyjson_obj_iter_with(task.value);
     while (auto* key = yyjson_obj_iter_next(&iterator)) {
       if (document_->IsFirstKey(task.value, key)) {
@@ -298,58 +452,57 @@ std::expected<void, JsonRuntimeError> DecodeSession::PopulateChildren(std::size_
   return {};
 }
 
-std::expected<void, JsonRuntimeError> DecodeSession::ValidateTask(std::size_t index) {
-  const auto& task = tasks_.values()[index];
-  if (plans_[task.plan].kind == JSONDecodeKind::Nullable && yyjson_is_null(task.value)) {
-    return {};
+bool DecodeSession::IsMatching(yyjson_val* value, std::uint32_t plan) const {
+  if (plans_[plan].kind == JSONDecodeKind::Nullable && yyjson_is_null(value)) {
+    return true;
   }
-  const auto kind = plans_[NonNullablePlan(task.plan)].kind;
-  bool matches = false;
+  const auto kind = plans_[NonNullablePlan(plans_, plan)].kind;
   switch (kind) {
     case JSONDecodeKind::Dynamic:
-      matches = true;
-      break;
+      return true;
     case JSONDecodeKind::Bool:
-      matches = yyjson_is_bool(task.value);
-      break;
+      return yyjson_is_bool(value);
     case JSONDecodeKind::Int:
-      matches = yyjson_is_raw(task.value) && document_->Number(task.value).IsInteger();
-      break;
+      return yyjson_is_int(value);
     case JSONDecodeKind::Double:
-      matches = yyjson_is_raw(task.value) && document_->Number(task.value).IsDouble();
-      break;
+      return yyjson_is_real(value);
     case JSONDecodeKind::String:
-      matches = yyjson_is_str(task.value);
-      break;
+      return yyjson_is_str(value);
     case JSONDecodeKind::Array:
-      matches = yyjson_is_arr(task.value);
-      break;
+      return yyjson_is_arr(value);
     case JSONDecodeKind::Class:
     case JSONDecodeKind::Map:
-      matches = yyjson_is_obj(task.value);
-      break;
+      return yyjson_is_obj(value);
     case JSONDecodeKind::Nullable:
       break;
   }
-  if (!matches) {
+  std::unreachable();
+}
+
+std::expected<void, JsonRuntimeError> DecodeSession::ValidateTask(std::size_t index) {
+  const auto& task = tasks_.values()[index];
+  if (!IsMatching(task.value, task.plan)) {
     return std::unexpected(Error(index, JsonRuntimeError::Kind::TypeMismatch));
+  }
+  if (yyjson_is_null(task.value)) {
+    return {};
   }
   return PopulateChildren(index);
 }
 
-std::expected<void, JsonRuntimeError> DecodeSession::Validate(std::uint32_t plan) {
+std::expected<void, JsonRuntimeError> DecodeSession::Validate() {
   if (!tasks_.IsAllocated() || !order_.IsAllocated() || !values_.IsAllocated() ||
-      !parameters_.IsAllocated()) {
+      !fields_.IsAllocated() || !objects_.IsAllocated()) {
     return std::unexpected(Oom());
   }
   const auto tasks = tasks_.values();
-  const auto parameters = parameters_.values();
-  std::uninitialized_value_construct_n(tasks.data(), tasks.size());
-  std::uninitialized_value_construct_n(parameters.data(), parameters.size());
-  std::uninitialized_value_construct_n(values_.values().data(), values_.values().size());
-  roots_.Attach(*heap_, values_.values().data(), values_.values().size());
+  tasks.front() = kEmptyTask;
   tasks.front().value = document_->root();
-  tasks.front().plan = plan;
+  tasks.front().plan = root_plan_;
+  const auto& root = plans_[NonNullablePlan(plans_, root_plan_)];
+  if (scalar_array_) {
+    return ValidateScalarArray(root);
+  }
   std::size_t index = 0;
   for (;;) {
     const auto status = execution_->isolate().native_control().Poll();
@@ -382,53 +535,153 @@ std::expected<void, JsonRuntimeError> DecodeSession::Validate(std::uint32_t plan
   }
 }
 
-std::expected<Value, ExecutionStatus> DecodeSession::MaterializeClass(std::size_t index) {
-  const auto& task = tasks_.values()[index];
-  const auto& plan = plans_[NonNullablePlan(task.plan)];
-  const auto count = plan.parameters.size;
-  NativeBuffer<NativeValue> arguments(*heap_, count * 2);
-  if (!arguments.IsAllocated()) {
-    return std::unexpected(ExecutionStatus::OutOfMemory);
+std::expected<void, JsonRuntimeError> DecodeSession::ValidateScalarArray(
+    const NativeJSONDecodePlan& root) {
+  const auto& element = plans_[NonNullablePlan(plans_, root.element)];
+  const auto tasks = tasks_.values();
+  const auto objects = objects_.values();
+  constexpr std::size_t kElementTask = 1;
+  const auto index = kElementTask;
+  count_ = kElementTask + 1;
+  auto& task = tasks[index];
+  task = kEmptyTask;
+  task.plan = root.element;
+  task.parent = 0;
+  task.array_element = true;
+  std::size_t position = 0;
+  auto iterator = yyjson_arr_iter_with(document_->root());
+  while (auto* value = yyjson_arr_iter_next(&iterator)) {
+    const auto status = execution_->isolate().native_control().Poll();
+    if (status != ExecutionStatus::Returned) {
+      return std::unexpected(JsonRuntimeError{
+          .status = status, .message = "JSON decoding stopped", .expected = {}, .actual = {}});
+    }
+    // 成功的标量校验不添加子任务；失败时立即返回，路径链接无须逐元素重置。
+    task.value = value;
+    task.position = position;
+    task.parameters = kNoTask;
+    task.parameter_count = 0;
+    if (!IsMatching(value, root.element)) {
+      return std::unexpected(Error(index, JsonRuntimeError::Kind::TypeMismatch));
+    }
+    if (!yyjson_is_null(value)) {
+      if (auto validated = ValidateObject(index, element); !validated) {
+        return validated;
+      }
+    }
+    objects[position++] = {
+        .value = value, .parameters = task.parameters, .parameter_count = task.parameter_count};
   }
-  const auto input = arguments.values();
-  for (std::size_t parameter = 0; parameter < count; ++parameter) {
-    input[parameter] = EncodeNativeValue(Value::Null());
-    input[count + parameter] = EncodeNativeValue(Value::Boolean(false));
+  return {};
+}
+
+std::expected<Value, ExecutionStatus> DecodeSession::MaterializeClass(
+    std::size_t index,
+    const NativeJSONDecodePlan& plan,
+    NativeEntry constructor) {
+  const auto& task = tasks_.values()[index];
+  const auto count = plan.parameters.size;
+  const auto input = arguments_.first(count * 2);
+  if (task.parameters == kNoTask || task.parameter_count != count) {
+    for (std::size_t parameter = 0; parameter < count; ++parameter) {
+      input[parameter] = {};
+      input[count + parameter] = {.kind = NativeValueKind::Boolean};
+    }
+  }
+  if (task.parameters != kNoTask) {
+    const auto values = materialization_.references;
+    std::ranges::fill(values, Value::Null());
+    const auto supplied = fields_.values().subspan(task.parameters, task.parameter_count);
+    std::size_t reference = 0;
+    for (const auto& field : supplied) {
+      const auto parameter = field.position;
+      const auto* token = field.value;
+      NativeValue value;
+      switch (yyjson_get_type(token)) {
+        case YYJSON_TYPE_NULL:
+          break;
+        case YYJSON_TYPE_BOOL:
+          value = {.payload = static_cast<std::uint64_t>(yyjson_get_bool(token)),
+                   .kind = NativeValueKind::Boolean};
+          break;
+        case YYJSON_TYPE_NUM:
+          value = {
+              .payload = yyjson_is_int(token)
+                             ? yyjson_get_uint(token)
+                             : std::bit_cast<std::uint64_t>(yyjson_get_real(token)),
+              .kind = yyjson_is_int(token) ? NativeValueKind::Integer : NativeValueKind::Double};
+          break;
+        case YYJSON_TYPE_STR: {
+          auto* string = materialization_.MaterializeString(token);
+          if (string == nullptr) {
+            return std::unexpected(ExecutionStatus::OutOfMemory);
+          }
+          const auto rooted = Value::String(string);
+          values[reference++] = rooted;
+          value = EncodeNativeValue(rooted);
+          break;
+        }
+        default:
+          std::unreachable();
+      }
+      input[parameter] = value;
+      input[count + parameter] = {.payload = 1, .kind = NativeValueKind::Boolean};
+    }
+    NativeValue output;
+    const auto status =
+        static_cast<ExecutionStatus>(constructor(execution_, input.data(), input.size(), &output));
+    return status == ExecutionStatus::Returned
+               ? std::expected<Value, ExecutionStatus>(DecodeNativeValue(output))
+               : std::unexpected(status);
   }
   for (auto child = task.first_child; child != kNoTask; child = tasks_.values()[child].next) {
     const auto parameter = tasks_.values()[child].position;
     input[parameter] = EncodeNativeValue(values_.values()[child]);
     input[count + parameter] = EncodeNativeValue(Value::Boolean(true));
   }
-  return InvokeNativeTarget(*execution_, plan.constructor, input);
+  NativeValue output;
+  const auto status =
+      static_cast<ExecutionStatus>(constructor(execution_, input.data(), input.size(), &output));
+  return status == ExecutionStatus::Returned
+             ? std::expected<Value, ExecutionStatus>(DecodeNativeValue(output))
+             : std::unexpected(status);
+}
+
+[[clang::always_inline]] std::expected<Value, ExecutionStatus> DecodeSession::MaterializeScalar(
+    yyjson_val* value) {
+  if (yyjson_is_null(value)) {
+    return Value::Null();
+  }
+  if (yyjson_is_bool(value)) {
+    return Value::Boolean(yyjson_get_bool(value));
+  }
+  if (yyjson_is_num(value)) {
+    return yyjson_is_int(value) ? Value::Integer(yyjson_get_sint(value))
+                                : Value::Double(yyjson_get_real(value));
+  }
+  if (yyjson_is_str(value)) {
+    auto* string = materialization_.MaterializeString(value);
+    return string != nullptr ? std::expected<Value, ExecutionStatus>(Value::String(string))
+                             : std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  std::unreachable();
 }
 
 std::expected<Value, ExecutionStatus> DecodeSession::MaterializeTask(std::size_t index) {
   const auto& task = tasks_.values()[index];
-  const auto& plan = plans_[NonNullablePlan(task.plan)];
-  if (yyjson_is_null(task.value)) {
-    return Value::Null();
-  }
-  if (yyjson_is_bool(task.value)) {
-    return Value::Boolean(yyjson_get_bool(task.value));
-  }
-  if (yyjson_is_raw(task.value)) {
-    return document_->Number(task.value);
-  }
-  if (yyjson_is_str(task.value)) {
-    auto* string = heap_->AllocateString(Text(task.value));
-    return string != nullptr ? std::expected<Value, ExecutionStatus>(Value::String(string))
-                             : std::unexpected(ExecutionStatus::OutOfMemory);
+  const auto& plan = plans_[NonNullablePlan(plans_, task.plan)];
+  if (!yyjson_is_ctn(task.value)) {
+    return MaterializeScalar(task.value);
   }
   if (plan.kind == JSONDecodeKind::Class) {
-    return MaterializeClass(index);
+    return MaterializeClass(index, plan, image_->function(plan.constructor).entry);
   }
   return MaterializeContainer(index);
 }
 
 std::expected<Value, ExecutionStatus> DecodeSession::MaterializeContainer(std::size_t index) {
   const auto& task = tasks_.values()[index];
-  const auto& plan = plans_[NonNullablePlan(task.plan)];
+  const auto& plan = plans_[NonNullablePlan(plans_, task.plan)];
   auto& isolate = execution_->isolate();
   const auto& layouts = execution_->instance().layouts();
   HeapObject* object = nullptr;
@@ -451,6 +704,14 @@ std::expected<Value, ExecutionStatus> DecodeSession::MaterializeContainer(std::s
     const auto& entry = tasks_.values()[child];
     const auto value = values_.values()[child];
     if (entry.array_element) {
+      if (plan.kind == JSONDecodeKind::Array &&
+          plans_[NonNullablePlan(plans_, plan.element)].kind == JSONDecodeKind::Class) {
+        // 计划验证及构造器返回契约已证明元素类型；位置由本数组的遍历产生。
+        const auto& layout = *layouts.types[plan.type].array;
+        StoreElementStorage(layout, internal::ArrayBytes(*object, layout), entry.position, value);
+        heap_->WriteBarrier(*object, value);
+        continue;
+      }
       if (auto stored =
               heap_->SetElement(*object, static_cast<std::uint32_t>(entry.position), value);
           !stored) {
@@ -471,7 +732,33 @@ std::expected<Value, ExecutionStatus> DecodeSession::MaterializeContainer(std::s
   return container;
 }
 
-std::expected<Value, ExecutionStatus> DecodeSession::Materialize() {
+std::expected<Value, ExecutionStatus> DecodeSession::Materialize(
+    NativeJSONConstructor scalar_constructor) {
+  constexpr std::size_t kInlineArguments = 128;
+  constexpr std::size_t kInlineReferences = 8;
+  NativeBuffer<NativeValue, kInlineArguments> arguments(
+      *heap_, scalar_constructor == nullptr ? parameter_capacity_ * 2 : 0);
+  NativeBuffer<NativeJSONArgument, kInlineArguments / 2> mapped_arguments(
+      *heap_, scalar_constructor == nullptr ? 0 : parameter_capacity_);
+  NativeBuffer<Value, kInlineReferences> reference_storage(*heap_, reference_capacity_);
+  if (!arguments.IsAllocated() || !mapped_arguments.IsAllocated() ||
+      !reference_storage.IsAllocated()) {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  arguments_ = arguments.values();
+  mapped_arguments_ = mapped_arguments.values();
+  materialization_.references = reference_storage.values();
+  const auto values = values_.values().first(scalar_array_ ? 1 : count_);
+  std::uninitialized_value_construct_n(values.data(), values.size());
+  roots_.Attach(*heap_, values.data(), values.size());
+  string_root_.Attach(*heap_, &materialization_.cached_string, 1);
+  const auto references = materialization_.references;
+  std::uninitialized_value_construct_n(references.data(), references.size());
+  const RootRange reference_roots(*heap_, references.data(), references.size(), std::nullopt);
+  const auto& root = plans_[NonNullablePlan(plans_, root_plan_)];
+  if (scalar_array_) {
+    return MaterializeScalarArray(root, scalar_constructor);
+  }
   for (const auto index : order_.values().first(completed_)) {
     const auto status = execution_->isolate().native_control().Poll();
     if (status != ExecutionStatus::Returned) {
@@ -484,6 +771,64 @@ std::expected<Value, ExecutionStatus> DecodeSession::Materialize() {
     values_.values()[index] = *value;
   }
   return values_.values().front();
+}
+
+std::expected<Value, ExecutionStatus> DecodeSession::MaterializeScalarArray(
+    const NativeJSONDecodePlan& root,
+    NativeJSONConstructor constructor) {
+  const auto& layout = *execution_->instance().layouts().types[root.type].array;
+  const auto objects = objects_.values();
+  auto* array = heap_->AllocateArray(layout, objects.size());
+  if (array == nullptr) {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  const auto output = Value::Object(array);
+  values_.values().front() = output;
+  const auto& plan = plans_[NonNullablePlan(plans_, root.element)];
+  auto& task = tasks_.values()[1];
+  for (std::size_t position = 0; position < objects.size(); ++position) {
+    const auto status = execution_->isolate().native_control().Poll();
+    if (status != ExecutionStatus::Returned) {
+      return std::unexpected(status);
+    }
+    const auto& object = objects[position];
+    if (yyjson_is_null(object.value)) {
+      continue;
+    }
+    task.parameters = object.parameters;
+    task.parameter_count = object.parameter_count;
+    auto value = constructor != nullptr
+                     ? MaterializeCompiledClass(task, plan, constructor)
+                     : MaterializeClass(1, plan, image_->function(plan.constructor).entry);
+    if (!value) {
+      return value;
+    }
+    StoreElementStorage(layout, internal::ArrayBytes(*array, layout), position, *value);
+    heap_->WriteBarrier(*array, *value);
+  }
+  return output;
+}
+
+std::expected<Value, ExecutionStatus> DecodeSession::MaterializeCompiledClass(
+    const DecodeTask& task,
+    const NativeJSONDecodePlan& plan,
+    NativeJSONConstructor constructor) {
+  auto supplied = fields_.values().subspan(task.parameters, task.parameter_count);
+  if (supplied.size() != plan.parameters.size) {
+    const auto mapped = mapped_arguments_.first(plan.parameters.size);
+    std::uninitialized_value_construct_n(mapped.data(), mapped.size());
+    for (const auto& field : supplied) {
+      mapped[field.position] = field;
+    }
+    supplied = mapped;
+  }
+  std::ranges::fill(materialization_.references, Value::Null());
+  NativeValue output;
+  const auto status = static_cast<ExecutionStatus>(
+      constructor(execution_, &materialization_, supplied.data(), &output));
+  return status == ExecutionStatus::Returned
+             ? std::expected<Value, ExecutionStatus>(DecodeNativeValue(output))
+             : std::unexpected(status);
 }
 
 std::string_view ErrorCode(JsonRuntimeError::Kind kind) {
@@ -502,24 +847,29 @@ std::string_view ErrorCode(JsonRuntimeError::Kind kind) {
   std::unreachable();
 }
 
+std::string_view DecodeErrorMessage(const JsonRuntimeError& error) {
+  switch (error.kind) {
+    case JsonRuntimeError::Kind::TypeMismatch:
+      return "JSON value has the wrong type";
+    case JsonRuntimeError::Kind::MissingField:
+      return "required JSON field is missing";
+    case JsonRuntimeError::Kind::UnknownField:
+      return "unknown JSON field";
+    default:
+      return error.message;
+  }
+}
+
 std::expected<Value, ExecutionStatus> Record(NativeExecution& execution,
                                              std::uint32_t type,
                                              std::span<Value> fields) {
   auto& heap = execution.isolate().heap();
   RootRange roots(heap, fields.data(), fields.size(), std::nullopt);
-  auto* object = heap.AllocateInstance(*execution.instance().layouts().classes.at(type));
+  auto* object = heap.AllocateInstance(*execution.instance().layouts().classes.at(type), fields);
   if (object == nullptr) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
-  auto result = Value::Object(object);
-  RootRange record(heap, &result, 1, std::nullopt);
-  for (std::size_t index = 0; index < fields.size(); ++index) {
-    if (auto stored = heap.SetField(*object, static_cast<std::uint32_t>(index), fields[index]);
-        !stored) {
-      return std::unexpected(stored.error());
-    }
-  }
-  return result;
+  return Value::Object(object);
 }
 
 std::expected<Value, ExecutionStatus> InputError(NativeExecution& execution,
@@ -529,7 +879,8 @@ std::expected<Value, ExecutionStatus> InputError(NativeExecution& execution,
   std::array<Value, kErrorFieldCount> fields;
   RootRange roots(heap, fields.data(), fields.size(), std::nullopt);
   const std::array<std::optional<std::string_view>, kErrorFieldCount> texts{
-      ErrorCode(error.kind), error.path, error.expected, error.actual, std::nullopt, error.message,
+      ErrorCode(error.kind), error.path,   error.expected,
+      error.actual,          std::nullopt, DecodeErrorMessage(error),
   };
   for (std::size_t index = 0; index < texts.size(); ++index) {
     const auto& text = texts[index];
@@ -567,6 +918,118 @@ std::expected<Value, ExecutionStatus> Failure(NativeExecution& execution,
 
 }  // namespace
 
+extern "C" std::uint8_t vela_native_v1_json_result_parse(NativeExecution* execution,
+                                                         const NativeImage* image,
+                                                         const StringObject* source,
+                                                         std::uint32_t plan,
+                                                         NativeJSONConstructor scalar_constructor,
+                                                         NativeJSONResultStorage* storage) {
+  auto& heap = execution->isolate().heap();
+  storage->value = Value::Null();
+  storage->success = false;
+  auto* result = std::construct_at(reinterpret_cast<NativeJSONResult*>(storage->bytes.data()));
+  storage->active = true;
+  const auto status = execution->isolate().native_control().Poll();
+  if (status != ExecutionStatus::Returned) {
+    return ToNativeStatus(status);
+  }
+  auto input = Value::String(const_cast<StringObject*>(source));
+  const RootRange root(heap, &input, 1, std::nullopt);
+  ParsedJSONStorage parse_storage(heap, source->value().size());
+  auto document = ParsedJSON::Parse(source->value(), parse_storage);
+  if (!document) {
+    result->error = std::move(document.error());
+  } else {
+    DecodeSession session(*execution, *document, *image, plan);
+    if (auto validated = session.Validate(); !validated) {
+      result->error = std::move(validated.error());
+    } else {
+      auto value = session.Materialize(scalar_constructor);
+      if (!value) {
+        return ToNativeStatus(value.error());
+      }
+      storage->value = *value;
+      result->roots.Attach(heap, &storage->value, 1);
+      storage->success = true;
+    }
+  }
+  return ToNativeStatus(result->error ? result->error->status == ExecutionStatus::JsonDecodeError
+                                            ? ExecutionStatus::Returned
+                                            : result->error->status
+                                      : ExecutionStatus::Returned);
+}
+
+extern "C" std::uint8_t vela_native_v1_json_result_read(NativeExecution* execution,
+                                                        NativeJSONResultStorage* storage,
+                                                        std::uint32_t operation,
+                                                        NativeValue* output) {
+  const auto& result = *std::launder(reinterpret_cast<NativeJSONResult*>(storage->bytes.data()));
+  const auto read = static_cast<JsonResultRead>(operation);
+  if (read == JsonResultRead::Success) {
+    *output = EncodeNativeValue(Value::Boolean(storage->success));
+    return ToNativeStatus(ExecutionStatus::Returned);
+  }
+  if ((read == JsonResultRead::Value) == result.error.has_value()) {
+    auto& isolate = execution->isolate();
+    auto error =
+        CreateError(isolate.heap(), isolate.error_layout(),
+                    {.message = read == JsonResultRead::Value ? "JSON result has no success value"
+                                                              : "JSON result has no input error",
+                     .code = "TypeError"});
+    return ToNativeStatus(error ? execution->Throw(*error) : error.error());
+  }
+  *output = read == JsonResultRead::Value
+                ? EncodeNativeValue(storage->value)
+                : NativeValue{.payload = std::bit_cast<std::uintptr_t>(storage),
+                              .kind = NativeValueKind::Integer};
+  return ToNativeStatus(ExecutionStatus::Returned);
+}
+
+extern "C" std::uint8_t vela_native_v1_json_result_compare(NativeJSONResultStorage* storage,
+                                                           std::uint32_t field,
+                                                           const NativeValue* other) noexcept {
+  const auto& result = *std::launder(reinterpret_cast<NativeJSONResult*>(storage->bytes.data()));
+  const auto& error = *result.error;
+  const auto value = DecodeNativeValue(*other);
+  const auto read = static_cast<JsonResultRead>(field);
+  if (read == JsonResultRead::Offset) {
+    return static_cast<std::uint8_t>(
+        error.has_offset ? value.IsInteger() && std::cmp_equal(value.AsInteger(), error.offset)
+                         : value.IsNull());
+  }
+  std::optional<std::string_view> text;
+  switch (read) {
+    case JsonResultRead::Code:
+      text = ErrorCode(error.kind);
+      break;
+    case JsonResultRead::Path:
+      text = error.path;
+      break;
+    case JsonResultRead::Expected:
+      if (error.expected)
+        text = *error.expected;
+      break;
+    case JsonResultRead::Actual:
+      if (error.actual)
+        text = *error.actual;
+      break;
+    case JsonResultRead::Message:
+      text = DecodeErrorMessage(error);
+      break;
+    default:
+      std::unreachable();
+  }
+  return static_cast<std::uint8_t>(text ? value.IsString() && value.AsString()->value() == *text
+                                        : value.IsNull());
+}
+
+extern "C" void vela_native_v1_json_result_release(NativeJSONResultStorage* storage) noexcept {
+  if (storage->active) {
+    std::destroy_at(std::launder(reinterpret_cast<NativeJSONResult*>(storage->bytes.data())));
+    storage->active = false;
+  }
+}
+
 std::expected<Value, ExecutionStatus> ExecuteNativeTypedJSON(NativeExecution& execution,
                                                              Builtin builtin,
                                                              std::span<const Value> arguments) {
@@ -576,16 +1039,18 @@ std::expected<Value, ExecutionStatus> ExecuteNativeTypedJSON(NativeExecution& ex
   }
   auto source = arguments.front();
   RootRange root(execution.isolate().heap(), &source, 1, std::nullopt);
-  auto document = ParsedJSON::Parse(source.AsString()->value(), execution.isolate().heap());
+  const auto text = source.AsString()->value();
+  ParsedJSONStorage parse_storage(execution.isolate().heap(), text.size());
+  auto document = ParsedJSON::Parse(text, parse_storage);
   if (!document) {
     return Failure(execution, builtin, arguments, document.error());
   }
-  DecodeSession session(execution, **document);
-  if (auto validated = session.Validate(static_cast<std::uint32_t>(arguments[1].AsInteger()));
-      !validated) {
+  DecodeSession session(execution, *document, execution.instance().image(),
+                        static_cast<std::uint32_t>(arguments[1].AsInteger()));
+  if (auto validated = session.Validate(); !validated) {
     return Failure(execution, builtin, arguments, validated.error());
   }
-  auto value = session.Materialize();
+  auto value = session.Materialize(nullptr);
   if (!value || builtin == Builtin::JsonTypedParse) {
     return value;
   }
