@@ -105,8 +105,8 @@ extern "C" std::uint8_t vela_native_v1_suspend(NativeExecution* execution,
                                                std::uint32_t function,
                                                NativeResumeEntry entry,
                                                std::uint32_t instruction,
-                                               const NativeValue* source,
-                                               const NativeValue* saved,
+                                               const NativeValue* awaited_value,
+                                               const NativeValue* saved_values,
                                                std::uint64_t count,
                                                std::uint64_t capacity,
                                                NativeValue* result);
@@ -131,8 +131,8 @@ extern "C" std::uint8_t vela_native_v1_suspend_sleep_integer_field(NativeExecuti
                                                                    NativeValue* result);
 extern "C" void vela_native_v1_resuspend(NativeResumeState* state,
                                          std::uint32_t instruction,
-                                         const NativeValue* source,
-                                         const NativeValue* saved,
+                                         const NativeValue* awaited_value,
+                                         const NativeValue* saved_values,
                                          std::uint64_t count);
 extern "C" std::uint8_t vela_native_v1_scalar_await_return(NativeExecution* execution,
                                                            std::uint32_t function,

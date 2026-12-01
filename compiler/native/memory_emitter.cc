@@ -936,6 +936,20 @@ void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Built
   using runtime::NativeMemoryLayout;
   auto* array = Reference(instruction.lhs);
   CheckReference(array);
+  if (builtin == Builtin::ArrayClear) {
+    auto* length_address = ByteAddress(array, NativeMemoryLayout::kObjectLength);
+    auto* length = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);
+    auto* mutation_address = ByteAddress(array, NativeMemoryLayout::kArrayMutation);
+    auto* mutation = LoadMemory(builder_.getInt64Ty(), mutation_address, MemoryRegion::HeapHeader);
+    auto* changed = builder_.CreateZExt(builder_.CreateICmpNE(length, builder_.getInt32(0)),
+                                        builder_.getInt64Ty());
+    // GC 只扫描逻辑长度内的引用；清空保留缓冲区和整数域事实，仅非空数组使迭代失效。
+    StoreMemory(builder_.getInt32(0), length_address, MemoryRegion::HeapHeader);
+    StoreMemory(builder_.CreateAdd(mutation, changed), mutation_address, MemoryRegion::HeapHeader);
+    Store(instruction.dst, builder_.getFalse(),
+          {.kind = Kind::Null, .name = frontend::kNullTypeName});
+    return;
+  }
   if (builtin == Builtin::ArrayCheckMutation) {
     auto* mutation = ReadArrayStorage(array, instruction.lhs, ArrayStorageField::Mutation);
     Check(builder_.CreateICmpEQ(mutation, Payload(instruction.lhs + 1)),

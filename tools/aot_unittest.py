@@ -42,6 +42,7 @@ from tools.aot_global_fixture import (HOST_TESTS as GLOBAL_STORAGE_TESTS,
 from tools.aot_c_fixture import host_source as c_host_source
 from tools.aot_calculation_fixture import HOST_TESTS as COLLECTED_CALCULATION_TESTS
 from tools.aot_record_array_fixture import SOURCE as RECORD_ARRAY_SOURCE, HOST_TESTS as RECORD_ARRAY_TESTS
+from tools.aot_array_clear_fixture import SOURCE as ARRAY_CLEAR_SOURCE, HOST_TESTS as ARRAY_CLEAR_TESTS
 from tools.aot_reactivity_fixture import SOURCE as REACTIVITY_SOURCE, HOST_TESTS as REACTIVITY_TESTS
 
 
@@ -1187,6 +1188,11 @@ TEST(ArraySearchAotTest, RetainsPredicateTypesAcrossCollection) {
 }
 '''.replace("SEARCH_IMAGE", manifest["image"])
         self.check_object_host(object_file, host)
+
+    def test_frame_local_array_copies_preserve_nullable_storage_and_observed_gc(self) -> None:
+        object_file, manifest = self.emit("array_clear", ARRAY_CLEAR_SOURCE)
+        host = ARRAY_CLEAR_TESTS.replace("ARRAY_CLEAR_IMAGE", manifest["image"])
+        self.check_object_host(object_file, host, "[  PASSED  ] 3 tests.")
 
     def test_statically_linked_optimized_native_contracts_without_vm(self) -> None:
         fixtures = {

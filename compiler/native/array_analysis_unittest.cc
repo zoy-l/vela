@@ -1,5 +1,6 @@
 #include "compiler/native/array_analysis.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -16,6 +17,52 @@
 
 namespace vela::compiler::native {
 namespace {
+
+TEST(ArrayAnalysisTest, FrameArrayKeepsOnlyPrivateEntryAllocationsWithoutLaterPublication) {
+  for (const std::string_view source : {
+           R"(export func run(input: int[]): int {
+  const values = input.slice(); const alias = values; alias.clear(); return values.capacity;
+})",
+           R"(export func run(input: string?[]): int {
+  const values = input.slice(); values.clear(); return values.length;
+})",
+       }) {
+    const auto prepared = ir::test::Prepare(source);
+    ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+    const auto& functions = prepared.program.functions;
+    const auto function = std::ranges::find(functions, "run", &ir::Function::name);
+    ASSERT_NE(function, functions.end());
+    EXPECT_TRUE(FindFrameLocalArray(*function, functions).has_value()) << source;
+  }
+}
+
+TEST(ArrayAnalysisTest, FrameArrayRejectsEscapesAllocationMutationAndRepeatedConstruction) {
+  for (const std::string_view source : {
+           R"(export func run(input: int[]): int[] { return input.slice(); })",
+           R"(let saved: int[] = []; export func run(input: int[]): int {
+  const values = input.slice(); saved = values; return values.length;
+})",
+           R"(export func run(input: int[]): int {
+  const values = input.slice(); values[0] = 42; return values[0];
+})",
+           R"(export func run(input: int[]): int {
+  const values = input.slice(); const extra = [42]; return values.length + extra[0];
+})",
+           R"(export func run(input: int[]): int {
+  if (input.length > 0) { const values = input.slice(); values.clear(); } return 42;
+})",
+           R"(export func run(input: int[], choose: bool): int[] {
+  let alias = input; const values = input.slice(); if (choose) { alias = values; } return alias;
+})",
+       }) {
+    const auto prepared = ir::test::Prepare(source);
+    ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+    const auto& functions = prepared.program.functions;
+    const auto function = std::ranges::find(functions, "run", &ir::Function::name);
+    ASSERT_NE(function, functions.end());
+    EXPECT_FALSE(FindFrameLocalArray(*function, functions).has_value()) << source;
+  }
+}
 
 template <class Visitor>
 std::size_t VisitArrayReads(const ir::Program& program,

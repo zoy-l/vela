@@ -44,6 +44,7 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Alignment.h>
+#include <llvm/Support/Casting.h>
 
 #include "base/callable.h"
 #include "base/declaration.h"
@@ -192,6 +193,18 @@ void FunctionEmitter::Store(ir::RegisterId reg, llvm::Value* value, const Source
 }
 
 void FunctionEmitter::Finish(llvm::Value* status) {
+  if (released_array_ != nullptr) {
+    const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(status);
+    const auto release =
+        constant != nullptr &&
+        constant->getZExtValue() == static_cast<std::uint8_t>(ExecutionStatus::Returned) &&
+        frame_array_ != nullptr;
+    released_array_->addIncoming(
+        release ? frame_array_ : llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+        builder_.GetInsertBlock());
+    released_array_epoch_->addIncoming(release ? frame_array_epoch_ : builder_.getInt64(0),
+                                       builder_.GetInsertBlock());
+  }
   status_->addIncoming(status, builder_.GetInsertBlock());
   builder_.CreateBr(cleanup_);
 }
@@ -1137,6 +1150,10 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       .direct_calls = {},
       .reflection_operations = PlanReflectionOperations(function, program.functions),
       .arrays = {},
+      .frame_array = roots.bounded_polls && !roots.debug_values &&
+                             IsClosedLinkedProgram(program.native_mode, placement)
+                         ? FindFrameLocalArray(function, program.functions)
+                         : std::nullopt,
       .global_access = &global_access,
   };
   for (const auto& suspended : roots.suspended) {

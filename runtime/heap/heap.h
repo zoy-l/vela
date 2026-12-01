@@ -441,6 +441,8 @@ class Heap final {
                                                                         HeapObject& items) noexcept;
   [[nodiscard]] std::expected<Value, ArrayAccessError> ShiftArray(HeapObject& array) noexcept;
   [[nodiscard]] static std::expected<void, ArrayAccessError> ClearArray(HeapObject& array) noexcept;
+  // 原生帧已撤销所有根；array 不逃逸，且发布后没有成功分配、引用写入或宿主观察。
+  void ReleaseFrameArray(HeapObject& array) noexcept;
   [[nodiscard]] std::expected<HeapObject*, ArrayAccessError> SliceArray(HeapObject& array,
                                                                         std::uint32_t start,
                                                                         std::uint32_t end) noexcept;

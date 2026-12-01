@@ -332,6 +332,10 @@ void FunctionEmitter::EmitFrameEntry() {
   cleanup_ = llvm::BasicBlock::Create(context, "cleanup", body_);
   Builder cleanup(cleanup_);
   status_ = cleanup.CreatePHI(builder_.getInt8Ty(), 0, "status");
+  if (frame_array_instruction_) {
+    released_array_ = cleanup.CreatePHI(pointer, 0, "released.array");
+    released_array_epoch_ = cleanup.CreatePHI(cleanup.getInt64Ty(), 0, "released.array.epoch");
+  }
   if (construction_depth_ != nullptr) {
     ExitInitializations(cleanup, cleanup.CreateLoad(cleanup.getInt32Ty(), construction_depth_));
     cleanup.CreateStore(cleanup.getInt32(0), construction_depth_);
@@ -347,6 +351,12 @@ void FunctionEmitter::EmitFrameEntry() {
     auto release = module_.getOrInsertFunction(runtime::kNativeFrameReleaseSymbol,
                                                cleanup.getVoidTy(), pointer);
     cleanup.CreateCall(release, {resources});
+  }
+  if (released_array_ != nullptr) {
+    auto release =
+        module_.getOrInsertFunction(runtime::kNativeReleaseFrameArraySymbol, cleanup.getVoidTy(),
+                                    pointer, pointer, cleanup.getInt64Ty());
+    cleanup.CreateCall(release, {execution, released_array_, released_array_epoch_});
   }
   cleanup.CreateRet(status_);
 }

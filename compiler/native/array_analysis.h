@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -64,5 +66,10 @@ struct ProgramArrayAccessFacts final {
 // 通用入口与直接调用域分别持有别名关系；同一域的元素写入、固定存储和长度共享扫描。
 [[nodiscard]] ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program,
                                                          ArrayAnalysisMode mode);
+
+// 返回入口块内不逃逸的最后一个切片；其后成功路径不分配、不发布引用或改写元素。
+[[nodiscard]] std::optional<std::size_t> FindFrameLocalArray(
+    const ir::Function& function,
+    std::span<const ir::Function> functions);
 
 }  // namespace vela::compiler::native

@@ -34,6 +34,13 @@ extern "C" std::uint8_t vela_native_v10_new_callable(NativeExecution* execution,
 extern "C" HeapObject* vela_native_v10_new_array(NativeExecution* execution,
                                                  NativeArrayLayoutIndex index,
                                                  std::uint64_t length) noexcept;
+extern "C" HeapObject* vela_native_v1_slice_array(NativeExecution* execution,
+                                                  HeapObject* array,
+                                                  std::int64_t first,
+                                                  std::int64_t last) noexcept;
+extern "C" void vela_native_v1_release_frame_array(NativeExecution* execution,
+                                                   HeapObject* array,
+                                                   std::uint64_t observation_epoch) noexcept;
 extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* execution,
                                                         NativeArrayLayoutIndex index,
                                                         std::uint64_t length) noexcept;
@@ -56,8 +63,8 @@ extern "C" std::uint8_t vela_native_v1_numeric_parse(std::uint32_t operation,
                                                      const NativeValue* radix,
                                                      NativeValue* result);
 extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execution,
-                                                          const StringObject* string,
-                                                          NativeArrayLayoutIndex index) noexcept;
+                                                         const StringObject* string,
+                                                         NativeArrayLayoutIndex index) noexcept;
 // 生成代码已验证 index <= length；结果始终为合法字节边界，不分配或触发 GC。
 extern "C" std::int64_t vela_native_v1_string_byte_offset(StringObject* string,
                                                           std::uint32_t index) noexcept;

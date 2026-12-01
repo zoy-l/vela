@@ -156,9 +156,11 @@ ExecutionStatus NativeControl::ProcessSafepoint(NativeExecution* execution) {
     }
   }
   if (queued) {
+    ++queue_->control.observation_epoch;
     queued();
   } else if (CanPublish() && pending_) {
     auto action = std::move(pending_);
+    ++queue_->control.observation_epoch;
     queue_->requests.fetch_and(static_cast<std::uint8_t>(~kPendingPublication),
                                std::memory_order_release);
     action();
@@ -168,6 +170,7 @@ ExecutionStatus NativeControl::ProcessSafepoint(NativeExecution* execution) {
   if (debugger != nullptr && execution != nullptr && execution->current_frame() != nullptr &&
       !debugging_ && !IsStopRequested()) {
     debugging_ = true;
+    ++queue_->control.observation_epoch;
     const NativeDebugContext context(*execution);
     debugger->AtSafepoint(context);
     debugging_ = false;

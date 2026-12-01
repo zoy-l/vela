@@ -786,14 +786,15 @@ extern "C" std::uint8_t vela_native_v1_suspend(NativeExecution* execution,
                                                std::uint32_t function,
                                                NativeResumeEntry entry,
                                                std::uint32_t instruction,
-                                               const NativeValue* source,
-                                               const NativeValue* saved,
+                                               const NativeValue* awaited_value,
+                                               const NativeValue* saved_values,
                                                std::uint64_t count,
                                                std::uint64_t capacity,
                                                NativeValue* result) {
   return StoreNativeResult(
       result, Suspend(*execution, function, {.entry = entry, .instruction = instruction},
-                      DecodeAwaitSource(*source), std::span(saved, count), capacity));
+                      DecodeAwaitSource(*awaited_value), std::span(saved_values, count),
+                      capacity));
 }
 
 extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* execution,
@@ -955,10 +956,11 @@ extern "C" std::uint8_t vela_native_v1_folded_timer_async(NativeExecution* execu
 
 extern "C" void vela_native_v1_resuspend(NativeResumeState* state,
                                          std::uint32_t instruction,
-                                         const NativeValue* source,
-                                         const NativeValue* saved,
+                                         const NativeValue* awaited_value,
+                                         const NativeValue* saved_values,
                                          std::uint64_t count) {
-  state->frame->Suspend(instruction, DecodeAwaitSource(*source), std::span(saved, count));
+  state->frame->Suspend(instruction, DecodeAwaitSource(*awaited_value),
+                        std::span(saved_values, count));
 }
 
 extern "C" std::uint8_t vela_native_v1_resume_return(NativeExecution* execution,

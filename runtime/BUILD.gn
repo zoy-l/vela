@@ -342,6 +342,8 @@ action("runtime_helpers_bitcode") {
   script = "//tools/native_runtime_bitcode.py"
   deps = [ ":runtime" ]
   _helper_sources = [
+    "heap/element_storage.cc",
+    "heap/heap_array.cc",
     "heap/heap_collection.cc",
     "native/native_call.cc",
     "native/native_operations.cc",
@@ -383,6 +385,8 @@ action("runtime_helpers_bitcode") {
   }
   foreach(root,
           [
+            "vela_native_v1_slice_array",
+            "vela_native_v1_release_frame_array",
             "vela_native_v1_integer_collection_has",
             "vela_native_v1_collection_size",
             "vela_native_v1_string_collection_has",

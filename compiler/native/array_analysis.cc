@@ -664,4 +664,76 @@ ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program, ArrayAnal
   return result;
 }
 
+namespace {
+
+bool IsFrameArrayUse(const ir::Instruction& instruction,
+                     const ir::RegisterFlow& values,
+                     std::size_t candidate,
+                     const ir::RegisterAccess& access) {
+  const auto array_access = ClassifyArrayAccess(instruction);
+  bool escapes = false;
+  ir::ForEachUse(instruction, access, [&](ir::RegisterId reg) {
+    if (values.OriginDefinition(reg) != candidate) {
+      return;
+    }
+    if (array_access && array_access->reg == reg &&
+        (instruction.opcode != Opcode::Move || values.definitions[instruction.dst].count == 1)) {
+      return;
+    }
+    escapes = true;
+  });
+  return !escapes;
+}
+
+bool HasFrameArrayEffects(const ir::Function& function, const ir::Instruction& instruction) {
+  if (instruction.opcode == Opcode::Return) {
+    // 同步 typed return 只写结果；擦除结构体返回仍会装箱。
+    return function.value_types[instruction.dst].value_layout == nullptr ||
+           function.return_type.value_layout != nullptr;
+  }
+  const auto effects = ir::AnalyzeEffects(function, instruction);
+  return !effects.MayCollectOnSuccess() &&
+         (!effects.writes_state || ir::IsBuiltinCall(instruction, Builtin::ArrayClear));
+}
+
+}  // namespace
+
+std::optional<std::size_t> FindFrameLocalArray(const ir::Function& function,
+                                               std::span<const ir::Function> functions) {
+  if (!ir::CanAnalyzeSynchronousFunction(function) || function.struct_receiver) {
+    return std::nullopt;
+  }
+  const auto& code = function.instructions;
+  std::optional<std::size_t> candidate;
+  for (std::size_t index = 0; index < code.size(); ++index) {
+    const auto& instruction = code[index];
+    if (IsJumpOpcode(instruction.opcode) || instruction.opcode == Opcode::Return) {
+      break;
+    }
+    if (ir::IsBuiltinCall(instruction, Builtin::ArraySlice)) {
+      candidate = index;
+    }
+  }
+  if (!candidate) {
+    return std::nullopt;
+  }
+  const auto accesses = ir::AnalyzeRegisterAccesses(function, functions);
+  const auto values = ir::AnalyzeRegisterFlow(function, accesses);
+  const auto reference = code[*candidate].dst;
+  if (values.definitions[reference].count != 1) {
+    return std::nullopt;
+  }
+  for (std::size_t index = *candidate + 1; index < code.size(); ++index) {
+    const auto& instruction = code[index];
+    if (IsJumpOpcode(instruction.opcode) && instruction.index <= *candidate) {
+      return std::nullopt;
+    }
+    if (!HasFrameArrayEffects(function, instruction) ||
+        !IsFrameArrayUse(instruction, values, *candidate, accesses[index])) {
+      return std::nullopt;
+    }
+  }
+  return candidate;
+}
+
 }  // namespace vela::compiler::native

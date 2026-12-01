@@ -816,6 +816,8 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
         };
       }
       switch (builtin) {
+        case Builtin::ArrayClear:
+          return {.may_fail = true, .reads_state = true, .writes_state = true};
         case Builtin::NumericToInt:
         case Builtin::ScalarTextLength:
         case Builtin::NumericToDouble:

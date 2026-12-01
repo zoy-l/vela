@@ -1539,6 +1539,41 @@ export func calculate(count: int): int {
   EXPECT_GT(direct_loops, 0U) << result->llvm_ir;
 }
 
+TEST(NativeCompilerTest, ArrayClearUsesLogicalLengthWithoutCallingTheRuntime) {
+  const auto prepared = Prepare(R"(
+export func clear(values: string?[]): int {
+  const capacity = values.capacity;
+  values.clear();
+  return values.length + capacity;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded());
+  for (const auto optimization : {NativeOptimization::None, NativeOptimization::Release}) {
+    const auto result =
+        Compile(prepared.program,
+                {.optimization = optimization, .exports = {"clear"}, .preserve_ir = true});
+    ASSERT_TRUE(result.has_value()) << result.error().front().message;
+    EXPECT_EQ(result->llvm_ir.find("@vela_native_v1_builtin"), std::string::npos);
+    EXPECT_NE(result->llvm_ir.find("store i32 0"), std::string::npos);
+  }
+}
+
+TEST(NativeCompilerTest, ArraySliceUsesTypedArgumentsAndKeepsItsAllocationBoundary) {
+  const auto prepared = Prepare(R"(
+export func copy(values: string?[], first: int, last: int): string?[] {
+  return values.slice(first, last);
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded());
+  const auto result =
+      Compile(prepared.program,
+              {.optimization = NativeOptimization::None, .exports = {"copy"}, .preserve_ir = true});
+  ASSERT_TRUE(result.has_value()) << result.error().front().message;
+  EXPECT_EQ(result->llvm_ir.find("@vela_native_v1_builtin"), std::string::npos);
+  EXPECT_NE(result->llvm_ir.find("@vela_native_v1_slice_array"), std::string::npos);
+  EXPECT_NE(result->llvm_ir.find("noalias"), std::string::npos);
+}
+
 TEST(NativeCompilerTest, CollectionIdentityUsesPointerComparisonsWithoutRuntimeCalls) {
   const auto prepared = Prepare(R"(
 export func map(left: Map<int, int>, right: Map<int, int>): bool { return left == right; }

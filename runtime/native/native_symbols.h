@@ -8,6 +8,9 @@ namespace vela::runtime {
 inline constexpr std::string_view kNativeFieldCachesSymbol = "vela_native_v10_field_caches";
 inline constexpr std::string_view kNativeLoadGlobalSymbol = "vela_native_v33_load_global";
 inline constexpr std::string_view kNativeNewArraySymbol = "vela_native_v10_new_array";
+inline constexpr std::string_view kNativeSliceArraySymbol = "vela_native_v1_slice_array";
+inline constexpr std::string_view kNativeReleaseFrameArraySymbol =
+    "vela_native_v1_release_frame_array";
 inline constexpr std::string_view kNativeNewReactiveListSymbol = "vela_native_v1_new_reactive_list";
 inline constexpr std::string_view kNativeReadComputedSymbol = "vela_native_v1_read_computed";
 inline constexpr std::string_view kNativeReadComputedFieldSymbol =

@@ -713,8 +713,8 @@ mutation contract. Snapshot arrays own independent storage; different destinatio
 their element conversion and validation.
 
 Linked Release AOT imports selected integer/string Map reads, typed Map writes, collection sizes,
-Map/Set membership queries, nullary callable dispatch, reactive reads, signal writes and fixed
-update closures from the same runtime C++ sources.
+Map/Set membership queries, nullary callable dispatch, array slices, frame-owned array release,
+reactive reads, signal writes and fixed update closures from the same runtime C++ sources.
 `runtime:runtime_helpers_bitcode` derives their bitcode from the
 runtime compilation database and tracks compiler and header dependencies. `compiler/native`
 validates the build identity, target layout and helper signatures before importing the definitions;
@@ -724,6 +724,22 @@ target-specific intrinsics or inline assembly shed Clang CPU attributes for lega
 AOT target. The import preserves source `noinline` and `optnone` constraints and does not add global
 initialization. The shared runtime ABI remains the entry for dynamic code and lower optimization
 levels.
+
+Native array clear writes the logical length and increments the mutation version only for a
+nonempty array. Capacity and the conservative integer-range certificate stay unchanged; GC traces
+only the logical prefix, including nullable references and inline struct leaves. Typed slices keep
+relative-index clamping, the rooted source, complete initialization before publication, ordinary
+allocation limits and Heap statistics. Their fixed-size copy chunks expose contiguous memory
+operations to the existing portable and host-target code generation.
+
+Closed linked synchronous frames may own their last entry-block slice when its single-definition
+aliases never escape and every later successful instruction avoids allocation, reference-graph
+writes and element mutation. Reads, metadata access and clear preserve this ownership proof.
+Successful frame exit unlinks the slice from the object and gray chains after restoring frame roots,
+then releases its header and buffer through normal Heap accounting. Failure exits leave ownership
+with GC. A host action or debugger callback increments the control observation epoch; a frame whose
+epoch changed also leaves its slice with GC because observation can collect or retain values.
+Debug-register snapshots, async frames and reloadable code do not use this ownership plan.
 
 Closed linked code with safepoint-only observation gives scalar Map queries without a located
 get/set cache a separate frame-planned result span. Decoding copies the result into its typed local

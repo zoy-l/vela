@@ -11,6 +11,21 @@
 namespace vela::runtime {
 namespace {
 
+TEST(NativeControlTest, ObservationEpochChangesOnlyWhenHostWorkActuallyRuns) {
+  NativeControl control;
+  const auto initial = control.state().observation_epoch;
+  EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+  EXPECT_EQ(control.state().observation_epoch, initial);
+  ASSERT_TRUE(control.ScheduleSafepoint([] {}));
+  EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+  EXPECT_EQ(control.state().observation_epoch, initial + 1);
+  EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+  EXPECT_EQ(control.state().observation_epoch, initial + 1);
+  ASSERT_TRUE(control.endpoint().Post([] {}));
+  EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+  EXPECT_EQ(control.state().observation_epoch, initial + 2);
+}
+
 TEST(NativeControlTest, SafepointRequestsPreserveIndependentSourcesUntilEachIsConsumed) {
   NativeControl control;
   const auto& requests = *control.state().requests;

@@ -19,7 +19,9 @@ HeaderFilterRegex: '.*'
 ExcludeHeaderFilterRegex: '(^|[/\\])third_party[/\\]'
 FormatStyle: file
 CheckOptions:
-  # await.plan 的 completion 与生成的 LLVM i32 字段共享固定 ABI。
+  # 固定 native async ABI 的两个借用参数角色不同，但必须保持原生指针形状及顺序。
+  bugprone-easily-swappable-parameters.IgnoredParameterNames: '"";iterator;Iterator;begin;Begin;end;End;first;First;last;Last;lhs;LHS;rhs;RHS;awaited_value;saved_values'
+  # NativeManagedAwaitPlan 的 completion 是生成代码消费的固定 32 位 ABI 字段。
   performance-enum-size.EnumIgnoreList: '::vela::runtime::NativeAwaitCompletion'
   cppcoreguidelines-macro-usage.AllowedRegexp: '^VELA_(DETAIL_ANNOTATE|CLASS|MODULE|NAME|GETTER|SETTER|IGNORE)$'
   # 保留 SDK 公开入口：CoreServices 导出 FSEvents，POSIX 头导出 fdopen 和 sigset_t。

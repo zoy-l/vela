@@ -34,6 +34,7 @@
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_control.h"
 #include "runtime/native/native_memory_layout.h"
 #include "runtime/native/native_operations.h"
 #include "runtime/strings/string.h"
@@ -652,9 +653,31 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::ArrayCapacity:
     case Builtin::ArrayMutation:
     case Builtin::ArrayCheckMutation:
+    case Builtin::ArrayClear:
     case Builtin::ArrayPush:
       EmitArrayBuiltin(instruction, builtin);
       return {};
+    case Builtin::ArraySlice: {
+      auto* array = Reference(instruction.lhs);
+      CheckReference(array);
+      auto helper = module_.getOrInsertFunction(
+          runtime::kNativeSliceArraySymbol, builder_.getPtrTy(), builder_.getPtrTy(),
+          builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getInt64Ty());
+      MarkHeapAllocation(*llvm::cast<llvm::Function>(helper.getCallee()));
+      auto* copy = builder_.CreateCall(
+          helper,
+          {body_->getArg(0), array, Payload(instruction.lhs + 1), Payload(instruction.lhs + 2)});
+      Check(builder_.CreateIsNotNull(copy), ExecutionStatus::OutOfMemory);
+      Store(instruction.dst, copy, source_.value_types.at(instruction.dst));
+      if (frame_array_instruction_ == instruction_index_) {
+        frame_array_ = copy;
+        frame_array_epoch_ = LoadMemory(
+            builder_.getInt64Ty(),
+            ByteAddress(ControlState(), offsetof(runtime::NativeControlState, observation_epoch)),
+            MemoryRegion::Execution);
+      }
+      return {};
+    }
     case Builtin::StringLength:
     case Builtin::StringByteLength: {
       if (const auto* text = StringConstant(instruction.lhs)) {

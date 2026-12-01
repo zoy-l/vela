@@ -1,4 +1,7 @@
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -442,6 +445,81 @@ func main(): int {
   counted.sort((a, b) => { calls++; return a < b ? -1 : (a > b ? 1 : 0); });
   if (calls == 0 || counted[0] != 1) { return 0; }
   return 42;
+}
+)");
+}
+
+TEST(DynamicArrayTest, ClearsNullableReferencesAndInlineValuesWithoutChangingTheirCopies) {
+  test::ExpectRunAnswer(R"(
+class Item { value: int; }
+struct Entry { text: string; value: int; }
+func main(): int {
+  const references: Item?[] = [Item(value: 42), null];
+  const retained = references.slice();
+  const alias = references;
+  const referenceCapacity = references.capacity;
+  references.clear(); references.clear();
+  if (alias.length != 0 || references.capacity != referenceCapacity) { return 0; }
+  const item = retained[0];
+  if (item == null || item.value != 42 || retained[1] != null) { return 0; }
+  references.push(null, item);
+  if (alias[0] != null || alias[1] != item) { return 0; }
+  const entries: Entry?[] = [Entry(text: 'retained', value: 42), null];
+  const copied = entries.slice();
+  const entryCapacity = entries.capacity;
+  entries.clear();
+  const entry = copied[0];
+  if (entry == null || entry.text != 'retained' || entry.value != 42 || copied[1] != null ||
+      entries.length != 0 || entries.capacity != entryCapacity) { return 0; }
+  const numbers: int?[] = [42, null];
+  const numberCapacity = numbers.capacity;
+  numbers.clear(); numbers.push(null, 42);
+  if (numbers.capacity != numberCapacity || numbers[0] != null) { return 0; }
+  return numbers[1] ?? 0;
+}
+)");
+}
+
+TEST(DynamicArrayTest, FailedSliceLeavesTheSourceAndExecutionReusable) {
+  constexpr std::int64_t kAnswer = 42;
+  runtime::Isolate isolate;
+  const auto program = test::CompileCleanSource(R"(
+let values: string?[] = [];
+func prepare(): int { values = ['retained', null]; values.reserve(64); return 42; }
+func copy(): int { const result = values.slice(); values.clear(); return result.length; }
+func verify(): int {
+  return values.length == 2 && values.capacity == 64 &&
+         values[0] == 'retained' && values[1] == null ? 42 : 0;
+}
+)",
+                                                isolate);
+  ASSERT_TRUE(program) << program.error();
+  test::ExpectInteger(**program, kAnswer, "prepare");
+  auto& heap = isolate.heap();
+  heap.Collect();
+  const auto bytes = heap.allocated_bytes();
+  heap.SetAllocationLimit(bytes);
+  const auto failed = test::Execute(**program, "copy");
+  heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+  EXPECT_EQ(failed.status, ExecutionStatus::OutOfMemory);
+  test::ExpectInteger(**program, kAnswer, "verify");
+  test::ExpectInteger(**program, 2, "copy");
+}
+
+TEST(DynamicArrayTest, ConditionalStructElementsKeepTheJoinedNullableRepresentation) {
+  test::ExpectRunAnswer(R"(
+struct Item { text: string; value: int; }
+func choose(present: bool): Item? { return present ? Item(text: 'retained', value: 42) : null; }
+func main(): int {
+  const values: Item?[] = [];
+  for (let index = 0; index < 17; index++) {
+    values.push(index % 2 == 0 ? Item(text: 'retained', value: 42) : null);
+  }
+  const copy = values.slice(); values.clear();
+  if (choose(false) != null || copy[1] != null || copy[15] != null) { return 0; }
+  const first = copy[0]; const last = copy[16];
+  if (first == null || last == null || first.text != 'retained') { return 0; }
+  return last.value;
 }
 )");
 }

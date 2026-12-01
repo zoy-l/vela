@@ -697,6 +697,91 @@ TEST(DynamicArrayTest, ReplacesReferenceRangesDuringSweep) {
 
 class ArraySliceBarrierTest : public testing::TestWithParam<GcPhase> {};
 
+class ArraySliceCopyTest : public testing::TestWithParam<std::uint32_t> {};
+
+class FrameArrayReleaseTest : public testing::TestWithParam<GcPhase> {};
+
+TEST_P(FrameArrayReleaseTest, ReleasesOwnedStorageAndGrayMembershipButKeepsSourceReferences) {
+  Heap heap(kDefaultGcThreshold, GcScheduling::kHostDriven);
+  const ArrayLayout layout{
+      .element = {.kind = ValueKind::String, .nullable = true},
+  };
+  constexpr std::uint32_t kCount = 129;
+  const auto source = Value::Object(heap.AllocateArray(layout, kCount));
+  const RootRange roots(heap, &source, 1);
+  auto* text = heap.AllocateString("retained");
+  ASSERT_TRUE(heap.SetElement(*source.AsObject(), 0, Value::String(text)));
+  const auto bytes = heap.allocated_bytes();
+  const auto objects = heap.object_count();
+  heap.StartCollection();
+  if (GetParam() == GcPhase::Sweep) {
+    heap.Step(objects + 1);
+  }
+  ASSERT_EQ(heap.phase(), GetParam());
+  heap.ResetAllocationStatistics();
+  const auto copy = heap.SliceArray(*source.AsObject(), 0, kCount);
+  ASSERT_TRUE(copy);
+  EXPECT_EQ(heap.GetElement(**copy, 0)->AsString(), text);
+  EXPECT_TRUE(heap.GetElement(**copy, 1)->IsNull());
+  ASSERT_TRUE(Heap::ClearArray(**copy));
+  heap.ReleaseFrameArray(**copy);
+  EXPECT_EQ(heap.allocated_bytes(), bytes);
+  EXPECT_EQ(heap.object_count(), objects);
+  EXPECT_EQ(heap.allocation_statistics().count, 2U);
+  heap.FinishCollection();
+  heap.Collect();
+  EXPECT_EQ(heap.GetElement(*source.AsObject(), 0)->AsString(), text);
+  EXPECT_EQ(heap.object_count(), objects);
+}
+
+INSTANTIATE_TEST_SUITE_P(MarkingAndSweeping,
+                         FrameArrayReleaseTest,
+                         testing::Values(GcPhase::Mark, GcPhase::Sweep));
+
+TEST_P(ArraySliceCopyTest, CopiesEveryByteAndKeepsClearCapacityAndMutationContracts) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::Boolean}});
+  std::array<Value, 2> values;
+  const RootRange roots(heap, values.data(), values.size());
+  const auto count = GetParam();
+  values.front() = Value::Object(heap.AllocateArray(*layout, count));
+  auto& source = *values.front().AsObject();
+  for (std::uint32_t index = 0; index < count; ++index) {
+    ASSERT_TRUE(heap.SetElement(source, index, Value::Boolean(index % 3 == 0)));
+  }
+  const auto copied = heap.SliceArray(source, 0, count);
+  ASSERT_TRUE(copied);
+  values.back() = Value::Object(*copied);
+  auto& copy = **copied;
+  for (std::uint32_t index = 0; index < count; ++index) {
+    EXPECT_EQ(heap.GetElement(copy, index)->AsBoolean(), index % 3 == 0);
+  }
+  if (count != 0) {
+    ASSERT_TRUE(heap.SetElement(source, 0, Value::Boolean(false)));
+    EXPECT_TRUE(heap.GetElement(copy, 0)->AsBoolean());
+  }
+  const auto capacity = Heap::ArrayCapacity(copy);
+  const auto mutation = *Heap::ArrayMutation(copy);
+  const auto bytes = heap.allocated_bytes();
+  ASSERT_TRUE(Heap::ClearArray(copy));
+  EXPECT_EQ(Heap::ArrayLength(copy), 0U);
+  EXPECT_EQ(Heap::ArrayCapacity(copy), capacity);
+  EXPECT_EQ(Heap::ArrayMutation(copy), mutation + static_cast<std::uint64_t>(count != 0));
+  EXPECT_EQ(heap.allocated_bytes(), bytes);
+  const auto cleared_mutation = Heap::ArrayMutation(copy);
+  ASSERT_TRUE(Heap::ClearArray(copy));
+  EXPECT_EQ(Heap::ArrayMutation(copy), cleared_mutation);
+  ASSERT_TRUE(heap.PushArray(copy, Value::Boolean(true)));
+  EXPECT_EQ(Heap::ArrayCapacity(copy), capacity);
+  EXPECT_EQ(heap.allocated_bytes(), bytes);
+  EXPECT_TRUE(heap.GetElement(copy, 0)->AsBoolean());
+}
+
+INSTANTIATE_TEST_SUITE_P(CopyBoundaries,
+                         ArraySliceCopyTest,
+                         testing::Values(0, 1, 15, 16, 17, 127, 128, 129, 4095, 4096, 4097));
+
 TEST_P(ArraySliceBarrierTest, PublishesInitializedCopyDuringIncrementalCollection) {
   Isolate isolate;
   auto& heap = isolate.heap();

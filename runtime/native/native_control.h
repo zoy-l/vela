@@ -32,6 +32,7 @@ struct NativeControlState final {
   NativeExecution* host_execution = nullptr;
   std::uint64_t initializations = 0;
   std::uint64_t reactive_scopes = 0;
+  std::uint64_t observation_epoch = 0;
   std::uintptr_t callback_stack_limit = kUnknownStackLimit;
   std::uintptr_t cached_stack_bytes = 0;
   mutable NativeStackPool stack_pool{*this};

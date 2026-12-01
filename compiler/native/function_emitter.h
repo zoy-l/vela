@@ -103,6 +103,7 @@ struct FunctionEmissionFacts final {
   std::vector<std::optional<CallableTarget>> direct_calls;
   std::vector<std::optional<reflection::Operation>> reflection_operations;
   ArrayEmissionFacts arrays;
+  std::optional<std::size_t> frame_array;
   const GlobalAccessFacts* global_access = nullptr;
 };
 
@@ -141,6 +142,8 @@ class FunctionEmitter final {
         builder_(module.getContext()),
         string_constant_registers_(FindStringConstants(source_, program_.functions)),
         array_access_(facts.arrays),
+        frame_array_instruction_(kind == NativeEntryKind::Initial ? facts.frame_array
+                                                                  : std::nullopt),
         global_access_(*facts.global_access),
         roots_(roots),
         reflection_operations_(facts.reflection_operations),
@@ -533,6 +536,10 @@ class FunctionEmitter final {
   std::vector<llvm::BasicBlock*> blocks_;
   llvm::BasicBlock* cleanup_ = nullptr;
   llvm::PHINode* status_ = nullptr;
+  llvm::PHINode* released_array_ = nullptr;
+  llvm::PHINode* released_array_epoch_ = nullptr;
+  llvm::Value* frame_array_ = nullptr;
+  llvm::Value* frame_array_epoch_ = nullptr;
   llvm::Value* arguments_ = nullptr;
   llvm::Value* struct_receiver_ = nullptr;
   llvm::Value* struct_receiver_value_ = nullptr;
@@ -607,6 +614,7 @@ class FunctionEmitter final {
   std::size_t fixed_array_cache_bytes_ = 0;
   std::vector<std::optional<std::size_t>> map_lookup_pairs_;
   ArrayEmissionFacts array_access_;
+  std::optional<std::size_t> frame_array_instruction_;
   const GlobalAccessFacts& global_access_;
   const NativeRootPlan& roots_;
   std::span<const std::optional<reflection::Operation>> reflection_operations_;

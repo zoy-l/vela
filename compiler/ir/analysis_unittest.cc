@@ -20,6 +20,23 @@
 namespace vela::ir {
 namespace {
 
+TEST(AnalysisTest, ArrayClearMutatesWithoutCollectingOnSuccess) {
+  const Function function;
+  const Instruction instruction{
+      .opcode = Opcode::BuiltinCall,
+      .dst = 1,
+      .lhs = 0,
+      .index = static_cast<std::uint32_t>(Builtin::ArrayClear),
+      .location = {},
+  };
+  const auto effects = AnalyzeEffects(function, instruction);
+  EXPECT_TRUE(effects.may_fail);
+  EXPECT_TRUE(effects.reads_state);
+  EXPECT_TRUE(effects.writes_state);
+  EXPECT_FALSE(effects.MayCollectOnSuccess());
+  EXPECT_FALSE(effects.may_suspend);
+}
+
 TEST(AnalysisTest, ByteStorageAccessKeepsFailureAndMutationWithoutSuccessfulCollection) {
   Function function;
   constexpr RegisterId kResult = 4;

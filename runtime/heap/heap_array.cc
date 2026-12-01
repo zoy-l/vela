@@ -40,6 +40,20 @@ ExecutionStatus ArrayExecutionStatus(ArrayAccessError error) {
 }
 namespace {
 
+void CopyArrayStorage(std::span<std::byte> destination,
+                      std::span<const std::byte> source) noexcept {
+  // 小块常量复制让编译器生成连续向量访存，避免中型数组进入 CRT 的 rep movsb 路径。
+  constexpr std::size_t kCopyChunkBytes = 128;
+  std::size_t offset = 0;
+  for (; source.size() - offset >= kCopyChunkBytes; offset += kCopyChunkBytes) {
+    std::memcpy(destination.subspan(offset).data(), source.subspan(offset).data(), kCopyChunkBytes);
+  }
+  if (offset != source.size()) {
+    std::memcpy(destination.subspan(offset).data(), source.subspan(offset).data(),
+                source.size() - offset);
+  }
+}
+
 void UpdateIntegerRange(HeapObject& array, Value value) noexcept {
   auto& range = internal::ArrayBuffer(array).integer_range;
   // 仅无标签 int 数组能持有窄域事实，调用方已通过 ValueLayout/IsValueOfType 验证写入。
@@ -447,6 +461,23 @@ void Heap::MarkArray(HeapObject& array) noexcept {
   MarkElements(layout, internal::ElementBytes(array, layout, array.length));
 }
 
+void Heap::ReleaseFrameArray(HeapObject& array) noexcept {
+  assert(array.kind == ObjectKind::Array && objects_ == &array);
+  objects_ = array.next;
+  // Mark 中刚发布的数组位于灰链首；Sweep 的发布屏障已经同步排空灰链。
+  if (gray_ == &array) {
+    gray_ = array.gray_next;
+  }
+  const auto bytes = array.allocation_size;
+  const auto class_index = array.size_class;
+  ReleaseArray(array);
+  allocated_bytes_ -= bytes;
+  void* memory = &array;
+  std::destroy_at(&array);
+  ReleaseBlockStorage(memory, {.bytes = bytes, .index = class_index});
+  --object_count_;
+}
+
 void Heap::MarkElements(const ArrayLayout& layout, std::span<const std::byte> storage) noexcept {
   VisitReferenceStorage(layout, storage, [this](auto elements) {
     for (const auto element : elements) {
@@ -491,9 +522,7 @@ std::expected<HeapObject*, ArrayAccessError> Heap::SliceArray(HeapObject& array,
                          .subspan(static_cast<std::size_t>(start) * element_size,
                                   static_cast<std::size_t>(end - start) * element_size);
   const auto initialize = [&](HeapObject& target, std::span<std::byte> storage) {
-    if (!input.empty()) {
-      std::memcpy(storage.data(), input.data(), input.size());
-    }
+    CopyArrayStorage(storage, input);
     internal::ArrayBuffer(target).integer_range = internal::ArrayBuffer(array).integer_range;
   };
   auto* copy = AllocateArrayStorage(layout, end - start, initialize);

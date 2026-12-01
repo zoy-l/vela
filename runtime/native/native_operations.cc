@@ -16,6 +16,7 @@
 #include "base/execution_status.h"
 #include "base/regexp.h"
 #include "runtime/collections/byte_operations.h"
+#include "runtime/collections/index_range.h"
 #include "runtime/dynamic/dynamic_value.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
@@ -183,11 +184,29 @@ extern "C" HeapObject* vela_native_v10_new_array(NativeExecution* execution,
   return execution->isolate().heap().AllocateArray(*type, static_cast<std::size_t>(length));
 }
 
+extern "C" HeapObject* vela_native_v1_slice_array(NativeExecution* execution,
+                                                  HeapObject* array,
+                                                  std::int64_t first,
+                                                  std::int64_t last) noexcept {
+  // 生成代码已验证非空数组类型；夹取后的范围有效，唯一剩余失败是分配失败。
+  const auto [start, end] = ClampIndexRange(first, last, *Heap::ArrayLength(*array));
+  return execution->isolate().heap().SliceArray(*array, start, end).value_or(nullptr);
+}
+
 extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* execution,
                                                         NativeArrayLayoutIndex index,
                                                         std::uint64_t length) noexcept {
   const auto* type = execution->instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
   return execution->isolate().heap().AllocateReactiveList(*type, static_cast<std::size_t>(length));
+}
+
+extern "C" void vela_native_v1_release_frame_array(NativeExecution* execution,
+                                                   HeapObject* array,
+                                                   std::uint64_t observation_epoch) noexcept {
+  auto& isolate = execution->isolate();
+  if (array != nullptr && isolate.native_control().state().observation_epoch == observation_epoch) {
+    isolate.heap().ReleaseFrameArray(*array);
+  }
 }
 
 extern "C" std::uint8_t vela_native_v1_new_collection(NativeExecution* execution,
@@ -334,8 +353,8 @@ extern "C" std::int64_t vela_native_v1_string_byte_offset(StringObject* string,
 }
 
 extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execution,
-                                                          const StringObject* string,
-                                                          NativeArrayLayoutIndex index) noexcept {
+                                                         const StringObject* string,
+                                                         NativeArrayLayoutIndex index) noexcept {
   const auto* layout = execution->instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
   return execution->isolate().heap().AllocateCodePoints(*layout, *string);
 }

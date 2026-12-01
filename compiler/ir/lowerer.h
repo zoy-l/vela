@@ -584,6 +584,9 @@ class Lowerer final {
                                 Second second) {
     const auto location = expression.location;
     const auto result = AllocateRegister(location);
+    // 两条分支写入同一表示；首分支的非空值不能覆盖前端已解析的可空汇合类型。
+    const auto& result_type = model_.expression_types.at(&expression);
+    RecordValueType(result, result_type, ValueTypeRecording::Declare);
     const auto alternate_jump = current_function_->instructions.size();
     Emit({.opcode = jump_opcode, .lhs = condition, .location = location});
     const auto initial = first();
@@ -598,7 +601,7 @@ class Lowerer final {
       Emit({.opcode = Opcode::Move, .dst = result, .lhs = alternative.reg, .location = location});
     }
     BindJump(end_jump);
-    return {.reg = result, .type = model_.expression_types.at(&expression)};
+    return {.reg = result, .type = result_type};
   }
 
   static Opcode SelectDoubleOpcode(frontend::TokenKind operation);

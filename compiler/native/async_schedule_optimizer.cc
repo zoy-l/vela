@@ -871,8 +871,9 @@ class AsyncEvaluator final {
     return EvaluationStep::Advanced;
   }
 
-  std::optional<ConstantValue> EvaluateAsync(AsyncOperation operation,
+  std::optional<ConstantValue> EvaluateAsync(const ir::Instruction& instruction,
                                              std::span<const ConstantValue> arguments) {
+    const auto operation = static_cast<AsyncOperation>(instruction.index);
     switch (operation) {
       case AsyncOperation::Microtask:
         return Microtask(arguments.front());
@@ -886,8 +887,11 @@ class AsyncEvaluator final {
         return ScheduleTimer(arguments);
       case AsyncOperation::Timeout:
         return ScheduleTimeout(arguments);
-      case AsyncOperation::NewCompleter:
-        return ConstantValue{.kind = ValueKind::Completer, .future = &futures_.emplace_back()};
+      case AsyncOperation::NewCompleter: {
+        // 构造指令已携带具体载荷类型，不能等待一个并不存在的后续绑定操作。
+        const auto& type = program_->layouts.types[static_cast<std::size_t>(instruction.immediate)];
+        return BindFuture({.kind = ValueKind::Completer, .future = &futures_.emplace_back()}, type);
+      }
       case AsyncOperation::CompleterFuture: {
         const auto& source = arguments.front();
         if (source.kind == ValueKind::Completer) {
@@ -1008,7 +1012,7 @@ class AsyncEvaluator final {
       case Opcode::AsyncCall: {
         const auto operation = static_cast<AsyncOperation>(instruction.index);
         const auto arguments = std::span(values).subspan(instruction.lhs, AsyncArity(operation));
-        const auto result = EvaluateAsync(operation, arguments);
+        const auto result = EvaluateAsync(instruction, arguments);
         if (!result) {
           return EvaluationStep::Unsupported;
         }

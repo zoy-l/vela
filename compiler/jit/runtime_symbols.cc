@@ -129,6 +129,8 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewObjectSymbol, &runtime::vela_native_v10_new_object);
   bind(runtime::kNativeNewCallableSymbol, &runtime::vela_native_v10_new_callable);
   bind(runtime::kNativeNewArraySymbol, &runtime::vela_native_v10_new_array);
+  bind(runtime::kNativeSliceArraySymbol, &runtime::vela_native_v1_slice_array);
+  bind(runtime::kNativeReleaseFrameArraySymbol, &runtime::vela_native_v1_release_frame_array);
   bind(runtime::kNativeNewReactiveListSymbol, &runtime::vela_native_v1_new_reactive_list);
   bind(runtime::kNativePushRecordSymbol, &runtime::vela_native_v1_push_record);
   bind(runtime::kNativeNewCollectionSymbol, &runtime::vela_native_v1_new_collection);
