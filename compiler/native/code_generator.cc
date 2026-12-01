@@ -313,6 +313,7 @@ void Optimize(llvm::Module& module,
     if (IsClosedLinkedProgram(mode, placement)) {
       AddCallLoopPasses(call_loops);
       AddLateFieldGuardPasses(call_loops);
+      AddLoopIntegerRemainderPass(call_loops);
     }
     AddRootStorePasses(call_loops);
     call_loops.addPass(llvm::DCEPass());
@@ -441,22 +442,108 @@ llvm::Function* AddResumeEntry(llvm::Module& module,
 struct InliningPlan final {
   bool enabled;
   LeafKind leaf;
+  std::optional<std::uint32_t> forwarding_call;
 };
 
-InliningPlan PlanInlining(const ir::Function& function,
+bool IsCaptureCell(const SourceType& type) {
+  return type.kind == Kind::Class && type.name == ir::kCaptureCellName && !type.nullable;
+}
+
+bool HasScalarClosureBoundary(const ir::Function& function) {
+  const auto& signature = function.signature;
+  return signature && signature->hidden_parameters == 1 && !signature->receiver &&
+         function.value_types.front().kind == Kind::Function && IsScalar(function.return_type) &&
+         std::ranges::all_of(
+             std::span(function.value_types).first(function.parameter_count).subspan(1), IsScalar);
+}
+
+bool CanUseScalarCaptureLeaf(const ir::Function& function, NativeDebugging debugging) {
+  if (debugging != NativeDebugging::Safepoints || !HasScalarClosureBoundary(function) ||
+      !CanInlineSmallFunction(function)) {
+    return false;
+  }
+  return std::ranges::all_of(function.instructions, [&](const auto& instruction) {
+    if (instruction.construction || instruction.completes_construction ||
+        IsJumpOpcode(instruction.opcode)) {
+      return false;
+    }
+    if (instruction.opcode == Opcode::Return) {
+      return true;
+    }
+    if (instruction.opcode == Opcode::GetField) {
+      const auto& result = function.value_types[instruction.dst];
+      const auto& receiver = function.value_types[instruction.lhs];
+      return !instruction.field_declaration &&
+             ((instruction.lhs == 0 && (IsCaptureCell(result) || IsScalar(result))) ||
+              (IsCaptureCell(receiver) && instruction.index == 0 && IsScalar(result)));
+    }
+    if (instruction.opcode == Opcode::SetField) {
+      return !instruction.field_declaration && instruction.index == 0 &&
+             IsCaptureCell(function.value_types[instruction.dst]) &&
+             IsScalar(function.value_types[instruction.lhs]);
+    }
+    const auto effects = ir::AnalyzeEffects(function, instruction);
+    return !effects.MayCollectOnSuccess() && !effects.reads_state && !effects.writes_state &&
+           !effects.may_suspend && !effects.changes_control;
+  });
+}
+
+std::optional<std::uint32_t> FindForwardingClosureCall(const ir::Function& function,
+                                                       std::span<const ir::Function> functions,
+                                                       NativeDebugging debugging) {
+  if (debugging != NativeDebugging::Safepoints || !ir::CanAnalyzeSynchronousFunction(function) ||
+      !HasScalarClosureBoundary(function) || function.register_count > kMaximumInlineInstructions ||
+      function.instructions.size() > kMaximumInlineInstructions) {
+    return std::nullopt;
+  }
+  std::optional<std::uint32_t> call;
+  for (std::size_t index = 0; index < function.instructions.size(); ++index) {
+    const auto& instruction = function.instructions[index];
+    switch (instruction.opcode) {
+      case Opcode::GetField: {
+        const auto& type = function.value_types[instruction.dst];
+        if (instruction.lhs != 0 || instruction.field_declaration ||
+            !(IsScalar(type) || (type.kind == Kind::Function && !type.nullable))) {
+          return std::nullopt;
+        }
+        break;
+      }
+      case Opcode::Move:
+      case Opcode::Return:
+        break;
+      case Opcode::Call:
+        // 链只含一个下游叶体。两层的引用均来自最外层调用者仍持有的闭包环境。
+        if (call || !CanUseScalarCaptureLeaf(functions[instruction.index], debugging)) {
+          return std::nullopt;
+        }
+        call = static_cast<std::uint32_t>(index);
+        break;
+      default:
+        return std::nullopt;
+    }
+  }
+  return call;
+}
+
+InliningPlan PlanInlining(const ir::Program& program,
                           std::size_t function_index,
-                          NativeProgramMode mode,
                           NativeDebugging debugging,
                           NativeCodePlacement placement,
                           NativeCodeTier tier) {
+  const auto& function = program.functions[function_index];
+  const auto mode = program.native_mode;
+  const auto forwarding_call =
+      IsClosedLinkedProgram(mode, placement)
+          ? FindForwardingClosureCall(function, program.functions, debugging)
+          : std::nullopt;
   const auto small = CanInlineSmallFunction(function);
   auto leaf = LeafKind::None;
   if (mode == NativeProgramMode::Closed || tier == NativeCodeTier::Optimized) {
     leaf = PlanNonrecursiveLeaf(function, debugging);
     if (leaf == LeafKind::None && mode == NativeProgramMode::Closed &&
         placement == NativeCodePlacement::Linked &&
-        (CanUseScalarFieldBody(function, mode, debugging) ||
-         CanUseStructLeaf(function, debugging))) {
+        (forwarding_call || CanUseScalarFieldBody(function, mode, debugging) ||
+         CanUseScalarCaptureLeaf(function, debugging) || CanUseStructLeaf(function, debugging))) {
       leaf = LeafKind::Bounded;
     }
     if (leaf == LeafKind::None && debugging == NativeDebugging::Safepoints &&
@@ -466,7 +553,11 @@ InliningPlan PlanInlining(const ir::Function& function,
     }
   }
   // Guarded 入口的完整函数体保留安全点与恢复状态，只强制内联独立的叶入口。
-  return {.enabled = small && leaf != LeafKind::Guarded, .leaf = leaf};
+  return {
+      .enabled = small && leaf != LeafKind::Guarded,
+      .leaf = leaf,
+      .forwarding_call = forwarding_call,
+  };
 }
 
 bool HasScalarCallbackSignature(const ir::Function& function) {
@@ -517,10 +608,6 @@ bool IsIntegerCallback(const ir::Function& function) {
         return false;
     }
   });
-}
-
-bool IsCaptureCell(const SourceType& type) {
-  return type.kind == Kind::Class && type.name == ir::kCaptureCellName && !type.nullable;
 }
 
 std::optional<runtime::NativeInlineScalarOperand> ScalarCapture(
@@ -860,8 +947,15 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
         function.native_symbol.empty() && HasVersionAssumptions(function, program)) {
       current = AddRecoveryEntries(module, prefix, baseline);
     }
-    const auto inlining =
-        PlanInlining(function, index, program.native_mode, debugging, placement, tier);
+    const auto inlining = PlanInlining(program, index, debugging, placement, tier);
+    if (inlining.forwarding_call) {
+      const auto position = runtime::EncodeNativeTracePosition({
+          .function = static_cast<std::uint32_t>(index),
+          .instruction = *inlining.forwarding_call,
+      });
+      baseline.leaf_forwarding_position.emplace(position);
+      current.leaf_forwarding_position.emplace(position);
+    }
     AddCallbackLeafEntries(module, prefix, function, inlining.leaf, baseline, current);
     ApplyInliningAttributes(baseline, current, inlining, program.native_mode);
     if (program.native_mode == NativeProgramMode::Reloadable && tier == NativeCodeTier::Optimized &&

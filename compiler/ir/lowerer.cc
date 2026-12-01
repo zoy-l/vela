@@ -1839,7 +1839,8 @@ void Lowerer::Emit(Instruction instruction, FieldWrite write) {
   }
   if (instruction.opcode == Opcode::GetIndex || instruction.opcode == Opcode::SetIndex ||
       (instruction.opcode == Opcode::BuiltinCall &&
-       instruction.index == static_cast<std::uint32_t>(Builtin::ArrayPush))) {
+       (instruction.index == static_cast<std::uint32_t>(Builtin::ArrayPush) ||
+        instruction.index == static_cast<std::uint32_t>(Builtin::ArrayPop)))) {
     const auto array = instruction.opcode == Opcode::SetIndex ? instruction.dst : instruction.lhs;
     const auto type = current_function_->value_types.at(array);
     instruction.array_type = RegisterArrayType(type);

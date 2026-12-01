@@ -1,14 +1,18 @@
 #include "compiler/native/integer_bit_optimizer.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Analysis.h>
+#include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
@@ -17,11 +21,14 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/KnownBits.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
 namespace vela::compiler::native {
 namespace {
@@ -147,10 +154,113 @@ class IntegerBitPass : public llvm::PassInfoMixin<IntegerBitPass> {
   }
 };
 
+std::optional<std::array<llvm::Value*, 2>> RemainderSum(llvm::Value* dividend) {
+  if (auto* add = llvm::dyn_cast<llvm::BinaryOperator>(dividend);
+      add != nullptr && add->getOpcode() == llvm::Instruction::Add) {
+    return std::array{add->getOperand(0), add->getOperand(1)};
+  }
+  const auto* value = llvm::dyn_cast<llvm::ExtractValueInst>(dividend);
+  if (value == nullptr || value->getNumIndices() != 1 || value->getIndices().front() != 0) {
+    return std::nullopt;
+  }
+  auto* aggregate = value->getAggregateOperand();
+  if (auto* frozen = llvm::dyn_cast<llvm::FreezeInst>(aggregate)) {
+    aggregate = frozen->getOperand(0);
+  }
+  auto* add = llvm::dyn_cast<llvm::WithOverflowInst>(aggregate);
+  if (add == nullptr || add->getIntrinsicID() != llvm::Intrinsic::sadd_with_overflow) {
+    return std::nullopt;
+  }
+  return std::array{add->getArgOperand(0), add->getArgOperand(1)};
+}
+
+bool IsLoopRemainder(llvm::Value* value, llvm::Value* divisor, const llvm::Loop& loop) {
+  const auto* remainder = llvm::dyn_cast<llvm::BinaryOperator>(value);
+  return remainder != nullptr && remainder->getOpcode() == llvm::Instruction::SRem &&
+         remainder->getOperand(1) == divisor && loop.contains(remainder);
+}
+
+bool HasRemainderRecurrence(const llvm::BinaryOperator& remainder, const llvm::Loop& loop) {
+  const auto sum = RemainderSum(remainder.getOperand(0));
+  if (!sum) {
+    return false;
+  }
+  auto* divisor = remainder.getOperand(1);
+  const auto* latch = loop.getLoopLatch();
+  for (auto* operand : *sum) {
+    // 展开后的下一次迭代直接消费前一项；第一项通过回边 PHI 接收相同的余数。
+    if (IsLoopRemainder(operand, divisor, loop)) {
+      return true;
+    }
+    const auto* phi = llvm::dyn_cast<llvm::PHINode>(operand);
+    if (phi != nullptr && phi->getParent() == loop.getHeader() && latch != nullptr &&
+        IsLoopRemainder(phi->getIncomingValueForBlock(latch), divisor, loop)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void SpecializeRemainder(llvm::BinaryOperator& remainder) {
+  llvm::IRBuilder<> entry(&remainder);
+  auto* dividend = entry.CreateFreeze(remainder.getOperand(0));
+  remainder.setOperand(0, dividend);
+  auto* divisor = llvm::cast<llvm::ConstantInt>(remainder.getOperand(1));
+  auto* limit = entry.getInt64(divisor->getZExtValue() * 2);
+  // 无符号范围检查同时排除负数。这个区间内只需减一次，完整 srem 处理其余输入。
+  auto* in_range = entry.CreateICmpULT(dividend, limit);
+  llvm::Instruction* small = nullptr;
+  llvm::Instruction* full = nullptr;
+  llvm::SplitBlockAndInsertIfThenElse(
+      in_range, &remainder, &small, &full,
+      llvm::MDBuilder(entry.getContext()).createLikelyBranchWeights());
+  llvm::IRBuilder<> fast(small);
+  auto* reduced = fast.CreateSub(dividend, divisor);
+  auto* value = fast.CreateSelect(fast.CreateICmpULT(dividend, divisor), dividend, reduced);
+  auto* result =
+      llvm::PHINode::Create(remainder.getType(), 2, "remainder", remainder.getIterator());
+  remainder.replaceAllUsesWith(result);
+  remainder.moveBefore(full->getIterator());
+  result->addIncoming(value, small->getParent());
+  result->addIncoming(&remainder, full->getParent());
+}
+
+class LoopIntegerRemainderPass : public llvm::PassInfoMixin<LoopIntegerRemainderPass> {
+ public:
+  static llvm::PreservedAnalyses run(llvm::Function& function,
+                                     llvm::FunctionAnalysisManager& analyses) {
+    constexpr auto kDivisorBits = std::numeric_limits<std::int64_t>::digits - 1;
+    const auto& loops = analyses.getResult<llvm::LoopAnalysis>(function);
+    llvm::SmallVector<llvm::BinaryOperator*, 4> remainders;
+    for (auto& instruction : llvm::instructions(function)) {
+      auto* remainder = llvm::dyn_cast<llvm::BinaryOperator>(&instruction);
+      if (remainder == nullptr || remainder->getOpcode() != llvm::Instruction::SRem ||
+          !remainder->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits)) {
+        continue;
+      }
+      const auto* divisor = llvm::dyn_cast<llvm::ConstantInt>(remainder->getOperand(1));
+      const auto* loop = loops.getLoopFor(remainder->getParent());
+      if (divisor != nullptr && divisor->getValue().isIntN(kDivisorBits) && !divisor->isZero() &&
+          !divisor->getValue().isPowerOf2() && loop != nullptr &&
+          HasRemainderRecurrence(*remainder, *loop)) {
+        remainders.push_back(remainder);
+      }
+    }
+    for (auto* remainder : remainders) {
+      SpecializeRemainder(*remainder);
+    }
+    return remainders.empty() ? llvm::PreservedAnalyses::all() : llvm::PreservedAnalyses::none();
+  }
+};
+
 }  // namespace
 
 void AddIntegerBitPasses(llvm::FunctionPassManager& passes) {
   passes.addPass(IntegerBitPass());
+}
+
+void AddLoopIntegerRemainderPass(llvm::FunctionPassManager& passes) {
+  passes.addPass(LoopIntegerRemainderPass());
 }
 
 }  // namespace vela::compiler::native

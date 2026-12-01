@@ -33,6 +33,9 @@ enum class MemoryRegion : std::uint8_t {
   Execution,
   StackRoots,
   ReflectionCache,
+  ArrayIntegerRange,
+  CallableCaptures,
+  CaptureCellPayloads,
   Count,
 };
 
@@ -47,9 +50,15 @@ DeclarationId ClosedFieldDeclaration(const ir::Program& program,
 
 constexpr std::string_view MemoryRegionName(MemoryRegion region) {
   constexpr std::array kNames{
-      "heap header",    "class layout",   "field cache",     "instance header",  "field states",
-      "managed values", "array elements", "global cache",    "shadow roots",     "GC state",
-      "field payloads", "field kinds",    "execution state", "stack root links", "reflection cache",
+      "heap header",       "class layout",
+      "field cache",       "instance header",
+      "field states",      "managed values",
+      "array elements",    "global cache",
+      "shadow roots",      "GC state",
+      "field payloads",    "field kinds",
+      "execution state",   "stack root links",
+      "reflection cache",  "array integer range",
+      "callable captures", "capture cell payloads",
   };
   static_assert(kNames.size() == static_cast<std::size_t>(MemoryRegion::Count));
   return kNames.at(static_cast<std::size_t>(region));

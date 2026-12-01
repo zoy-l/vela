@@ -13,6 +13,10 @@
 #include "compiler/ir/ir.h"
 #include "compiler/native/native_roots.h"
 
+namespace vela::ir {
+struct RegisterFlow;
+}
+
 namespace vela::compiler::native {
 
 struct CallEdge final {
@@ -52,8 +56,13 @@ enum class LeafKind : std::uint8_t { None, Bounded, Guarded, Recursive };
 [[nodiscard]] LeafKind PlanNonrecursiveLeaf(const ir::Function& function,
                                             NativeDebugging debugging);
 
-// 只证明本函数创建且未覆写的 callable；索引对应输入 IR，不改变恢复位置。
+using ResolveCallableOrigin =
+    llvm::function_ref<std::optional<CallableTarget>(const ir::Instruction&,
+                                                     const ir::RegisterFlow&)>;
+
+// 使用单定义来源；封闭 AOT 可供给跨函数的 callable 来源证明。
 std::vector<std::optional<CallableTarget>> FindDirectCalls(const ir::Function& function,
-                                                           const ir::Program& program);
+                                                           const ir::Program& program,
+                                                           ResolveCallableOrigin resolve = {});
 
 }  // namespace vela::compiler::native

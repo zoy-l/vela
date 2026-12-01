@@ -75,6 +75,7 @@ struct GeneratedFunction final {
   bool budgeted_recursion = false;
   runtime::NativeFunction::Intrinsic math_intrinsic = runtime::NativeFunction::Intrinsic::None;
   std::optional<runtime::NativeInlineScalarOperand> inline_scalar;
+  std::optional<std::uint64_t> leaf_forwarding_position = std::nullopt;
   [[nodiscard]] bool HasRecovery(NativeCodeTier tier) const noexcept {
     return tier == NativeCodeTier::Optimized && recovery != nullptr;
   }
@@ -351,6 +352,7 @@ class FunctionEmitter final {
   void EmitReloadableGlobal(const ir::Instruction& instruction);
   void EmitGlobalStore(const ir::Instruction& instruction);
   const layout::Type& ArrayElement(const ir::Instruction& instruction) const;
+  bool CanInlineArrayPop(const ir::Instruction& instruction) const;
   llvm::Type* ElementStorage(const SourceType& type);
   void WriteElement(llvm::Value* address,
                     const SourceType& element_type,
@@ -427,6 +429,7 @@ class FunctionEmitter final {
                     CallableTarget selected,
                     std::span<llvm::Value*> arguments,
                     const ir::StructReceiver* array_receiver);
+  void EmitForwardedLeafCall(const ir::Instruction& instruction, CallableTarget selected);
   llvm::BasicBlock* EmitIntrinsicCall(const ir::Instruction& instruction, std::uint32_t target);
   std::vector<llvm::Value*> CallArguments(const ir::Instruction& instruction,
                                           CallableTarget selected,

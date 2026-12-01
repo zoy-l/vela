@@ -23,6 +23,7 @@ from tools.aot_map_literal_fixture import (HOST_TESTS as MAP_LITERAL_TESTS,
                                           VALUE_SOURCE as MAP_VALUE_SOURCE)
 from tools.aot_numeric_fixture import HOST_TESTS as NUMERIC_TESTS, SOURCE as NUMERIC_SOURCE
 from tools.aot_callback_fixture import HOST_TESTS as CALLBACK_TESTS, SOURCE as CALLBACK_SOURCE
+from tools.aot_closure_loop_fixture import HOST_TESTS as CLOSURE_LOOP_TESTS, SOURCE as CLOSURE_LOOP_SOURCE
 from tools.aot_class_fixture import HOST_TESTS as CLASS_TESTS, SOURCE as CLASS_SOURCE
 from tools.aot_integer_loop_fixture import HOST_TESTS as INTEGER_LOOP_TESTS, SOURCE as INTEGER_LOOP_SOURCE
 from tools.aot_field_loop_fixture import HOST_TESTS as FIELD_LOOP_TESTS, SOURCE as FIELD_LOOP_SOURCE
@@ -896,6 +897,7 @@ class NativeObjectTest(CommandTestCase):
             "async_failure_entry": list(ASYNC_FAILURE_EXPORTS.values()),
             "class_entry": ["createGraph", "createLink", "borrowedRecursion"],
             "callback_entry": ["savedCallbacks"],
+            "closure_loop": ["readCalls"],
             "global_leaf_entry": ["repair"],
             "integer_loop_entry": ["assignArray", "callArray", "weightedArray", "writeArray",
                                    "appendArray", "rootedArray"],
@@ -935,6 +937,11 @@ class NativeObjectTest(CommandTestCase):
         object_file, manifest = self.emit("host_entry", HOST_ENTRY_SOURCE)
         host = HOST_ENTRY_TESTS.replace("HOST_IMAGE", manifest["image"])
         self.check_object_host(object_file, host, "[==========] 15 tests from 1 test suite ran.")
+
+    def test_forwarded_closures_preserve_remainders_and_failure_prefixes(self) -> None:
+        object_file, manifest = self.emit("closure_loop", CLOSURE_LOOP_SOURCE)
+        host = CLOSURE_LOOP_TESTS.replace("CLOSURE_LOOP_IMAGE", manifest["image"])
+        self.check_object_host(object_file, host)
 
     def check_object_host(self, object_file: Path, host: str,
                           expected_summary: str = "[  PASSED  ] 1 test.") -> None:

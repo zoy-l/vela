@@ -117,6 +117,8 @@ inline constexpr std::string_view kNativeWriteBarrierSymbol = "vela_native_v1_wr
 inline constexpr std::string_view kNativeInitializeGlobalSymbol =
     "vela_native_v2_initialize_global";
 inline constexpr std::string_view kNativeLeafFailureSymbol = "vela_native_v2_leaf_failure";
+inline constexpr std::string_view kNativeForwardedLeafFailureSymbol =
+    "vela_native_v1_forwarded_leaf_failure";
 inline constexpr std::string_view kNativeCallDeclarationSymbol = "vela_native_v3_call_declaration";
 inline constexpr std::string_view kNativeCallVirtualV3Symbol = "vela_native_v3_call_virtual";
 inline constexpr std::string_view kNativeCaptureReceiverSymbol = "vela_native_v3_capture_receiver";

@@ -106,6 +106,10 @@ bool FunctionEmitter::CanUseLeafEntry() const {
         instruction.opcode == Opcode::Call && instruction.index == function_index_) {
       return true;
     }
+    if (kind_ == NativeEntryKind::Leaf && instruction.opcode == Opcode::Call &&
+        generated_[function_index_].leaf_forwarding_position) {
+      return true;
+    }
     if (instruction.opcode == Opcode::GetGlobal) {
       // 惰性初始化器可能 GC；仅在没有活动引用时沿用延迟逻辑帧入口。
       return roots_.count == 0;

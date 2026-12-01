@@ -122,7 +122,7 @@ llvm::Value* HasNonnegative31ArrayRange(Builder& builder, llvm::Value* array) {
   auto* range = builder.CreateLoad(
       builder.getIntNTy(runtime::NativeMemoryLayout::kArrayIntegerRangeBits), address);
   range->setMetadata(llvm::LLVMContext::MD_tbaa,
-                     NativeMemoryTag(builder.getContext(), MemoryRegion::HeapHeader));
+                     NativeMemoryTag(builder.getContext(), MemoryRegion::ArrayIntegerRange));
   return builder.CreateICmpEQ(
       range, llvm::ConstantInt::get(
                  range->getType(),

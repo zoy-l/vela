@@ -579,7 +579,8 @@ LeafKind PlanNonrecursiveLeaf(const ir::Function& function, NativeDebugging debu
 }
 
 std::vector<std::optional<CallableTarget>> FindDirectCalls(const ir::Function& function,
-                                                           const ir::Program& program) {
+                                                           const ir::Program& program,
+                                                           ResolveCallableOrigin resolve) {
   if (std::ranges::none_of(function.instructions, [&](const auto& instruction) {
         return instruction.opcode == Opcode::CallIndirect ||
                IsUpdateWrapperCall(instruction, program);
@@ -603,7 +604,7 @@ std::vector<std::optional<CallableTarget>> FindDirectCalls(const ir::Function& f
     const auto& source = function.instructions[*definition];
     const auto target = source.opcode == Opcode::NewInstance
                             ? program.classes[source.index].callable
-                            : std::nullopt;
+                            : (resolve ? resolve(source, register_flow) : std::nullopt);
     if (!target || target->mode == CallableMode::VirtualMethod) {
       continue;
     }

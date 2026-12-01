@@ -44,6 +44,10 @@ llvm::MDNode* NativeMemoryTag(llvm::LLVMContext& context,
                               DeclarationId field) {
   llvm::MDBuilder metadata(context);
   auto* root = metadata.createTBAARoot("Vela native storage");
+  if (region == MemoryRegion::CallableCaptures || region == MemoryRegion::CaptureCellPayloads) {
+    // 闭包环境与共享 Cell 是不同的对象；通用字段访问仍可与两个子域别名。
+    root = metadata.createTBAAScalarTypeNode(MemoryRegionName(MemoryRegion::FieldPayloads), root);
+  }
   auto* type = metadata.createTBAAScalarTypeNode(MemoryRegionName(region), root);
   if (field != DeclarationId{} &&
       (region == MemoryRegion::FieldPayloads || region == MemoryRegion::FieldKinds)) {

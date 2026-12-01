@@ -487,7 +487,14 @@ void FunctionEmitter::EmitField(const ir::Instruction& instruction) {
   } else {
     fields = LoadInlineObjectFields(builder_, object);
   }
-  const auto address = FieldAddress(fields, *builder_.getInt32(slot), kind_offset);
+  auto address = FieldAddress(fields, *builder_.getInt32(slot), kind_offset);
+  if (IsClosedLinkedProgram(program_.native_mode, placement_)) {
+    if (receiver.kind == Kind::Function) {
+      address.payload_region = MemoryRegion::CallableCaptures;
+    } else if (owner != nullptr && owner->kind == ir::Class::Kind::CaptureCell) {
+      address.payload_region = MemoryRegion::CaptureCellPayloads;
+    }
+  }
   EmitFieldAccess(instruction, object, address, storage);
   if (!reading && instruction.index == 0 && receiver.kind == Kind::Function &&
       callable_receiver_captures_[instruction.dst] != 0) {
@@ -697,6 +704,15 @@ void FunctionEmitter::EmitOptimizedField(const ir::Instruction& instruction, llv
 const layout::Type& FunctionEmitter::ArrayElement(const ir::Instruction& instruction) const {
   const auto array = program_.layouts.array_types.at(instruction.array_type);
   return program_.layouts.arrays.at(array).element;
+}
+
+bool FunctionEmitter::CanInlineArrayPop(const ir::Instruction& instruction) const {
+  if (instruction.array_type == ir::kInvalidArrayType) {
+    return false;
+  }
+  const auto& element = ArrayElement(instruction);
+  return element.kind != layout::Type::Kind::Class ||
+         program_.classes.at(element.index).value_layout == nullptr;
 }
 
 llvm::Type* FunctionEmitter::ElementStorage(const SourceType& type) {
@@ -910,7 +926,7 @@ void FunctionEmitter::InvalidateArrayIntegerRange(llvm::Value* array,
                   builder_.getIntNTy(runtime::NativeMemoryLayout::kArrayIntegerRangeBits),
                   static_cast<std::uint64_t>(runtime::internal::IntegerArrayRange::Unknown)),
               ByteAddress(array, runtime::NativeMemoryLayout::kArrayIntegerRange),
-              MemoryRegion::HeapHeader);
+              MemoryRegion::ArrayIntegerRange);
 }
 
 void FunctionEmitter::WriteElement(llvm::Value* address,
@@ -936,6 +952,36 @@ void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Built
   using runtime::NativeMemoryLayout;
   auto* array = Reference(instruction.lhs);
   CheckReference(array);
+  if (builtin == Builtin::ArrayPop) {
+    auto* length_address = ByteAddress(array, NativeMemoryLayout::kObjectLength);
+    auto* length = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);
+    auto* pop = llvm::BasicBlock::Create(module_.getContext(), "array.pop", body_);
+    auto* empty = llvm::BasicBlock::Create(module_.getContext(), "array.empty", body_);
+    auto* done = llvm::BasicBlock::Create(module_.getContext(), "array.popped", body_);
+    builder_.CreateCondBr(builder_.CreateICmpNE(length, builder_.getInt32(0)), pop, empty);
+
+    builder_.SetInsertPoint(empty);
+    Store(instruction.dst, builder_.getFalse(),
+          {.kind = Kind::Null, .name = frontend::kNullTypeName});
+    builder_.CreateBr(done);
+
+    builder_.SetInsertPoint(pop);
+    auto* last = builder_.CreateNUWSub(length, builder_.getInt32(1));
+    auto* data = LoadArrayStorageField(array, ArrayStorageField::Data);
+    const auto element = ElementValueType(program_, ArrayElement(instruction));
+    auto* storage = ElementStorage(element);
+    auto* address = builder_.CreateInBoundsGEP(
+        storage, data, builder_.CreateZExt(last, builder_.getInt64Ty()));
+    EmitIndexRead(instruction, address, element, storage);
+    StoreMemory(last, length_address, MemoryRegion::HeapHeader);
+    auto* mutation_address = ByteAddress(array, NativeMemoryLayout::kArrayMutation);
+    auto* mutation = LoadMemory(builder_.getInt64Ty(), mutation_address, MemoryRegion::HeapHeader);
+    StoreMemory(builder_.CreateAdd(mutation, builder_.getInt64(1)), mutation_address,
+                MemoryRegion::HeapHeader);
+    builder_.CreateBr(done);
+    builder_.SetInsertPoint(done);
+    return;
+  }
   if (builtin == Builtin::ArrayClear) {
     auto* length_address = ByteAddress(array, NativeMemoryLayout::kObjectLength);
     auto* length = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);

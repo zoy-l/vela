@@ -324,8 +324,9 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
     ready = builder_.CreateAnd(
         ready, HasStackBudget(depth, kMaximumNativeStackBytes * kRecursiveLeafDepth));
   } else {
-    // 普通叶体自行检查逻辑深度；这里只预付物理容量，保持无请求轮询条件可化简。
-    ready = builder_.CreateAnd(ready, HasStackCapacity(kMaximumNativeStackBytes));
+    // 每个叶体检查自己的逻辑深度；调用点一次预留整个有界调用链的物理容量。
+    const auto frames = target.leaf_forwarding_position ? 2U : 1U;
+    ready = builder_.CreateAnd(ready, HasStackCapacity(kMaximumNativeStackBytes * frames));
   }
   if (target.leaf_guard != nullptr) {
     ready = builder_.CreateAnd(ready, builder_.CreateCall(target.leaf_guard, leaf_arguments));
@@ -356,12 +357,21 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
   } else {
     PrepareObservableCall();
     auto* position = builder_.CreateLoad(builder_.getInt64Ty(), result);
-    auto* materialized = EmitLeafFailure({
-        .status = computed,
-        .position = position,
-        .roots = llvm::ConstantPointerNull::get(builder_.getPtrTy()),
-        .count = 0,
-    });
+    llvm::Value* materialized = nullptr;
+    if (const auto forwarding = target.leaf_forwarding_position) {
+      auto helper = module_.getOrInsertFunction(
+          runtime::kNativeForwardedLeafFailureSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+          builder_.getInt8Ty(), builder_.getInt64Ty(), builder_.getInt64Ty());
+      materialized = builder_.CreateCall(
+          helper, {body_->getArg(0), computed, position, builder_.getInt64(*forwarding)});
+    } else {
+      materialized = EmitLeafFailure({
+          .status = computed,
+          .position = position,
+          .roots = llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+          .count = 0,
+      });
+    }
     Fail(materialized);
   }
   builder_.SetInsertPoint(returned);
@@ -373,8 +383,8 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
     arguments[1] = StructReceiverPlace(*array_receiver);
   }
   auto* called = builder_.CreateCall(target.body, arguments);
-  if (callee.struct_receiver) {
-    // 观察路径使用完整接收位置；正常分支仍可内联并合并相邻的元素访问。
+  if (callee.struct_receiver || target.leaf_forwarding_position) {
+    // 保持观察路径独立，避免把栈登记或接收位置物化内联到可分块的循环。
     called->addFnAttr(llvm::Attribute::NoInline);
     MarkGuardFailure(*called);
   }
@@ -383,6 +393,30 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
   PollAfterRuntimeCall();
   builder_.CreateBr(merge);
   builder_.SetInsertPoint(merge);
+}
+
+void FunctionEmitter::EmitForwardedLeafCall(const ir::Instruction& instruction,
+                                            CallableTarget selected) {
+  const auto& callee = program_.functions[selected.function];
+  auto arguments = CallArguments(instruction, selected, std::nullopt);
+  auto* result = leaf_result_;
+  arguments.back() = result;
+  const LeafEntryLayout layout(callee.parameter_count);
+  arguments.insert(arguments.begin() + layout.depth,
+                   builder_.CreateAdd(entry_depth_, builder_.getInt64(1)));
+  auto* status = builder_.CreateCall(generated_[selected.function].leaf, arguments);
+  auto& context = module_.getContext();
+  auto* failed = llvm::BasicBlock::Create(context, "leaf.forward.failed", body_);
+  auto* returned = llvm::BasicBlock::Create(context, "leaf.forward.returned", body_);
+  builder_.CreateCondBr(builder_.CreateICmpEQ(status, Status(builder_, ExecutionStatus::Returned)),
+                        returned, failed, llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.SetInsertPoint(failed);
+  // 结果槽保存内层的失败位置。上层在冷路径登记两帧，保留已经执行的捕获写入。
+  auto* position = LoadMemory(builder_.getInt64Ty(), result, MemoryRegion::Values);
+  StoreMemory(position, Output(), MemoryRegion::Values);
+  Finish(status);
+  builder_.SetInsertPoint(returned);
+  StoreCallResult(instruction.dst, callee.return_type, result);
 }
 
 void FunctionEmitter::EmitNamedBaselineCall(const ir::Instruction& instruction,
@@ -436,6 +470,10 @@ void FunctionEmitter::EmitNamedBaselineCall(const ir::Instruction& instruction,
 void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarget selected) {
   if (kind_ == NativeEntryKind::HostLeaf) {
     EmitHostLeafCall(instruction, selected);
+    return;
+  }
+  if (kind_ == NativeEntryKind::Leaf && generated_[function_index_].leaf_forwarding_position) {
+    EmitForwardedLeafCall(instruction, selected);
     return;
   }
   const auto& callee = program_.functions.at(selected.function);

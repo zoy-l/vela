@@ -103,6 +103,7 @@ bool FunctionEmitter::HasInlineRuntimePath(std::size_t index) const {
   return (instruction.opcode == Opcode::GetField && instruction.field_declaration.has_value()) ||
          instruction.opcode == Opcode::AppendPrivateString ||
          ir::IsBuiltinCall(instruction, Builtin::ArrayPush) ||
+         (ir::IsBuiltinCall(instruction, Builtin::ArrayPop) && CanInlineArrayPop(instruction)) ||
          (placement_ == NativeCodePlacement::Linked &&
           ir::IsBuiltinCall(instruction, Builtin::MutableStringAppendCodePoint)) ||
          instruction.opcode == Opcode::GetGlobal || IsLeafCall(target, index) ||

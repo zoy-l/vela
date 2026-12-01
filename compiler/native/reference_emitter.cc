@@ -662,6 +662,12 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::ArrayPush:
       EmitArrayBuiltin(instruction, builtin);
       return {};
+    case Builtin::ArrayPop:
+      if (CanInlineArrayPop(instruction)) {
+        EmitArrayBuiltin(instruction, builtin);
+        return {};
+      }
+      break;
     case Builtin::ArraySlice: {
       auto* array = Reference(instruction.lhs);
       CheckReference(array);
