@@ -486,9 +486,22 @@ occupy tail storage in their managed result object. Queued work owns their destr
 or cancellation. The activation's roots keep the result allocation and program live until then.
 A Future first registers as an external resource when the owner publishes it as a host handle.
 When a private zero-delay timer releases workers whose integer results feed a single `Future.wait`
-without cleanup, the timer uses the ordinary event heap. The plan preserves each worker resume,
-each aggregate input and the final await. The caller receives a pending Future as soon as the
-timer is registered.
+without cleanup, the plan preserves the timer event, each worker resume, each aggregate input and
+the final await. The caller receives a pending Future as soon as the timer is registered.
+
+The scheduler merges zero-delay queues in registration order and compares their next event with the
+deadline heap. Published Timer handles retain immediate owner-thread cancellation and synchronize
+host cancellation with shutdown. Unpublished zero-delay callbacks without a run or execution context
+use a contiguous queue. GC traces their anchors there until dequeue transfers the root to the active
+stack. Scoped events retain their creation context and run ownership. A proven private registration
+followed immediately by cancellation uses the scheduler without publishing a managed Timer handle.
+
+A directly awaited private `sleep(0)` registers a timer and enqueues the continuation as a microtask
+when it fires. The result remains a pending Future until that continuation runs. A continuation that
+only returns an integer capture can use the result object's tail storage and reads the field at
+resumption. Stack or control observation enters the generated resume entry. Unpublished zero-delay
+timers can invoke bounded synchronous closures through the host leaf entry when its guard succeeds.
+Failures keep their original diagnostics and the scheduler's unhandled error boundary.
 
 An entry caller that consumes only completion may collapse an error-free linear async schedule
 after checking the logical and physical stack budget. Schedules that enqueue work require an empty

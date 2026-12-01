@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <optional>
 
+#include "base/execution_status.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_image.h"
 #include "runtime/reactivity/context.h"
 #include "runtime/value/value.h"
 

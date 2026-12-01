@@ -49,6 +49,7 @@
 #include <llvm/Transforms/Scalar/SimpleLoopUnswitch.h>
 
 #include "base/callable.h"
+#include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
@@ -766,6 +767,26 @@ void ApplyInliningAttributes(GeneratedFunction& baseline,
   }
 }
 
+void SetLinkedEntrySections(const llvm::Module& module,
+                            NativeCodePlacement placement,
+                            std::span<llvm::Function* const> entries) {
+  const auto& target = module.getTargetTriple();
+  if (placement != NativeCodePlacement::Linked ||
+      (!target.isOSBinFormatMachO() && !target.isOSBinFormatCOFF())) {
+    return;
+  }
+  // 边界包装与 typed 主体分段，避免执行内部调用时一并驻留未调用的包装。
+  // COFF 的 $ 后缀只参与链接排序；两种格式都不改变回调的调用契约或冷热属性。
+  const auto* section = target.isOSBinFormatCOFF()
+                            ? ".text$vela_entry"
+                            : "__TEXT,__vela_entry,regular,pure_instructions";
+  for (auto* entry : entries) {
+    if (entry != nullptr) {
+      entry->setSection(section);
+    }
+  }
+}
+
 std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
     llvm::Module& module,
     const ir::Program& program,
@@ -822,20 +843,7 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
         llvm::Type::getInt8Ty(context), {pointer, pointer, pointer, pointer, pointer}, false);
     auto* reflection = llvm::Function::Create(reflection_type, llvm::GlobalValue::InternalLinkage,
                                               symbol(FunctionRole::Reflection), module);
-    const auto& target = module.getTargetTriple();
-    if (placement == NativeCodePlacement::Linked &&
-        (target.isOSBinFormatMachO() || target.isOSBinFormatCOFF())) {
-      // 边界包装与 typed 主体分段，避免执行内部调用时一并驻留未调用的包装。
-      // COFF 的 $ 后缀只参与链接排序；两种格式都不改变回调的调用契约或冷热属性。
-      const auto* section = target.isOSBinFormatCOFF()
-                                ? ".text$vela_entry"
-                                : "__TEXT,__vela_entry,regular,pure_instructions";
-      entry->setSection(section);
-      if (nullary != nullptr) {
-        nullary->setSection(section);
-      }
-      reflection->setSection(section);
-    }
+    SetLinkedEntrySections(module, placement, std::array{entry, nullary, reflection});
     auto* resume = AddResumeEntry(module, function, symbol(FunctionRole::Resume));
     GeneratedFunction baseline{
         .body = body,
@@ -1423,6 +1431,16 @@ std::expected<NativeModule, frontend::Diagnostics> GenerateBaselineFunction(
   return output;
 }
 
+static ArrayAnalysisMode SelectArrayAnalysisMode(NativeProgramMode mode,
+                                                 NativeCodePlacement placement,
+                                                 NativeDebugging debugging) {
+  if (!IsClosedLinkedProgram(mode, placement)) {
+    return ArrayAnalysisMode::Elements;
+  }
+  return debugging == NativeDebugging::Safepoints ? ArrayAnalysisMode::Ranges
+                                                  : ArrayAnalysisMode::FixedStorage;
+}
+
 std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& program,
                                                             const NativeCallPlan& calls,
                                                             const FieldTargets& field_targets,
@@ -1452,11 +1470,7 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   if (!declarations) {
     return std::unexpected(declarations.error());
   }
-  auto array_mode = ArrayAnalysisMode::Elements;
-  if (IsClosedLinkedProgram(program.native_mode, placement)) {
-    array_mode = debugging == NativeDebugging::Safepoints ? ArrayAnalysisMode::Ranges
-                                                          : ArrayAnalysisMode::FixedStorage;
-  }
+  const auto array_mode = SelectArrayAnalysisMode(program.native_mode, placement, debugging);
   // 在逃逸改写前分析一次规范程序，同一调用域的所有入口共享不可变事实。
   const auto array_access = AnalyzeArrayAccess(program, array_mode);
   const auto& closed_access = array_access.closed;

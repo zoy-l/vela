@@ -316,6 +316,31 @@ void CollectGuardInputs(llvm::Value* value,
   }
 }
 
+std::optional<std::uint64_t> CollectReductionStores(
+    ArrayReduction& reduction,
+    const llvm::SmallPtrSetImpl<const llvm::Value*>& allowed) {
+  std::uint64_t instructions = kTrialInstructions;
+  for (auto* block : reduction.loop->blocks()) {
+    instructions += block->size();
+    for (auto& instruction : *block) {
+      if (allowed.contains(&instruction)) {
+        continue;
+      }
+      if (const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+          intrinsic != nullptr &&
+          intrinsic->getIntrinsicID() == llvm::Intrinsic::experimental_noalias_scope_decl) {
+        continue;
+      }
+      auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+      if (!CanCommitReductionStore(store, reduction)) {
+        return std::nullopt;
+      }
+      reduction.stores.push_back(store);
+    }
+  }
+  return instructions;
+}
+
 std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction,
                                                      llvm::AssumptionCache& assumptions,
                                                      llvm::DominatorTree& dominators) {
@@ -361,24 +386,9 @@ std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction,
     CollectGuardInputs(branch->getCondition(), loop, allowed);
     allowed.insert(branch);
   }
-  std::uint64_t instructions = kTrialInstructions;
-  for (auto* block : loop.blocks()) {
-    instructions += block->size();
-    for (auto& instruction : *block) {
-      if (allowed.contains(&instruction)) {
-        continue;
-      }
-      if (const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
-          intrinsic != nullptr &&
-          intrinsic->getIntrinsicID() == llvm::Intrinsic::experimental_noalias_scope_decl) {
-        continue;
-      }
-      auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
-      if (!CanCommitReductionStore(store, reduction)) {
-        return std::nullopt;
-      }
-      reduction.stores.push_back(store);
-    }
+  const auto instructions = CollectReductionStores(reduction, allowed);
+  if (!instructions) {
+    return std::nullopt;
   }
   const auto mapped = [&](const llvm::Value* value) {
     return loop.isLoopInvariant(value) || std::ranges::any_of(exit_values, [&](const auto& entry) {
@@ -391,7 +401,7 @@ std::optional<ArrayReduction> MatchPureReductionBody(ArrayReduction reduction,
     return std::nullopt;
   }
   // 普通求和的未知范围路径可能先扫描再执行原循环，两个阶段共用免轮询预算。
-  reduction.limit = NativePollBudget(instructions) / (reduction.product ? 1 : 2);
+  reduction.limit = NativePollBudget(*instructions) / (reduction.product ? 1 : 2);
   if (reduction.limit == 0) {
     return std::nullopt;
   }

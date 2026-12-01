@@ -1,7 +1,6 @@
 #include "runtime/reactivity/context.h"
 
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <memory>
 #include <optional>

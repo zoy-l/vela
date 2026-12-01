@@ -44,7 +44,7 @@ ReactiveSources::Owner* ReactiveSources::FindOwner(const HeapObject& owner) cons
     return nullptr;
   }
   const auto slot = owner.length;
-  return slot == 0 ? nullptr : entries_[slot - 1].owner;
+  return slot == 0 ? nullptr : std::span(entries_, used_)[slot - 1].owner;
 }
 
 std::expected<void, ExecutionStatus> ReactiveSources::PrepareInsert() noexcept {
@@ -88,11 +88,11 @@ std::expected<void, ExecutionStatus> ReactiveSources::GrowFields(Owner& owner) n
   }
   std::uninitialized_value_construct_n(prepared, capacity);
   if (owner.fields == nullptr && owner.size != 0) {
-    prepared[0] = &owner.first;
+    *prepared = &owner.first;
   } else {
     std::copy_n(owner.fields, owner.size, prepared);
   }
-  heap_->FreeNative(owner.fields);
+  heap_->FreeNative(static_cast<void*>(owner.fields));
   owner.fields = prepared;
   owner.capacity = capacity;
   return {};
@@ -128,7 +128,7 @@ std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveSources::CreateFie
       return std::unexpected(prepared.error());
     }
     const auto slot = free_slot_ == 0 ? static_cast<std::uint32_t>(++used_) : free_slot_;
-    auto& entry = entries_[slot - 1];
+    auto& entry = std::span(entries_, used_)[slot - 1];
     if (free_slot_ != 0) {
       free_slot_ = entry.next_free;
     }
@@ -196,7 +196,7 @@ ReactiveSourceRecord* ReactiveSources::FindSource(const HeapObject& owner,
   return found != fields.end() && (*found)->declaration == declaration ? *found : nullptr;
 }
 
-void ReactiveSources::Advance(const HeapObject& owner, DeclarationId declaration) noexcept {
+void ReactiveSources::Advance(const HeapObject& owner, DeclarationId declaration) const noexcept {
   if (auto* field = FindSource(owner, declaration)) {
     ++field->stamp.version;
   }
@@ -242,7 +242,7 @@ void ReactiveSources::ReleaseOwner(Owner& owner) noexcept {
   auto& object = *owner.object;
   const auto slot = object.length;
   object.length = 0;
-  entries_[slot - 1] = {.next_free = free_slot_};
+  std::span(entries_, used_)[slot - 1] = {.next_free = free_slot_};
   free_slot_ = slot;
   if (owner.fields != nullptr) {
     for (auto* field : std::span(owner.fields, owner.size)) {
@@ -252,7 +252,7 @@ void ReactiveSources::ReleaseOwner(Owner& owner) noexcept {
       }
     }
   }
-  heap_->FreeNative(owner.fields);
+  heap_->FreeNative(static_cast<void*>(owner.fields));
   std::destroy_at(&owner);
   heap_->FreeNative(&owner);
   --size_;

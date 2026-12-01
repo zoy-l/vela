@@ -126,19 +126,19 @@ export func answer(): int {
 )";
 
 struct SegmentInvocation final {
-  runtime::NativeExecution& execution;
+  runtime::NativeExecution* execution;
   std::uint32_t function;
-  const std::uintptr_t original_limit = execution.stack_limit();
+  std::uintptr_t original_limit;
   std::expected<runtime::Value, ExecutionStatus> result =
       std::unexpected(ExecutionStatus::NativeFailure);
 };
 
-std::uint8_t InvokeSegmentFunction(void* argument, void* context) noexcept {
+std::uint8_t InvokeSegmentFunction(void* argument, runtime::NativeExecution* context) noexcept {
   auto& invocation = *static_cast<SegmentInvocation*>(argument);
-  auto& execution = *static_cast<runtime::NativeExecution*>(context);
-  EXPECT_NE(&execution, &invocation.execution);
+  auto& execution = *context;
+  EXPECT_NE(context, invocation.execution);
   EXPECT_NE(execution.stack_limit(), invocation.original_limit);
-  EXPECT_EQ(invocation.execution.stack_limit(), invocation.original_limit);
+  EXPECT_EQ(invocation.execution->stack_limit(), invocation.original_limit);
   invocation.result = runtime::InvokeNativeFunction(execution, invocation.function);
   return runtime::ToNativeStatus(invocation.result ? ExecutionStatus::Returned
                                                    : invocation.result.error());
@@ -462,7 +462,11 @@ TEST_P(RecursiveCallTest, GrownSegmentsKeepRootsThroughGcAndHostReentryWithoutRe
   ASSERT_TRUE(exercise);
   ASSERT_TRUE(runtime::InvokeNativeFunction(execution, *setup));
   const auto original_limit = execution.stack_limit();
-  SegmentInvocation invocation{execution, *exercise};
+  SegmentInvocation invocation{
+      .execution = &execution,
+      .function = *exercise,
+      .original_limit = original_limit,
+  };
   ASSERT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
             runtime::ToNativeStatus(ExecutionStatus::Returned));
   ASSERT_TRUE(invocation.result);
@@ -502,17 +506,19 @@ TEST_P(RecursiveCallTest, SegmentContextsTransferExceptionOwnershipAndPreserveLo
   const auto payload = execution.ExceptionPayload();
   const auto original_limit = execution.stack_limit();
   struct Probe {
-    runtime::NativeExecution& parent;
+    runtime::NativeExecution* parent = nullptr;
     runtime::Value payload;
-    std::uint32_t function;
-  } probe{execution, payload, *identity};
-  const auto preserve = +[](void* argument, void* context) noexcept -> std::uint8_t {
+    std::uint32_t function = 0;
+  } probe{.parent = &execution, .payload = payload, .function = *identity};
+  const auto preserve =
+      +[](void* argument, runtime::NativeExecution* context) noexcept -> std::uint8_t {
     const auto& probe = *static_cast<Probe*>(argument);
-    auto& active = *static_cast<runtime::NativeExecution*>(context);
-    EXPECT_NE(active.stack_limit(), probe.parent.stack_limit());
-    EXPECT_EQ(active.current_frame(), probe.parent.current_frame());
-    EXPECT_EQ(active.frame_count(), probe.parent.frame_count());
-    EXPECT_FALSE(probe.parent.HasException());
+    auto& active = *context;
+    const auto& parent = *probe.parent;
+    EXPECT_NE(active.stack_limit(), parent.stack_limit());
+    EXPECT_EQ(active.current_frame(), parent.current_frame());
+    EXPECT_EQ(active.frame_count(), parent.frame_count());
+    EXPECT_FALSE(parent.HasException());
     EXPECT_TRUE(active.HasException());
     active.isolate().heap().Collect();
     EXPECT_EQ(active.ExceptionPayload().AsObject(), probe.payload.AsObject());
@@ -527,18 +533,16 @@ TEST_P(RecursiveCallTest, SegmentContextsTransferExceptionOwnershipAndPreserveLo
   EXPECT_EQ(execution.stack_limit(), original_limit);
   ASSERT_TRUE(execution.HasException());
   EXPECT_EQ(execution.ExceptionPayload().AsObject(), payload.AsObject());
-  const auto consume = +[](void*, void* context) noexcept -> std::uint8_t {
-    auto& active = *static_cast<runtime::NativeExecution*>(context);
-    EXPECT_FALSE(active.TakeException().IsNull());
+  const auto consume = +[](void*, runtime::NativeExecution* context) noexcept -> std::uint8_t {
+    EXPECT_FALSE(context->TakeException().IsNull());
     return runtime::ToNativeStatus(ExecutionStatus::Returned);
   };
   ASSERT_EQ(execution.GrowStack(consume, nullptr),
             runtime::ToNativeStatus(ExecutionStatus::Returned));
   EXPECT_FALSE(execution.HasException());
   execution.AbortWithOutOfMemory();
-  const auto fail = +[](void*, void* context) noexcept -> std::uint8_t {
-    auto& active = *static_cast<runtime::NativeExecution*>(context);
-    return runtime::ToNativeStatus(active.HandleFailure(ExecutionStatus::TypeError));
+  const auto fail = +[](void*, runtime::NativeExecution* context) noexcept -> std::uint8_t {
+    return runtime::ToNativeStatus(context->HandleFailure(ExecutionStatus::TypeError));
   };
   EXPECT_EQ(execution.GrowStack(fail, nullptr),
             runtime::ToNativeStatus(ExecutionStatus::OutOfMemory));
@@ -559,7 +563,11 @@ TEST_P(RecursiveCallTest, ExceptionsAcrossSegmentsKeepTheirTraceAndTheExecutionC
   ASSERT_TRUE(recover);
   ASSERT_TRUE(runtime::InvokeNativeFunction(execution, *setup));
   const auto original_limit = execution.stack_limit();
-  SegmentInvocation invocation{execution, *fail};
+  SegmentInvocation invocation{
+      .execution = &execution,
+      .function = *fail,
+      .original_limit = original_limit,
+  };
   EXPECT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
             runtime::ToNativeStatus(ExecutionStatus::Thrown));
   ASSERT_FALSE(invocation.result);
@@ -586,7 +594,11 @@ TEST_P(RecursiveCallTest, StoppingAcrossSegmentsReleasesFramesAndHostBorrows) {
   ASSERT_TRUE(stopped);
   ASSERT_TRUE(runtime::InvokeNativeFunction(execution, *setup));
   const auto original_limit = execution.stack_limit();
-  SegmentInvocation invocation{execution, *stopped};
+  SegmentInvocation invocation{
+      .execution = &execution,
+      .function = *stopped,
+      .original_limit = original_limit,
+  };
   EXPECT_EQ(execution.GrowStack(&InvokeSegmentFunction, &invocation),
             runtime::ToNativeStatus(ExecutionStatus::ExecutionStopped));
   ASSERT_FALSE(invocation.result);

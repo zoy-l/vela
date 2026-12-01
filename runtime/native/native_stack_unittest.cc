@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -17,8 +18,8 @@ namespace vela::runtime {
 namespace {
 
 struct SegmentProbe final {
-  NativeControl& control;
-  std::array<NativeStackBounds, 2>& bounds;
+  NativeControl* control = nullptr;
+  std::span<NativeStackBounds, 2> bounds;
   std::thread::id thread;
   std::size_t depth = 0;
 };
@@ -39,14 +40,20 @@ std::uint8_t ProbeSegment(void* argument) noexcept {
   EXPECT_TRUE(address < bounds->lower || address >= bounds->upper);
   EXPECT_EQ(std::this_thread::get_id(), probe.thread);
   const auto limit = bounds->lower + kNativeStackReserveBytes;
-  EXPECT_EQ(CachedNativeStackLimit(probe.control.state()), limit);
+  auto& control = probe.control->state();
+  EXPECT_EQ(CachedNativeStackLimit(control), limit);
   NativeControl nested;
   EXPECT_EQ(CurrentNativeStackLimit(nested.state()), limit);
   if (probe.depth == 0) {
-    SegmentProbe child{probe.control, probe.bounds, probe.thread, 1};
-    EXPECT_EQ(probe.control.state().stack_pool.Invoke(&ProbeSegment, &child),
+    SegmentProbe child{
+        .control = probe.control,
+        .bounds = probe.bounds,
+        .thread = probe.thread,
+        .depth = 1,
+    };
+    EXPECT_EQ(control.stack_pool.Invoke(&ProbeSegment, &child),
               static_cast<std::uint8_t>(ExecutionStatus::Returned));
-    EXPECT_EQ(CachedNativeStackLimit(probe.control.state()), limit);
+    EXPECT_EQ(CachedNativeStackLimit(control), limit);
   }
   return static_cast<std::uint8_t>(ExecutionStatus::Returned);
 }
@@ -56,7 +63,7 @@ TEST(NativeStackTest, NestedSegmentsPreserveOldFramesAndReuseTheirCapacityOnTheS
   const auto limit = CurrentNativeStackLimit(control.state());
   ASSERT_TRUE(limit);
   std::array<NativeStackBounds, 2> bounds{};
-  SegmentProbe probe{control, bounds, std::this_thread::get_id()};
+  SegmentProbe probe{.control = &control, .bounds = bounds, .thread = std::this_thread::get_id()};
   EXPECT_EQ(control.state().stack_pool.segment_count(), 0U);
   ASSERT_EQ(control.state().stack_pool.Invoke(&ProbeSegment, &probe),
             static_cast<std::uint8_t>(ExecutionStatus::Returned));
@@ -89,27 +96,34 @@ TEST(NativeStackTest, FailureRestoresBudgetsWithoutClearingTheStopRequest) {
 }
 
 TEST(NativeStackTest, HostGrowthKeepsTheParentBudgetAndReturnsTheObservedTrace) {
+  constexpr std::uint64_t kParentDepth = 7;
+  constexpr std::uint64_t kFirstPosition = 42;
+  constexpr std::uint64_t kSecondPosition = 84;
   NativeControl control;
   const auto limit = CurrentNativeStackLimit(control.state());
   ASSERT_TRUE(limit);
-  NativeHostContext parent{.control = &control.state(), .depth = 7, .stack_limit = *limit};
-  const auto entry = +[](void* argument, void* context) noexcept -> std::uint8_t {
+  NativeHostContext parent{
+      .control = &control.state(),
+      .depth = kParentDepth,
+      .stack_limit = *limit,
+  };
+  const auto entry = +[](void* argument, NativeHostContext* context) noexcept -> std::uint8_t {
     const auto& parent = *static_cast<NativeHostContext*>(argument);
-    auto& active = *static_cast<NativeHostContext*>(context);
+    auto& active = *context;
     EXPECT_NE(&active, &parent);
     EXPECT_NE(active.stack_limit, parent.stack_limit);
     EXPECT_EQ(active.stack_limit, CachedNativeStackLimit(*active.control));
     EXPECT_EQ(active.depth, parent.depth);
     active.trace_count = 2;
-    active.trace[0] = 42;
-    active.trace[1] = 84;
+    active.trace[0] = kFirstPosition;
+    active.trace[1] = kSecondPosition;
     return kNativeHostObserve;
   };
   EXPECT_EQ(vela_native_v1_grow_host_stack(&parent, entry, &parent), kNativeHostObserve);
   EXPECT_EQ(parent.stack_limit, *limit);
   EXPECT_EQ(parent.trace_count, 2U);
-  EXPECT_EQ(parent.trace[0], 42U);
-  EXPECT_EQ(parent.trace[1], 84U);
+  EXPECT_EQ(parent.trace[0], kFirstPosition);
+  EXPECT_EQ(parent.trace[1], kSecondPosition);
   EXPECT_EQ(CurrentNativeStackLimit(control.state()), limit);
 }
 

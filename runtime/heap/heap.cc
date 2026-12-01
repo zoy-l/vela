@@ -226,11 +226,14 @@ Future* Heap::GetCompleter(HeapObject& object) noexcept {
 }
 
 HeapObject* Heap::AllocateTimer(Timer timer) noexcept {
-  return AllocateNativeObject(ObjectKind::Timer, std::move(timer));
+  return AllocateObject(ObjectKind::Timer, sizeof(HeapObject) + sizeof(Timer),
+                        [&timer](HeapObject& object) {
+                          std::construct_at(StorageAfter<Timer>(object), std::move(timer));
+                        });
 }
 
-Timer* Heap::GetTimer(const HeapObject& object) noexcept {
-  return NativeOf<ObjectKind::Timer, Timer>(object);
+Timer* Heap::GetTimer(HeapObject& object) noexcept {
+  return object.kind == ObjectKind::Timer ? StorageAfter<Timer>(object) : nullptr;
 }
 
 HeapObject* Heap::AllocateCancellationToken(CancellationToken token) noexcept {
@@ -392,6 +395,9 @@ void Heap::AppendExternalRoots(std::vector<ExternalResourceInfo>& result) const 
 
 void Heap::MarkRoots() noexcept {
   local_handles_.Trace();
+  if (isolate_ != nullptr) {
+    isolate_->scheduler().TraceManagedTimers(*this);
+  }
   for (auto* frame = native_stack_roots_; frame != nullptr; frame = frame->previous) {
     for (const Value value : std::span(frame->values, frame->count)) {
       MarkValue(value);
@@ -800,7 +806,7 @@ void Heap::ReleaseRaw(HeapObject& object) noexcept {
       break;
     }
     case ObjectKind::Timer: {
-      const std::unique_ptr<Timer> owned(static_cast<Timer*>(object.native_payload()));
+      std::destroy_at(StorageAfter<Timer>(object));
       break;
     }
     case ObjectKind::CancellationToken: {

@@ -23,6 +23,7 @@
 #include "runtime/native/native_deoptimization.h"
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_operations.h"
+#include "runtime/native/native_stack.h"
 #include "runtime/reactivity/native_fields.h"
 #include "runtime/reactivity/native_update.h"
 

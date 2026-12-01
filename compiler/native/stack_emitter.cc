@@ -11,12 +11,14 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
 #include "base/execution_status.h"
+#include "compiler/native/native_values.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_symbols.h"
 
@@ -105,9 +107,12 @@ void EmitStackGrowth(llvm::Module& module,
   for (auto& argument : bridge->args()) {
     grow.CreateStore(&argument, grow.CreateStructGEP(storage_type, storage, argument.getArgNo()));
   }
-  const auto symbol = callback                            ? runtime::kNativeGrowCallbackStackSymbol
-                      : owner == NativeStackContext::Host ? runtime::kNativeGrowHostStackSymbol
-                                                          : runtime::kNativeGrowStackSymbol;
+  auto symbol = runtime::kNativeGrowStackSymbol;
+  if (callback) {
+    symbol = runtime::kNativeGrowCallbackStackSymbol;
+  } else if (owner == NativeStackContext::Host) {
+    symbol = runtime::kNativeGrowHostStackSymbol;
+  }
   auto entry = module.getOrInsertFunction(symbol, grow.getInt8Ty(), pointer, pointer, pointer);
   auto* status = grow.CreateCall(entry, {bridge->getArg(callback ? 1 : 0), thunk, storage});
   auto* returned = llvm::BasicBlock::Create(context, "returned", bridge);

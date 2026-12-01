@@ -606,8 +606,8 @@ template <class Matches>
     TouchDependencyRecord(*collector, record, version);
     return &record;
   }
-  auto* object = heap.AllocateReactiveDependency(
-      owner, source, version, DecodeCounter(Read(*collector, CellField::Epoch)), kind);
+  auto* object = heap.AllocateReactiveDependency(owner, source, version, kind,
+                                                 DecodeCounter(Read(*collector, CellField::Epoch)));
   if (object == nullptr) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }

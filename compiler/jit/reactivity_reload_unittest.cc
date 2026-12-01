@@ -290,17 +290,18 @@ export func verify(): int {
   publication.Stage(std::move(*candidate));
   session().SetDebugger(&publication);
   struct Invocation {
-    DevelopmentSession& session;
+    DevelopmentSession* session = nullptr;
     std::int64_t value = 0;
-  } invocation{session()};
+  } invocation{.session = &session()};
   const auto invoke = +[](void* argument) noexcept -> std::uint8_t {
     auto& call = *static_cast<Invocation*>(argument);
+    auto& session = *call.session;
     // 额外预留宿主空间，让较小的基线帧也必然在逻辑上限之前跨段。
     std::byte stack_slot{};
     constexpr std::uintptr_t kCallerBudgetBytes = std::size_t{32} * 1024;
-    call.session.isolate().native_control().state().callback_stack_limit =
+    session.isolate().native_control().state().callback_stack_limit =
         std::bit_cast<std::uintptr_t>(&stack_slot) - kCallerBudgetBytes;
-    const auto result = call.session.Invoke("main.vela", "work");
+    const auto result = session.Invoke("main.vela", "work");
     EXPECT_TRUE(result);
     if (!result) {
       return static_cast<std::uint8_t>(ExecutionStatus::NativeFailure);

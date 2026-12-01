@@ -375,7 +375,9 @@ class FunctionEmitter final {
   void EmitPrivateStringAppend(const ir::Instruction& instruction);
   void EmitLocatedMapBuiltin(const ir::Instruction& instruction, Builtin builtin, llvm::Value* map);
   std::expected<void, std::string> EmitBuiltin(const ir::Instruction& instruction);
+  void EmitReactiveFieldRead(const ir::Instruction& instruction, Builtin builtin);
   std::expected<void, std::string> EmitReference(const ir::Instruction& instruction);
+  void EmitNewInstance(const ir::Instruction& instruction);
   void EmitNewArray(const ir::Instruction& instruction);
   llvm::Value* Encode(ir::RegisterId reg);
   llvm::Value* EncodeChecked(llvm::Value* value, const SourceType& type);
@@ -463,6 +465,7 @@ class FunctionEmitter final {
   void BindFrameStorage();
   llvm::Value* HasStackCapacity(std::uint64_t reserved_bytes);
   llvm::Value* HasStackBudget(llvm::Value* depth, std::uint64_t reserved_bytes = 0);
+  llvm::PHINode* EmitFrameBudget();
   void EmitFrameEntry();
   void EmitTraceFrame(llvm::Value* frame, Builder& cleanup, llvm::Value* depth);
   void EmitReflection(const ir::Instruction& instruction);
@@ -476,12 +479,16 @@ class FunctionEmitter final {
   std::size_t PlanCollectionStorage();
   llvm::Value* AllocateAuxiliary(std::size_t bytes);
   void CacheFields();
+  void PlanCallableReceiverCaptures();
   void EmitImport();
   llvm::Value* Output();
   void EmitAsyncFailure(llvm::Value* status);
   void EmitAsyncReturn(const ir::Instruction& instruction);
   void EmitAsyncInstruction(const ir::Instruction& instruction);
+  void PlanTimerHandles();
+  void PlanDirectSleepAwaits();
   void EmitAwait(const ir::Instruction& instruction);
+  [[nodiscard]] bool TryEmitSleepIntegerField(llvm::Value* function, llvm::Value* origin);
   void EmitResumeDispatch();
   void StoreAsyncResult();
 
@@ -501,6 +508,11 @@ class FunctionEmitter final {
   std::size_t erased_root_count_ = 0;
   bool erased_arguments_ = false;
   std::vector<std::uint8_t> runtime_calls_;
+  std::vector<std::uint8_t> callable_receiver_captures_;
+  enum class TimerHandleAction : std::uint8_t { Publish, Discard, PostImmediate, Cancel, Skip };
+  std::vector<TimerHandleAction> timer_handle_actions_;
+  enum class SleepAwaitAction : std::uint8_t { Ordinary, Skip, Suspend };
+  std::vector<SleepAwaitAction> direct_sleep_awaits_;
   const std::vector<std::optional<std::uint32_t>>& field_accesses_;
   const std::vector<FieldKindWrite>& field_kind_writes_;
   const std::vector<std::optional<CallableTarget>>& direct_calls_;

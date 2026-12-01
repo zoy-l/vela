@@ -10,10 +10,13 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/Support/Alignment.h>
+#include <llvm/Support/Casting.h>
 
 #include "base/execution_limits.h"
 #include "base/execution_status.h"
@@ -189,14 +192,11 @@ bool FunctionEmitter::CanExecuteWithoutCollection(std::size_t index) const {
   }
 }
 
-void FunctionEmitter::EmitFrameEntry() {
+llvm::PHINode* FunctionEmitter::EmitFrameBudget() {
   using runtime::NativeMemoryLayout;
-  using runtime::NativeTraceFrame;
   auto& context = module_.getContext();
   auto* execution = body_->getArg(0);
-  auto* pointer = builder_.getPtrTy();
   auto* word = builder_.getInt64Ty();
-  auto* initialize = llvm::BasicBlock::Create(context, "initialize", body_);
   auto* failed = llvm::BasicBlock::Create(context, "enter.failed", body_);
   Builder failure(failed);
   auto* error = failure.CreatePHI(builder_.getInt8Ty(), 0);
@@ -260,6 +260,18 @@ void FunctionEmitter::EmitFrameEntry() {
     EmitStackGrowth(module_, *body_, builder_, NativeStackContext::Execution);
   }
   builder_.SetInsertPoint(available);
+  return error;
+}
+
+void FunctionEmitter::EmitFrameEntry() {
+  using runtime::NativeMemoryLayout;
+  using runtime::NativeTraceFrame;
+  auto& context = module_.getContext();
+  auto* execution = body_->getArg(0);
+  auto* pointer = builder_.getPtrTy();
+  auto* word = builder_.getInt64Ty();
+  auto* initialize = llvm::BasicBlock::Create(context, "initialize", body_);
+  auto* error = EmitFrameBudget();
   builder_.CreateBr(initialize);
   builder_.SetInsertPoint(initialize);
 
@@ -319,7 +331,7 @@ void FunctionEmitter::EmitFrameEntry() {
     error->addIncoming(entered, builder_.GetInsertBlock());
     builder_.CreateCondBr(
         builder_.CreateICmpEQ(entered, Status(builder_, ExecutionStatus::Returned)), allocated,
-        failed);
+        error->getParent());
     builder_.SetInsertPoint(allocated);
     root_slots_ =
         builder_.CreateLoad(pointer, ByteAddress(access, NativeMemoryLayout::kFrameRoots));
@@ -335,7 +347,7 @@ void FunctionEmitter::EmitFrameEntry() {
   }
   if (!leaf_entry_) {
     auto* frame = allocate(sizeof(NativeTraceFrame), alignof(NativeTraceFrame));
-    EmitTraceFrame(frame, cleanup, depth);
+    EmitTraceFrame(frame, cleanup, entry_depth_);
   }
   if (stack_roots_head != nullptr) {
     auto* restore_roots = cleanup.CreateStore(previous_stack_roots, stack_roots_head);

@@ -366,9 +366,10 @@ void FunctionEmitter::EmitPrivateStringAppend(const ir::Instruction& instruction
                         llvm::MDBuilder(context).createLikelyBranchWeights());
 
   builder_.SetInsertPoint(append);
-  auto* destination = builder_.CreateGEP(builder_.getInt8Ty(), ByteAddress(prefix, header_size), used);
-  auto* copied = builder_.CreateMemCpy(destination, llvm::Align(1), ByteAddress(suffix, header_size),
-                                       llvm::Align(1), added);
+  auto* destination =
+      builder_.CreateGEP(builder_.getInt8Ty(), ByteAddress(prefix, header_size), used);
+  auto* copied = builder_.CreateMemCpy(destination, llvm::Align(1),
+                                       ByteAddress(suffix, header_size), llvm::Align(1), added);
   copied->setMetadata(llvm::LLVMContext::MD_tbaa, MemoryTag(MemoryRegion::Elements));
   StoreMemory(builder_.CreateTrunc(total, builder_.getInt32Ty()), length_address,
               MemoryRegion::HeapHeader);
@@ -382,7 +383,7 @@ void FunctionEmitter::EmitPrivateStringAppend(const ir::Instruction& instruction
   PrepareInlineRuntimeCall();
   auto* pointer = builder_.getPtrTy();
   auto allocate = module_.getOrInsertFunction(runtime::kNativeGrowPrivateStringSymbol, pointer,
-                                               pointer, pointer, pointer);
+                                              pointer, pointer, pointer);
   MarkHeapAllocation(*llvm::cast<llvm::Function>(allocate.getCallee()));
   auto* replacement = builder_.CreateCall(allocate, {body_->getArg(0), prefix, suffix});
   Check(builder_.CreateIsNotNull(replacement), ExecutionStatus::OutOfMemory);
@@ -429,6 +430,43 @@ void FunctionEmitter::EmitScalarTextLength(const ir::Instruction& instruction) {
   Store(instruction.dst, result, {.kind = Kind::Int, .name = frontend::kIntTypeName});
 }
 
+void FunctionEmitter::EmitReactiveFieldRead(const ir::Instruction& instruction, Builtin builtin) {
+  auto* owner = Reference(instruction.lhs);
+  CheckReference(owner);
+  const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
+  if (builtin == Builtin::ReactiveReadComputedField &&
+      program_.native_mode == NativeProgramMode::Closed && storage != nullptr &&
+      storage->kind == ir::Class::Kind::Instance) {
+    // 固定布局的 computed 字段只存放私有计算单元；直接取槽后进入同一个响应式读契约。
+    auto* fields = ByteAddress(owner, runtime::NativeMemoryLayout::kInlineObjectFields);
+    auto* cell = LoadMemory(
+        builder_.getPtrTy(),
+        builder_.CreateInBoundsGEP(builder_.getPtrTy(), fields, Payload(instruction.lhs + 2)),
+        MemoryRegion::FieldPayloads);
+    auto read =
+        module_.getOrInsertFunction(runtime::kNativeReadComputedSymbol, builder_.getInt8Ty(),
+                                    builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
+    CompleteCall(builder_.CreateCall(read, {body_->getArg(0), cell, result_}), instruction.dst);
+    return;
+  }
+  const auto symbol = builtin == Builtin::ReactiveReadField
+                          ? runtime::kNativeReadSignalFieldSymbol
+                          : runtime::kNativeReadComputedFieldSymbol;
+  auto read = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+                                          builder_.getPtrTy(), builder_.getInt64Ty(),
+                                          builder_.getInt32Ty(), builder_.getPtrTy());
+  auto* slot = builder_.CreateTrunc(Payload(instruction.lhs + 2), builder_.getInt32Ty());
+  CompleteCall(builder_.CreateCall(read,
+                                   {
+                                       body_->getArg(0),
+                                       owner,
+                                       Payload(instruction.lhs + 1),
+                                       slot,
+                                       result_,
+                                   }),
+               instruction.dst);
+}
+
 std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruction& instruction) {
   const auto builtin = static_cast<Builtin>(instruction.index);
   if (IsByteStorageAccess(builtin) && builtin != Builtin::ByteDataSetFloat32) {
@@ -446,37 +484,9 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       return {};
     }
     case Builtin::ReactiveReadField:
-    case Builtin::ReactiveReadComputedField: {
-      auto* owner = Reference(instruction.lhs);
-      CheckReference(owner);
-      const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
-      if (builtin == Builtin::ReactiveReadComputedField &&
-          program_.native_mode == NativeProgramMode::Closed && storage != nullptr &&
-          storage->kind == ir::Class::Kind::Instance) {
-        // 固定布局的 computed 字段只存放私有计算单元；直接取槽后进入同一个响应式读契约。
-        auto* fields = ByteAddress(owner, runtime::NativeMemoryLayout::kInlineObjectFields);
-        auto* cell = LoadMemory(
-            builder_.getPtrTy(),
-            builder_.CreateInBoundsGEP(builder_.getPtrTy(), fields, Payload(instruction.lhs + 2)),
-            MemoryRegion::FieldPayloads);
-        auto read = module_.getOrInsertFunction(runtime::kNativeReadComputedSymbol,
-                                                builder_.getInt8Ty(), builder_.getPtrTy(),
-                                                builder_.getPtrTy(), builder_.getPtrTy());
-        CompleteCall(builder_.CreateCall(read, {body_->getArg(0), cell, result_}), instruction.dst);
-        return {};
-      }
-      const auto symbol = builtin == Builtin::ReactiveReadField
-                              ? runtime::kNativeReadSignalFieldSymbol
-                              : runtime::kNativeReadComputedFieldSymbol;
-      auto read = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
-                                              builder_.getPtrTy(), builder_.getInt64Ty(),
-                                              builder_.getInt32Ty(), builder_.getPtrTy());
-      auto* slot = builder_.CreateTrunc(Payload(instruction.lhs + 2), builder_.getInt32Ty());
-      CompleteCall(builder_.CreateCall(read, {body_->getArg(0), owner, Payload(instruction.lhs + 1),
-                                              slot, result_}),
-                   instruction.dst);
+    case Builtin::ReactiveReadComputedField:
+      EmitReactiveFieldRead(instruction, builtin);
       return {};
-    }
     case Builtin::ReactiveWriteField: {
       auto* owner = Reference(instruction.lhs);
       CheckReference(owner);
@@ -515,7 +525,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       auto* index = builder_.CreateTrunc(Payload(instruction.lhs + 1), builder_.getInt32Ty());
       auto* pointer = builder_.getPtrTy();
       auto allocate = module_.getOrInsertFunction(runtime::kNativeStringCodePointsSymbol, pointer,
-                                                   pointer, pointer, index->getType());
+                                                  pointer, pointer, index->getType());
       MarkHeapAllocation(*llvm::cast<llvm::Function>(allocate.getCallee()));
       auto* array = builder_.CreateCall(allocate, {body_->getArg(0), string, index});
       Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
@@ -790,6 +800,42 @@ void FunctionEmitter::EmitNewArray(const ir::Instruction& instruction) {
       builder_.CreateICmpEQ(builder_.CreateZExt(actual, builder_.getInt64Ty()), length));
 }
 
+void FunctionEmitter::EmitNewInstance(const ir::Instruction& instruction) {
+  const auto& type = source_.value_types.at(instruction.dst);
+  if (instruction.inline_value) {
+    Store(instruction.dst, llvm::Constant::getNullValue(ValueType(module_.getContext(), type)),
+          type);
+    return;
+  }
+  auto* context = body_->getArg(0);
+  auto* pointer = builder_.getPtrTy();
+  auto* word = builder_.getInt32Ty();
+  auto* index = builder_.getInt32(instruction.index);
+  if (program_.classes.at(instruction.index).callable) {
+    auto helper = module_.getOrInsertFunction(runtime::kNativeNewCallableSymbol,
+                                              builder_.getInt8Ty(), pointer, word, pointer);
+    CompleteCall(builder_.CreateCall(helper, {context, index, result_}), instruction.dst);
+    return;
+  }
+  auto helper =
+      module_.getOrInsertFunction(runtime::kNativeNewObjectSymbol, pointer, pointer, word);
+  auto& allocation = *llvm::cast<llvm::Function>(helper.getCallee());
+  // 普通实例由此入口分配；可调用值的版本绑定和身份复用由其专用入口处理。
+  MarkHeapAllocation(allocation);
+  auto* object = builder_.CreateCall(helper, {context, index});
+  Check(builder_.CreateIsNotNull(object), ExecutionStatus::OutOfMemory);
+  if (program_.native_mode == NativeProgramMode::Closed) {
+    using runtime::NativeMemoryLayout;
+    auto* count = LoadMemory(word, ByteAddress(object, NativeMemoryLayout::kObjectFieldCount),
+                             MemoryRegion::HeapHeader);
+    // 新实例的实际类已由分配操作确定；封闭镜像没有后续字段迁移。
+    builder_.CreateAssumption(builder_.CreateICmpEQ(
+        count, builder_.getInt32(program_.layouts.classes.at(instruction.index).field_count)));
+  }
+  auto* record = EncodeValue(builder_, object, {.kind = Kind::Class, .name = {}});
+  Store(instruction.dst, DecodeValue(builder_, record, type), type);
+}
+
 std::expected<void, std::string> FunctionEmitter::EmitReference(
     const ir::Instruction& instruction) {
   auto* context = body_->getArg(0);
@@ -803,40 +849,9 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
       Store(instruction.dst, constants_.at(instruction.index), {.kind = Kind::String, .name = {}});
       return {};
     }
-    case Opcode::NewInstance: {
-      if (instruction.inline_value) {
-        const auto& type = source_.value_types.at(instruction.dst);
-        Store(instruction.dst, llvm::Constant::getNullValue(ValueType(module_.getContext(), type)),
-              type);
-        return {};
-      }
-      if (!program_.classes.at(instruction.index).callable) {
-        auto helper =
-            module_.getOrInsertFunction(runtime::kNativeNewObjectSymbol, pointer, pointer, word);
-        auto& allocation = *llvm::cast<llvm::Function>(helper.getCallee());
-        // 普通实例一定是新分配的对象；可调用值的版本绑定和潜在身份复用单独处理。
-        MarkHeapAllocation(allocation);
-        auto* object = builder_.CreateCall(helper, {context, index});
-        Check(builder_.CreateIsNotNull(object), ExecutionStatus::OutOfMemory);
-        if (program_.native_mode == NativeProgramMode::Closed) {
-          using runtime::NativeMemoryLayout;
-          auto* count = LoadMemory(word, ByteAddress(object, NativeMemoryLayout::kObjectFieldCount),
-                                   MemoryRegion::HeapHeader);
-          // 新实例的实际类已由分配操作确定；封闭镜像没有后续字段迁移。
-          builder_.CreateAssumption(builder_.CreateICmpEQ(
-              count,
-              builder_.getInt32(program_.layouts.classes.at(instruction.index).field_count)));
-        }
-        const auto& type = source_.value_types.at(instruction.dst);
-        auto* record = EncodeValue(builder_, object, {.kind = Kind::Class, .name = {}});
-        Store(instruction.dst, DecodeValue(builder_, record, type), type);
-        return {};
-      }
-      auto helper = module_.getOrInsertFunction(runtime::kNativeNewCallableSymbol, status_type,
-                                                pointer, word, pointer);
-      status = builder_.CreateCall(helper, {context, index, result_});
-      break;
-    }
+    case Opcode::NewInstance:
+      EmitNewInstance(instruction);
+      return {};
     case Opcode::NewArray:
     case Opcode::NewDynamicArray:
       EmitNewArray(instruction);

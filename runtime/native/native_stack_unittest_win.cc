@@ -4,6 +4,7 @@
 
 #include <minwindef.h>
 #include <winbase.h>
+#include <winnt.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -36,10 +37,10 @@ void WINAPI CheckFiberStack(void* parameter) {
     EXPECT_EQ(CurrentNativeStackLimit(fiber_control.state()), limit);
     void* original = GetCurrentFiber();
     const auto nested = +[](void* argument) noexcept -> std::uint8_t {
-      EXPECT_NE(GetCurrentFiber(), *static_cast<void**>(argument));
+      EXPECT_NE(GetCurrentFiber(), argument);
       return static_cast<std::uint8_t>(ExecutionStatus::Returned);
     };
-    EXPECT_EQ(state.thread_control->stack_pool.Invoke(nested, &original),
+    EXPECT_EQ(state.thread_control->stack_pool.Invoke(nested, original),
               static_cast<std::uint8_t>(ExecutionStatus::Returned));
     EXPECT_EQ(GetCurrentFiber(), original);
   }

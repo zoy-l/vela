@@ -795,6 +795,15 @@ std::expected<void, std::string> FunctionEmitter::EmitInstructionBlock(std::size
   const auto& instruction = source_.instructions.at(index);
   instruction_index_ = index;
   builder_.SetInsertPoint(blocks_.at(index));
+  const auto skip_timer =
+      !timer_handle_actions_.empty() && timer_handle_actions_[index] == TimerHandleAction::Skip;
+  const auto skip_sleep =
+      !direct_sleep_awaits_.empty() && direct_sleep_awaits_[index] == SleepAwaitAction::Skip;
+  if (skip_timer || skip_sleep) {
+    ClearRoots(index);
+    builder_.CreateBr(blocks_.at(index + 1));
+    return {};
+  }
   if (!ir::IsBuiltinCall(instruction, Builtin::ArrayPush)) {
     PrepareErasedArguments(instruction);
   }
@@ -967,9 +976,12 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   CacheNativeStringViews();
   CacheCollectionStorage();
   CacheRuntimeCalls();
+  PlanTimerHandles();
+  PlanDirectSleepAwaits();
   CacheFixedArrayStorage();
   CacheGlobals();
   CacheFields();
+  PlanCallableReceiverCaptures();
   BindArguments();
   if (kind_ == NativeEntryKind::Leaf && generated_[function_index_].budgeted_recursion) {
     auto* budget = body_->getArg(LeafEntryLayout(source_.parameter_count).budget);

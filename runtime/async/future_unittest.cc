@@ -158,7 +158,7 @@ TEST(FutureTest, TimerCancellationPreservesRemainingInsertionOrderAcrossHeapRepa
   std::vector<std::size_t> calls;
   for (std::size_t index = 0; index < kTimers; ++index) {
     timers[index] =
-        scheduler.After(std::chrono::milliseconds(0), [&, index] { calls.push_back(index); });
+        scheduler.After(std::chrono::milliseconds(1), [&, index] { calls.push_back(index); });
   }
   for (std::size_t index = 0; index < kTimers / 2; ++index) {
     const auto selected = (index * kPermutationStride) % kTimers;
@@ -173,6 +173,84 @@ TEST(FutureTest, TimerCancellationPreservesRemainingInsertionOrderAcrossHeapRepa
     }
   }
   EXPECT_EQ(calls, expected);
+}
+
+TEST(FutureTest, ZeroDelayTimersInterleaveWithDueDeadlineTimers) {
+  constexpr auto kDelay = std::chrono::milliseconds(1);
+  FutureScheduler scheduler;
+  std::vector<int> calls;
+  std::ignore = scheduler.After({}, [&] { calls.push_back(1); });
+  std::ignore = scheduler.After(kDelay, [&] { calls.push_back(2); });
+  auto cancelled = scheduler.After({}, [&] { calls.push_back(3); });
+  std::this_thread::sleep_for(kDelay);
+  std::ignore = scheduler.After({}, [&] { calls.push_back(4); });
+  cancelled.Cancel();
+  Drain(scheduler);
+  EXPECT_EQ(calls, (std::vector<int>{1, 2, 4}));
+}
+
+TEST(FutureTest, CancellingInteriorZeroDelayTimersKeepsLiveHandlesAndOrder) {
+  constexpr std::size_t kInteriorCount = 64;
+  FutureScheduler scheduler;
+  std::vector<int> calls;
+  std::ignore = scheduler.After({}, [&] { calls.push_back(1); });
+  std::array<Timer, kInteriorCount> interior;
+  for (auto& timer : interior) {
+    timer = scheduler.After({}, [] { ADD_FAILURE(); });
+  }
+  auto last = scheduler.After({}, [] { ADD_FAILURE(); });
+  for (auto& timer : interior) {
+    timer.Cancel();
+  }
+  last.Cancel();
+  std::ignore = scheduler.After({}, [&] { calls.push_back(2); });
+  Drain(scheduler);
+  EXPECT_EQ(calls, (std::vector<int>{1, 2}));
+}
+
+TEST(FutureTest, ClosingRunReleasesUnpublishedTimerCallback) {
+  FutureScheduler scheduler;
+  auto marker = std::make_shared<int>(0);
+  const std::weak_ptr<int> lifetime = marker;
+  auto callback = [marker = std::move(marker)] { ++*marker; };
+  FutureRunScope run(scheduler);
+  scheduler.PostOwnedTimer<decltype(callback)>({}, {}, std::move(callback));
+  ASSERT_FALSE(lifetime.expired());
+  run.Close();
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(scheduler.PumpOne(), FuturePumpStep::Idle);
+}
+
+TEST(FutureTest, UnscopedTimerRetainsItsAnchorAndInterleavesWithPublishedTimers) {
+  constexpr auto kFirst = 1;
+  constexpr auto kMiddle = 2;
+  constexpr auto kLast = 3;
+  constexpr auto kRadix = 10;
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  auto& scheduler = isolate.scheduler();
+  auto* witness = heap.AllocateValueSlots(1);
+  ASSERT_NE(witness, nullptr);
+  const auto rooted = Value::Object(witness);
+  const RootRange root(heap, &rooted, 1, std::nullopt);
+  auto* anchor = heap.AllocateValueSlots(1);
+  ASSERT_NE(anchor, nullptr);
+  heap.SetValueSlot(*anchor, 0, rooted);
+  auto& result = Heap::ValueSlots(*witness).front();
+  std::ignore = scheduler.After({}, [&] {
+    heap.Collect();
+    result = Value::Integer(kFirst);
+  });
+  scheduler.PostManagedImmediateTimer(*anchor, [](HeapObject& queued) {
+    auto& value = Heap::ValueSlots(*Heap::ValueSlots(queued).front().AsObject()).front();
+    value = Value::Integer((value.AsInteger() * kRadix) + kMiddle);
+  });
+  std::ignore =
+      scheduler.After({}, [&] { result = Value::Integer((result.AsInteger() * kRadix) + kLast); });
+  heap.Collect();
+  Drain(scheduler);
+  const auto first_two = (kFirst * kRadix) + kMiddle;
+  EXPECT_EQ(result.AsInteger(), (first_two * kRadix) + kLast);
 }
 
 TEST(FutureTest, ClosingRunInsideTimerPreservesOuterRunAndStopsPeriodicRescheduling) {
@@ -299,6 +377,19 @@ TEST(FutureTest, CancelledTimerReleasesCallbackImmediately) {
   EXPECT_FALSE(lifetime.expired());
   timer.Cancel();
   EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(scheduler.PumpOne(), FuturePumpStep::Idle);
+}
+
+TEST(FutureTest, ShutdownDrainsCancellationPostedWhileClosingTimers) {
+  FutureScheduler scheduler;
+  Timer later;
+  auto cancel_on_release = std::shared_ptr<void>(nullptr, [&later](void*) {
+    std::thread host([&later] { later.Cancel(); });
+    host.join();
+  });
+  std::ignore = scheduler.After({}, [release = std::move(cancel_on_release)] {});
+  later = scheduler.After({}, [] { ADD_FAILURE(); });
+  scheduler.Shutdown();
   EXPECT_EQ(scheduler.PumpOne(), FuturePumpStep::Idle);
 }
 

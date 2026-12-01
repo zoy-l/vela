@@ -410,7 +410,7 @@ llvm::Value* EncodeNullaryResult(Builder& builder, llvm::Value* record, llvm::Va
 
 namespace {
 void ReturnWrapperFailure(Builder& builder, llvm::Function& function, llvm::Value* status) {
-  builder.CreateRet(function.getReturnType()->isIntegerTy(8)
+  builder.CreateRet(function.getReturnType() == builder.getInt8Ty()
                         ? status
                         : EncodeNullaryResult(
                               builder,
@@ -843,7 +843,7 @@ void ReturnWrapperResult(Builder& builder,
   } else {
     encoded = EncodeValue(builder, value, type);
   }
-  if (!entry.getReturnType()->isIntegerTy(8)) {
+  if (entry.getReturnType() != builder.getInt8Ty()) {
     builder.CreateRet(EncodeNullaryResult(builder, encoded, status));
     return;
   }
@@ -950,8 +950,17 @@ void EmitWrapper(llvm::Module& module,
   }
   const auto bounded = !external && function.scalar_field_body != nullptr;
   auto* body = bounded ? function.scalar_field_body : function.body;
-  auto* entry =
-      nullary ? function.nullary_entry : (external ? function.entry : function.reflection_entry);
+  auto* entry = function.reflection_entry;
+  switch (contract) {
+    case NativeEntryContract::External:
+      entry = function.entry;
+      break;
+    case NativeEntryContract::Reflection:
+      break;
+    case NativeEntryContract::Nullary:
+      entry = function.nullary_entry;
+      break;
+  }
   auto& context = module.getContext();
   Builder builder(llvm::BasicBlock::Create(context, "entry", entry));
   if (bounded) {

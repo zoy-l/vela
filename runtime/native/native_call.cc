@@ -4,14 +4,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "base/async_operation.h"
 #include "base/callable.h"
 #include "base/execution_limits.h"
 #include "base/execution_status.h"
@@ -152,9 +155,31 @@ std::uint8_t InvokeResolvedDeclaration(NativeExecution* execution,
   return origin.image().function(target.function).entry(execution, arguments, count, result);
 }
 
-[[clang::always_inline]] std::expected<NativeResolvedCallable, ExecutionStatus>
-ResolveCallableInDomain(const NativeCallDomain& domain, Value callable) {
-  auto* object = callable.IsObject() ? callable.AsObject() : nullptr;
+[[clang::always_inline]] void BindNativeCallable(HeapObject& object,
+                                                 const NativeProgramState& state,
+                                                 HeapObject& environment,
+                                                 NativeResolvedCallable& resolved) {
+  const auto functions = state.image->functions.values();
+  resolved.state = &environment;
+  auto& target = resolved.target;
+  target.function = Heap::NativeFunctionIndex(object);
+  resolved.function = &functions[target.function];
+  switch (Heap::ClassOf(object)->callable()->mode) {
+    case CallableMode::Plain:
+      break;
+    case CallableMode::Closure:
+      target.implicit = Value::Object(&object);
+      break;
+    case CallableMode::BoundMethod:
+    case CallableMode::VirtualMethod:
+      target.implicit = Heap::LoadField(object, 0);
+      break;
+  }
+}
+
+[[clang::always_inline]] std::expected<HeapObject*, ExecutionStatus> FindCallableEnvironment(
+    const NativeCallDomain& domain,
+    HeapObject* object) {
   auto* environment = object != nullptr ? Heap::NativeEnvironment(*object) : nullptr;
   if (environment == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
@@ -167,24 +192,20 @@ ResolveCallableInDomain(const NativeCallDomain& domain, Value callable) {
                                  : state.code_identity != domain.identity) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  const auto functions = state.image->functions.values();
+  return environment;
+}
+
+[[clang::always_inline]] std::expected<NativeResolvedCallable, ExecutionStatus>
+ResolveCallableInDomain(const NativeCallDomain& domain, Value callable) {
+  auto* object = callable.AsObjectOrNull();
+  const auto environment = FindCallableEnvironment(domain, object);
+  if (!environment) {
+    return std::unexpected(environment.error());
+  }
+  auto& state = **environment;
   // 直接构造返回存储，避免 optional<Value> 经中间聚合复制未使用的尾部字节。
   std::expected<NativeResolvedCallable, ExecutionStatus> resolved(std::in_place);
-  resolved->state = environment;
-  auto& target = resolved->target;
-  target.function = Heap::NativeFunctionIndex(*object);
-  resolved->function = &functions[target.function];
-  switch (Heap::ClassOf(*object)->callable()->mode) {
-    case CallableMode::Plain:
-      break;
-    case CallableMode::Closure:
-      target.implicit = Value::Object(object);
-      break;
-    case CallableMode::BoundMethod:
-    case CallableMode::VirtualMethod:
-      target.implicit = Heap::LoadField(*object, 0);
-      break;
-  }
+  BindNativeCallable(*object, Heap::NativeProgram(state), state, *resolved);
   return resolved;
 }
 
@@ -485,7 +506,7 @@ std::expected<Value, ExecutionStatus> InvokeResolvedNativeCallable(
     // 数量检查已排除实参和隐式接收者；没有需要编码、补缺省或保根的输入。
     return InvokeNativeTarget(execution, function, {});
   }
-  if (arguments.empty() && function.parameter_count == hidden) {
+  if (arguments.empty() && target.implicit && function.parameter_count == 1) {
     const auto input = EncodeNativeValue(*target.implicit);
     return InvokeNativeTarget(execution, function, std::span(&input, 1));
   }
@@ -512,12 +533,45 @@ std::expected<Value, ExecutionStatus> InvokeResolvedNativeCallable(
 }
 
 namespace {
-Future InvokeFutureCallback(const NativeCallDomain& domain,
+ExecutionStatus MaterializeHostContext(NativeExecution& execution,
+                                       NativeHostContext& context,
+                                       std::uint8_t status);
+
+void ReportFailedTimer(NativeExecution& execution, ExecutionStatus status) {
+  const auto failure = execution.HandleFailure(status);
+  static_cast<void>(FailedCallback(execution.isolate(), failure, execution.ExceptionPayload(),
+                                   execution.FailureDiagnostic(failure)));
+}
+
+[[clang::noinline]] void InvokeRootedTimer(const NativeResolvedCallable& callback,
+                                           NativeHostContext* context = nullptr,
+                                           std::uint8_t host_status = kNativeHostMiss) {
+  auto instance = NativeInstance::BorrowRooted(*callback.state);
+  NativeExecution execution(instance);
+  if (host_status != kNativeHostMiss && host_status != kNativeHostEnter) {
+    const auto status = MaterializeHostContext(execution, *context, host_status);
+    ReportFailedTimer(execution, status);
+    return;
+  }
+  if (const auto entry = callback.function->nullary_entry; entry != nullptr) {
+    const auto& implicit = callback.target.implicit;
+    const auto result = entry(&execution, implicit ? implicit->AsObject() : nullptr);
+    const auto status = static_cast<ExecutionStatus>(DecodeNativeNullaryStatus(result));
+    if (status != ExecutionStatus::Returned) [[unlikely]] {
+      ReportFailedTimer(execution, status);
+    }
+    return;
+  }
+  if (const auto invoked = InvokeResolvedNativeCallable(execution, callback, {}); !invoked) {
+    ReportFailedTimer(execution, invoked.error());
+  }
+}
+
+Future InvokeFutureCallback(Isolate& isolate,
                             const NativeResolvedCallable& callback,
                             Value callable,
                             std::span<const Value> arguments) {
-  auto& isolate = *domain.isolate;
-  const RootRange callable_root(isolate.heap(), &callable, 1, std::nullopt);
+  const RootRange root(isolate.heap(), &callable, 1, std::nullopt);
   auto instance = NativeInstance::Borrow(*callback.state);
   NativeExecution execution(instance);
   const auto invoked = InvokeResolvedNativeCallable(execution, callback, arguments);
@@ -527,6 +581,47 @@ Future InvokeFutureCallback(const NativeCallDomain& domain,
   const auto status = execution.HandleFailure(invoked.error());
   return FailedCallback(isolate, status, execution.ExceptionPayload(),
                         execution.FailureDiagnostic(status));
+}
+
+class NativeTimerCallback final {
+ public:
+  NativeTimerCallback(Heap& heap, Value callable, NativeResolvedCallable target)
+      : callable_(callable), target_(target), root_(heap, &callable_, 1, std::nullopt) {}
+
+  void operator()() const { InvokeRootedTimer(target_); }
+
+ private:
+  Value callable_;
+  NativeResolvedCallable target_;
+  RootRange root_;
+};
+
+void InvokeImmediateTimer(HeapObject& callable) {
+  auto& environment = *Heap::NativeEnvironment(callable);
+  auto& program = Heap::NativeProgram(environment);
+  const auto& function = program.image->function(Heap::NativeFunctionIndex(callable));
+  const auto selector = function.host_entry_selector;
+  auto& isolate = *program.isolate;
+  if (selector != nullptr && !isolate.heap().IsCollecting()) {
+    const auto& control = isolate.native_control().state();
+    const auto limit = CachedNativeStackLimit(control);
+    if (limit != NativeControlState::kUnknownStackLimit) {
+      NativeHostContext context{.program = &program, .control = &control, .stack_limit = limit};
+      NativeValue ignored;
+      const auto status = selector(program.host_target)(&context, &callable, &ignored);
+      if (status == ToNativeStatus(ExecutionStatus::Returned) || status == kNativeHostObserve) {
+        // 直线闭包没有返回安全点；执行期间到达的请求留给原有边界。
+        return;
+      }
+      NativeResolvedCallable target;
+      BindNativeCallable(callable, program, environment, target);
+      InvokeRootedTimer(target, &context, status);
+      return;
+    }
+  }
+  NativeResolvedCallable target;
+  BindNativeCallable(callable, program, environment, target);
+  InvokeRootedTimer(target);
 }
 
 std::expected<void, ExecutionStatus> CaptureNativeReceiver(NativeExecution& execution,
@@ -842,12 +937,80 @@ FutureCallbacks NativeFutureCallbacks(const NativeInstance& instance) {
             .arity = static_cast<std::uint32_t>(
                 Heap::ClassOf(*callable.AsObject())->callable_type()->parameters.size()),
             .invoke =
-                [domain, resolved = *callback, callable](std::span<const Value> arguments) {
-                  return InvokeFutureCallback(domain, resolved, callable, arguments);
+                [isolate = domain.isolate, resolved = *callback,
+                 callable](std::span<const Value> arguments) {
+                  return InvokeFutureCallback(*isolate, resolved, callable, arguments);
                 },
         };
       },
   };
+}
+
+std::expected<Value, ExecutionStatus> ScheduleNativeTimer(const NativeInstance& instance,
+                                                          AsyncOperation operation,
+                                                          std::chrono::milliseconds duration,
+                                                          Value callable,
+                                                          TimerHandlePublication publication) {
+  const auto periodic = operation == AsyncOperation::TimerPeriodic;
+  if (!FutureScheduler::CanSchedule(duration) || (periodic && duration.count() == 0)) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  auto callback = ResolveNativeCallable(instance, callable);
+  if (!callback) {
+    return std::unexpected(callback.error());
+  }
+  if (!Heap::ClassOf(*callable.AsObject())->callable_type()->parameters.empty()) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  auto& isolate = instance.isolate();
+  auto& scheduler = isolate.scheduler();
+  if (publication == TimerHandlePublication::CancelImmediately) {
+    // 这段连续操作不能进入事件泵，不需要为无法执行的回调建立异步根。
+    scheduler.After(duration, {}).Cancel();
+    return Value::Null();
+  }
+  auto& heap = isolate.heap();
+  const auto interval = periodic ? duration : std::chrono::milliseconds::zero();
+  if (publication == TimerHandlePublication::Discard) {
+    if (duration.count() == 0 && scheduler.CanPostUnscopedTimer()) {
+      scheduler.PostManagedImmediateTimer(*callable.AsObject(), &InvokeImmediateTimer);
+    } else {
+      scheduler.PostOwnedTimer<NativeTimerCallback>(duration, interval, heap, callable, *callback);
+    }
+    return Value::Null();
+  }
+  const RootRange root(heap, &callable, 1, std::nullopt);
+  auto* object = heap.AllocateTimer(Timer{});
+  if (object == nullptr) {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  *Heap::GetTimer(*object) = scheduler.ScheduleOwnedTimer<NativeTimerCallback>(
+      duration, interval, heap, callable, *callback);
+  return Value::Object(object);
+}
+
+extern "C" std::uint8_t vela_native_v1_post_immediate_timer(NativeExecution* execution,
+                                                            HeapObject* callable) {
+  const auto& instance = execution->instance();
+  auto& isolate = instance.isolate();
+  const auto environment = FindCallableEnvironment(Domain(instance), callable);
+  if (!environment) [[unlikely]] {
+    return ToNativeStatus(environment.error());
+  }
+  if (!Heap::ClassOf(*callable)->callable_type()->parameters.empty()) [[unlikely]] {
+    return ToNativeStatus(ExecutionStatus::TypeError);
+  }
+  auto& scheduler = isolate.scheduler();
+  if (scheduler.CanPostUnscopedTimer()) [[likely]] {
+    scheduler.PostManagedImmediateTimer(*callable, &InvokeImmediateTimer);
+  } else {
+    NativeResolvedCallable callback;
+    auto& state = **environment;
+    BindNativeCallable(*callable, Heap::NativeProgram(state), state, callback);
+    scheduler.PostOwnedTimer<NativeTimerCallback>({}, {}, isolate.heap(), Value::Object(callable),
+                                                  callback);
+  }
+  return ToNativeStatus(ExecutionStatus::Returned);
 }
 
 extern "C" std::uint8_t vela_native_v1_call_indirect(NativeExecution* execution,

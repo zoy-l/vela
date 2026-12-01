@@ -3,10 +3,14 @@
 #include <windows.h>  // IWYU pragma: keep
 
 #include <fibersapi.h>
+#include <minwindef.h>
 #include <winbase.h>
+#include <winnt.h>
 
 #include <cstdint>
+#include <memory>
 #include <new>
+#include <utility>
 
 #include "base/execution_status.h"
 
@@ -34,14 +38,12 @@ void WINAPI RunSegment(void* argument) {
 }  // namespace
 
 void NativeStackPool::ReleaseSegments() noexcept {
-  auto* segment = first_;
+  auto* segment = std::exchange(first_, nullptr);
   while (segment != nullptr) {
-    auto* next = segment->next;
-    DeleteFiber(segment->fiber);
-    delete segment;
-    segment = next;
+    const std::unique_ptr<NativeStackSegment> owned(segment);
+    segment = owned->next;
+    DeleteFiber(owned->fiber);
   }
-  first_ = nullptr;
   current_ = nullptr;
   segment_count_ = 0;
 }
@@ -49,17 +51,16 @@ void NativeStackPool::ReleaseSegments() noexcept {
 std::uint8_t NativeStackPool::CallOnSegment(NativeStackEntry entry, void* argument) noexcept {
   auto*& slot = current_ == nullptr ? first_ : current_->next;
   if (slot == nullptr) {
-    auto* segment = new (std::nothrow) NativeStackSegment;
+    std::unique_ptr<NativeStackSegment> segment(new (std::nothrow) NativeStackSegment);
     if (segment == nullptr) {
       return static_cast<std::uint8_t>(ExecutionStatus::OutOfMemory);
     }
     segment->fiber = CreateFiberEx(kNativeStackReserveBytes, kNativeStackSegmentBytes,
-                                   FIBER_FLAG_FLOAT_SWITCH, &RunSegment, segment);
+                                   FIBER_FLAG_FLOAT_SWITCH, &RunSegment, segment.get());
     if (segment->fiber == nullptr) {
-      delete segment;
       return static_cast<std::uint8_t>(ExecutionStatus::OutOfMemory);
     }
-    slot = segment;
+    slot = segment.release();
     ++segment_count_;
   }
   // 不把嵌入方线程永久改成 Fiber；已经处在宿主 Fiber 中时沿用其身份。

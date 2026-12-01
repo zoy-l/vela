@@ -175,23 +175,15 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
     }
   }
 
-  void Start(std::uint32_t instruction, Value source, std::span<const NativeValue> saved) {
-    // 结果只需发布一次激活所有权；每次重新挂起的写屏障由 ObserveResult 负责。
-    result().KeepAlive(std::shared_ptr<std::vector<Value>>(shared_from_this(), &values_));
-    Suspend(instruction, source, saved);
-  }
-
   void Suspend(std::uint32_t instruction, Value source, std::span<const NativeValue> saved) {
-    point_.instruction = instruction;
-    version_.SetSuspended(instruction);
-    const auto destination = Saved();
-    for (std::size_t index = 0; index < saved.size(); ++index) {
-      destination[index] = DecodeNativeValue(saved[index]);
-    }
-    Reference(SuspensionReference::Source) = source;
+    Save(instruction, source, saved);
     // 别名共享持有激活及其固定 vector，排队的 RootRange 始终指向同一存储。
     // 激活只保存 Future 的托管指针，不能反向持有强 Future 句柄形成 C++ 所有权环。
     std::shared_ptr<std::vector<Value>> references(shared_from_this(), &values_);
+    if (!retained_) {
+      result().KeepAlive(references);
+      retained_ = true;
+    }
     // references 已覆盖回调执行期，回调借用激活，无需重复持有同一个控制块。
     auto resume = [this](const FutureResult& completion) { Resume(completion); };
     if (const auto* future = AsFuture(source); future != nullptr) {
@@ -200,6 +192,22 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
     } else {
       RootFutureValue(*isolate_, source).ObserveResult(resume, std::move(references));
     }
+  }
+
+  void SuspendUntilTimer(std::span<const NativeValue> saved) {
+    Save(point_.instruction, Value::Null(), saved);
+    timer_roots_.Attach(isolate_->heap(), values_.data(), values_.size());
+    auto& scheduler = isolate_->scheduler();
+    // 定时事件将保根激活的所有权交给负责恢复 await 的微任务。
+    std::ignore = scheduler.After({}, [frame = shared_from_this()] mutable {
+      auto& owner = frame->isolate_->scheduler();
+      owner.PostMicrotaskOnOwner([frame = std::move(frame)] { frame->ResumeAfterTimer(); });
+    });
+  }
+
+  void ResumeSavedTimer(std::span<const NativeValue> saved) {
+    Save(point_.instruction, Value::Null(), saved);
+    ResumeAfterTimer();
   }
 
   void ReleaseSaved() {
@@ -212,6 +220,26 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
   }
 
  private:
+  void ResumeAfterTimer() {
+    const FutureResult completion{
+        .state = FutureState::Succeeded,
+        .value = Value::Null(),
+        .diagnostic = {},
+    };
+    Resume(completion);
+    timer_roots_.Detach();
+  }
+
+  void Save(std::uint32_t instruction, Value source, std::span<const NativeValue> saved) {
+    point_.instruction = instruction;
+    version_.SetSuspended(instruction);
+    const auto destination = Saved();
+    for (std::size_t index = 0; index < saved.size(); ++index) {
+      destination[index] = DecodeNativeValue(saved[index]);
+    }
+    Reference(SuspensionReference::Source) = source;
+  }
+
   [[nodiscard]] std::span<Value> Saved() noexcept {
     return std::span(values_).first(values_.size() - kSuspensionReferences);
   }
@@ -223,6 +251,8 @@ class NativeSuspendedFrame final : public std::enable_shared_from_this<NativeSus
   std::vector<Value> values_;
   NativeFunctionRoot version_;
   SuspendedFrameRegistration registration_;
+  RootRange timer_roots_{std::nullopt};
+  bool retained_ = false;
 };
 
 namespace {
@@ -273,6 +303,79 @@ ExecutionStatus FoldedStackStatus(const NativeControlState& control) {
   }
   return HasNativeStackBudget(*limit) ? ExecutionStatus::Returned : ExecutionStatus::StackOverflow;
 }
+
+class IntegerFieldSleep final {
+ public:
+  IntegerFieldSleep(NativeExecution& execution,
+                    NativeResumeEntry resume,
+                    TracePosition position,
+                    HeapObject& capture,
+                    HeapObject& output)
+      : isolate_(&execution.isolate()),
+        resume_(resume),
+        position_(position),
+        references_{
+            execution.instance().state().front(),
+            Value::Object(&capture),
+            Value::Object(&output),
+        },
+        roots_(isolate_->heap(), references_.data(), references_.size(), std::nullopt),
+        registration_(isolate_->scheduler(), sizeof(IntegerFieldSleep)) {}
+
+  void Start(HeapObject& output) {
+    auto& scheduler = isolate_->scheduler();
+    if (scheduler.CanPostUnscopedTimer()) {
+      scheduler.PostManagedImmediateTimer(output, &Fire, &Discard);
+    } else {
+      std::ignore =
+          scheduler.After({}, [frame = Owner(this)] mutable { EnqueueResume(std::move(frame)); });
+    }
+  }
+
+ private:
+  struct Release final {
+    void operator()(IntegerFieldSleep* frame) const noexcept { std::destroy_at(frame); }
+  };
+  using Owner = std::unique_ptr<IntegerFieldSleep, Release>;
+
+  static IntegerFieldSleep& From(HeapObject& output) {
+    return *StorageAfter<IntegerFieldSleep>(*Heap::GetFuture(output));
+  }
+
+  static void Discard(HeapObject& output) noexcept { std::destroy_at(&From(output)); }
+  static void Fire(HeapObject& output) { EnqueueResume(Owner(&From(output))); }
+
+  static void EnqueueResume(Owner frame) {
+    auto& scheduler = frame->isolate_->scheduler();
+    scheduler.PostMicrotaskOnOwner([frame = std::move(frame)] { frame->Resume(); });
+  }
+
+  void Resume() const {
+    const auto& control = isolate_->native_control().state();
+    if (control.requests->load(std::memory_order_relaxed) != 0 ||
+        FoldedStackStatus(control) != ExecutionStatus::Returned) [[unlikely]] {
+      ResumeObserved();
+      return;
+    }
+    // 恢复时才读取捕获字段，期间触发的事件可以更新该值。
+    const auto value = Heap::LoadField(*references_[1].AsObject(), 0);
+    std::ignore = Heap::GetFuture(*references_[2].AsObject())->Complete(value);
+  }
+
+  [[clang::noinline]] void ResumeObserved() const {
+    NativeSuspendedFrame frame(*isolate_, {.entry = resume_, .instruction = position_.instruction},
+                               1, references_[0], position_.function, references_[2]);
+    const auto saved = EncodeNativeValue(references_[1]);
+    frame.ResumeSavedTimer(std::span(&saved, 1));
+  }
+
+  Isolate* isolate_;
+  NativeResumeEntry resume_;
+  TracePosition position_;
+  std::array<Value, 3> references_;
+  RootRange roots_;
+  SuspendedFrameRegistration registration_;
+};
 
 class FoldedAsyncFrame final {
  public:
@@ -465,7 +568,7 @@ std::expected<Value, ExecutionStatus> Suspend(NativeExecution& execution,
   const RootRange root(isolate.heap(), &output, 1, std::nullopt);
   auto suspended = std::make_shared<NativeSuspendedFrame>(
       isolate, point, capacity, execution.instance().state().front(), function, output);
-  suspended->Start(point.instruction, source, saved);
+  suspended->Suspend(point.instruction, source, saved);
   return output;
 }
 
@@ -546,6 +649,21 @@ extern "C" std::uint8_t vela_native_v1_async_call(NativeExecution* execution,
   for (std::size_t index = 0; index < decoded.size(); ++index) {
     decoded[index] = DecodeNativeValue(input[index]);
   }
+  if (state == AsyncOperation::TimerAfter || state == AsyncOperation::TimerPeriodic) {
+    const auto delay = decoded.front();
+    if (!delay.IsInteger()) {
+      return ToNativeStatus(ExecutionStatus::TypeError);
+    }
+    const auto publication =
+        result == nullptr ? TimerHandlePublication::Discard : TimerHandlePublication::Publish;
+    const auto timer =
+        ScheduleNativeTimer(execution->instance(), state,
+                            std::chrono::milliseconds(delay.AsInteger()), decoded[1], publication);
+    if (publication == TimerHandlePublication::Discard) {
+      return ToNativeStatus(timer ? ExecutionStatus::Returned : timer.error());
+    }
+    return StoreNativeResult(result, timer);
+  }
   const auto diagnostic = CompletionDiagnostic(*execution, state, decoded);
   if (IsAsyncStateOperation(state)) {
     return StoreNativeResult(result,
@@ -566,6 +684,20 @@ extern "C" std::uint8_t vela_native_v1_async_call(NativeExecution* execution,
   }
   return StoreNativeResult(result, ExecuteFutureOperation(execution->isolate(), std::move(call),
                                                           NativeFutureCallbacks(instance)));
+}
+
+extern "C" std::uint8_t vela_native_v1_schedule_cancelled_timer(NativeExecution* execution,
+                                                                const NativeValue* arguments) {
+  const auto input = std::span(arguments, AsyncArity(AsyncOperation::TimerAfter));
+  const auto delay = DecodeNativeValue(input.front());
+  if (!delay.IsInteger()) {
+    return ToNativeStatus(ExecutionStatus::TypeError);
+  }
+  const auto timer =
+      ScheduleNativeTimer(execution->instance(), AsyncOperation::TimerAfter,
+                          std::chrono::milliseconds(delay.AsInteger()), DecodeNativeValue(input[1]),
+                          TimerHandlePublication::CancelImmediately);
+  return ToNativeStatus(timer ? ExecutionStatus::Returned : timer.error());
 }
 
 extern "C" std::uint8_t vela_native_v1_async_error(NativeExecution* execution,
@@ -597,6 +729,53 @@ extern "C" std::uint8_t vela_native_v1_suspend(NativeExecution* execution,
   return StoreNativeResult(
       result, Suspend(*execution, function, {.entry = entry, .instruction = instruction},
                       DecodeNativeValue(*source), std::span(saved, count), capacity));
+}
+
+extern "C" std::uint8_t vela_native_v1_suspend_sleep(NativeExecution* execution,
+                                                     std::uint32_t function,
+                                                     NativeResumeEntry entry,
+                                                     std::uint32_t instruction,
+                                                     const NativeValue* saved,
+                                                     std::uint64_t count,
+                                                     NativeValue* result,
+                                                     std::uint64_t capacity) {
+  auto& isolate = execution->isolate();
+  const auto& type = AsyncResultType(*execution, function);
+  const auto* signature = type.signature;
+  const auto& payload = signature->result;
+  // 定时事件拥有续延及其根，整数结果在首次共享之前可留在 Future 对象内。
+  const auto output =
+      payload && payload->kind == ValueKind::Integer && !payload->nullable
+          ? AllocatedValue(isolate.heap().AllocateIntegerFuture(std::nullopt, signature))
+          : AllocateSuspensionResult(*execution, function);
+  if (!output) {
+    return ToNativeStatus(output.error());
+  }
+  const auto frame = std::make_shared<NativeSuspendedFrame>(
+      isolate, SuspensionPoint{.entry = entry, .instruction = instruction}, capacity,
+      execution->instance().state().front(), function, *output);
+  frame->SuspendUntilTimer(std::span(saved, count));
+  return StoreNativeResult(result, *output);
+}
+
+extern "C" std::uint8_t vela_native_v1_suspend_sleep_integer_field(NativeExecution* execution,
+                                                                   std::uint32_t function,
+                                                                   NativeResumeEntry entry,
+                                                                   std::uint32_t instruction,
+                                                                   HeapObject* capture,
+                                                                   NativeValue* result) {
+  auto& isolate = execution->isolate();
+  const auto* signature = AsyncResultType(*execution, function).signature;
+  auto* output =
+      isolate.heap().AllocateIntegerFuture(std::nullopt, signature, sizeof(IntegerFieldSleep));
+  if (output == nullptr) [[unlikely]] {
+    return ToNativeStatus(ExecutionStatus::OutOfMemory);
+  }
+  auto* frame = std::construct_at(
+      StorageAfter<IntegerFieldSleep>(*Heap::GetFuture(*output)), *execution, entry,
+      TracePosition{.function = function, .instruction = instruction}, *capture, *output);
+  frame->Start(*output);
+  return StoreNativeResult(result, Value::Object(output));
 }
 
 extern "C" std::uint8_t vela_native_v1_scalar_await_return(NativeExecution* execution,

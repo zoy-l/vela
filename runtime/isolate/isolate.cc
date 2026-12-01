@@ -69,6 +69,7 @@ Isolate::Isolate(std::size_t gc_threshold, GcScheduling scheduling) noexcept
       heap_(*this, gc_threshold, scheduling),
       native_dispatch_(*this) {
   scheduler_.reactivity_ = &reactivity_;
+  scheduler_.heap_ = &heap_;
   constexpr auto references = std::to_array({kErrorMessageField, kErrorCodeField});
   error_layout_ = CreateClassLayout(kErrorFieldCount, references);
   date_parts_layout_ = CreateClassLayout(kDatePartsFieldCount, {});

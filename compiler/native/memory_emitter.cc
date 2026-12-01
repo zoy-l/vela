@@ -24,12 +24,14 @@
 #include <llvm/IR/Module.h>
 
 #include "base/builtin.h"
+#include "base/callable.h"
 #include "base/declaration.h"
 #include "base/execution_status.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
+#include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
 #include "compiler/native/array_analysis.h"
@@ -412,6 +414,33 @@ void FunctionEmitter::EmitStructFieldAccess(const ir::Instruction& instruction,
   }
 }
 
+void FunctionEmitter::PlanCallableReceiverCaptures() {
+  const auto& code = source_.instructions;
+  const auto writes_receiver = [&](const ir::Instruction& instruction) {
+    return instruction.opcode == Opcode::SetField && instruction.index == 0 &&
+           source_.value_types[instruction.dst].kind == Kind::Function;
+  };
+  if (std::ranges::none_of(code, writes_receiver)) {
+    return;
+  }
+  const auto accesses = ir::AnalyzeRegisterAccesses(source_, program_.functions);
+  const auto flow = ir::AnalyzeRegisterFlow(source_, accesses);
+  callable_receiver_captures_.resize(source_.register_count, 1);
+  for (const auto& instruction : code) {
+    if (!writes_receiver(instruction)) {
+      continue;
+    }
+    const auto origin = flow.OriginDefinition(instruction.dst);
+    if (!origin || code[*origin].opcode != Opcode::NewInstance) {
+      continue;
+    }
+    const auto& target = program_.classes[code[*origin].index].callable;
+    if (target && target->mode != CallableMode::VirtualMethod) {
+      callable_receiver_captures_[instruction.dst] = 0;
+    }
+  }
+}
+
 void FunctionEmitter::EmitField(const ir::Instruction& instruction) {
   const auto reading = instruction.opcode == Opcode::GetField;
   if (instruction.inline_value) {
@@ -460,7 +489,8 @@ void FunctionEmitter::EmitField(const ir::Instruction& instruction) {
   }
   const auto address = FieldAddress(fields, *builder_.getInt32(slot), kind_offset);
   EmitFieldAccess(instruction, object, address, storage);
-  if (!reading && instruction.index == 0 && receiver.kind == Kind::Function) {
+  if (!reading && instruction.index == 0 && receiver.kind == Kind::Function &&
+      callable_receiver_captures_[instruction.dst] != 0) {
     auto helper =
         module_.getOrInsertFunction(runtime::kNativeCaptureReceiverSymbol, builder_.getInt8Ty(),
                                     builder_.getPtrTy(), builder_.getPtrTy());

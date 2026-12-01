@@ -373,13 +373,10 @@ std::expected<Value, ExecutionStatus> ExecuteComputation(Isolate& isolate,
   auto& heap = isolate.heap();
   auto& scheduler = isolate.scheduler();
   const auto first = argument(0);
-  const auto delayed = operation == AsyncOperation::Delayed ||
-                       operation == AsyncOperation::TimerAfter ||
-                       operation == AsyncOperation::TimerPeriodic;
+  const auto delayed = operation == AsyncOperation::Delayed;
 
   if (delayed && (!first.IsInteger() ||
-                  !FutureScheduler::CanSchedule(std::chrono::milliseconds(first.AsInteger())) ||
-                  (operation == AsyncOperation::TimerPeriodic && first.AsInteger() == 0))) {
+                  !FutureScheduler::CanSchedule(std::chrono::milliseconds(first.AsInteger())))) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
   const auto callable = argument(delayed ? 1 : 0);
@@ -390,20 +387,6 @@ std::expected<Value, ExecutionStatus> ExecuteComputation(Isolate& isolate,
   auto references = std::make_shared<std::vector<Value>>(1, callable);
   references->insert(references->end(), call.retained.begin(), call.retained.end());
   auto roots = std::make_shared<RootedValues>(heap, references);
-  if (operation == AsyncOperation::TimerAfter || operation == AsyncOperation::TimerPeriodic) {
-    auto* object = heap.AllocateTimer(Timer{});
-    if (object == nullptr) {
-      return std::unexpected(ExecutionStatus::OutOfMemory);
-    }
-    auto action = [callback = std::move(*callback), roots] {
-      static_cast<void>(callback.invoke({}));
-    };
-    const auto duration = std::chrono::milliseconds(first.AsInteger());
-    *Heap::GetTimer(*object) = operation == AsyncOperation::TimerAfter
-                                   ? scheduler.After(duration, std::move(action))
-                                   : scheduler.Periodic(duration, std::move(action));
-    return Value::Object(object);
-  }
   Future result(&scheduler);
   auto* object = heap.AllocateFuture(result);
   if (object == nullptr) {
@@ -563,8 +546,6 @@ std::expected<Value, ExecutionStatus> ExecuteFutureOperation(Isolate& isolate,
   switch (call.operation) {
     case AsyncOperation::Microtask:
     case AsyncOperation::Delayed:
-    case AsyncOperation::TimerAfter:
-    case AsyncOperation::TimerPeriodic:
       return ExecuteComputation(isolate, call, callbacks);
     case AsyncOperation::Wait:
     case AsyncOperation::Race:

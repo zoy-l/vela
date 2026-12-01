@@ -358,7 +358,11 @@ class Timer final {
 
  private:
   friend class FutureScheduler;
-  struct State final {
+  enum class Access : std::uint8_t { Shared, Scheduler };
+  struct State {
+    explicit State(absl::AnyInvocable<void()> action) : callback(std::move(action)) {}
+    explicit State(Access mode) : access(mode) {}
+
     static constexpr auto kNotQueued = std::numeric_limits<std::size_t>::max();
     std::mutex mutex;
     std::atomic_bool cancelled{false};
@@ -366,10 +370,34 @@ class Timer final {
     FutureScheduler* scheduler = nullptr;
     std::optional<ExecutionContext> context;
     std::shared_ptr<FutureTaskRun> run;
-    // 仅所属线程读写；取消在该线程按索引直接移除尚未触发的事件。
+    // 仅所属线程读写；索引指向 deadline heap 或零延时队列的绝对位置。
     std::size_t event_index = kNotQueued;
+    bool immediate = false;
+    const Access access = Access::Shared;
   };
-  static void Close(State& state) noexcept;
+  template <class Action>
+  struct OwnedState final : State {
+    template <class... Arguments>
+    explicit OwnedState(Access mode, Arguments&&... arguments)
+        : State(mode), action(std::in_place, std::forward<Arguments>(arguments)...) {
+      this->callback = [owned = std::unique_ptr<std::optional<Action>, Release>(&action)] {
+        (**owned)();
+      };
+    }
+
+    // 回调持有载荷的销毁权；即使句柄仍存活，取消和触发结束时也要释放根。
+    ~OwnedState() { this->callback = {}; }
+    OwnedState(const OwnedState&) = delete;
+    OwnedState& operator=(const OwnedState&) = delete;
+    OwnedState(OwnedState&&) = delete;
+    OwnedState& operator=(OwnedState&&) = delete;
+
+    struct Release final {
+      void operator()(std::optional<Action>* storage) const noexcept { storage->reset(); }
+    };
+    std::optional<Action> action;
+  };
+  static void Close(const std::shared_ptr<State>& owned) noexcept;
   explicit Timer(std::shared_ptr<State> state) : state_(std::move(state)) {}
   std::shared_ptr<State> state_;
 };
@@ -422,6 +450,29 @@ class FutureScheduler final {
   [[nodiscard]] Timer After(std::chrono::milliseconds delay, absl::AnyInvocable<void()> callback);
   [[nodiscard]] Timer Periodic(std::chrono::milliseconds interval,
                                absl::AnyInvocable<void()> callback);
+  template <class Action, class... Arguments>
+  [[nodiscard]] Timer ScheduleOwnedTimer(std::chrono::milliseconds delay,
+                                         std::chrono::milliseconds interval,
+                                         Arguments&&... arguments) {
+    return ScheduleTimer(delay, interval,
+                         std::make_shared<Timer::OwnedState<Action>>(
+                             Timer::Access::Shared, std::forward<Arguments>(arguments)...));
+  }
+  template <class Action, class... Arguments>
+  void PostOwnedTimer(std::chrono::milliseconds delay,
+                      std::chrono::milliseconds interval,
+                      Arguments&&... arguments) {
+    EnqueueTimer(delay, interval,
+                 std::make_shared<Timer::OwnedState<Action>>(
+                     Timer::Access::Scheduler, std::forward<Arguments>(arguments)...));
+  }
+  // 绑定堆的调度器可直接排队无运行归属或上下文的未发布回调。
+  [[nodiscard]] bool CanPostUnscopedTimer() const noexcept { return run_ == nullptr && !context_; }
+  using ManagedTimerAction = void (*)(HeapObject&);
+  using ManagedTimerDiscard = void (*)(HeapObject&) noexcept;
+  void PostManagedImmediateTimer(HeapObject& anchor,
+                                 ManagedTimerAction action,
+                                 ManagedTimerDiscard discard = nullptr);
   // 默认排空本轮微任务；pending 在每个执行单元之间限定调用者的完成边界。
   [[nodiscard]] FuturePumpStep PumpOne(FuturePumpMode mode = FuturePumpMode::AvailableWork,
                                        const std::function<bool()>& pending = {});
@@ -438,6 +489,7 @@ class FutureScheduler final {
   [[nodiscard]] std::weak_ptr<std::counting_semaphore<>> wakeup() const noexcept { return wakeup_; }
 
  private:
+  friend class Heap;
   friend class Isolate;
   friend struct ReactiveObserver;
   friend class ReactiveGraph;
@@ -454,24 +506,35 @@ class FutureScheduler final {
   void CloseObservations();
   absl::flat_hash_set<FutureObservation::State*> observations_;
   ReactiveContext* reactivity_ = nullptr;
+  Heap* heap_ = nullptr;
   ExternalResources external_resources_;
   std::atomic_size_t host_accesses_{0};
   void RetireCompletionEndpoint(std::uint64_t identity);
   std::uint64_t next_completion_identity_ = 0;
   absl::flat_hash_map<std::uint64_t, std::shared_ptr<FutureCompletionEndpoint::State>>
       completion_endpoints_;
-  struct Event final {
+  struct EventTime final {
     Clock::time_point deadline;
-    std::uint64_t sequence = 0;
+    std::uint64_t sequence;
+  };
+  struct Event final {
+    EventTime time;
     std::chrono::milliseconds interval{0};
     std::shared_ptr<Timer::State> state;
   };
+  struct ManagedTimer final {
+    EventTime time;
+    HeapObject* anchor = nullptr;
+    ManagedTimerAction action = nullptr;
+    ManagedTimerDiscard discard = nullptr;
+  };
   struct EventOrder final {
-    bool operator()(const Event& left, const Event& right) const noexcept {
+    bool operator()(const EventTime& left, const EventTime& right) const noexcept {
       return left.deadline != right.deadline ? left.deadline > right.deadline
                                              : left.sequence > right.sequence;
     }
   };
+  enum class TimerQueue : std::uint8_t { Empty, Deadline, Immediate, Managed };
 
   [[nodiscard]] bool HasReactiveWork() const noexcept;
   void DrainMicrotasks(const std::function<bool()>& pending);
@@ -480,10 +543,21 @@ class FutureScheduler final {
   }
   [[nodiscard]] Timer ScheduleTimer(std::chrono::milliseconds delay,
                                     std::chrono::milliseconds interval,
-                                    absl::AnyInvocable<void()> callback);
+                                    std::shared_ptr<Timer::State> state);
+  void EnqueueTimer(std::chrono::milliseconds delay,
+                    std::chrono::milliseconds interval,
+                    std::shared_ptr<Timer::State> state);
+  [[nodiscard]] EventTime NextEventTime(std::chrono::milliseconds delay);
   void Fire(Event event, const std::function<bool()>& pending);
+  void FireManagedTimer(const std::function<bool()>& pending);
+  [[nodiscard]] ManagedTimer TakeManagedTimer();
+  void TraceManagedTimers(Heap& heap) const noexcept;
   void PushEvent(Event event);
   [[nodiscard]] Event RemoveEvent(std::size_t index);
+  [[nodiscard]] Event RemoveImmediateEvent(std::size_t index);
+  void CompactImmediateEvents();
+  [[nodiscard]] TimerQueue NextTimerQueue() const noexcept;
+  void RemoveTimerEvent(const Timer::State& state);
   void ReorderEvent(std::size_t index) noexcept;
   void SwapEvents(std::size_t first, std::size_t second) noexcept;
   void NotifyUnhandledError(const Future& future, ::vela::runtime::Value error);
@@ -507,6 +581,13 @@ class FutureScheduler final {
     std::size_t count = 1;
   };
   void ExecuteTask(Task task);
+  void ExecuteAction(const std::optional<ExecutionContext>& context,
+                     std::shared_ptr<FutureTaskRun> task_run,
+                     absl::AnyInvocable<void()>& action);
+  [[nodiscard]] FuturePumpStep PumpNext(FuturePumpMode mode, const std::function<bool()>& pending);
+  // 等待或移除已取消事件后没有执行结果，需要重新选择事件。
+  [[nodiscard]] std::optional<FuturePumpStep> PumpDeadline(FuturePumpMode mode,
+                                                           const std::function<bool()>& pending);
   void EnqueueObservedErrorCheckpoints(std::uint32_t count);
   void PostErrorCheckpoint(Task task);
   void DrainCheckpoint(const std::function<bool()>& pending);
@@ -522,6 +603,11 @@ class FutureScheduler final {
   std::deque<Task> microtasks_;
   bool has_microtask_boundary_ = false;
   std::deque<Checkpoint> checkpoints_;
+  std::deque<Event> immediate_events_;
+  std::size_t first_immediate_index_ = 0;
+  std::size_t live_immediate_events_ = 0;
+  std::vector<ManagedTimer> managed_timers_;
+  std::size_t first_managed_timer_ = 0;
   std::vector<Event> events_;
   std::uint64_t next_sequence_ = 0;
   ErrorCallback unhandled_error_handler_;

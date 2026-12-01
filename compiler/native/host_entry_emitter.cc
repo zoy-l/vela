@@ -82,6 +82,10 @@ bool HasPrimitiveFieldWrite(const ClassIndex& classes,
     return false;
   }
   const auto& fields = found->second->field_types;
+  if (found->second->kind == ir::Class::Kind::CaptureCell) {
+    // Cell 的物理布局共用；写入类型来自当前绑定而非 Cell 布局中的占位类型。
+    return receiver.name == ir::kCaptureCellName && instruction.index < fields.size();
+  }
   return instruction.index < fields.size() && IsPrimitive(fields[instruction.index]);
 }
 
@@ -119,7 +123,7 @@ bool IsCandidate(const ClassIndex& classes, const ir::Function& function) {
   });
 }
 
-bool IsHostRoot(const ir::Function& function) {
+bool IsArrayHostRoot(const ir::Function& function) {
   if (!function.is_exported || function.parameter_count != 1 || !function.signature ||
       function.signature->hidden_parameters != 0 || function.signature->parameters.size() != 1) {
     return false;
@@ -127,6 +131,23 @@ bool IsHostRoot(const ir::Function& function) {
   const auto& parameter = function.signature->parameters.front();
   const auto& type = function.value_types.front();
   return !parameter.optional && !parameter.rest && type.kind == Kind::Array && !type.nullable;
+}
+
+bool IsNullaryClosureHostRoot(const ir::Function& function) {
+  const auto& signature = function.signature;
+  if (!signature || signature->hidden_parameters != 1 || !signature->parameters.empty() ||
+      function.parameter_count != 1 || function.return_type.kind != Kind::Void ||
+      function.value_types.front().kind != Kind::Function) {
+    return false;
+  }
+  // 定时器同步闭包只有本身的直线体；不能移除内部调用或回边的控制安全点。
+  return std::ranges::none_of(function.instructions, [](const auto& instruction) {
+    return instruction.opcode == Opcode::Call || IsJumpOpcode(instruction.opcode);
+  });
+}
+
+bool IsHostRoot(const ir::Function& function) {
+  return IsArrayHostRoot(function) || IsNullaryClosureHostRoot(function);
 }
 
 llvm::Value* Address(Builder& builder, llvm::Value* pointer, std::size_t offset) {
@@ -512,7 +533,7 @@ HostEntryPlan DeclareHostEntries(llvm::Module& module,
       generated.host_entry = llvm::Function::Create(host_type, llvm::GlobalValue::InternalLinkage,
                                                     generated.entry->getName() + "_host", module);
       generated.host_entry->addFnAttr(kNativeArrayReductionCandidateAttribute);
-      if (module.getTargetTriple().getArch() == llvm::Triple::x86_64) {
+      if (IsArrayHostRoot(source) && module.getTargetTriple().getArch() == llvm::Triple::x86_64) {
         generated.host_wide_entry =
             llvm::Function::Create(host_type, llvm::GlobalValue::InternalLinkage,
                                    generated.entry->getName() + "_host_v4", module);

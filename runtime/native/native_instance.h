@@ -63,6 +63,8 @@ class NativeInstance final {
   Instantiate(Isolate& isolate, std::shared_ptr<const NativeImage> image);
   // 借用对象图中的程序状态；只在当前执行作用域内保根，不建立永久任务根。
   [[nodiscard]] static NativeInstance Borrow(HeapObject& state);
+  // 调用者的根覆盖这次借用及从它发起的所有调用。
+  [[nodiscard]] static NativeInstance BorrowRooted(HeapObject& state) noexcept;
   ~NativeInstance() = default;
   NativeInstance(const NativeInstance&) = delete;
   NativeInstance& operator=(const NativeInstance&) = delete;
@@ -93,6 +95,7 @@ class NativeInstance final {
   NativeInstance(NativeProgramState& data,
                  Value anchor,
                  std::optional<ExternalResourceKind> root_owner);
+  NativeInstance(NativeProgramState& data, Value anchor) noexcept;
   [[nodiscard]] static std::expected<std::unique_ptr<NativeInstance>, NativeInstantiationError>
   Instantiate(Isolate& isolate,
               const NativeImage& image,

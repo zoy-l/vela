@@ -44,9 +44,9 @@ TEST(ReactiveSourceTest, TypedDependencyRecordsTraceTheirSourceAndReleaseTheWeak
     const DeclarationId declaration{.value = 17};
     const auto source = context.ObserveSource(*owner.AsObject(), declaration);
     ASSERT_TRUE(source);
-    retained = Value::Object(heap.AllocateReactiveDependency(*owner.AsObject(), **source,
-                                                             (*source)->stamp.version, kSeen,
-                                                             ReactiveDependencyKind::Signal));
+    retained = Value::Object(
+        heap.AllocateReactiveDependency(*owner.AsObject(), **source, (*source)->stamp.version,
+                                        ReactiveDependencyKind::Signal, kSeen));
     ASSERT_NE(retained.AsObject(), nullptr);
     heap.WriteRootBarrier(std::span(&retained, 1));
     const auto& dependency = reactive_internal::Dependency(*retained.AsObject());
@@ -217,7 +217,8 @@ TEST(ReactiveSourceTest,
     ASSERT_TRUE(source);
     auto* record = *source;
     identity = record->stamp.identity;
-    std::array<Value, 128> owners;
+    constexpr std::size_t kOwnerCount = 128;
+    std::array<Value, kOwnerCount> owners;
     const RootRange owners_root(heap, owners.data(), owners.size());
     const auto* layout = isolate.CreateClassLayout(0, {});
     for (std::size_t index = 0; index < owners.size(); ++index) {
@@ -295,13 +296,14 @@ TEST(ReactiveSourceTest, OwnerSlotsRemainStableAcrossRetirementReuseAndDirectory
   auto& context = isolate.reactivity();
   const auto* layout = isolate.CreateClassLayout(0, {});
   constexpr std::size_t kOwnerCount = 64;
+  const DeclarationId declaration{.value = 42};
   std::array<Value, kOwnerCount> owners;
   std::array<ReactiveVersion, kOwnerCount> versions;
   const RootRange roots(heap, owners.data(), owners.size());
   for (std::size_t index = 0; index < owners.size(); ++index) {
     owners[index] = Value::Object(heap.AllocateInstance(*layout));
     ASSERT_NE(owners[index].AsObject(), nullptr);
-    const auto version = context.ObserveSource(*owners[index].AsObject(), {.value = 42});
+    const auto version = context.ObserveSource(*owners[index].AsObject(), declaration);
     ASSERT_TRUE(version);
     versions[index] = (*version)->stamp;
   }
@@ -317,15 +319,15 @@ TEST(ReactiveSourceTest, OwnerSlotsRemainStableAcrossRetirementReuseAndDirectory
     replacement = Value::Object(heap.AllocateInstance(*layout));
     ASSERT_NE(replacement.AsObject(), nullptr);
     auto& object = *replacement.AsObject();
-    const auto source = context.ObserveSource(object, {.value = 42});
+    const auto source = context.ObserveSource(object, declaration);
     ASSERT_TRUE(source);
     EXPECT_GT((*source)->stamp.identity, versions.back().identity);
-    context.SourceChanged(object, {.value = 42});
+    context.SourceChanged(object, declaration);
     EXPECT_EQ((*source)->stamp.version, 1U);
   }
-  EXPECT_EQ(context.source_owner_count(), owners.size() / 2 + replacements.size());
+  EXPECT_EQ(context.source_owner_count(), (owners.size() / 2) + replacements.size());
   for (std::size_t index = 1; index < owners.size(); index += 2) {
-    EXPECT_EQ(context.SourceVersion(*owners[index].AsObject(), {.value = 42}), versions[index]);
+    EXPECT_EQ(context.SourceVersion(*owners[index].AsObject(), declaration), versions[index]);
   }
 }
 
@@ -367,6 +369,8 @@ TEST(ReactiveSourceTest, FieldRecordsStayStableAcrossSortedInsertionGrowthFailur
 }
 
 TEST(ReactiveSourceTest, OwnerHandlesSurviveReloadableFieldStorageMigration) {
+  constexpr DeclarationId kFirstField{.value = 11};
+  constexpr DeclarationId kSecondField{.value = 22};
   Isolate isolate;
   auto& heap = isolate.heap();
   auto& context = isolate.reactivity();
@@ -375,16 +379,16 @@ TEST(ReactiveSourceTest, OwnerHandlesSurviveReloadableFieldStorageMigration) {
   ClassLayoutOptions options;
   options.nominal = nominal;
   options.storage = ClassStorage::Reloadable;
-  options.field_declarations = {{11}, {22}};
+  options.field_declarations = {kFirstField, kSecondField};
   const auto* layout = isolate.CreateClassLayout(2, {}, options);
   const auto value = Value::Object(heap.AllocateInstance(*layout));
   ASSERT_NE(value.AsObject(), nullptr);
   const RootRange root(heap, &value, 1);
   auto& owner = *value.AsObject();
   ASSERT_TRUE(heap.SetField(owner, 0, Value::Integer(42)));
-  const auto source = context.ObserveSource(owner, {.value = 11});
+  const auto source = context.ObserveSource(owner, kFirstField);
   ASSERT_TRUE(source);
-  context.SourceChanged(owner, {.value = 11});
+  context.SourceChanged(owner, kFirstField);
   const auto previous = (*source)->stamp;
   options.field_declarations.resize(1);
   const auto* replacement = isolate.CreateClassLayout(1, {}, options);
@@ -393,8 +397,8 @@ TEST(ReactiveSourceTest, OwnerHandlesSurviveReloadableFieldStorageMigration) {
   (*migration)->Commit();
   heap.Collect();
   EXPECT_EQ(Heap::LoadField(owner, 0).AsInteger(), 42);
-  EXPECT_EQ(context.SourceVersion(owner, {.value = 11}), previous);
-  context.SourceChanged(owner, {.value = 11});
+  EXPECT_EQ(context.SourceVersion(owner, kFirstField), previous);
+  context.SourceChanged(owner, kFirstField);
   EXPECT_EQ((*source)->stamp.identity, previous.identity);
   EXPECT_EQ((*source)->stamp.version, previous.version + 1);
 }

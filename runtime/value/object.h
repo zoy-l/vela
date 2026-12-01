@@ -380,11 +380,11 @@ struct HeapObject final {
     return static_cast<const TypeSignature*>(std::bit_cast<const void*>(type_metadata));
   }
   // native_payload：reloadable Instance 持有 InstanceStorage；native callable 借用
-  // NativeProgram 对象；Timer、CancellationToken 分别拥有对应句柄；
+  // NativeProgram 对象；CancellationToken 拥有对应句柄；
   // ValueSlots 拥有 Value 数组；NativeProgram 拥有 NativeProgramState；ByteData 借用
   // 其保根 ByteArray 中的固定字节地址；ReactiveDependency 借用稳定源记录。
   // 其他 kind 不使用。
-  // Future/Completer 的内部句柄位于对象头之后；实例字段块与 callable 环境互斥。
+  // Future、Completer 和 Timer 的内部句柄位于对象头之后；实例字段块与 callable 环境互斥。
   // Heap 按 kind 追踪引用并销毁其拥有的存储。
   void SetNativePayload(void* payload) noexcept { SetTypeMetadata(payload); }
   [[nodiscard]] void* native_payload() const noexcept {

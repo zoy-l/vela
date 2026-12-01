@@ -500,6 +500,13 @@ NativeInstance::NativeInstance(NativeProgramState& data,
   return {Heap::NativeProgram(state), Value::Object(&state), std::nullopt};
 }
 
+NativeInstance::NativeInstance(NativeProgramState& data, Value anchor) noexcept
+    : data_(&data), anchor_(anchor), anchor_root_(std::nullopt) {}
+
+NativeInstance NativeInstance::BorrowRooted(HeapObject& state) noexcept {
+  return {Heap::NativeProgram(state), Value::Object(&state)};
+}
+
 std::expected<Value, ExecutionStatus> NativeInstance::InitializeGlobal(NativeExecution& execution,
                                                                        std::size_t index) {
   auto& state = data_->global_state(index);

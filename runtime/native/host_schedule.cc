@@ -1,6 +1,5 @@
 #include <vela/async.h>
 
-#include <array>
 #include <chrono>
 #include <expected>
 
@@ -11,7 +10,6 @@
 #include "base/async_operation.h"
 #include "base/execution_status.h"
 #include "runtime/async/future.h"
-#include "runtime/async/future_composition.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/handle_access.h"
@@ -74,19 +72,11 @@ Result<Local<Timer>> ScheduleTimer(HandleScope& scope,
   }
   auto instance =
       runtime::NativeInstance::Borrow(*runtime::Heap::NativeEnvironment(*callable->AsObject()));
-  const std::array arguments{runtime::Value::Integer(delay.count()), *callable};
   return internal::ReceiveHostValue<Timer>(scope, [&](runtime::Value& output) -> Result<void> {
-    const auto result = runtime::ExecuteFutureOperation(
-        isolate,
-        {
-            .operation = mode == TimerMode::Once ? AsyncOperation::TimerAfter
-                                                 : AsyncOperation::TimerPeriodic,
-            .values = arguments,
-            .retained = instance.state(),
-            .type_error = {},
-            .timeout_error = {},
-        },
-        runtime::NativeFutureCallbacks(instance));
+    const auto operation =
+        mode == TimerMode::Once ? AsyncOperation::TimerAfter : AsyncOperation::TimerPeriodic;
+    const auto result = runtime::ScheduleNativeTimer(instance, operation, delay, *callable,
+                                                     runtime::TimerHandlePublication::Publish);
     if (!result) {
       return std::unexpected(Error::FromStatus(result.error()));
     }

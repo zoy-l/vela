@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "base/execution_status.h"
 #include "base/layout_description.h"
@@ -40,7 +41,7 @@ using Kind = SourceType::Kind;
 using Builder = llvm::IRBuilder<>;
 
 inline constexpr std::uint64_t kMaximumNativeStackBytes = 4096;
-inline constexpr char kClosedNullaryDispatchSymbol[] = "vela.closed.nullary.dispatch";
+inline constexpr std::string_view kClosedNullaryDispatchSymbol = "vela.closed.nullary.dispatch";
 
 // 叶入口的参数顺序为 execution、源参数、depth、可选递归 budget、result。
 struct LeafEntryLayout final {

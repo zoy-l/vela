@@ -14,7 +14,8 @@ struct NativeStackSegment;
 struct NativeHostContext;
 class NativeExecution;
 using NativeStackEntry = std::uint8_t (*)(void*) noexcept;
-using NativeStackContinuation = std::uint8_t (*)(void*, void*) noexcept;
+using NativeStackContinuation = std::uint8_t (*)(void*, NativeExecution*) noexcept;
+using NativeHostStackContinuation = std::uint8_t (*)(void*, NativeHostContext*) noexcept;
 
 // 为异常构造、宿主返回和展开保留栈空间；生成代码在每次原生入口检查同一边界。
 inline constexpr std::size_t kNativeStackReserveBytes = std::size_t{64} * 1024;
@@ -81,7 +82,7 @@ extern "C" std::uint8_t vela_native_v1_grow_stack(NativeExecution* execution,
                                                   NativeStackContinuation entry,
                                                   void* argument) noexcept;
 extern "C" std::uint8_t vela_native_v1_grow_host_stack(NativeHostContext* context,
-                                                       NativeStackContinuation entry,
+                                                       NativeHostStackContinuation entry,
                                                        void* argument) noexcept;
 extern "C" std::uint8_t vela_native_v1_grow_callback_stack(const NativeControlState* control,
                                                            NativeStackEntry entry,

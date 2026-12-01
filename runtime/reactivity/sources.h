@@ -48,12 +48,12 @@ class ReactiveSources final {
   [[nodiscard]] ReactiveSourceRecord* FindSource(const HeapObject& owner,
                                                  DeclarationId declaration) const noexcept;
   // 未被观察的源不建立记录；成功写入后的版本推进和注销不分配。
-  void Advance(const HeapObject& owner, DeclarationId declaration) noexcept;
+  void Advance(const HeapObject& owner, DeclarationId declaration) const noexcept;
   void Forget(const HeapObject& owner) noexcept;
   [[nodiscard]] ReactiveEdge* Subscribers(const HeapObject& owner,
                                           DeclarationId declaration) const noexcept;
-  void Link(ReactiveEdge& edge) noexcept;
-  void Unlink(ReactiveEdge& edge) noexcept;
+  static void Link(ReactiveEdge& edge) noexcept;
+  static void Unlink(ReactiveEdge& edge) noexcept;
 
   [[nodiscard]] std::size_t owner_count() const noexcept { return size_; }
 
@@ -77,7 +77,7 @@ class ReactiveSources final {
       HeapObject& owner,
       DeclarationId declaration) noexcept;
   void ReleaseOwner(Owner& owner) noexcept;
-  [[nodiscard]] ReactiveSourceRecord& EdgeSource(const ReactiveEdge& edge) noexcept;
+  [[nodiscard]] static ReactiveSourceRecord& EdgeSource(const ReactiveEdge& edge) noexcept;
 
   Heap* heap_;
   Entry* entries_ = nullptr;

@@ -18,6 +18,9 @@ namespace vela::runtime::reactive_internal {
 // 身份索引保活记录及 owner；其余链只借用非移动地址。GC 清扫前由弱图解除
 // 所有不可达消费者的反向边，不能让它们借用已经释放的前向记录。
 struct DependencyStorage final {
+  DependencyStorage(HeapObject& source_owner, std::uint64_t observed_version) noexcept
+      : owner(&source_owner), version(observed_version) {}
+
   HeapObject* owner;
   std::uint64_t version;
   HeapObject* next = nullptr;

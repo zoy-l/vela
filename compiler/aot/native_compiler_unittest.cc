@@ -903,7 +903,10 @@ export func replaced(select: bool): void {
   std::optional<std::size_t> wrapper_index;
   std::optional<std::size_t> callback_index;
   for (const auto& [name, expected] : std::array{
-           std::pair{"known", true}, std::pair{"unknown", false}, std::pair{"replaced", false}}) {
+           std::pair{"known", true},
+           std::pair{"unknown", false},
+           std::pair{"replaced", false},
+       }) {
     const auto function = std::ranges::find(program.functions, name, &ir::Function::name);
     ASSERT_NE(function, program.functions.end());
     const auto index = static_cast<std::size_t>(function - program.functions.begin());

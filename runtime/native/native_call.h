@@ -1,11 +1,13 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
 #include <span>
 
+#include "base/async_operation.h"
 #include "base/callable.h"
 #include "base/execution_status.h"
 #include "runtime/async/future_composition.h"
@@ -145,6 +147,15 @@ extern "C" std::uint8_t vela_native_v3_capture_receiver(NativeExecution* executi
 
 // 仅捕获 Isolate 与代码身份；回调的实例状态由 callable 的 managed 边保留。
 [[nodiscard]] FutureCallbacks NativeFutureCallbacks(const NativeInstance& instance);
+enum class TimerHandlePublication : std::uint8_t { Publish, Discard, CancelImmediately };
+extern "C" std::uint8_t vela_native_v1_post_immediate_timer(NativeExecution* execution,
+                                                            HeapObject* callable);
+[[nodiscard]] std::expected<Value, ExecutionStatus> ScheduleNativeTimer(
+    const NativeInstance& instance,
+    AsyncOperation operation,
+    std::chrono::milliseconds duration,
+    Value callable,
+    TimerHandlePublication publication);
 
 struct NativeResolvedCallable final {
   HeapObject* state = nullptr;

@@ -246,7 +246,7 @@ class Heap final {
   [[nodiscard]] HeapObject* AllocateCompleter(Future future) noexcept;
   [[nodiscard]] static Future* GetCompleter(HeapObject& object) noexcept;
   [[nodiscard]] HeapObject* AllocateTimer(Timer timer) noexcept;
-  [[nodiscard]] static Timer* GetTimer(const HeapObject& object) noexcept;
+  [[nodiscard]] static Timer* GetTimer(HeapObject& object) noexcept;
   [[nodiscard]] HeapObject* AllocateCancellationToken(CancellationToken token) noexcept;
   [[nodiscard]] static CancellationToken* GetCancellationToken(const HeapObject& object) noexcept;
   // 异构全局槽属于 GC 对象，不作为脚本数组或 dynamic 类型暴露。
@@ -265,8 +265,8 @@ class Heap final {
   [[nodiscard]] HeapObject* AllocateReactiveDependency(HeapObject& owner,
                                                        ReactiveSourceRecord& source,
                                                        std::uint64_t version,
-                                                       std::uint64_t epoch,
-                                                       ReactiveDependencyKind kind) noexcept;
+                                                       ReactiveDependencyKind kind,
+                                                       std::uint64_t epoch) noexcept;
   // 仅用于尚未发布的列表字面量填充，不授予任何脚本可调用的修改入口。
   [[nodiscard]] std::expected<void, ArrayAccessError>
   InitializeReactiveListElement(HeapObject& list, std::uint32_t index, Value value) noexcept;
@@ -552,6 +552,7 @@ class Heap final {
   void MarkRegExp(HeapObject& object) noexcept;
   static void ReleaseRegExp(HeapObject& object) noexcept;
   friend class RootRange;
+  friend class FutureScheduler;
   friend class LocalHandleStack;
   friend class NativeMaterialization;
   friend class Future;

@@ -42,7 +42,8 @@ inline constexpr std::string_view kNativeAsyncErrorSymbol = "vela_native_v1_asyn
 inline constexpr std::string_view kNativeAsyncReturnSymbol = "vela_native_v1_async_return";
 inline constexpr std::string_view kNativeBuiltinSymbol = "vela_native_v1_builtin";
 inline constexpr std::string_view kNativeNumericParseSymbol = "vela_native_v1_numeric_parse";
-inline constexpr std::string_view kNativeStringCodePointsSymbol = "vela_native_v1_string_code_points";
+inline constexpr std::string_view kNativeStringCodePointsSymbol =
+    "vela_native_v1_string_code_points";
 inline constexpr std::string_view kNativeStringByteOffsetSymbol =
     "vela_native_v1_string_byte_offset";
 inline constexpr std::string_view kNativeStringSliceBytesSymbol =
@@ -88,11 +89,19 @@ inline constexpr std::string_view kNativeReleaseHostHandlesSymbol =
 inline constexpr std::string_view kNativeBorrowStringViewSymbol =
     "vela_native_v1_borrow_string_view";
 inline constexpr std::string_view kNativeSleepSymbol = "vela_native_v1_sleep";
+inline constexpr std::string_view kNativePostImmediateTimerSymbol =
+    "vela_native_v1_post_immediate_timer";
+inline constexpr std::string_view kNativeScheduleCancelledTimerSymbol =
+    "vela_native_v1_schedule_cancelled_timer";
 inline constexpr std::string_view kNativeSuspendSymbol = "vela_native_v1_suspend";
+inline constexpr std::string_view kNativeSuspendSleepSymbol = "vela_native_v1_suspend_sleep";
+inline constexpr std::string_view kNativeSuspendSleepIntegerFieldSymbol =
+    "vela_native_v1_suspend_sleep_integer_field";
 inline constexpr std::string_view kNativeScalarAwaitReturnSymbol =
     "vela_native_v1_scalar_await_return";
 inline constexpr std::string_view kNativeFoldedAsyncSymbol = "vela_native_v1_folded_async";
-inline constexpr std::string_view kNativeFoldedTimerAsyncSymbol = "vela_native_v1_folded_timer_async";
+inline constexpr std::string_view kNativeFoldedTimerAsyncSymbol =
+    "vela_native_v1_folded_timer_async";
 inline constexpr std::string_view kNativeThrowSymbol = "vela_native_v1_throw";
 inline constexpr std::string_view kNativeTypeTestSymbol = "vela_native_v1_type_test";
 inline constexpr std::string_view kNativeWriteBarrierSymbol = "vela_native_v1_write_barrier";

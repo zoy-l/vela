@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/declaration.h"
 #include "base/execution_status.h"
 #include "base/reactivity.h"
 #include "runtime/heap/intrusive_link_internal.h"
@@ -20,6 +21,7 @@
 #include "runtime/reactivity/sources.h"
 #include "runtime/reactivity/storage.h"
 #include "runtime/value/object.h"
+#include "runtime/value/value.h"
 
 namespace vela::runtime {
 namespace {
@@ -107,7 +109,7 @@ std::expected<void, ExecutionStatus> ReactiveGraph::AddEdge(ReactiveObserver& no
   edge->record = &record;
   edge->activation = activation_;
   edge->computed = computed;
-  isolate_->reactivity().sources_->Link(*edge);
+  ReactiveSources::Link(*edge);
   ++node.dependency_count;
   dependency.active_edge = edge;
   ++edge_count_;
@@ -221,7 +223,7 @@ void ReactiveGraph::RemoveEdge(ReactiveEdge& edge) noexcept {
       upstream->cycle_checked = cycle_revision_;
     }
   }
-  isolate_->reactivity().sources_->Unlink(edge);
+  ReactiveSources::Unlink(edge);
   --edge.consumer->dependency_count;
   Dependency(*edge.record).active_edge = nullptr;
   auto& heap = isolate_->heap();
