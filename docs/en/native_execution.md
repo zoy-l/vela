@@ -26,6 +26,15 @@ reloadable tier retains baseline recovery entries and state needed for
 deoptimization. `NativeOptimization::Release` selects LLVM optimization
 independently of the tier; baseline does not mean unoptimized machine code.
 
+`jit::CompileOptions::jobs` controls compiler concurrency. Its default `0` selects
+workers from the IR workload and physical core count. `1` selects one worker.
+Whole-module Release compilation optimizes LLVM partitions in independent
+contexts, merges them and emits one object. External eager compilation sends a
+function batch to the compiler process, which optimizes and emits independent
+objects concurrently. Code publication follows successful compilation and linking.
+The `progress` callback receives serialized stage timings and partition or function
+completion counts. `run`, `debug` and `dev` print these events to stderr by default.
+
 Compilation failures remain explicit failures of that request. Shared runtime
 objects do not provide an alternative execution backend.
 

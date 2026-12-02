@@ -20,6 +20,7 @@
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/tooling/documentation/builtin_documentation.h"
 #include "compiler/tooling/documentation/documentation.h"
+#include "compiler/tooling/parameter_list.h"
 #include "compiler/tooling/semantic/semantic_syntax.h"
 
 namespace vela::tooling {
@@ -50,15 +51,6 @@ const Expression* ConstructorDefault(const frontend::ClassDescriptor& owner, std
     return initial;
   }
   return binding.field->declaration->initializer.get();
-}
-
-void AppendConstructorParameter(std::string& text, std::string_view name, std::string_view type) {
-  if (text.back() != '(') {
-    text += ", ";
-  }
-  text += name;
-  text += ": ";
-  text += type;
 }
 
 std::string TypeText(const TypeName& type) {
@@ -463,37 +455,39 @@ std::string SemanticIndex::ConstructorParameters(const frontend::Class& declarat
       declaration.constructor->visibility == frontend::Visibility::Private) {
     text += frontend::kPrivateNamePrefix;
   }
-  text += "constructor(";
+  text += "constructor";
+  ParameterList parameters;
   if (checked != nullptr) {
     const auto& constructor = checked->constructor;
     for (std::size_t index = 0; index < constructor.parameters.size(); ++index) {
       const auto& parameter = constructor.parameters[index];
-      AppendConstructorParameter(text, parameter.name, DisplayType(parameter.type));
+      std::string default_value;
       if (constructor.optional_parameters.contains(parameter.name)) {
         const auto* initial = ConstructorDefault(*checked, index);
-        text += " = ";
-        text += initial != nullptr ? DefaultValue(*initial) : "…";
+        default_value = initial != nullptr ? DefaultValue(*initial) : "…";
       }
+      parameters.Add(parameter.name, DisplayType(parameter.type), {.default_value = default_value});
     }
-    return text + ");";
+    return text + parameters.ToString() + ';';
   }
   if (declaration.constructor_kind == frontend::ConstructorKind::Explicit) {
     for (const auto& parameter : declaration.constructor->parameters) {
-      AppendConstructorParameter(text, parameter.name, TypeText(parameter.type));
+      parameters.Add(parameter.name, TypeText(parameter.type), {.default_value = {}});
     }
-    return text + ");";
+    return text + parameters.ToString() + ';';
   }
   for (const auto& field : declaration.fields) {
     if (!declaration.IsConstructorField(field)) {
       continue;
     }
-    AppendConstructorParameter(text, field.name, TypeText(field.type));
+    std::string default_value;
     if (field.initializer) {
-      text += " = " + DefaultValue(*field.initializer);
+      default_value = DefaultValue(*field.initializer);
     }
+    parameters.Add(field.name, TypeText(field.type), {.default_value = default_value});
   }
 
-  return text + ");";
+  return text + parameters.ToString() + ';';
 }
 
 }  // namespace vela::tooling

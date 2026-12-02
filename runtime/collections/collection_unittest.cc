@@ -571,21 +571,26 @@ TEST(CollectionTest, NestedStructMembershipSharesBoxedAndBorrowedHashState) {
   auto& heap = isolate.heap();
   const auto* inner = isolate.CreateClassLayout(
       1, std::array<std::uint32_t, 0>{},
-      {.callable = {},
-       .interfaces = {},
-       .nominal = isolate.CreateNominalType(
-           {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
-       .field_declarations = {},
-       .value_slots = {InlineSlotKind::Double}});
+      {
+          .callable = {},
+          .interfaces = {},
+          .nominal = isolate.CreateNominalType(
+              {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
+          .field_declarations = {},
+          .value_slots = {InlineSlotKind::Double},
+      });
   const auto* outer = isolate.CreateClassLayout(
       2, std::array<std::uint32_t, 1>{0},
-      {.callable = {},
-       .interfaces = {},
-       .nominal = isolate.CreateNominalType(
-           {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
-       .field_declarations = {},
-       .value_slots = {InlineSlotKind::Dynamic, InlineSlotKind::Integer}});
-  std::array<Value, 5> values;
+      {
+          .callable = {},
+          .interfaces = {},
+          .nominal = isolate.CreateNominalType(
+              {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
+          .field_declarations = {},
+          .value_slots = {InlineSlotKind::Dynamic, InlineSlotKind::Integer},
+      });
+  constexpr std::size_t kCollectionSlot = 4;
+  std::array<Value, kCollectionSlot + 1> values;
   const RootRange roots(heap, values.data(), values.size());
   const auto nan = std::numeric_limits<double>::quiet_NaN();
   values[0] = Value::Object(heap.AllocateInstance(*inner));
@@ -594,7 +599,7 @@ TEST(CollectionTest, NestedStructMembershipSharesBoxedAndBorrowedHashState) {
   values[1] = Value::Object(heap.AllocateInstance(*inner));
   ASSERT_NE(values[1].AsObject(), nullptr);
   ASSERT_TRUE(heap.SetField(*values[1].AsObject(), 0, Value::Double(-nan)));
-  for (std::size_t index = 2; index < 4; ++index) {
+  for (std::size_t index = 2; index < kCollectionSlot; ++index) {
     values[index] = Value::Object(heap.AllocateInstance(*outer));
     ASSERT_NE(values[index].AsObject(), nullptr);
     ASSERT_TRUE(heap.SetField(*values[index].AsObject(), 0, values[index - 2]));
@@ -607,9 +612,9 @@ TEST(CollectionTest, NestedStructMembershipSharesBoxedAndBorrowedHashState) {
            {.category = TypeConstraint::Category::Dynamic},
        })) {
     const auto* layout = isolate.CreateCollectionLayout({.keys = {.element = key_type}});
-    values[4] = Value::Object(heap.AllocateCollection(*layout));
-    ASSERT_NE(values[4].AsObject(), nullptr);
-    auto& collection = *values[4].AsObject();
+    values[kCollectionSlot] = Value::Object(heap.AllocateCollection(*layout));
+    ASSERT_NE(values[kCollectionSlot].AsObject(), nullptr);
+    auto& collection = *values[kCollectionSlot].AsObject();
     ASSERT_EQ(heap.InsertCollection(collection, values[2]), Insertion::Inserted);
     heap.Collect();
     const std::array fields{values[1], Value::Integer(42)};

@@ -91,8 +91,8 @@ class Reachability final {
   void VisitSource(const frontend::TypeDescriptor& type, TypeExposure exposure);
   void VisitMember(const MemberDefinition& member, TypeExposure exposure);
   void MarkDynamic();
-  void PruneClasses(ir::Program& program) const;
-  void PruneSelectors(ir::Program& program) const;
+  std::vector<std::uint32_t> PruneClasses(ir::Program& program) const;
+  std::vector<std::uint32_t> PruneSelectors(ir::Program& program) const;
   void RemapClasses(ir::Program& program, std::span<const std::uint32_t> mapping) const;
   std::vector<std::uint32_t> PruneJSONPlans(ir::Program& program,
                                             std::span<const std::uint32_t> functions) const;
@@ -502,16 +502,6 @@ void RemapClassReferences(ir::Program& program, std::span<const std::uint32_t> m
       type.index = mapping[type.index];
     }
   });
-  for (auto& function : program.functions) {
-    for (auto& instruction : function.instructions) {
-      if (instruction.opcode == Opcode::NewInstance) {
-        instruction.index = mapping[instruction.index];
-      }
-      if (instruction.class_index_constant) {
-        instruction.immediate = mapping[static_cast<std::uint32_t>(instruction.immediate)];
-      }
-    }
-  }
   for (auto& member : program.members) {
     if (member.kind == MemberKind::Method) {
       member.target = mapping[member.target];
@@ -519,7 +509,7 @@ void RemapClassReferences(ir::Program& program, std::span<const std::uint32_t> m
   }
 }
 
-void Reachability::PruneClasses(ir::Program& program) const {
+std::vector<std::uint32_t> Reachability::PruneClasses(ir::Program& program) const {
   const auto count = program.classes.size();
   std::vector<std::uint8_t> retained(count);
   std::vector<std::uint32_t> pending;
@@ -556,6 +546,9 @@ void Reachability::PruneClasses(ir::Program& program) const {
       mark(declarations.at(base));
     }
   }
+  if (std::ranges::all_of(retained, [](std::uint8_t keep) { return keep != 0; })) {
+    return {};
+  }
   std::vector<std::uint32_t> mapping(count, kInvalidFunctionTarget);
   std::vector<ir::Class> classes;
   std::vector<layout::Class> layouts;
@@ -569,6 +562,7 @@ void Reachability::PruneClasses(ir::Program& program) const {
   program.classes = std::move(classes);
   program.layouts.classes = std::move(layouts);
   RemapClassReferences(program, mapping);
+  return mapping;
 }
 
 void Reachability::RemapClasses(ir::Program& program,
@@ -616,13 +610,6 @@ void RemapSelectorReferences(ir::Program& program, std::span<const std::uint32_t
   for (auto& type : program.layouts.classes) {
     remap_callable(type);
   }
-  for (auto& function : program.functions) {
-    for (auto& instruction : function.instructions) {
-      if (instruction.opcode == Opcode::CallVirtual) {
-        instruction.index = mapping[instruction.index];
-      }
-    }
-  }
   for (auto& member : program.reflection_members) {
     if ((member.flags & reflection::kVirtual) != 0 && member.target != kInvalidFunctionTarget) {
       member.target = mapping[member.target];
@@ -630,7 +617,7 @@ void RemapSelectorReferences(ir::Program& program, std::span<const std::uint32_t
   }
 }
 
-void Reachability::PruneSelectors(ir::Program& program) const {
+std::vector<std::uint32_t> Reachability::PruneSelectors(ir::Program& program) const {
   const auto count = program.selector_declarations.size();
   std::vector<std::uint32_t> mapping(count, kInvalidFunctionTarget);
   std::vector<std::uint8_t> reflected(count);
@@ -647,37 +634,62 @@ void Reachability::PruneSelectors(ir::Program& program) const {
       declarations.push_back(program.selector_declarations[index]);
     }
   }
+  if (declarations.size() == count) {
+    return {};
+  }
   program.selector_declarations = std::move(declarations);
   RemapSelectorReferences(program, mapping);
+  return mapping;
 }
 
-void Reachability::Prune(ir::Program& program, std::optional<std::uint32_t>& main) const {
-  std::vector<std::uint32_t> mapping(program.functions.size(), kInvalidFunctionTarget);
-  std::vector<ir::Function> functions;
-  for (std::size_t index = 0; index < mapping.size(); ++index) {
-    if (reached_.contains(
-            {.kind = NodeKind::Function, .index = static_cast<std::uint32_t>(index)})) {
-      mapping.at(index) = static_cast<std::uint32_t>(functions.size());
-      functions.push_back(std::move(program.functions.at(index)));
-    }
-  }
-  program.functions = std::move(functions);
-  const auto plan_mapping = PruneJSONPlans(program, mapping);
+struct InstructionMappings final {
+  std::span<const std::uint32_t> functions;
+  std::span<const std::uint32_t> plans;
+  std::span<const std::uint32_t> classes;
+  std::span<const std::uint32_t> selectors;
+};
+
+void RemapInstructions(ir::Program& program, const InstructionMappings& mappings) {
   for (auto& function : program.functions) {
     if (function.json_decode_plan) {
-      function.json_decode_plan = plan_mapping.at(*function.json_decode_plan);
+      function.json_decode_plan = mappings.plans[*function.json_decode_plan];
       // 标准强类型入口的第一个常量是传给运行时的计划编号。
       function.instructions.front().immediate = *function.json_decode_plan;
     }
     for (auto& instruction : function.instructions) {
       if (ir::IsBuiltinCall(instruction, Builtin::JsonPrivateSafeParse)) {
-        instruction.immediate = plan_mapping.at(static_cast<std::uint32_t>(instruction.immediate));
+        instruction.immediate = mappings.plans[static_cast<std::uint32_t>(instruction.immediate)];
       }
       if (instruction.opcode == Opcode::Call) {
-        instruction.index = mapping.at(instruction.index);
+        instruction.index = mappings.functions[instruction.index];
+      } else if (instruction.opcode == Opcode::CallVirtual && !mappings.selectors.empty()) {
+        instruction.index = mappings.selectors[instruction.index];
+      } else if (instruction.opcode == Opcode::NewInstance && !mappings.classes.empty()) {
+        instruction.index = mappings.classes[instruction.index];
+      }
+      if (instruction.class_index_constant && !mappings.classes.empty()) {
+        instruction.immediate = mappings.classes[static_cast<std::uint32_t>(instruction.immediate)];
       }
     }
   }
+}
+
+void Reachability::Prune(ir::Program& program, std::optional<std::uint32_t>& main) const {
+  auto& functions = program.functions;
+  std::vector<std::uint32_t> mapping(functions.size(), kInvalidFunctionTarget);
+  std::size_t retained = 0;
+  for (std::size_t index = 0; index < mapping.size(); ++index) {
+    if (reached_.contains(
+            {.kind = NodeKind::Function, .index = static_cast<std::uint32_t>(index)})) {
+      mapping[index] = static_cast<std::uint32_t>(retained);
+      if (retained != index) {
+        functions[retained] = std::move(functions[index]);
+      }
+      ++retained;
+    }
+  }
+  functions.resize(retained);
+  const auto plan_mapping = PruneJSONPlans(program, mapping);
   for (auto& initializer : program.global_initializers) {
     initializer = mapping.at(initializer);
   }
@@ -698,10 +710,16 @@ void Reachability::Prune(ir::Program& program, std::optional<std::uint32_t>& mai
     }
   }
   RemapReflectedTargets(program, mapping);
-  PruneClasses(program);
+  const auto class_mapping = PruneClasses(program);
   // 封闭程序的 selector 序号只在本映像内使用。保留声明身份，并同步虚调用、方法值和反射，
   // 避免已裁剪方法继续在每个类的分派表中占据空槽。
-  PruneSelectors(program);
+  const auto selector_mapping = PruneSelectors(program);
+  RemapInstructions(program, {
+                                 .functions = mapping,
+                                 .plans = plan_mapping,
+                                 .classes = class_mapping,
+                                 .selectors = selector_mapping,
+                             });
 }
 
 }  // namespace

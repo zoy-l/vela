@@ -119,10 +119,6 @@ std::string ArgumentSource(const frontend::SourceSnapshot& snapshot,
   return text;
 }
 
-bool IsStringText(const Token& token, std::size_t offset) {
-  return offset < token.offset + token.length && frontend::IsStringToken(token.kind);
-}
-
 std::optional<std::vector<std::size_t>> ArgumentOpenings(const std::vector<Token>& tokens,
                                                          std::size_t offset) {
   std::vector<std::size_t> opening;
@@ -130,9 +126,6 @@ std::optional<std::vector<std::size_t>> ArgumentOpenings(const std::vector<Token
     const auto& token = tokens[index];
     if (token.offset >= offset) {
       break;
-    }
-    if (IsStringText(token, offset)) {
-      return std::nullopt;
     }
     if (ArgumentClosing(token)) {
       opening.push_back(index);
@@ -213,9 +206,6 @@ std::optional<ArgumentCompletionQuery> ReadArgumentSlots(std::span<const Token> 
 std::optional<ArgumentCompletionQuery> PrepareArgumentCompletion(
     const frontend::SourceSnapshot& snapshot,
     std::size_t offset) {
-  if (IsInComment(snapshot.comments, offset)) {
-    return std::nullopt;
-  }
   // 快照已保留 parser 的泛型标记，比较运算中的逗号不能误作类型实参。
   const auto& tokens = snapshot.tokens;
   const auto opening = ArgumentOpenings(tokens, offset);

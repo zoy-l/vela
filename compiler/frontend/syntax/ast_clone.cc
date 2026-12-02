@@ -97,12 +97,9 @@ std::unique_ptr<Expression> AstCloner::CloneExpression(const Expression* source)
   if (transform_ != nullptr && !result->type_arguments.empty()) {
     transform_->TransformApplication(*result, *source);
   }
-  result->left = CloneExpression(source->left.get());
-  result->right = CloneExpression(source->right.get());
-  result->operand = CloneExpression(source->operand.get());
-  result->callee = CloneExpression(source->callee.get());
-  result->object = CloneExpression(source->object.get());
-  result->index = CloneExpression(source->index.get());
+  for (const auto field : kExpressionOperandFields) {
+    ((*result).*field) = CloneExpression(((*source).*field).get());
+  }
   for (const auto& element : source->elements) {
     result->elements.push_back(CloneExpression(element.get()));
   }
@@ -167,48 +164,47 @@ std::unique_ptr<Statement> AstCloner::CloneStatement(const Statement* source) {
   result->binding = source->binding;
   result->reactivity = source->reactivity;
   result->name = source->name;
-  result->initializer = CloneStatement(source->initializer.get());
-  result->expression = CloneExpression(source->expression.get());
-  result->condition = CloneExpression(source->condition.get());
-  result->iterable = CloneExpression(source->iterable.get());
-  if (transform_ != nullptr && source->kind == Statement::Kind::ForEach) {
-    transform_->Declare(source->name);
-  }
-  result->then_branch = CloneScopedStatement(source->then_branch.get());
-  result->else_branch = CloneScopedStatement(source->else_branch.get());
-  result->finally_branch = CloneScopedStatement(source->finally_branch.get());
   result->catches.reserve(source->catches.size());
   result->statements.reserve(source->statements.size());
   result->cases.reserve(source->cases.size());
-  for (const auto& clause : source->catches) {
-    if (transform_ != nullptr) {
-      transform_->BeginScope();
-    }
-    auto type = CloneType(clause.type);
-    if (transform_ != nullptr && !clause.name.empty()) {
-      transform_->Declare(clause.name);
-    }
-    result->catches.push_back({
-        .location = Relocate(clause.location),
-        .name = clause.name,
-        .type = std::move(type),
-        .body = CloneStatement(clause.body.get()),
-    });
-    if (transform_ != nullptr) {
-      transform_->EndScope();
-    }
-  }
-  result->increment = CloneExpression(source->increment.get());
-  for (const auto& child : source->statements) {
-    result->statements.push_back(CloneStatement(child.get()));
-  }
-  for (const auto& branch : source->cases) {
-    result->cases.push_back({
-        .location = Relocate(branch.location),
-        .label = CloneExpression(branch.label.get()),
-        .body = CloneStatement(branch.body.get()),
-    });
-  }
+  VisitStatementParts(
+      *source, [&](auto field) { ((*result).*field) = CloneExpression(((*source).*field).get()); },
+      [&](auto field) {
+        const auto* child = ((*source).*field).get();
+        ((*result).*field) =
+            field == &Statement::initializer ? CloneStatement(child) : CloneScopedStatement(child);
+      },
+      [&] {
+        if (transform_ != nullptr) {
+          transform_->Declare(source->name);
+        }
+      },
+      [&](const Statement::Catch& clause) {
+        if (transform_ != nullptr) {
+          transform_->BeginScope();
+        }
+        auto type = CloneType(clause.type);
+        if (transform_ != nullptr && !clause.name.empty()) {
+          transform_->Declare(clause.name);
+        }
+        result->catches.push_back({
+            .location = Relocate(clause.location),
+            .name = clause.name,
+            .type = std::move(type),
+            .body = CloneStatement(clause.body.get()),
+        });
+        if (transform_ != nullptr) {
+          transform_->EndScope();
+        }
+      },
+      [&](const Statement* child) { result->statements.push_back(CloneStatement(child)); },
+      [&](const Statement::Case& branch) {
+        result->cases.push_back({
+            .location = Relocate(branch.location),
+            .label = CloneExpression(branch.label.get()),
+            .body = CloneStatement(branch.body.get()),
+        });
+      });
   if (transform_ != nullptr) {
     if (source->kind == Statement::Kind::VariableDeclaration) {
       transform_->Declare(source->name);

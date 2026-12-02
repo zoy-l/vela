@@ -30,13 +30,14 @@
 #include "compiler/cli/compilation_progress.h"
 #include "compiler/cli/development_debugger.h"
 #include "compiler/cli/development_diagnostics.h"
+#include "compiler/cli/repl_console.h"
 #include "compiler/development/development_files_local.h"
 #include "compiler/development/development_repl.h"
 #include "compiler/development/development_session.h"
 #include "compiler/development/source_session.h"
 #include "compiler/frontend/diagnostic.h"
-#include "compiler/frontend/modules/source_progress.h"
 #include "compiler/jit/compiler.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/native_roots.h"
 #include "compiler/project/project_config.h"
 #include "compiler/repl/repl_source.h"
@@ -152,7 +153,6 @@ class DevelopmentConsole final {
   std::unique_ptr<DevelopmentSession> session_;
   std::unique_ptr<DevelopmentDebugger> debugger_;
   std::unique_ptr<compiler::DevelopmentRepl> repl_;
-  std::string input_;
   std::deque<std::string> commands_;
   std::deque<std::string> calls_;
   std::deque<compiler::DevelopmentCandidate> candidates_;
@@ -336,7 +336,7 @@ void DevelopmentConsole::OwnerCommand(const std::string& command) {
     session_->isolate().heap().Collect();
     errors << "collection completed\n";
   } else if (command == ".abort") {
-    input_.clear();
+    repl_->ClearPendingInput();
     errors << "incomplete input cleared\n";
   } else if (command.starts_with(kCallCommand) || command == ".reset" ||
              !command.starts_with('.')) {
@@ -379,7 +379,7 @@ void DevelopmentConsole::Reset() {
   }
   if (result.status == DevelopmentStatus::Accepted ||
       result.status == DevelopmentStatus::EntryFailed) {
-    input_.clear();
+    repl_->ClearPendingInput();
   }
 }
 
@@ -388,20 +388,13 @@ void DevelopmentConsole::Submit(const std::string& input) {
     Reset();
     return;
   }
-  input_ += input;
-  input_ += '\n';
-  const auto result = repl_->Submit(input_);
+  const auto result = repl_->SubmitLine(input);
   if (result.status == compiler::SubmissionStatus::Incomplete) {
     streams_.errors.get() << "incomplete submission; continue input or use .abort\n";
     return;
   }
-  input_.clear();
-  Diagnostics(result.diagnostics);
-  if (result.update && result.status == compiler::SubmissionStatus::Rejected) {
-    Print(*result.update);
-  }
-  WriteExecutionFailure(streams_.errors.get(), result.runtime_diagnostic, result.execution,
-                        "submission failed: ");
+  WriteReplSubmission(streams_.errors.get(), result, "submission failed: ",
+                      [this](const DevelopmentResult& update) { Print(update); });
 }
 
 void DevelopmentConsole::Command(const std::string& command) {
@@ -537,7 +530,7 @@ void DevelopmentConsole::OnProgress(const DevelopmentResult& result) {
 }
 
 int DevelopmentConsole::Run() {
-  CompilationProgressDisplay progress(streams_.errors.get());
+  auto progress = std::make_shared<CompilationProgressDisplay>(streams_.errors.get());
   const compiler::CompiledSourceSnapshot empty;
   const auto watched = files_.StartWatching([this] {
     {
@@ -547,13 +540,13 @@ int DevelopmentConsole::Run() {
     changed_.notify_all();
   });
   if (!watched) {
-    progress.Finish();
+    progress->Finish();
     Diagnostics(watched.error());
     return kSourceErrorExitCode;
   }
   auto update = files_.Capture(empty);
   if (!update) {
-    progress.Finish();
+    progress->Finish();
     Diagnostics(update.error());
     return kSourceErrorExitCode;
   }
@@ -562,10 +555,13 @@ int DevelopmentConsole::Run() {
   options.imports = configuration_.imports;
   options.compilation = compilation_;
   options.compilation.debugging = compiler::native::NativeDebugging::SourceLines;
+  options.compilation.progress = [progress](const compiler::native::NativeCompileProgress& event) {
+    progress->Report(event);
+  };
   options.progress = [this](const DevelopmentResult& result) { OnProgress(result); };
   auto created = DevelopmentSession::Create(files_.entry(), {}, std::move(options));
   if (!created) {
-    progress.Finish();
+    progress->Finish();
     Diagnostics(created.error());
     return kSourceErrorExitCode;
   }
@@ -575,21 +571,16 @@ int DevelopmentConsole::Run() {
   repl_ = std::make_unique<compiler::DevelopmentRepl>(
       *session_, PathText(Utf8Path(files_.entry()).parent_path() / "__vela_dev_repl__.vela"));
   session_->isolate().SetOutput(streams_.output.get());
-  auto candidate = session_->Prepare(
-      std::move(*update), DevelopmentOperation::Load,
-      [&progress](const frontend::SourceProgress& event) { progress.Report(event); });
-  progress.Finish();
-  if (!candidate) {
-    Print(candidate.error());
+  const auto loaded = LoadReplSession(*session_, std::move(*update), progress.get());
+  if (!loaded) {
+    Print(loaded.error());
     return kSourceErrorExitCode;
   }
-  (void)session_->Submit(std::move(*candidate));
-  const auto loaded = session_->Pump();
-  if (loaded.status != DevelopmentStatus::Accepted) {
+  if (loaded->status != DevelopmentStatus::Accepted) {
     return kSourceErrorExitCode;
   }
-  printed_request_ = loaded.request;
-  printed_status_ = loaded.status;
+  printed_request_ = loaded->request;
+  printed_status_ = loaded->status;
   auto& output = streams_.output.get();
   const auto output_flags = output.flags();
   output.setf(std::ios::unitbuf);

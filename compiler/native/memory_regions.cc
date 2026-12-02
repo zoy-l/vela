@@ -1,9 +1,13 @@
 #include "compiler/native/memory_regions.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/MDBuilder.h>
@@ -12,6 +16,7 @@
 
 #include "base/declaration.h"
 #include "compiler/ir/ir.h"
+#include "runtime/native/native_memory_layout.h"
 
 namespace vela::compiler::native {
 
@@ -19,6 +24,18 @@ bool IsFloatingFieldStore(const llvm::Instruction& instruction) {
   const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
   return store != nullptr && store->getValueOperand()->getType()->isFPOrFPVectorTy() &&
          HasStorageTag(*store, MemoryRegion::FieldPayloads);
+}
+
+const llvm::Value* ArrayLengthOwner(const llvm::LoadInst& length) {
+  if (!length.isSimple() ||
+      !length.getType()->isIntegerTy(std::numeric_limits<std::uint32_t>::digits) ||
+      !HasStorageTag(length, MemoryRegion::HeapHeader)) {
+    return nullptr;
+  }
+  std::int64_t offset = 0;
+  const auto* owner = llvm::GetPointerBaseWithConstantOffset(length.getPointerOperand(), offset,
+                                                             length.getDataLayout());
+  return std::cmp_equal(offset, runtime::NativeMemoryLayout::kObjectLength) ? owner : nullptr;
 }
 
 bool HasStorageTag(const llvm::Instruction& instruction, MemoryRegion region) {

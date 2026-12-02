@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <expected>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,11 +81,10 @@ std::expected<ReferenceIndex*, std::string> LanguageServer::WorkspaceReferences(
   const auto overlays = OverlaysFor({});
   for (const auto& path : paths) {
     const auto uri = SourceUri(path);
-    auto found = semantic_indices_.find(uri);
-    if (found == semantic_indices_.end()) {
-      found = semantic_indices_.try_emplace(uri, path, modules_, overlays, &configurations_).first;
-    }
-    found->second.AddReferences(references, encoding_);
+    GetOrCreateSemanticIndex(
+        semantic_indices_, uri, path, modules_, [&] { return std::span(overlays); },
+        configurations_)
+        .AddReferences(references, encoding_);
   }
   return &reference_index_.emplace(std::move(references));
 }
@@ -115,8 +115,7 @@ void LanguageServer::References(RpcCall call, const SemanticIndex& index, std::s
   for (const auto& reference : references) {
     yyjson_mut_arr_add_val(result, JsonLocation(document, reference));
   }
-  AddJsonField(document, response.root(), protocol::kResult, result);
-  Send(response);
+  SendResult(response, result);
 }
 
 }  // namespace vela::tooling::internal

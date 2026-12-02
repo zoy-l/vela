@@ -159,8 +159,8 @@ Lowerer::LoweredValue Lowerer::LowerAsyncCall(const frontend::Expression& expres
       .opcode = Opcode::AsyncCall,
       .dst = result,
       .lhs = base,
-      .index = static_cast<std::uint32_t>(operation),
       .immediate = operation == AsyncOperation::NewCompleter ? RegisterRuntimeType(type) : 0,
+      .index = static_cast<std::uint32_t>(operation),
       .location = expression.location,
   });
   FinishNullSafe(null_jump, result, expression.location);

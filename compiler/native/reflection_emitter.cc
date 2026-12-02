@@ -88,18 +88,38 @@ llvm::Value* FunctionEmitter::ReflectionCacheAddress(std::size_t offset) {
   return ByteAddress(handle, sizeof(runtime::HeapObject) + offset);
 }
 
-llvm::Value* FunctionEmitter::IsReflectionCacheReady(llvm::Value* epoch) {
+llvm::Value* FunctionEmitter::LoadReflectionCache(llvm::Type* type,
+                                                  llvm::Value* cache,
+                                                  std::size_t offset) {
+  return LoadMemory(type, ByteAddress(cache, offset), MemoryRegion::ReflectionCache);
+}
+
+llvm::Value* FunctionEmitter::GuardReflectionEpoch(llvm::Value* cache,
+                                                   ReflectionEpochOffsets offsets,
+                                                   llvm::BasicBlock& slow,
+                                                   llvm::Value* eligible,
+                                                   ReflectionPoll poll) {
+  auto* epoch = LoadReflectionCache(builder_.getPtrTy(), cache, offsets.epoch);
   // BeforeRuntime 的无请求结果可供本指令复用；处理过请求时仍须进入完整入口。
   auto* ready = program_.native_mode == NativeProgramMode::Reloadable
                     ? boundary_ready_
                     : builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0));
-  return builder_.CreateAnd(ready, builder_.CreateIsNotNull(epoch));
-}
-
-llvm::Value* FunctionEmitter::IsReflectionEpochCurrent(llvm::Value& epoch_address,
-                                                       llvm::Value* epoch_observed) {
-  auto* current = LoadMemory(builder_.getInt64Ty(), &epoch_address, MemoryRegion::ReflectionCache);
-  return builder_.CreateICmpEQ(current, epoch_observed);
+  auto* usable = builder_.CreateAnd(ready, builder_.CreateIsNotNull(epoch));
+  if (eligible != nullptr) {
+    usable = builder_.CreateAnd(usable, eligible);
+  }
+  auto& context = module_.getContext();
+  auto* inspect = llvm::BasicBlock::Create(context, "reflection.epoch", body_);
+  auto* branch = builder_.CreateCondBr(usable, inspect, &slow,
+                                       llvm::MDBuilder(context).createLikelyBranchWeights());
+  if (poll == ReflectionPoll::Bounded && program_.native_mode == NativeProgramMode::Closed) {
+    // 查找缓存快路不分配，也不调用脚本，可以沿用有界轮询预算。
+    branch->setMetadata(kNativeBoundedPollMetadata, llvm::MDNode::get(context, {}));
+  }
+  builder_.SetInsertPoint(inspect);
+  auto* observed = LoadReflectionCache(builder_.getInt64Ty(), cache, offsets.observed);
+  auto* current = LoadMemory(builder_.getInt64Ty(), epoch, MemoryRegion::ReflectionCache);
+  return builder_.CreateICmpEQ(current, observed);
 }
 
 llvm::Value* FunctionEmitter::IsReflectionReceiver(ir::RegisterId receiver) {
@@ -135,7 +155,6 @@ void FunctionEmitter::EmitReflectedLookup(const ir::Instruction& instruction,
   const auto type_lookup = operation == reflection::Operation::FindType;
   auto& context = module_.getContext();
   auto* slow = llvm::BasicBlock::Create(context, "lookup.resolve", body_);
-  auto* inspect = llvm::BasicBlock::Create(context, "lookup.epoch", body_);
   auto* matched = llvm::BasicBlock::Create(context, "lookup.matched", body_);
   auto* done = llvm::BasicBlock::Create(context, "lookup.done", body_);
   auto* program = ProgramData();
@@ -146,24 +165,19 @@ void FunctionEmitter::EmitReflectedLookup(const ir::Instruction& instruction,
     cache = ReflectionCacheAddress(offsetof(runtime::ReflectionHandle, lookup_cache));
   }
   const auto load = [&](llvm::Type* type, std::size_t offset) {
-    return LoadMemory(type, ByteAddress(cache, offset), MemoryRegion::ReflectionCache);
+    return LoadReflectionCache(type, cache, offset);
   };
-  auto* epoch = load(builder_.getPtrTy(), offsetof(ReflectedLookupCache, epoch));
   auto* no_query = builder_.CreateIsNull(Reference(instruction.lhs + 3));
   if (operation == reflection::Operation::FindMethod ||
       operation == reflection::Operation::FindStaticMethod) {
     no_query = builder_.CreateAnd(no_query, builder_.CreateIsNull(Reference(instruction.lhs + 4)));
   }
-  auto* usable = builder_.CreateAnd(IsReflectionCacheReady(epoch), no_query);
-  auto* poll = builder_.CreateCondBr(usable, inspect, slow,
-                                     llvm::MDBuilder(context).createLikelyBranchWeights());
-  if (program_.native_mode != NativeProgramMode::Reloadable) {
-    // 缓存快路不调用、不分配；请求检查沿用纯计算片段的有界轮询预算。
-    poll->setMetadata(kNativeBoundedPollMetadata, llvm::MDNode::get(context, {}));
-  }
-  builder_.SetInsertPoint(inspect);
-  auto* observed = load(builder_.getInt64Ty(), offsetof(ReflectedLookupCache, observed));
-  llvm::Value* matches = IsReflectionEpochCurrent(*epoch, observed);
+  auto* matches = GuardReflectionEpoch(cache,
+                                       {
+                                           .epoch = offsetof(ReflectedLookupCache, epoch),
+                                           .observed = offsetof(ReflectedLookupCache, observed),
+                                       },
+                                       *slow, no_query, ReflectionPoll::Bounded);
   matches = builder_.CreateAnd(
       matches, builder_.CreateICmpEQ(
                    program, load(builder_.getPtrTy(), offsetof(ReflectedLookupCache, program))));
@@ -243,7 +257,6 @@ void FunctionEmitter::EmitReflectedField(const ir::Instruction& instruction,
   }
   auto& context = module_.getContext();
   auto* slow = llvm::BasicBlock::Create(context, "reflection.resolve", body_);
-  auto* inspect = llvm::BasicBlock::Create(context, "reflection.epoch", body_);
   auto* layout_matches = llvm::BasicBlock::Create(context, "reflection.layout", body_);
   auto* fixed = llvm::BasicBlock::Create(context, "reflection.inline", body_);
   auto* reloadable = llvm::BasicBlock::Create(context, "reflection.reloadable", body_);
@@ -252,17 +265,16 @@ void FunctionEmitter::EmitReflectedField(const ir::Instruction& instruction,
   auto* done = llvm::BasicBlock::Create(context, "reflection.done", body_);
   auto* cache = ReflectionCacheAddress(offsetof(runtime::ReflectionHandle, field_cache));
   const auto load = [&](llvm::Type* type, std::size_t offset) {
-    return LoadMemory(type, ByteAddress(cache, offset), MemoryRegion::ReflectionCache);
+    return LoadReflectionCache(type, cache, offset);
   };
-  auto* epoch = load(builder_.getPtrTy(), offsetof(ReflectedFieldCache, epoch));
   auto* receiver = Reference(instruction.lhs + 2);
-  auto* usable =
-      builder_.CreateAnd(IsReflectionCacheReady(epoch), IsReflectionReceiver(instruction.lhs + 2));
-  builder_.CreateCondBr(usable, inspect, slow,
-                        llvm::MDBuilder(context).createLikelyBranchWeights());
-  builder_.SetInsertPoint(inspect);
-  auto* observed = load(builder_.getInt64Ty(), offsetof(ReflectedFieldCache, observed));
-  builder_.CreateCondBr(IsReflectionEpochCurrent(*epoch, observed), layout_matches, slow);
+  auto* current = GuardReflectionEpoch(cache,
+                                       {
+                                           .epoch = offsetof(ReflectedFieldCache, epoch),
+                                           .observed = offsetof(ReflectedFieldCache, observed),
+                                       },
+                                       *slow, IsReflectionReceiver(instruction.lhs + 2));
+  builder_.CreateCondBr(current, layout_matches, slow);
   builder_.SetInsertPoint(layout_matches);
   auto* expected = load(builder_.getInt64Ty(), offsetof(ReflectedFieldCache, layout_id));
   GuardReflectionLayout(*receiver, expected, *slow);
@@ -390,32 +402,26 @@ void FunctionEmitter::EmitReflectedCall(const ir::Instruction& instruction,
     entry = generated_[bound->target].reflection_entry;
     builder_.CreateBr(signature);
   } else {
-    auto* inspect = llvm::BasicBlock::Create(context, "reflection.epoch", body_);
     cache = ReflectionCacheAddress(offsetof(runtime::ReflectionHandle, call_cache));
-    auto* epoch =
-        LoadMemory(builder_.getPtrTy(), ByteAddress(cache, offsetof(ReflectedCallCache, epoch)),
-                   MemoryRegion::ReflectionCache);
-    auto* usable = IsReflectionCacheReady(epoch);
+    llvm::Value* eligible = nullptr;
     if (instance_call) {
       receiver = Reference(instruction.lhs + 2);
-      usable = builder_.CreateAnd(usable, IsReflectionReceiver(instruction.lhs + 2));
+      eligible = IsReflectionReceiver(instruction.lhs + 2);
     }
-    builder_.CreateCondBr(usable, inspect, slow,
-                          llvm::MDBuilder(context).createLikelyBranchWeights());
-    builder_.SetInsertPoint(inspect);
-    auto* observed = LoadMemory(builder_.getInt64Ty(),
-                                ByteAddress(cache, offsetof(ReflectedCallCache, observed)),
-                                MemoryRegion::ReflectionCache);
+    auto* current = GuardReflectionEpoch(cache,
+                                         {
+                                             .epoch = offsetof(ReflectedCallCache, epoch),
+                                             .observed = offsetof(ReflectedCallCache, observed),
+                                         },
+                                         *slow, eligible);
     auto* program =
-        LoadMemory(builder_.getPtrTy(), ByteAddress(cache, offsetof(ReflectedCallCache, program)),
-                   MemoryRegion::ReflectionCache);
-    auto* matches = builder_.CreateAnd(IsReflectionEpochCurrent(*epoch, observed),
-                                       builder_.CreateICmpEQ(ProgramData(), program));
+        LoadReflectionCache(builder_.getPtrTy(), cache, offsetof(ReflectedCallCache, program));
+    auto* matches = builder_.CreateAnd(current, builder_.CreateICmpEQ(ProgramData(), program));
     builder_.CreateCondBr(matches, signature, slow);
   }
   builder_.SetInsertPoint(signature);
   const auto load = [&](llvm::Type* type, std::size_t offset) {
-    return LoadMemory(type, ByteAddress(cache, offset), MemoryRegion::ReflectionCache);
+    return LoadReflectionCache(type, cache, offset);
   };
   if (instance_call && bound == nullptr) {
     auto* expected = load(builder_.getInt64Ty(), offsetof(ReflectedCallCache, layout_id));

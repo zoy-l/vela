@@ -48,6 +48,13 @@
 namespace vela::bindgen {
 namespace {
 
+constexpr std::string_view kClassAnnotation = "vela.class:";
+constexpr std::string_view kModuleAnnotation = "vela.module:";
+constexpr std::string_view kNameAnnotation = "vela.name:";
+constexpr std::string_view kGetterAnnotation = "vela.getter:";
+constexpr std::string_view kSetterAnnotation = "vela.setter:";
+constexpr std::string_view kIgnoreAnnotation = "vela.ignore";
+
 void ReportError(clang::DiagnosticsEngine& diagnostics,
                  const std::string& message,
                  clang::SourceLocation location = {}) {
@@ -84,18 +91,20 @@ class Collector final : public clang::DynamicRecursiveASTVisitor {
       ++count;
       const bool valid =
           (llvm::isa<clang::CXXRecordDecl>(declaration) &&
-           (text.starts_with("vela.class:") || text.starts_with("vela.module:"))) ||
+           (text.starts_with(kClassAnnotation) || text.starts_with(kModuleAnnotation))) ||
           (llvm::isa<clang::CXXMethodDecl>(declaration) &&
-           (text.starts_with("vela.name:") || text.starts_with("vela.getter:") ||
-            text.starts_with("vela.setter:") || text == "vela.ignore")) ||
-          (llvm::isa<clang::ParmVarDecl>(declaration) && text.starts_with("vela.name:")) ||
-          (llvm::isa<clang::FieldDecl, clang::VarDecl>(declaration) && text == "vela.ignore" &&
+           (text.starts_with(kNameAnnotation) || text.starts_with(kGetterAnnotation) ||
+            text.starts_with(kSetterAnnotation) ||
+            text == llvm::StringRef(kIgnoreAnnotation.data(), kIgnoreAnnotation.size()))) ||
+          (llvm::isa<clang::ParmVarDecl>(declaration) && text.starts_with(kNameAnnotation)) ||
+          (llvm::isa<clang::FieldDecl, clang::VarDecl>(declaration) &&
+           text == llvm::StringRef(kIgnoreAnnotation.data(), kIgnoreAnnotation.size()) &&
            declaration->getDeclContext()->isRecord());
       if (!valid) {
         Error(*declaration,
               "invalid Vela annotation location or unknown annotation: " + text.str());
       }
-      if (text.starts_with("vela.class:")) {
+      if (text.starts_with(kClassAnnotation)) {
         if (const auto* record = llvm::dyn_cast<clang::CXXRecordDecl>(declaration);
             record != nullptr && !record->hasDefinition()) {
           Error(*declaration, "host class annotation requires a complete class definition");
@@ -112,12 +121,12 @@ class Collector final : public clang::DynamicRecursiveASTVisitor {
     if (!declaration->isThisDeclarationADefinition()) {
       return true;
     }
-    if (const auto module = Annotation(*declaration, "vela.module:");
+    if (const auto module = Annotation(*declaration, kModuleAnnotation);
         module && collection_->headers.contains(Location(*declaration).path)) {
       CollectValueModule(*declaration, *module, *compiler_, *collection_);
       return true;
     }
-    const auto key = Annotation(*declaration, "vela.class:");
+    const auto key = Annotation(*declaration, kClassAnnotation);
     if (!key) {
       return true;
     }
@@ -267,12 +276,12 @@ class Collector final : public clang::DynamicRecursiveASTVisitor {
     };
     for (auto* declaration : record.decls()) {
       if (declaration->isImplicit() || declaration->getAccess() != clang::AS_public ||
-          Annotation(*declaration, "vela.ignore")) {
+          Annotation(*declaration, kIgnoreAnnotation)) {
         continue;
       }
       if (const auto* member_template = llvm::dyn_cast<clang::FunctionTemplateDecl>(declaration);
           member_template != nullptr &&
-          Annotation(*member_template->getTemplatedDecl(), "vela.ignore")) {
+          Annotation(*member_template->getTemplatedDecl(), kIgnoreAnnotation)) {
         continue;
       }
       if (auto* method = llvm::dyn_cast<clang::CXXMethodDecl>(declaration)) {
@@ -377,13 +386,13 @@ class Collector final : public clang::DynamicRecursiveASTVisitor {
       }
       member.kind = MemberKind::Constructor;
     }
-    const auto explicit_name = Annotation(method, "vela.name:");
+    const auto explicit_name = Annotation(method, kNameAnnotation);
     if (explicit_name) {
       member.name = *explicit_name;
-    } else if (const auto getter = Annotation(method, "vela.getter:")) {
+    } else if (const auto getter = Annotation(method, kGetterAnnotation)) {
       member.name = *getter;
       member.kind = MemberKind::Getter;
-    } else if (const auto setter = Annotation(method, "vela.setter:")) {
+    } else if (const auto setter = Annotation(method, kSetterAnnotation)) {
       member.name = *setter;
       member.kind = MemberKind::Setter;
     }
@@ -451,7 +460,8 @@ class Collector final : public clang::DynamicRecursiveASTVisitor {
         member.context = true;
         continue;
       }
-      const auto name = Annotation(*parameter, "vela.name:").value_or(parameter->getNameAsString());
+      const auto name =
+          Annotation(*parameter, kNameAnnotation).value_or(parameter->getNameAsString());
       if (!frontend::IsDeclarationIdentifier(name) || !names.insert(name).second) {
         Error(*parameter, "parameter requires a unique non-keyword Vela name; use VELA_NAME");
       }

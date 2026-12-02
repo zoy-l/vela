@@ -201,7 +201,7 @@ extern "C" std::uint8_t vela_native_v2_leaf_failure(NativeExecution* execution,
 }
 
 extern "C" std::uint8_t vela_native_v1_forwarded_leaf_failure(NativeExecution* execution,
-                                                              std::uint8_t status,
+                                                              ExecutionStatus status,
                                                               std::uint64_t failure,
                                                               std::uint64_t call) {
   const std::array positions{DecodeNativeTracePosition(failure), DecodeNativeTracePosition(call)};
@@ -209,7 +209,7 @@ extern "C" std::uint8_t vela_native_v1_forwarded_leaf_failure(NativeExecution* e
   // 若在转发前失败，failure 已指向该帧；内层失败才补入转发调用位置。
   const auto count = positions[0].function == positions[1].function ? 1U : 2U;
   const NativeTraceScope trace(*execution, frames, std::span(positions).first(count));
-  return ToNativeStatus(execution->HandleFailure(static_cast<ExecutionStatus>(status)));
+  return ToNativeStatus(execution->HandleFailure(status));
 }
 
 }  // namespace vela::runtime

@@ -44,6 +44,10 @@ class LocalDevelopmentFiles final : public DevelopmentFiles {
 
  private:
   enum class GraphTracking : std::uint8_t { Existing, Expanded };
+  enum class GraphRead : std::uint8_t { Full, Watched };
+  template <class Capture>
+  std::expected<frontend::CapturedSources, frontend::Diagnostics>
+  ReadTrackedGraph(const std::string& root, GraphRead mode, Capture capture);
   struct FullCapture final {
     SourceUpdate update;
     bool notify = false;

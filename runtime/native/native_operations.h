@@ -19,6 +19,7 @@ extern "C" std::uint8_t vela_native_v1_type_test(NativeExecution* execution,
 enum class NativeGlobalFrame : std::uint8_t { Current, Leaf };
 enum class NativeGlobalIndex : std::uint32_t {};
 enum class NativeArrayLayoutIndex : std::uint32_t {};
+enum class NativeFutureTypeIndex : std::uint32_t {};
 
 // Ready 槽由生成代码读取；叶函数调用者需要在初始化期间临时登记逻辑帧。
 extern "C" std::uint8_t vela_native_v2_initialize_global(NativeExecution* execution,
@@ -64,7 +65,7 @@ extern "C" std::uint8_t vela_native_v1_numeric_parse(std::uint32_t operation,
                                                      NativeValue* result);
 // type 是封闭映像中已证明的 Future 类型，integer 是其静态 int 载荷；分配失败返回 null。
 extern "C" HeapObject* vela_native_v1_integer_future(NativeExecution* execution,
-                                                     std::uint32_t type,
+                                                     NativeFutureTypeIndex type,
                                                      std::int64_t integer) noexcept;
 extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execution,
                                                          const StringObject* string,

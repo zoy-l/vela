@@ -8,6 +8,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -63,16 +64,22 @@ struct MemberContract final {
   const frontend::DeclarationOrigin::Member* member;
 };
 using MemberContracts =
-    absl::flat_hash_map<std::tuple<DeclarationId, DeclarationKind, std::string>, MemberContract>;
+    absl::flat_hash_map<std::tuple<DeclarationId, DeclarationKind, std::string_view>,
+                        MemberContract>;
+
+struct PreviousMemberContract final {
+  const ir::Declaration* declaration;
+  const frontend::DeclarationKey* key;
+};
 
 std::expected<void, SourceCandidateError> CheckMemberContracts(
-    const CompiledSourceSnapshot& previous,
+    std::span<const PreviousMemberContract> previous,
     const MemberContracts& contracts) {
-  const auto records = previous.identities.records();
-  for (const auto& declaration : previous.program->declarations) {
-    const auto& key = records[static_cast<std::size_t>(declaration.identity.value)].key;
+  for (const auto& entry : previous) {
+    const auto& key = *entry.key;
+    const auto& declaration = *entry.declaration;
     const auto found = contracts.find({key.owner, key.kind, key.name});
-    if (!key.arguments.empty() || found == contracts.end()) {
+    if (found == contracts.end()) {
       continue;
     }
     const auto& contract = found->second;
@@ -95,7 +102,7 @@ std::expected<void, SourceCandidateError> CheckMemberContracts(
 std::expected<void, SourceCandidateError> CheckDeclarationContracts(
     const CompiledSourceSnapshot& previous,
     const frontend::Program& source) {
-  using Key = std::tuple<std::string, DeclarationKind, std::string>;
+  using Key = std::tuple<std::string_view, DeclarationKind, std::string_view>;
   absl::flat_hash_map<Key, const frontend::DeclarationOrigin*> origins;
   for (const auto& [name, origin] : source.origins) {
     if (origin.arguments.empty()) {
@@ -103,6 +110,7 @@ std::expected<void, SourceCandidateError> CheckDeclarationContracts(
     }
   }
   MemberContracts members;
+  std::vector<PreviousMemberContract> previous_members;
   const auto records = previous.identities.records();
   for (const auto& declaration : previous.program->declarations) {
     const auto& key = records[static_cast<std::size_t>(declaration.identity.value)].key;
@@ -111,6 +119,7 @@ std::expected<void, SourceCandidateError> CheckDeclarationContracts(
     }
     const auto& owner = records[static_cast<std::size_t>(key.owner.value)].key;
     if (owner.kind != DeclarationKind::Module) {
+      previous_members.push_back({.declaration = &declaration, .key = &key});
       continue;
     }
     const auto found = origins.find(Key{owner.name, key.kind, key.name});
@@ -138,7 +147,7 @@ std::expected<void, SourceCandidateError> CheckDeclarationContracts(
       }
     }
   }
-  return CheckMemberContracts(previous, members);
+  return CheckMemberContracts(previous_members, members);
 }
 
 std::expected<void, SourceCandidateError> ApplyChanges(CompiledSourceSnapshot& candidate,

@@ -49,21 +49,19 @@ void Suite::EmitTest(const Node& node, ReportEventType type) const {
   event.scope = node.id;
   event.parent = node.parent->id;
   event.name = result.name;
-  event.tags = result.tags;
+  if (type == ReportEventType::Test) {
+    event.tags = result.tags;
+    event.trace = result.registration_trace;
+  }
   event.skip_reason = result.skip_reason;
-  event.trace = result.registration_trace;
   event.status = result.status;
   event.listed = options_.list;
   Emit(std::move(event));
 }
 
 std::optional<std::uint64_t> Suite::CurrentTestId() const {
-  const auto context = isolate_->scheduler().context();
-  if (!context) {
-    return std::nullopt;
-  }
-  const auto* scope = scopes_.at(context->scope);
-  return scope->kind == NodeKind::Test ? std::optional(scope->id) : std::nullopt;
+  const auto* test = CurrentTest();
+  return test == nullptr ? std::nullopt : std::optional(test->id);
 }
 
 SuiteResult Suite::Finish() {

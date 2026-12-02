@@ -22,7 +22,6 @@
 #include "base/execution_status.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/native/memory_regions.h"
-#include "runtime/heap/field_storage.h"
 #include "runtime/native/native_memory_layout.h"
 #include "runtime/native/native_symbols.h"
 
@@ -63,6 +62,63 @@ llvm::FunctionType* AccessType(llvm::LLVMContext& context) {
   auto* pointer = llvm::PointerType::getUnqual(context);
   return llvm::FunctionType::get(llvm::Type::getInt8Ty(context), {pointer, pointer, pointer},
                                  false);
+}
+
+template <typename Emit>
+llvm::Function* GetOrCreatePlaceAccessFunction(llvm::Module& module,
+                                               const std::string& name,
+                                               const Emit& emit) {
+  if (auto* existing = module.getFunction(name)) {
+    return existing;
+  }
+  auto* function = llvm::Function::Create(AccessType(module.getContext()),
+                                          llvm::GlobalValue::InternalLinkage, name, module);
+  Builder body(llvm::BasicBlock::Create(module.getContext(), "entry", function));
+  emit(body, *function);
+  body.CreateRet(Status(body, ExecutionStatus::Returned));
+  return function;
+}
+
+template <typename EmitAddress>
+llvm::Function* ReactivePlaceAccessFunction(llvm::Module& module,
+                                            const ir::Program& program,
+                                            const SourceType& type,
+                                            PlaceAccess access,
+                                            const std::string& name,
+                                            std::uint32_t argument_count,
+                                            Builtin operation,
+                                            const EmitAddress& emit_address) {
+  return GetOrCreatePlaceAccessFunction(module, name, [&](Builder& body, llvm::Function& function) {
+    auto& context = body.getContext();
+    auto* record = NativeRecordType(context);
+    auto* arguments = body.CreateAlloca(llvm::ArrayType::get(record, argument_count));
+    auto* result = body.CreateAlloca(record);
+    const auto argument = [&](std::uint32_t index) {
+      return body.CreateConstGEP1_64(record, arguments, index);
+    };
+    emit_address(body, function, argument);
+    if (access == PlaceAccess::Write) {
+      auto* value = body.CreateLoad(ValueType(context, type), function.getArg(2));
+      ReturnOnFailure(body, function,
+                      BoxStructValue(body, program, function.getArg(0), value, type,
+                                     argument(argument_count - 1)));
+    }
+    auto helper =
+        module.getOrInsertFunction(runtime::kNativeBuiltinSymbol, body.getInt8Ty(), body.getPtrTy(),
+                                   body.getInt32Ty(), body.getPtrTy(), body.getPtrTy());
+    ReturnOnFailure(
+        body, function,
+        body.CreateCall(helper, {
+                                    function.getArg(0),
+                                    body.getInt32(static_cast<std::uint32_t>(operation)),
+                                    arguments,
+                                    result,
+                                }));
+    if (access == PlaceAccess::Read) {
+      body.CreateStore(UnboxStructValue(body, body.CreateLoad(record, result), type),
+                       function.getArg(2));
+    }
+  });
 }
 
 void EmitStructWriteBarriers(Builder& builder, const SourceType& type, const BoxWrite& write) {
@@ -245,22 +301,15 @@ llvm::Function* AccessFunction(llvm::Module& module,
                                PlaceStorage storage,
                                PlaceAccess access) {
   const auto name = AccessName(StorageName(storage), type, access);
-  if (auto* existing = module.getFunction(name)) {
-    return existing;
-  }
-  auto& context = module.getContext();
-  auto* function =
-      llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage, name, module);
-  Builder builder(llvm::BasicBlock::Create(context, "entry", function));
-  if (storage == PlaceStorage::Local) {
-    EmitLocalAccess(builder, function, type, access);
-  } else if (storage == PlaceStorage::Array) {
-    EmitArrayAccess(builder, function, type, access);
-  } else {
-    EmitBoxAccess(builder, function, type, storage, access);
-  }
-  builder.CreateRet(Status(builder, ExecutionStatus::Returned));
-  return function;
+  return GetOrCreatePlaceAccessFunction(module, name, [&](Builder& body, llvm::Function& function) {
+    if (storage == PlaceStorage::Local) {
+      EmitLocalAccess(body, &function, type, access);
+    } else if (storage == PlaceStorage::Array) {
+      EmitArrayAccess(body, &function, type, access);
+    } else {
+      EmitBoxAccess(body, &function, type, storage, access);
+    }
+  });
 }
 
 llvm::Value* CreatePlace(Builder& builder,
@@ -333,16 +382,10 @@ FieldAddresses ResolveFieldAddresses(Builder& body,
             body.CreateLoad(body.getPtrTy(), body.CreateConstGEP1_64(body.getPtrTy(), storage, 1)),
     };
   }
-  auto* fields = LoadInlineObjectFields(body, owner);
-  auto* count = body.CreateLoad(
-      body.getInt32Ty(), body.CreateConstGEP1_64(body.getInt8Ty(), owner,
-                                                 runtime::NativeMemoryLayout::kObjectFieldCount));
-  auto* offset = body.CreateAdd(body.CreateMul(body.CreateZExt(count, body.getInt64Ty()),
-                                               body.getInt64(runtime::FieldStorage::kPayloadBytes)),
-                                body.getInt64(slot));
+  const auto fields = LoadInlineObjectFieldStorage(body, owner);
   return {
-      .payloads = body.CreateConstGEP1_64(body.getInt64Ty(), fields, slot),
-      .kinds = body.CreateGEP(body.getInt8Ty(), fields, offset),
+      .payloads = body.CreateConstGEP1_64(body.getInt64Ty(), fields.payloads, slot),
+      .kinds = body.CreateConstGEP1_64(body.getInt8Ty(), fields.kinds, slot),
   };
 }
 
@@ -435,21 +478,15 @@ llvm::Value* ObjectFieldStructPlace(Builder& builder,
                                     std::uint32_t slot,
                                     std::optional<DeclarationId> field) {
   auto& module = *builder.GetInsertBlock()->getModule();
-  auto& context = builder.getContext();
   return CreatePlace(builder, object, [&](PlaceAccess access) {
     const auto name = AccessName(
         "object", type, access,
         field ? "declaration." + std::to_string(field->value) : "slot." + std::to_string(slot));
-    auto* function = module.getFunction(name);
-    if (function == nullptr) {
-      function = llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage,
-                                        name, module);
-      Builder body(llvm::BasicBlock::Create(context, "entry", function));
-      const auto addresses = ResolveFieldAddresses(body, *function, slot, field);
-      EmitObjectFieldAccess(body, *function, type, access, addresses);
-      body.CreateRet(Status(body, ExecutionStatus::Returned));
-    }
-    return function;
+    return GetOrCreatePlaceAccessFunction(
+        module, name, [&](Builder& body, llvm::Function& function) {
+          const auto addresses = ResolveFieldAddresses(body, function, slot, field);
+          EmitObjectFieldAccess(body, function, type, access, addresses);
+        });
   });
 }
 
@@ -460,52 +497,21 @@ llvm::Value* ReactiveStructPlace(Builder& builder,
                                  std::uint32_t slot,
                                  DeclarationId declaration) {
   auto& module = *builder.GetInsertBlock()->getModule();
-  auto& context = builder.getContext();
   return CreatePlace(builder, object, [&](PlaceAccess access) {
     const auto name = AccessName("signal", type, access,
                                  std::to_string(declaration.value) + "." + std::to_string(slot));
-    auto* function = module.getFunction(name);
-    if (function != nullptr) {
-      return function;
-    }
-    function = llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage, name,
-                                      module);
-    Builder body(llvm::BasicBlock::Create(context, "entry", function));
-    auto* record = NativeRecordType(context);
-    auto* arguments = body.CreateAlloca(llvm::ArrayType::get(record, 4));
-    auto* result = body.CreateAlloca(record);
-    const auto argument = [&](std::uint32_t index) {
-      return body.CreateConstGEP1_64(record, arguments, index);
-    };
-    body.CreateStore(EncodeValue(body, function->getArg(1), {.kind = Kind::Class, .name = {}}),
-                     argument(0));
-    const SourceType integer{.kind = Kind::Int, .name = frontend::kIntTypeName};
-    body.CreateStore(EncodeValue(body, body.getInt64(declaration.value), integer), argument(1));
-    body.CreateStore(EncodeValue(body, body.getInt64(slot), integer), argument(2));
-    if (access == PlaceAccess::Write) {
-      auto* value = body.CreateLoad(ValueType(context, type), function->getArg(2));
-      ReturnOnFailure(body, *function,
-                      BoxStructValue(body, program, function->getArg(0), value, type, argument(3)));
-    }
-    auto helper =
-        module.getOrInsertFunction(runtime::kNativeBuiltinSymbol, body.getInt8Ty(), body.getPtrTy(),
-                                   body.getInt32Ty(), body.getPtrTy(), body.getPtrTy());
     const auto operation =
         access == PlaceAccess::Read ? Builtin::ReactiveReadField : Builtin::ReactiveWriteField;
-    ReturnOnFailure(
-        body, *function,
-        body.CreateCall(helper, {
-                                    function->getArg(0),
-                                    body.getInt32(static_cast<std::uint32_t>(operation)),
-                                    arguments,
-                                    result,
-                                }));
-    if (access == PlaceAccess::Read) {
-      body.CreateStore(UnboxStructValue(body, body.CreateLoad(record, result), type),
-                       function->getArg(2));
-    }
-    body.CreateRet(Status(body, ExecutionStatus::Returned));
-    return function;
+    return ReactivePlaceAccessFunction(
+        module, program, type, access, name, 4, operation,
+        [&](Builder& body, llvm::Function& function, const auto& argument) {
+          body.CreateStore(EncodeValue(body, function.getArg(1), {.kind = Kind::Class, .name = {}}),
+                           argument(0));
+          const SourceType integer{.kind = Kind::Int, .name = frontend::kIntTypeName};
+          body.CreateStore(EncodeValue(body, body.getInt64(declaration.value), integer),
+                           argument(1));
+          body.CreateStore(EncodeValue(body, body.getInt64(slot), integer), argument(2));
+        });
   });
 }
 
@@ -540,7 +546,6 @@ llvm::Value* ReactiveListStructPlace(Builder& builder,
                                      llvm::Value* index,
                                      const SourceType& type) {
   auto& module = *builder.GetInsertBlock()->getModule();
-  auto& context = builder.getContext();
   Builder allocation(&builder.GetInsertBlock()->getParent()->getEntryBlock(),
                      builder.GetInsertBlock()->getParent()->getEntryBlock().begin());
   auto* location = allocation.CreateAlloca(llvm::ArrayType::get(builder.getPtrTy(), 2));
@@ -548,51 +553,20 @@ llvm::Value* ReactiveListStructPlace(Builder& builder,
   builder.CreateStore(index, builder.CreateConstGEP1_64(builder.getPtrTy(), location, 1));
   return CreatePlace(builder, location, [&](PlaceAccess access) {
     const auto name = AccessName("reactive.list", type, access);
-    auto* function = module.getFunction(name);
-    if (function != nullptr) {
-      return function;
-    }
-    function = llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage, name,
-                                      module);
-    Builder body(llvm::BasicBlock::Create(context, "entry", function));
-    auto* record = NativeRecordType(context);
-    auto* arguments = body.CreateAlloca(llvm::ArrayType::get(record, 3));
-    auto* result = body.CreateAlloca(record);
-    const auto argument = [&](std::uint32_t offset) {
-      return body.CreateConstGEP1_64(record, arguments, offset);
-    };
-    auto* receiver = body.CreateLoad(body.getPtrTy(), function->getArg(1));
-    auto* position = body.CreateLoad(
-        body.getInt64Ty(), body.CreateConstGEP1_64(body.getPtrTy(), function->getArg(1), 1));
-    body.CreateStore(EncodeValue(body, receiver, {.kind = Kind::ReactiveList, .name = {}}),
-                     argument(0));
-    body.CreateStore(
-        EncodeValue(body, position, {.kind = Kind::Int, .name = frontend::kIntTypeName}),
-        argument(1));
-    if (access == PlaceAccess::Write) {
-      auto* value = body.CreateLoad(ValueType(context, type), function->getArg(2));
-      ReturnOnFailure(body, *function,
-                      BoxStructValue(body, program, function->getArg(0), value, type, argument(2)));
-    }
-    auto helper =
-        module.getOrInsertFunction(runtime::kNativeBuiltinSymbol, body.getInt8Ty(), body.getPtrTy(),
-                                   body.getInt32Ty(), body.getPtrTy(), body.getPtrTy());
     const auto operation =
         access == PlaceAccess::Read ? Builtin::ReactiveListGet : Builtin::ReactiveListSet;
-    ReturnOnFailure(
-        body, *function,
-        body.CreateCall(helper, {
-                                    function->getArg(0),
-                                    body.getInt32(static_cast<std::uint32_t>(operation)),
-                                    arguments,
-                                    result,
-                                }));
-    if (access == PlaceAccess::Read) {
-      body.CreateStore(UnboxStructValue(body, body.CreateLoad(record, result), type),
-                       function->getArg(2));
-    }
-    body.CreateRet(Status(body, ExecutionStatus::Returned));
-    return function;
+    return ReactivePlaceAccessFunction(
+        module, program, type, access, name, 3, operation,
+        [&](Builder& body, llvm::Function& function, const auto& argument) {
+          auto* receiver = body.CreateLoad(body.getPtrTy(), function.getArg(1));
+          auto* position = body.CreateLoad(
+              body.getInt64Ty(), body.CreateConstGEP1_64(body.getPtrTy(), function.getArg(1), 1));
+          body.CreateStore(EncodeValue(body, receiver, {.kind = Kind::ReactiveList, .name = {}}),
+                           argument(0));
+          body.CreateStore(
+              EncodeValue(body, position, {.kind = Kind::Int, .name = frontend::kIntTypeName}),
+              argument(1));
+        });
   });
 }
 
@@ -601,31 +575,26 @@ llvm::Value* ProjectStructPlace(Builder& builder,
                                 const SourceType& type,
                                 std::uint32_t field) {
   auto& module = *builder.GetInsertBlock()->getModule();
-  auto& context = builder.getContext();
   return CreatePlace(builder, parent, [&](PlaceAccess access) {
     const auto name = AccessName("field", type, access, std::to_string(field));
-    auto* function = module.getFunction(name);
-    if (function == nullptr) {
-      function = llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage,
-                                        name, module);
-      Builder body(llvm::BasicBlock::Create(context, "entry", function));
-      auto* value = body.CreateAlloca(ValueType(context, type));
-      ReturnOnFailure(body, *function,
-                      ReadStructPlace(body, function->getArg(0), function->getArg(1), value));
-      if (access == PlaceAccess::Read) {
-        auto* loaded = body.CreateLoad(ValueType(context, type), value);
-        body.CreateStore(ExtractStructField(body, loaded, type, field), function->getArg(2));
-      } else {
-        const auto& field_type = type.value_layout->fields.at(field);
-        auto* replacement = body.CreateLoad(ValueType(context, field_type), function->getArg(2));
-        auto* loaded = body.CreateLoad(ValueType(context, type), value);
-        body.CreateStore(InsertStructField(body, loaded, type, field, replacement), value);
-        ReturnOnFailure(body, *function,
-                        WriteStructPlace(body, function->getArg(0), function->getArg(1), value));
-      }
-      body.CreateRet(Status(body, ExecutionStatus::Returned));
-    }
-    return function;
+    return GetOrCreatePlaceAccessFunction(
+        module, name, [&](Builder& body, llvm::Function& function) {
+          auto& context = body.getContext();
+          auto* value = body.CreateAlloca(ValueType(context, type));
+          ReturnOnFailure(body, function,
+                          ReadStructPlace(body, function.getArg(0), function.getArg(1), value));
+          if (access == PlaceAccess::Read) {
+            auto* loaded = body.CreateLoad(ValueType(context, type), value);
+            body.CreateStore(ExtractStructField(body, loaded, type, field), function.getArg(2));
+          } else {
+            const auto& field_type = type.value_layout->fields.at(field);
+            auto* replacement = body.CreateLoad(ValueType(context, field_type), function.getArg(2));
+            auto* loaded = body.CreateLoad(ValueType(context, type), value);
+            body.CreateStore(InsertStructField(body, loaded, type, field, replacement), value);
+            ReturnOnFailure(body, function,
+                            WriteStructPlace(body, function.getArg(0), function.getArg(1), value));
+          }
+        });
   });
 }
 
@@ -639,37 +608,32 @@ llvm::Value* ReadStructPlace(Builder& builder,
 
 llvm::Value* RequiredStructPlace(Builder& builder, llvm::Value* parent, const SourceType& type) {
   auto& module = *builder.GetInsertBlock()->getModule();
-  auto& context = builder.getContext();
   return CreatePlace(builder, parent, [&](PlaceAccess access) {
     const auto name = AccessName("required", type, access);
-    auto* function = module.getFunction(name);
-    if (function == nullptr) {
-      function = llvm::Function::Create(AccessType(context), llvm::GlobalValue::InternalLinkage,
-                                        name, module);
-      Builder body(llvm::BasicBlock::Create(context, "entry", function));
-      auto* value = body.CreateAlloca(ValueType(context, type));
-      ReturnOnFailure(body, *function,
-                      ReadStructPlace(body, function->getArg(0), function->getArg(1), value));
-      auto* loaded = body.CreateLoad(ValueType(context, type), value);
-      auto* ready = llvm::BasicBlock::Create(context, "present", function);
-      auto* absent = llvm::BasicBlock::Create(context, "absent", function);
-      body.CreateCondBr(IsPresent(body, loaded, type), ready, absent);
-      body.SetInsertPoint(absent);
-      body.CreateRet(Status(body, ExecutionStatus::TypeError));
-      body.SetInsertPoint(ready);
-      if (access == PlaceAccess::Read) {
-        body.CreateStore(PayloadOf(body, loaded, type), function->getArg(2));
-      } else {
-        auto required = type;
-        required.nullable = false;
-        auto* replacement = body.CreateLoad(ValueType(context, required), function->getArg(2));
-        body.CreateStore(MakeOptional(body, body.getTrue(), replacement, type), value);
-        ReturnOnFailure(body, *function,
-                        WriteStructPlace(body, function->getArg(0), function->getArg(1), value));
-      }
-      body.CreateRet(Status(body, ExecutionStatus::Returned));
-    }
-    return function;
+    return GetOrCreatePlaceAccessFunction(
+        module, name, [&](Builder& body, llvm::Function& function) {
+          auto& context = body.getContext();
+          auto* value = body.CreateAlloca(ValueType(context, type));
+          ReturnOnFailure(body, function,
+                          ReadStructPlace(body, function.getArg(0), function.getArg(1), value));
+          auto* loaded = body.CreateLoad(ValueType(context, type), value);
+          auto* ready = llvm::BasicBlock::Create(context, "present", &function);
+          auto* absent = llvm::BasicBlock::Create(context, "absent", &function);
+          body.CreateCondBr(IsPresent(body, loaded, type), ready, absent);
+          body.SetInsertPoint(absent);
+          body.CreateRet(Status(body, ExecutionStatus::TypeError));
+          body.SetInsertPoint(ready);
+          if (access == PlaceAccess::Read) {
+            body.CreateStore(PayloadOf(body, loaded, type), function.getArg(2));
+          } else {
+            auto required = type;
+            required.nullable = false;
+            auto* replacement = body.CreateLoad(ValueType(context, required), function.getArg(2));
+            body.CreateStore(MakeOptional(body, body.getTrue(), replacement, type), value);
+            ReturnOnFailure(body, function,
+                            WriteStructPlace(body, function.getArg(0), function.getArg(1), value));
+          }
+        });
   });
 }
 

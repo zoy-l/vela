@@ -21,6 +21,12 @@ Baseline 和 optimized JIT 都生成原生代码，并遵循相同的语言语�
 可重载优化层保留基线恢复入口及去优化所需状态。
 `NativeOptimization::Release` 独立控制 LLVM 优化，因此 baseline 不等于未优化的机器码。
 
+`jit::CompileOptions::jobs` 控制编译并发数。默认值 `0` 根据 IR 工作量和物理核心数自动选择，
+`1` 使用单个工作线程。全模块 Release 编译在独立 LLVM context 中并行优化分区，合并后
+发射一个目标文件。进程外 Eager 编译将整批函数提交给编译进程，并行优化和发射各函数的目标文件。
+编译和链接全部成功后才发布代码。`progress` 回调串行接收阶段耗时与分区或函数完成数量。
+`run`、`debug` 和 `dev` 默认将这些事件写入 stderr。
+
 编译失败就是该次请求失败。共享运行时对象不提供另一套执行后端。
 
 ## 实例与调用

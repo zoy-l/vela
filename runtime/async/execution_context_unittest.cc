@@ -15,9 +15,27 @@
 namespace vela::runtime {
 namespace {
 
-constexpr ExecutionContext kProducer{.session = 1, .suite = 1, .scope = 1, .invocation = 1};
-constexpr ExecutionContext kListener{.session = 1, .suite = 1, .scope = 2, .invocation = 2};
-constexpr ExecutionContext kLater{.session = 1, .suite = 1, .scope = 3, .invocation = 3};
+constexpr ExecutionContext kProducer{
+    .suite = 1,
+    .scope = 1,
+    .operation = 1,
+    .owner = ExecutionContext::Owner::Test,
+    .phase = 1,
+};
+constexpr ExecutionContext kListener{
+    .suite = 1,
+    .scope = 2,
+    .operation = 2,
+    .owner = ExecutionContext::Owner::Test,
+    .phase = 2,
+};
+constexpr ExecutionContext kLater{
+    .suite = 1,
+    .scope = 3,
+    .operation = 3,
+    .owner = ExecutionContext::Owner::Test,
+    .phase = 3,
+};
 constexpr std::int64_t kAnswer = 42;
 
 TEST(ExecutionContextTest, MicrotasksAndTimersRestoreTheirCreationContext) {

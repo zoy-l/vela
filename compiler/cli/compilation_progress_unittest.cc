@@ -1,5 +1,6 @@
 #include "compiler/cli/compilation_progress.h"
 
+#include <chrono>
 #include <cstddef>
 #include <sstream>
 #include <string>
@@ -14,6 +15,7 @@
 #include "compiler/frontend/modules/source_progress.h"
 #include "compiler/jit/compiler.h"
 #include "compiler/jit/source_compiler.h"
+#include "compiler/native/compile_progress.h"
 
 namespace vela::tooling {
 namespace {
@@ -108,6 +110,23 @@ TEST(CompilationProgressTest, FileNamesCannotInjectAdditionalStatusLines) {
   });
   display.Finish();
   EXPECT_EQ(output.str(), "loading\n[1/1 · 100%] src/player??.vela\n");
+}
+
+TEST(CompilationProgressTest, NativeEventsWriteStageTimingsAfterSourceProgressFinishes) {
+  std::ostringstream output;
+  CompilationProgressDisplay display(output, CompilationProgressOutput::Plain);
+  display.Finish();
+  display.Report({.phase = compiler::native::NativeCompilePhase::Optimization});
+  constexpr std::chrono::milliseconds kElapsed{125};
+  display.Report({
+      .phase = compiler::native::NativeCompilePhase::Partitions,
+      .completed = 2,
+      .total = 4,
+      .elapsed = kElapsed,
+  });
+  EXPECT_EQ(output.str(),
+            "loading\n[jit] optimize 0/1\n"
+            "[jit] optimize partitions 2/4 (0.125s)\n");
 }
 
 }  // namespace

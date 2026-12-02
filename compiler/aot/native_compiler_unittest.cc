@@ -484,7 +484,7 @@ export func wrongType(): dynamic {
   auto& program = prepared.program;
   DevirtualizeNativeCalls(program);
   const auto& functions = program.functions;
-  for (const auto name : {"unknown", "named", "wrongType"}) {
+  for (const auto* const name : {"unknown", "named", "wrongType"}) {
     const auto caller = std::ranges::find(functions, name, &ir::Function::name);
     ASSERT_NE(caller, functions.end());
     EXPECT_TRUE(std::ranges::any_of(caller->instructions, [](const auto& instruction) {
@@ -932,7 +932,8 @@ export func run(): int { return read([-9223372036854775808, 9223372036854775807]
                    llvm::isa<llvm::ConstantPointerNull>(comparison->getOperand(1));
           });
         };
-        EXPECT_GT(null_checks(generic), null_checks(specialized));
+        EXPECT_EQ(null_checks(generic), 0);
+        EXPECT_EQ(null_checks(specialized), 0);
       });
 }
 
@@ -2151,7 +2152,7 @@ export func erased(values: dynamic[], key: dynamic): bool { return values.includ
       GenerateForTest(prepared.program, "array_search", NativeCodePlacement::Linked);
   ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
   const auto& functions = prepared.program.functions;
-  for (const auto name : {"integers", "doubles", "pairs", "language", "erased"}) {
+  for (const auto* const name : {"integers", "doubles", "pairs", "language", "erased"}) {
     const auto source = std::ranges::find(functions, name, &ir::Function::name);
     ASSERT_NE(source, functions.end());
     const auto ordinal = std::to_string(source - functions.begin());
@@ -2257,7 +2258,7 @@ export async func effect(): Future<int> { calls++; return calls; }
           GenerateForTest(program, "eager_async", placement, NativeCodeTier::Optimized, debugging);
       ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
       const auto& module = *generated->module;
-      for (const auto name : {"complete", "suspended", "handled", "effect"}) {
+      for (const auto* const name : {"complete", "suspended", "handled", "effect"}) {
         const auto found = std::ranges::find(program.functions, name, &ir::Function::name);
         ASSERT_NE(found, program.functions.end());
         const auto index = std::to_string(found - program.functions.begin());
@@ -2280,7 +2281,7 @@ export async func effect(): Future<int> { calls++; return calls; }
               const auto* base = llvm::GetPointerBaseWithConstantOffset(
                   store->getPointerOperand(), offset, module.getDataLayout());
               return base == body->getArg(0) &&
-                     offset == runtime::NativeMemoryLayout::kExecutionFrame;
+                     std::cmp_equal(offset, runtime::NativeMemoryLayout::kExecutionFrame);
             });
         EXPECT_GE(frame_stores, 2);
       }
@@ -2596,7 +2597,7 @@ export func append(values: int[], value: int): void { values.push(value); }
           if (value == nullptr || !value->isZero() ||
               !value->getType()->isIntegerTy(runtime::NativeMemoryLayout::kArrayIntegerRangeBits) ||
               store->getMetadata(llvm::LLVMContext::MD_tbaa) !=
-                  native::NativeMemoryTag(context, native::MemoryRegion::HeapHeader)) {
+                  native::NativeMemoryTag(context, native::MemoryRegion::ArrayIntegerRange)) {
             return false;
           }
           std::int64_t offset = 0;

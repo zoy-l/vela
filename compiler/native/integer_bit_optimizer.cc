@@ -1,5 +1,6 @@
 #include "compiler/native/integer_bit_optimizer.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -163,18 +164,18 @@ std::optional<std::array<llvm::Value*, 2>> RemainderSum(llvm::Value* dividend) {
   if (value == nullptr || value->getNumIndices() != 1 || value->getIndices().front() != 0) {
     return std::nullopt;
   }
-  auto* aggregate = value->getAggregateOperand();
-  if (auto* frozen = llvm::dyn_cast<llvm::FreezeInst>(aggregate)) {
+  const auto* aggregate = value->getAggregateOperand();
+  if (const auto* frozen = llvm::dyn_cast<llvm::FreezeInst>(aggregate)) {
     aggregate = frozen->getOperand(0);
   }
-  auto* add = llvm::dyn_cast<llvm::WithOverflowInst>(aggregate);
+  const auto* add = llvm::dyn_cast<llvm::WithOverflowInst>(aggregate);
   if (add == nullptr || add->getIntrinsicID() != llvm::Intrinsic::sadd_with_overflow) {
     return std::nullopt;
   }
   return std::array{add->getArgOperand(0), add->getArgOperand(1)};
 }
 
-bool IsLoopRemainder(llvm::Value* value, llvm::Value* divisor, const llvm::Loop& loop) {
+bool IsLoopRemainder(llvm::Value* value, const llvm::Loop& loop, llvm::Value* divisor) {
   const auto* remainder = llvm::dyn_cast<llvm::BinaryOperator>(value);
   return remainder != nullptr && remainder->getOpcode() == llvm::Instruction::SRem &&
          remainder->getOperand(1) == divisor && loop.contains(remainder);
@@ -187,18 +188,15 @@ bool HasRemainderRecurrence(const llvm::BinaryOperator& remainder, const llvm::L
   }
   auto* divisor = remainder.getOperand(1);
   const auto* latch = loop.getLoopLatch();
-  for (auto* operand : *sum) {
+  return std::ranges::any_of(*sum, [&](auto* operand) {
     // 展开后的下一次迭代直接消费前一项；第一项通过回边 PHI 接收相同的余数。
-    if (IsLoopRemainder(operand, divisor, loop)) {
+    if (IsLoopRemainder(operand, loop, divisor)) {
       return true;
     }
     const auto* phi = llvm::dyn_cast<llvm::PHINode>(operand);
-    if (phi != nullptr && phi->getParent() == loop.getHeader() && latch != nullptr &&
-        IsLoopRemainder(phi->getIncomingValueForBlock(latch), divisor, loop)) {
-      return true;
-    }
-  }
-  return false;
+    return phi != nullptr && phi->getParent() == loop.getHeader() && latch != nullptr &&
+           IsLoopRemainder(phi->getIncomingValueForBlock(latch), loop, divisor);
+  });
 }
 
 void SpecializeRemainder(llvm::BinaryOperator& remainder) {

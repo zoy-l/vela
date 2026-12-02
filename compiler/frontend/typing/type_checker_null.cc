@@ -103,10 +103,16 @@ void TypeChecker::RefineCondition(const Expression& condition, ConditionTruth ou
   RefineNullComparison(condition, outcome);
 }
 
+TypeChecker::Refinements::Checkpoint TypeChecker::BeginRefinedBranch(const Expression& condition,
+                                                                     ConditionTruth truth) {
+  const auto checkpoint = refinements_.BeginBranch();
+  RefineCondition(condition, truth);
+  return checkpoint;
+}
+
 TypeChecker::ConditionFacts TypeChecker::CaptureCondition(const Expression& expression) {
   const auto capture = [&](ConditionTruth outcome) {
-    const auto checkpoint = refinements_.BeginBranch();
-    RefineCondition(expression, outcome);
+    const auto checkpoint = BeginRefinedBranch(expression, outcome);
     auto changes = refinements_.Capture(checkpoint);
     absl::erase_if(changes.types, [](const auto& entry) { return !entry.second; });
     return std::move(changes.types);

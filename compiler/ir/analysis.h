@@ -242,6 +242,13 @@ struct BlockLiveness final {
     std::span<const Function> functions,
     std::span<const std::vector<RegisterId>> required = {},
     std::span<const RegisterId> uniform_required = {});
+[[nodiscard]] std::vector<BlockLiveness> AnalyzeBlockLiveness(
+    const Function& function,
+    const FlowGraph& graph,
+    std::span<const RegisterAccess> accesses,
+    std::span<const InstructionEffects> effects = {},
+    std::span<const std::vector<RegisterId>> required = {},
+    std::span<const RegisterId> uniform_required = {});
 [[nodiscard]] std::vector<std::uint8_t> AnalyzeNecessaryLiveness(
     const Function& function,
     const FlowGraph& graph,
@@ -258,7 +265,8 @@ void TransferLiveness(const Function& function,
                       const Instruction& instruction,
                       const RegisterAccess& access,
                       RegisterSet& live,
-                      LivenessRequirements requirements = {});
+                      LivenessRequirements requirements = {},
+                      const InstructionEffects* effects = nullptr);
 void CompactInstructions(Function& function,
                          std::span<const std::uint8_t> keep,
                          std::vector<std::size_t>* origins = nullptr);

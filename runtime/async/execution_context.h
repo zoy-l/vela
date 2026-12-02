@@ -9,10 +9,12 @@ class FutureScheduler;
 
 // 只保存会话内身份，不拥有 Program、GC 对象或宿主报告记录。
 struct ExecutionContext final {
-  std::uint64_t session = 0;
+  enum class Owner : std::uint8_t { None, Test };
   std::uint64_t suite = 0;
   std::uint64_t scope = 0;
-  std::uint64_t invocation = 0;
+  std::uint64_t operation = 0;
+  Owner owner = Owner::None;
+  std::uint8_t phase = 0;
   bool operator==(const ExecutionContext&) const = default;
 };
 

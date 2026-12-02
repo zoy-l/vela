@@ -29,6 +29,7 @@
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/project/project_config.h"
 #include "compiler/tooling/documentation/documentation.h"
+#include "compiler/tooling/parameter_list.h"
 #include "compiler/tooling/semantic/semantic_syntax.h"
 #include "compiler/tooling/source_text.h"
 
@@ -139,10 +140,6 @@ bool IsCompletionExcluded(const frontend::SourceSnapshot& snapshot, std::size_t 
 
 std::string CompletionSource(const frontend::SourceSnapshot& snapshot, std::size_t offset) {
   const auto source = std::string_view(snapshot.text);
-  // 注释与字面量中不制造表达式；插值内部的表达式仍由生产 lexer 分别标记。
-  if (IsCompletionExcluded(snapshot, offset)) {
-    return std::string(source);
-  }
   std::size_t end = offset;
   while (end < source.size() && frontend::IsIdentifierPart(source[end])) {
     ++end;
@@ -154,11 +151,11 @@ std::string CompletionSource(const frontend::SourceSnapshot& snapshot, std::size
   return text;
 }
 
-SemanticIndex::LoadedProgram SemanticIndex::Load(
-    std::string_view path,
-    frontend::ModuleCache& modules,
-    std::span<const frontend::SourceInput> overlays,
-    compiler::SourceConfigurationCache* configurations) {
+SemanticIndex::LoadedProgram SemanticIndex::Load(std::string_view path,
+                                                 frontend::ModuleCache& modules,
+                                                 std::span<const frontend::SourceInput> overlays,
+                                                 compiler::SourceConfigurationCache* configurations,
+                                                 frontend::SourceLoadMode mode) {
   const auto configuration = (configurations != nullptr)
                                  ? configurations->Load(Utf8Path(path))
                                  : compiler::LoadSourceConfiguration(Utf8Path(path));
@@ -174,7 +171,7 @@ SemanticIndex::LoadedProgram SemanticIndex::Load(
   }
   modules.imports = configuration->imports;
   return {
-      .parsed = frontend::LoadProgram(path, modules, overlays, frontend::SourceLoadMode::Editor),
+      .parsed = frontend::LoadProgram(path, modules, overlays, mode),
       .options = configuration->diagnostics,
   };
 }
@@ -188,8 +185,9 @@ SemanticIndex::SemanticIndex(std::string_view path, std::span<const frontend::So
 SemanticIndex::SemanticIndex(std::string_view path,
                              frontend::ModuleCache& modules,
                              std::span<const frontend::SourceInput> overlays,
-                             compiler::SourceConfigurationCache* configurations)
-    : SemanticIndex(Load(path, modules, overlays, configurations)) {}
+                             compiler::SourceConfigurationCache* configurations,
+                             frontend::SourceLoadMode mode)
+    : SemanticIndex(Load(path, modules, overlays, configurations, mode)) {}
 
 SemanticIndex::SemanticIndex(LoadedProgram loaded)
     : SemanticIndex(std::move(loaded.parsed), loaded.options) {}
@@ -199,7 +197,8 @@ SemanticIndex::SemanticIndex(frontend::ParseResult loaded, frontend::DiagnosticO
       diagnostics_(std::move(loaded.diagnostics)),
       has_load_errors_(frontend::HasErrors(diagnostics_)) {
   for (const auto& resolution : program_.file_resolutions) {
-    resolutions_.emplace(resolution.requested_path, resolution.canonical_path);
+    resolved_paths_.insert(resolution.requested_path);
+    resolved_paths_.insert(resolution.canonical_path);
   }
   sources_.reserve(program_.sources.size());
   for (std::uint32_t index = 0; index < program_.sources.size(); ++index) {
@@ -254,9 +253,7 @@ SemanticIndex::SemanticIndex(frontend::ParseResult loaded, frontend::DiagnosticO
 
 bool SemanticIndex::DependsOn(std::string_view path) const {
   // 加载失败的图可能缺少尚未解析到的依赖，下一次输入变化必须重新尝试。
-  return has_load_errors_ || source_ids_.contains(path) || resolutions_.contains(path) ||
-         std::ranges::any_of(resolutions_,
-                             [path](const auto& entry) { return entry.second == path; });
+  return has_load_errors_ || source_ids_.contains(path) || resolved_paths_.contains(path);
 }
 
 std::size_t SemanticIndex::TokenAt(SourceLocation location) const {
@@ -510,8 +507,34 @@ void SemanticIndex::VisitStatement(const Statement* statement, Scope scope) {
     scope = nested;
   }
   VisitType(statement->type);
-  VisitStatement(statement->initializer.get(), scope);
-  VisitExpression(statement->expression.get(), scope);
+  frontend::VisitStatementParts(
+      *statement, [&](auto field) { VisitExpression(((*statement).*field).get(), scope); },
+      [&](auto field) {
+        const auto* child = ((*statement).*field).get();
+        if (field == &Statement::initializer) {
+          VisitStatement(child, scope);
+        } else if (child != nullptr) {
+          auto nested = Extent(*child);
+          nested.depth = scope.depth + 1;
+          VisitStatement(child, nested);
+        }
+      },
+      [] {},
+      [&](const Statement::Catch& clause) {
+        auto nested = Extent(*clause.body);
+        nested.depth = scope.depth + 1;
+        VisitType(clause.type);
+        if (!clause.name.empty()) {
+          DeclareLocal(&clause, clause.location, DisplaySymbolName(clause.type.ToString()), nested,
+                       nested.begin);
+        }
+        VisitStatement(clause.body.get(), nested);
+      },
+      [&](const Statement* child) { VisitStatement(child, scope); },
+      [&](const Statement::Case& branch) {
+        VisitExpression(branch.label.get(), scope);
+        VisitStatement(branch.body.get(), scope);
+      });
   if (statement->kind == Statement::Kind::VariableDeclaration) {
     const auto& types = Facts().local_types;
     const auto type = types.find(statement);
@@ -525,36 +548,6 @@ void SemanticIndex::VisitStatement(const Statement* statement, Scope scope) {
         declared.completion.kind = CompletionKind::Constant;
       }
     }
-  }
-  VisitExpression(statement->condition.get(), scope);
-  VisitExpression(statement->increment.get(), scope);
-  for (const auto* branch : {
-           statement->then_branch.get(),
-           statement->else_branch.get(),
-           statement->finally_branch.get(),
-       }) {
-    if (branch != nullptr) {
-      auto nested = Extent(*branch);
-      nested.depth = scope.depth + 1;
-      VisitStatement(branch, nested);
-    }
-  }
-  for (const auto& child : statement->statements) {
-    VisitStatement(child.get(), scope);
-  }
-  for (const auto& branch : statement->cases) {
-    VisitExpression(branch.label.get(), scope);
-    VisitStatement(branch.body.get(), scope);
-  }
-  for (const auto& clause : statement->catches) {
-    auto nested = Extent(*clause.body);
-    nested.depth = scope.depth + 1;
-    VisitType(clause.type);
-    if (!clause.name.empty()) {
-      DeclareLocal(&clause, clause.location, DisplaySymbolName(clause.type.ToString()), nested,
-                   nested.begin);
-    }
-    VisitStatement(clause.body.get(), nested);
   }
 }
 
@@ -704,17 +697,6 @@ void SemanticIndex::VisitExpression(const Expression* expression, const Scope& s
   for (const auto& argument : expression->type_arguments) {
     VisitType(argument);
   }
-  for (const auto* child : ExpressionOperands(*expression)) {
-    VisitExpression(child, scope);
-  }
-  for (const auto& element : expression->elements) {
-    VisitExpression(element.get(), scope);
-  }
-  for (const auto& entry : expression->entries) {
-    VisitExpression(entry.key.get(), scope);
-    VisitExpression(entry.value.get(), scope);
-  }
-  VisitCallArguments(*expression, scope);
   std::size_t match_end = 0;
   if (!expression->arms.empty()) {
     const auto& source = sources_[expression->location.source_id];
@@ -722,20 +704,24 @@ void SemanticIndex::VisitExpression(const Expression* expression, const Scope& s
     const auto match_body = source.closing[match_start + 1] + 1;
     match_end = source.tokens[source.closing[match_body]].offset;
   }
-  for (std::size_t arm_index = 0; arm_index < expression->arms.size(); ++arm_index) {
-    const auto& arm = expression->arms.at(arm_index);
-    VisitExpression(arm.pattern.get(), scope);
-    auto nested = scope;
-    nested.begin = KeyAt(arm.location).second;
-    nested.end = arm_index + 1 < expression->arms.size()
-                     ? KeyAt(expression->arms.at(arm_index + 1).location).second
-                     : match_end;
-    ++nested.depth;
-    if (arm.kind == frontend::MatchArm::Kind::Binding) {
-      DeclareLocal(&arm, arm.location, "match binding", nested, nested.begin);
-    }
-    VisitExpression(arm.value.get(), nested);
-  }
+  std::size_t arm_index = 0;
+  frontend::VisitExpressionParts(
+      *expression, [&](const Expression* child) { VisitExpression(child, scope); },
+      [&](const auto&) { VisitCallArguments(*expression, scope); },
+      [&](const frontend::MatchArm& arm) {
+        VisitExpression(arm.pattern.get(), scope);
+        auto nested = scope;
+        nested.begin = KeyAt(arm.location).second;
+        ++arm_index;
+        nested.end = arm_index < expression->arms.size()
+                         ? KeyAt(expression->arms.at(arm_index).location).second
+                         : match_end;
+        ++nested.depth;
+        if (arm.kind == frontend::MatchArm::Kind::Binding) {
+          DeclareLocal(&arm, arm.location, "match binding", nested, nested.begin);
+        }
+        VisitExpression(arm.value.get(), nested);
+      });
   if (expression->function) {
     const auto& facts = Facts();
     const auto lambda = facts.lambda_indices.find(expression);
@@ -988,10 +974,9 @@ std::vector<Completion> SemanticIndex::CompleteArguments(
         !parameter.name.starts_with(query.prefix)) {
       continue;
     }
-    auto detail = parameter.name + ": " + DisplayType(parameter.type);
-    if (signature->optional_parameters.contains(parameter.name)) {
-      detail += " = …";
-    }
+    auto detail = FormatParameter(
+        parameter.name, DisplayType(parameter.type),
+        {.default_value = signature->optional_parameters.contains(parameter.name) ? "…" : ""});
     result.push_back({
         .label = parameter.name + ':',
         .detail = std::move(detail),

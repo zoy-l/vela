@@ -286,7 +286,7 @@ llvm::Value* FunctionEmitter::EmitNativeStringArgument(llvm::Value* string,
   llvm::Value* view = nullptr;
   if (instruction != nullptr && instruction->opcode == Opcode::Call &&
       !string_constant_registers_.empty()) {
-    const auto constant = string_constant_registers_.at(instruction->lhs + parameter);
+    const auto constant = string_constant_registers_[instruction->lhs + parameter];
     if (constant) {
       if (const auto found = constant_string_views_.find(*constant);
           found != constant_string_views_.end()) {

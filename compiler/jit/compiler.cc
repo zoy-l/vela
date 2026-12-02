@@ -2,6 +2,7 @@
 #include "compiler/frontend/modules/source_loader.h"
 #include "compiler/jit/code_batch.h"
 #include "compiler/native/compile_options.h"
+#include "compiler/native/compile_progress.h"
 #include "runtime/native/host_callback.h"
 
 #include <atomic>
@@ -248,6 +249,9 @@ std::expected<CompiledImage, frontend::Diagnostics> LocalCompiler::Compile(
   using Clock = std::chrono::steady_clock;
   CompileTimings timings;
   const auto generation_started = Clock::now();
+  if (options.progress) {
+    options.progress({.phase = native::NativeCompilePhase::Generation});
+  }
   const auto batch = next_module_.fetch_add(1);
   std::unique_lock<std::mutex> reuse_lock;
   CodeReusePlan reuse_plan;
@@ -257,11 +261,7 @@ std::expected<CompiledImage, frontend::Diagnostics> LocalCompiler::Compile(
   if (reuse != nullptr) {
     assert(program.native_mode == NativeProgramMode::Reloadable);
     reuse_lock = std::unique_lock(reuse->mutex);
-    reuse_plan = PlanCodeReuse(DescribeCodeInputs(program, calls, fields, options.tier,
-                                                  static_cast<std::uint8_t>(options.optimization),
-                                                  static_cast<std::uint8_t>(options.debugging),
-                                                  static_cast<std::uint8_t>(options.escape)),
-                               *reuse);
+    reuse_plan = PlanCodeReuse(DescribeCodeInputs(program, calls, fields, options), *reuse);
   }
   const std::string module_name = "vela_jit";
   auto generated = native::Generate(program, calls, fields, module_name, options.debugging,
@@ -280,6 +280,13 @@ std::expected<CompiledImage, frontend::Diagnostics> LocalCompiler::Compile(
     timings.generation += Clock::now() - planning;
   }
   auto image_data = std::move(generated->image_data);
+  if (options.progress) {
+    options.progress({
+        .phase = native::NativeCompilePhase::Generation,
+        .completed = 1,
+        .elapsed = timings.generation,
+    });
+  }
   const auto entry_symbols = EntrySymbols(*generated, reuse_plan);
   auto prepared = PrepareObject(*generated, options, timings);
   if (!prepared) {
@@ -287,6 +294,9 @@ std::expected<CompiledImage, frontend::Diagnostics> LocalCompiler::Compile(
   }
   auto& cached = prepared->cached;
   const auto linking_started = Clock::now();
+  if (options.progress) {
+    options.progress({.phase = native::NativeCompilePhase::Linking});
+  }
   auto library = jit->createJITDylib("vela_batch_" + std::to_string(batch));
   if (!library) {
     return std::unexpected(CompilationDiagnostic(llvm::toString(library.takeError())));
@@ -317,6 +327,10 @@ std::expected<CompiledImage, frontend::Diagnostics> LocalCompiler::Compile(
   owner->batch = resource;
   auto updated = RetainImageCode(interned, *resolved, resource, reuse_plan, *owner);
   timings.linking = Clock::now() - linking_started;
+  if (options.progress) {
+    options.progress(
+        {.phase = native::NativeCompilePhase::Linking, .completed = 1, .elapsed = timings.linking});
+  }
   if (reuse != nullptr) {
     reuse->functions = std::move(updated);
     UpdateSourceCache(*reuse, reuse_plan, *image, [&](std::size_t index) {

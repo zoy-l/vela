@@ -375,28 +375,18 @@ void ModuleBinding::BindExpression(Expression* expression) {
   for (auto& argument : expression->type_arguments) {
     BindType(argument);
   }
-  for (auto* child : ExpressionOperands(*expression)) {
-    BindExpression(child);
-  }
-  for (auto& element : expression->elements) {
-    BindExpression(element.get());
-  }
-  for (auto& entry : expression->entries) {
-    BindExpression(entry.key.get());
-    BindExpression(entry.value.get());
-  }
-  for (auto& argument : expression->arguments) {
-    BindExpression(argument.value.get());
-  }
-  for (auto& arm : expression->arms) {
-    BindExpression(arm.pattern.get());
-    BeginScope();
-    if (arm.kind == MatchArm::Kind::Binding) {
-      DeclareLocal(arm.binding);
-    }
-    BindExpression(arm.value.get());
-    EndScope();
-  }
+  const auto bind = [this](Expression* child) { BindExpression(child); };
+  VisitExpressionParts(
+      *expression, bind, [&](const auto& arguments) { VisitCallArgumentValues(arguments, bind); },
+      [&](MatchArm& arm) {
+        BindExpression(arm.pattern.get());
+        BeginScope();
+        if (arm.kind == MatchArm::Kind::Binding) {
+          DeclareLocal(arm.binding);
+        }
+        BindExpression(arm.value.get());
+        EndScope();
+      });
   if (expression->function) {
     BindFunction(*expression->function, {});
   }
@@ -417,33 +407,31 @@ void ModuleBinding::BindStatement(Statement* statement) {
     BeginScope();
   }
   BindType(statement->type);
-  BindStatement(statement->initializer.get());
-  BindExpression(statement->expression.get());
-  BindExpression(statement->condition.get());
-  BindExpression(statement->iterable.get());
-  if (statement->kind == Statement::Kind::ForEach) {
-    DeclareLocal(statement->name);
-  }
-  BindScoped(statement->then_branch.get());
-  BindScoped(statement->else_branch.get());
-  BindScoped(statement->finally_branch.get());
-  for (auto& clause : statement->catches) {
-    BeginScope();
-    if (!clause.name.empty()) {
-      BindType(clause.type);
-      DeclareLocal(clause.name);
-    }
-    BindStatement(clause.body.get());
-    EndScope();
-  }
-  BindExpression(statement->increment.get());
-  for (auto& child : statement->statements) {
-    BindStatement(child.get());
-  }
-  for (auto& branch : statement->cases) {
-    BindExpression(branch.label.get());
-    BindScoped(branch.body.get());
-  }
+  VisitStatementParts(
+      *statement, [&](auto field) { BindExpression(((*statement).*field).get()); },
+      [&](auto field) {
+        auto* child = ((*statement).*field).get();
+        if (field == &Statement::initializer) {
+          BindStatement(child);
+        } else {
+          BindScoped(child);
+        }
+      },
+      [&] { DeclareLocal(statement->name); },
+      [&](Statement::Catch& clause) {
+        BeginScope();
+        if (!clause.name.empty()) {
+          BindType(clause.type);
+          DeclareLocal(clause.name);
+        }
+        BindStatement(clause.body.get());
+        EndScope();
+      },
+      [&](Statement* child) { BindStatement(child); },
+      [&](Statement::Case& branch) {
+        BindExpression(branch.label.get());
+        BindScoped(branch.body.get());
+      });
   if (statement->kind == Statement::Kind::VariableDeclaration) {
     DeclareLocal(statement->name);
   }

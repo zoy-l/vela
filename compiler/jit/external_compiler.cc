@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
@@ -21,6 +22,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/binary.h"
 #include "base/path.h"
@@ -31,6 +33,7 @@
 #include "compiler/jit/external_sources.h"
 #include "compiler/jit/function_compiler.h"
 #include "compiler/jit/object_buffer.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/native_image_data.h"
 #include "runtime/native/native_image.h"
 
@@ -60,6 +63,44 @@ class ExternalFunctions final : public FunctionCompiler {
       return std::unexpected(std::move(bytes.error()));
     }
     return OwnObjectBytes(std::move(*bytes));
+  }
+  std::expected<std::vector<std::unique_ptr<llvm::MemoryBuffer>>, std::string> CompileBatch(
+      std::span<const std::size_t> functions,
+      std::uint32_t jobs,
+      const native::NativeCompileProgressCallback& progress) override {
+    auto request = CompilerRequest(CompilerCommand::CompileBatch, id_);
+    request.Write(static_cast<std::uint64_t>(functions.size()));
+    for (const auto function : functions) {
+      request.Write(static_cast<std::uint64_t>(function));
+    }
+    request.Write(jobs);
+    request.Write(static_cast<std::uint8_t>(static_cast<bool>(progress)));
+    auto bytes = process_->Exchange(request.bytes(), {}, progress);
+    if (!bytes) {
+      return std::unexpected(std::move(bytes.error()));
+    }
+    BinaryReader reader(*bytes);
+    const auto count = reader.Count(sizeof(std::uint64_t));
+    if (!count || *count != functions.size()) {
+      return std::unexpected("invalid compiled object batch count");
+    }
+    std::vector<std::unique_ptr<llvm::MemoryBuffer>> objects;
+    objects.reserve(*count);
+    for (std::size_t index = 0; index < *count; ++index) {
+      const auto size = reader.Count(1);
+      if (!size) {
+        return std::unexpected("invalid compiled object batch size");
+      }
+      const auto payload = *reader.Take(*size);
+      const void* storage = payload.data();
+      objects.push_back(llvm::MemoryBuffer::getMemBufferCopy(
+          llvm::StringRef(static_cast<const char*>(storage), payload.size()),
+          "vela.compiler.object"));
+    }
+    if (reader.remaining() != 0) {
+      return std::unexpected("trailing bytes in compiled object batch");
+    }
+    return objects;
   }
 
  private:
@@ -111,13 +152,13 @@ class ExternalCompiler final : public Compiler {
           CompilationDiagnostic("External compilation requires reloadable baseline code"));
     }
     const auto started = std::chrono::steady_clock::now();
+    if (options.progress) {
+      options.progress({.phase = native::NativeCompilePhase::Preparation});
+    }
     const auto resource_id = next_program_.fetch_add(1, std::memory_order_relaxed);
     auto request = CompilerRequest(
         token == 0 ? CompilerCommand::Prepare : CompilerCommand::PrepareSourceCode, resource_id);
-    request.Write(static_cast<std::uint8_t>(options.optimization));
-    request.Write(static_cast<std::uint8_t>(options.debugging));
-    request.Write(static_cast<std::uint8_t>(options.tier));
-    request.Write(static_cast<std::uint8_t>(options.escape));
+    EncodeCompileModes(request, options);
     request.Write(PathText(options.code_cache.value_or(cache_)));
     if (token == 0) {
       EncodeProgram(request, *program);
@@ -146,10 +187,18 @@ class ExternalCompiler final : public Compiler {
     }
     auto functions =
         std::make_shared<ExternalFunctions>(process_, resource_id, std::move(*description));
+    const auto generation = std::chrono::steady_clock::now() - started;
+    if (options.progress) {
+      options.progress({
+          .phase = native::NativeCompilePhase::Preparation,
+          .completed = 1,
+          .elapsed = generation,
+      });
+    }
     auto result = LinkFunctions(linker(), resource_counters(), resource_id, *data, options, reuse,
                                 std::move(functions));
     if (result) {
-      result->timings.generation = std::chrono::steady_clock::now() - started;
+      result->timings.generation += generation;
     }
     return result;
   }

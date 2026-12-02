@@ -62,19 +62,18 @@ void TypeChecker::RefineAlternatives(const Expression& condition, ConditionTruth
   const bool conditional = condition.kind == Expression::Kind::Conditional;
   const auto& selector = *(conditional ? condition.operand : condition.left);
   const auto first_outcome = conditional ? Truth::AlwaysTrue : outcome;
-  const auto first = refinements_.BeginBranch();
-  RefineCondition(selector, first_outcome);
-  if (conditional) {
-    InvalidateAssignments(*condition.left);
-    RefineCondition(*condition.left, outcome);
-  }
-  auto first_facts = refinements_.Capture(first);
+  auto first_facts = CaptureRefinedBranch(selector, first_outcome, [&] {
+    if (conditional) {
+      InvalidateAssignments(*condition.left);
+      RefineCondition(*condition.left, outcome);
+    }
+  });
   const bool first_completes = !conditional || ExpressionCanComplete(*condition.left);
-  const auto second = refinements_.BeginBranch();
-  RefineCondition(selector, NegateConditionTruth(first_outcome));
-  InvalidateAssignments(*condition.right);
-  RefineCondition(*condition.right, outcome);
-  const auto second_facts = refinements_.Capture(second);
+  const auto second_facts =
+      CaptureRefinedBranch(selector, NegateConditionTruth(first_outcome), [&] {
+        InvalidateAssignments(*condition.right);
+        RefineCondition(*condition.right, outcome);
+      });
   const bool second_completes = ExpressionCanComplete(*condition.right);
   refinements_.MergeAlternatives(first_facts, second_facts,
                                  {.first = first_completes, .second = second_completes});
@@ -118,8 +117,7 @@ void TypeChecker::RecordPredicateReturn(const Expression& expression) {
     }
   }
   const auto record = [&](ConditionTruth outcome, std::optional<Type>& accumulated) {
-    const auto checkpoint = refinements_.BeginBranch();
-    RefineCondition(expression, outcome);
+    const auto checkpoint = BeginRefinedBranch(expression, outcome);
     const auto* refined = refinements_.Find(predicate.binding);
     const auto type = refined == nullptr ? predicate.original : *refined;
     refinements_.Discard(checkpoint);

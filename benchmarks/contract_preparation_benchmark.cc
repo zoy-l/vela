@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 
 #include <benchmark/benchmark.h>
 
@@ -63,6 +64,27 @@ void PreparePredicates(benchmark::State& state) {
         .append(suffix)
         .append("(value, true)); }");
   }
+  PrepareContracts(state, source);
+}
+
+void PrepareSubtypeAssignments(benchmark::State& state) {
+  std::string source =
+      "interface Numbered { read(): int; } "
+      "class Base implements Numbered { read(): int { return 42; } } ";
+  std::string parent = "Base";
+  constexpr std::int64_t kInheritanceDepth = 8;
+  for (std::int64_t depth = 0; depth < kInheritanceDepth; ++depth) {
+    auto name = "Layer" + std::to_string(depth);
+    source.append("class ").append(name).append(" extends ").append(parent).append(" {} ");
+    parent = std::move(name);
+  }
+  source.append("export func sum(item: ").append(parent).append("): int { let total = 0;");
+  for (std::int64_t index = 0; index < state.range(0); ++index) {
+    source +=
+        "{ const base: Base = item; const numbered: Numbered = item;"
+        "total += base.read() + numbered.read(); }";
+  }
+  source += "return total; }";
   PrepareContracts(state, source);
 }
 
@@ -160,6 +182,7 @@ BENCHMARK(PrepareInheritedConstructors)
     ->Arg(64)
     ->UseRealTime();
 BENCHMARK(PreparePredicates)->Name("compiler/contracts/predicates")->Arg(32)->UseRealTime();
+BENCHMARK(PrepareSubtypeAssignments)->Name("compiler/contracts/subtypes")->Arg(512)->UseRealTime();
 BENCHMARK_CAPTURE(PrepareStructAssignments, Flat, false)
     ->Name("compiler/struct_assignments")
     ->Arg(128)

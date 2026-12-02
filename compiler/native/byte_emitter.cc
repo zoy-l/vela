@@ -55,8 +55,7 @@ llvm::Value* FunctionEmitter::ByteOrderSwap(ir::RegisterId order) {
 
 void FunctionEmitter::EmitByteBuiltin(const ir::Instruction& instruction, Builtin builtin) {
   using runtime::NativeMemoryLayout;
-  auto* object = Reference(instruction.lhs);
-  CheckReference(object);
+  auto* object = CheckedReference(instruction.lhs);
   auto* length =
       LoadMemory(builder_.getInt32Ty(), ByteAddress(object, NativeMemoryLayout::kObjectLength),
                  MemoryRegion::HeapHeader);

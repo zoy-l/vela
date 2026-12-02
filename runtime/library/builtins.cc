@@ -191,10 +191,10 @@ Result ConvertNumber(Builtin builtin, Value value) {
   // 边界附近的 binary64 值都是整数；转换本身向零截断，不需要额外的 trunc 调用。
   constexpr double kIntegerLower = -0x1p63;
   constexpr double kIntegerUpper = 0x1p63;
-  if (!(number >= kIntegerLower && number < kIntegerUpper)) {
-    return std::unexpected(ExecutionStatus::InvalidNumericConversion);
+  if (number >= kIntegerLower && number < kIntegerUpper) {
+    return Value::Integer(static_cast<std::int64_t>(number));
   }
-  return Value::Integer(static_cast<std::int64_t>(number));
+  return std::unexpected(ExecutionStatus::InvalidNumericConversion);
 }
 
 }  // namespace

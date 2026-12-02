@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <llvm/IR/Attributes.h>
@@ -31,25 +32,24 @@
 
 namespace vela::compiler::native {
 
-std::size_t FunctionEmitter::PlanCollectionStorage() {
-  if (program_.native_mode != NativeProgramMode::Closed || !roots_.bounded_polls) {
-    return 0;
-  }
-  map_lookup_pairs_ = FindMapLookups(source_, program_.functions);
-  std::vector<bool> allocated(source_.instructions.size());
-  std::size_t bytes = 0;
+CollectionStoragePlan PlanCollectionStorage(const ir::Function& function,
+                                            std::span<const ir::Function> functions) {
+  CollectionStoragePlan plan{.lookups = FindMapLookups(function, functions)};
+  const auto& instructions = function.instructions;
+  const auto& types = function.value_types;
+  std::vector<bool> allocated(instructions.size());
   const auto alignment = runtime::kNativeFrameAlignment;
   const auto lookup_bytes =
       ((runtime::NativeMemoryLayout::kMapLookupBytes + alignment - 1) / alignment) * alignment;
-  for (std::size_t index = 0; index < map_lookup_pairs_.size(); ++index) {
-    auto& get = map_lookup_pairs_[index];
+  for (std::size_t index = 0; index < plan.lookups.size(); ++index) {
+    auto& get = plan.lookups[index];
     if (!get) {
       continue;
     }
-    const auto& instruction = source_.instructions[*get];
-    const auto& key = source_.value_types[instruction.lhs + 1];
-    const auto& value = source_.value_types[instruction.dst];
-    const auto& stored = source_.value_types[source_.instructions[index].lhs + 2];
+    const auto& instruction = instructions[*get];
+    const auto& key = types[instruction.lhs + 1];
+    const auto& value = types[instruction.dst];
+    const auto& stored = types[instructions[index].lhs + 2];
     if (key.kind != Kind::String || key.nullable || value.kind != Kind::Int || !value.nullable ||
         stored.kind != Kind::Int || stored.nullable) {
       get.reset();
@@ -57,22 +57,22 @@ std::size_t FunctionEmitter::PlanCollectionStorage() {
     }
     if (!allocated[*get]) {
       allocated[*get] = true;
-      bytes += lookup_bytes;
+      plan.bytes += lookup_bytes;
     }
   }
-  for (std::size_t index = 0; index < source_.instructions.size(); ++index) {
-    const auto& instruction = source_.instructions[index];
+  for (std::size_t index = 0; index < instructions.size(); ++index) {
+    const auto& instruction = instructions[index];
     if (allocated[index] || !ir::IsBuiltinCall(instruction, Builtin::MapGet)) {
       continue;
     }
-    const auto& key = source_.value_types[instruction.lhs + 1];
+    const auto& key = types[instruction.lhs + 1];
     if (!key.nullable && (key.kind == Kind::Int || key.kind == Kind::String)) {
-      has_collection_result_ = true;
-      bytes += sizeof(runtime::NativeValue);
+      plan.has_result = true;
+      plan.bytes += sizeof(runtime::NativeValue);
       break;
     }
   }
-  return bytes;
+  return plan;
 }
 
 void FunctionEmitter::CacheCollectionStorage() {
@@ -80,11 +80,11 @@ void FunctionEmitter::CacheCollectionStorage() {
       program_.native_mode != NativeProgramMode::Closed || !roots_.bounded_polls) {
     return;
   }
-  if (has_collection_result_) {
+  if (collection_storage_.has_result) {
     // 查询输出独占帧中的暂存地址，不向惰性初始化或失败封套暴露；内联后可提升为 SSA。
     collection_result_ = AllocateAuxiliary(sizeof(runtime::NativeValue));
   }
-  const auto& lookups = map_lookup_pairs_;
+  const auto& lookups = collection_storage_.lookups;
   map_lookups_.resize(source_.instructions.size());
   for (std::size_t index = 0; index < lookups.size(); ++index) {
     const auto& source = lookups[index];
@@ -217,15 +217,15 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
       llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
   function.addParamAttr(0, llvm::Attribute::ReadOnly);
   function.addParamAttr(3, llvm::Attribute::ReadOnly);
-  function.addParamAttr(5, llvm::Attribute::WriteOnly);
-  function.addParamAttr(5, llvm::Attribute::NoAlias);
+  constexpr auto kResultParameter = 5U;
+  function.addParamAttr(kResultParameter, llvm::Attribute::WriteOnly);
+  function.addParamAttr(kResultParameter, llvm::Attribute::NoAlias);
   builder_.CreateCall(get, {ProgramData(), collection, index, fields, count, result_});
   Unpack(instruction.dst);
 }
 
 void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin) {
-  auto* map = Reference(instruction.lhs);
-  CheckReference(map);
+  auto* map = CheckedReference(instruction.lhs);
   if (builtin == Builtin::CollectionSize) {
     auto size = module_.getOrInsertFunction(runtime::kNativeCollectionSizeSymbol,
                                             builder_.getInt32Ty(), builder_.getPtrTy());

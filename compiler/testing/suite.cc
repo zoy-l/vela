@@ -183,7 +183,6 @@ Suite::Suite(runtime::NativeInstance& instance, SuiteOptions options)
   previous_error_handler_ = isolate_->scheduler().SetUnhandledErrorHandler(
       [this](const auto& future, auto value) { Unhandled(future, value); });
   scopes_.emplace(0, &root_);
-  phases_.emplace(0, TestPhase::Registration);
   for (const auto& tag : options_.settings.tags) {
     for (const auto name : tag.selector.Tags()) {
       declared_tags_.emplace(name);
@@ -476,17 +475,14 @@ void Suite::Invoke(const Callback& callback,
                    TestPhase phase,
                    Node& scope,
                    std::vector<TestError>& errors) {
-  const auto invocation = next_invocation_++;
-  phases_.emplace(invocation, phase);
-  if (phase != TestPhase::Body) {
-    hook_invocations_.emplace(invocation, callback.id);
-  }
-  const runtime::ExecutionContextScope context(isolate_->scheduler(), runtime::ExecutionContext{
-                                                                          .session = kSession,
-                                                                          .suite = options_.suite,
-                                                                          .scope = scope.id,
-                                                                          .invocation = invocation,
-                                                                      });
+  const runtime::ExecutionContextScope context(
+      isolate_->scheduler(), runtime::ExecutionContext{
+                                 .suite = options_.suite,
+                                 .scope = scope.id,
+                                 .operation = phase == TestPhase::Body ? 0 : callback.id,
+                                 .owner = runtime::ExecutionContext::Owner::Test,
+                                 .phase = static_cast<std::uint8_t>(phase),
+                             });
   scope.heartbeat = runtime::FutureScheduler::Clock::now();
   const bool cleanup = IsCleanupPhase(phase);
   if (!cleanup && options_.is_cancelled && options_.is_cancelled()) {
@@ -650,13 +646,12 @@ void Suite::RunGroup(Node& group,
 }
 
 SuiteResult Suite::Run() {
-  const runtime::ExecutionContextScope context(isolate_->scheduler(), runtime::ExecutionContext{
-                                                                          .session = kSession,
-                                                                          .suite = options_.suite,
-                                                                          .scope = 0,
-                                                                          .invocation = 0,
-                                                                      });
-  root_.heartbeat = runtime::FutureScheduler::Clock::now();
+  const runtime::ExecutionContextScope context(
+      isolate_->scheduler(), runtime::ExecutionContext{
+                                 .suite = options_.suite,
+                                 .owner = runtime::ExecutionContext::Owner::Test,
+                                 .phase = static_cast<std::uint8_t>(TestPhase::Registration),
+                             });
   if (options_.is_cancelled && options_.is_cancelled()) {
     RecordError(WaitFailure(WaitStatus::Cancelled), TestPhase::Registration, result_.errors);
     return Finish();
@@ -667,17 +662,7 @@ SuiteResult Suite::Run() {
                       "test suite requires main(): void or main(): Future<void>");
     return Finish();
   }
-  auto load_timeout = options_.settings.suite_load_timeout.Apply(kDefaultTimeout);
-  if (options_.load_deadline) {
-    load_timeout = std::max(std::chrono::milliseconds(0),
-                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                *options_.load_deadline - root_.heartbeat));
-  }
-  if (!load_timeout) {
-    RegistrationError("RegistrationError", load_timeout.error());
-    return Finish();
-  }
-  const auto registered = Await(runtime::ExecuteNativeFunction(*instance_, *main), *load_timeout,
+  const auto registered = Await(runtime::ExecuteNativeFunction(*instance_, *main), std::nullopt,
                                 root_, TestPhase::Registration);
   const runtime::RootRange registration_root(isolate_->heap(), &registered.value, 1, std::nullopt);
   if (!registered.Succeeded()) {
@@ -712,12 +697,12 @@ void Suite::Unhandled(const runtime::Future& future, runtime::Value value) {
   (void)value;
   const auto& completion = future.result();
   const auto& origin = completion.diagnostic.origin.context;
-  if (!origin || origin->session != kSession || origin->suite != options_.suite) {
+  if (!origin || origin->owner != runtime::ExecutionContext::Owner::Test ||
+      origin->suite != options_.suite) {
     DeliverError(completion, 0, TestPhase::Registration);
     return;
   }
-  const auto phase = phases_.at(origin->invocation);
-  DeliverError(completion, origin->scope, phase);
+  DeliverError(completion, origin->scope, static_cast<TestPhase>(origin->phase));
 }
 
 void Suite::RecordError(const runtime::ExecutionResult& failure,
@@ -738,13 +723,14 @@ void Suite::RecordError(const runtime::ExecutionResult& failure,
   const auto context =
       failure.origin.captured ? failure.origin.context : isolate_->scheduler().context();
   if (context) {
-    event.scope = context->scope;
-    if (const auto hook = hook_invocations_.find(context->invocation);
-        hook != hook_invocations_.end()) {
-      event.hook = hook->second;
-    }
-    if (scopes_.at(context->scope)->kind == NodeKind::Test) {
-      event.test = context->scope;
+    if (const auto* scope = ScopeFor(*context)) {
+      event.scope = scope->id;
+      if (context->operation != 0) {
+        event.hook = context->operation;
+      }
+      if (scope->kind == NodeKind::Test) {
+        event.test = scope->id;
+      }
     }
   }
   Emit(std::move(event));

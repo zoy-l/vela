@@ -21,6 +21,7 @@
 
 #include "base/callable.h"
 #include "base/declaration.h"
+#include "base/json_decode.h"
 #include "base/layout_description.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
@@ -169,6 +170,7 @@ class NativeImageBuilder final {
   runtime::NativeSignatureDescription Signature(const layout::Signature& source);
   runtime::NativeTable<runtime::NativeCallParameter> CallParameters(const CallSignature& source);
   runtime::NativeFunctionDescription Function(const ir::Function& function);
+  void BuildFunctions(runtime::NativeImage& image);
   runtime::NativeAttributeValue AttributeField(const reflection::AttributeValue& field);
   const runtime::NativeFunctionDependencies* Dependencies(const ir::Function& function);
   runtime::NativeTable<runtime::NativeDependencyBlock> Blocks(const ir::Function& function);
@@ -411,6 +413,20 @@ runtime::NativeFunctionDescription NativeImageBuilder::Function(const ir::Functi
   return result;
 }
 
+void NativeImageBuilder::BuildFunctions(runtime::NativeImage& image) {
+  auto& functions = data_->functions_;
+  functions.reserve(program_->functions.size());
+  std::vector<std::uint32_t> imports;
+  for (const auto& function : program_->functions) {
+    if (!function.native_symbol.empty()) {
+      imports.push_back(static_cast<std::uint32_t>(functions.size()));
+    }
+    functions.push_back(Function(function));
+  }
+  image.functions = {.data = functions.data(), .size = functions.size()};
+  image.imported_functions = Copy(imports);
+}
+
 std::shared_ptr<NativeImageData> NativeImageBuilder::Build() {
   auto& image = data_->image_;
   const auto& layouts = program_->layouts;
@@ -460,17 +476,7 @@ std::shared_ptr<NativeImageData> NativeImageBuilder::Build() {
   image.collection_types = Copy(layouts.collection_types);
   image.strings = Texts(program_->strings);
   image.source_paths = Texts(program_->source_paths);
-  auto& functions = data_->functions_;
-  functions.reserve(program_->functions.size());
-  std::vector<std::uint32_t> imports;
-  for (const auto& function : program_->functions) {
-    if (!function.native_symbol.empty()) {
-      imports.push_back(static_cast<std::uint32_t>(functions.size()));
-    }
-    functions.push_back(Function(function));
-  }
-  image.functions = {.data = functions.data(), .size = functions.size()};
-  image.imported_functions = Copy(imports);
+  BuildFunctions(image);
   std::vector<runtime::NativeMemberDescription> members;
   members.reserve(program_->members.size());
   for (const auto& member : program_->members) {

@@ -14,9 +14,48 @@
 #include "base/path.h"
 
 namespace vela::frontend {
+namespace {
+
+std::expected<void, std::string> VerifyBindingScript(const std::filesystem::path& path,
+                                                      std::string_view fingerprint,
+                                                      std::string_view source,
+                                                      BindingSourceRead read) {
+  if (read == BindingSourceRead::Disk) {
+    if (ContentFingerprint(source).Hex() != fingerprint) {
+      return std::unexpected("binding product fingerprint mismatch: " + PathText(path));
+    }
+    return {};
+  }
+  const auto script = ReadTextFile(path);
+  if (!script) {
+    return std::unexpected("cannot read binding product: " + PathText(path) + ": " + script.error());
+  }
+  if (ContentFingerprint(*script).Hex() != fingerprint) {
+    return std::unexpected("binding product fingerprint mismatch: " + PathText(path));
+  }
+  if (*script != source) {
+    return std::unexpected("captured binding source fingerprint mismatch: " + PathText(path));
+  }
+  return {};
+}
+
+std::expected<void, std::string> VerifyBindingProduct(const std::filesystem::path& path,
+                                                       std::string_view fingerprint) {
+  const auto product = ReadBinaryFile(path);
+  if (!product) {
+    return std::unexpected("cannot read binding product: " + PathText(path) + ": " + product.error());
+  }
+  if (ContentFingerprint(*product).Hex() != fingerprint) {
+    return std::unexpected("binding product fingerprint mismatch: " + PathText(path));
+  }
+  return {};
+}
+
+}  // namespace
 
 std::expected<void, std::string> VerifyNativeBindingSource(const std::filesystem::path& path,
-                                                           std::string_view source) {
+                                                           std::string_view source,
+                                                           BindingSourceRead read) {
   constexpr std::string_view kMarker = "// Binding generation: ";
   if (!source.starts_with(kMarker)) {
     return {};
@@ -62,20 +101,11 @@ std::expected<void, std::string> VerifyNativeBindingSource(const std::filesystem
       return std::unexpected("missing binding fingerprint for " + name + ": " +
                              PathText(manifest_path));
     }
-    const auto product_path = path.parent_path() / Utf8Path(name);
-    const auto product = ReadBinaryFile(product_path);
-    if (!product) {
-      return std::unexpected("cannot read binding product: " + PathText(product_path) + ": " +
-                             product.error());
-    }
     const std::string_view fingerprint = yyjson_get_str(expected);
-    if (ContentFingerprint(*product).Hex() != fingerprint) {
-      return std::unexpected("binding product fingerprint mismatch: " + PathText(product_path));
+    if (name == script_name) {
+      return VerifyBindingScript(path, fingerprint, source, read);
     }
-    if (name == script_name && ContentFingerprint(source).Hex() != fingerprint) {
-      return std::unexpected("captured binding source fingerprint mismatch: " + PathText(path));
-    }
-    return {};
+    return VerifyBindingProduct(path.parent_path() / Utf8Path(name), fingerprint);
   };
   for (const std::string_view suffix : {".vela", "_bindings.h", "_bindings.cc", ".d"}) {
     if (auto result = verify(module + std::string(suffix)); !result) {

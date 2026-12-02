@@ -93,9 +93,97 @@ enum class NativeEntryKind : std::uint8_t {
   BorrowedLeaf,
   Leaf,
   HostLeaf,
+  Count,
 };
 
+using GeneratedEntry = llvm::Function* GeneratedFunction::*;
+
+struct NativeEntryProperties final {
+  GeneratedEntry body;
+  bool resumes = false;
+  bool recovers = false;
+  bool borrows = false;
+  bool leaf_fragment = false;
+  bool measures_frame = false;
+  bool typed_call = false;
+};
+
+inline constexpr auto kNativeEntryProperties = std::to_array<NativeEntryProperties>({
+    {.body = &GeneratedFunction::body, .typed_call = true},
+    {.body = &GeneratedFunction::scalar_field_body, .measures_frame = true, .typed_call = true},
+    {.body = &GeneratedFunction::integer_callback},
+    {.body = &GeneratedFunction::resume, .resumes = true, .measures_frame = true},
+    {.body = &GeneratedFunction::recovery, .recovers = true},
+    {.body = &GeneratedFunction::resume_recovery, .resumes = true, .recovers = true},
+    {.body = &GeneratedFunction::borrowed, .borrows = true, .typed_call = true},
+    {
+        .body = &GeneratedFunction::borrowed_leaf,
+        .borrows = true,
+        .leaf_fragment = true,
+        .typed_call = true,
+    },
+    {.body = &GeneratedFunction::leaf, .leaf_fragment = true, .typed_call = true},
+    {.body = &GeneratedFunction::host_leaf, .measures_frame = true},
+});
+
+static_assert(kNativeEntryProperties.size() == static_cast<std::size_t>(NativeEntryKind::Count));
+
+constexpr const NativeEntryProperties& EntryProperties(NativeEntryKind kind) {
+  return kNativeEntryProperties[static_cast<std::size_t>(kind)];
+}
+
+enum class GeneratedEntryUse : std::uint8_t { Baseline, Optimized, Specialized, TargetVersion };
+
+template <typename Visit>
+void VisitGeneratedEntries(const GeneratedFunction& function,
+                           GeneratedEntryUse use,
+                           const Visit& visit) {
+  using Entry = GeneratedFunction;
+  struct EntryUses final {
+    GeneratedEntry member;
+    std::array<bool, 4> selected;
+  };
+  static constexpr auto kEntries = std::to_array<EntryUses>({
+      {&Entry::body, {true, true, true, true}},
+      {&Entry::entry, {true, false, false, true}},
+      {&Entry::nullary_entry, {true, false, false, false}},
+      {&Entry::reflection_entry, {true, false, false, false}},
+      {&Entry::scalar_field_body, {false, true, false, false}},
+      {&Entry::resume, {true, true, false, true}},
+      {&Entry::recovery, {true, false, false, true}},
+      {&Entry::resume_recovery, {true, false, false, true}},
+      {&Entry::borrowed, {true, false, false, true}},
+      {&Entry::borrowed_leaf, {true, false, false, false}},
+      {&Entry::leaf, {false, true, true, true}},
+      {&Entry::leaf_guard, {false, true, true, true}},
+      {&Entry::host_leaf, {false, true, false, false}},
+      {&Entry::host_guard, {false, true, false, false}},
+      {&Entry::host_entry, {false, true, false, false}},
+      {&Entry::host_wide_entry, {false, true, false, false}},
+      {&Entry::host_entry_selector, {false, true, false, false}},
+      {&Entry::integer_callback, {false, true, false, false}},
+      {&Entry::baseline_body, {false, false, false, true}},
+      {&Entry::baseline_resume, {false, false, false, true}},
+  });
+  for (const auto& entry : kEntries) {
+    if (entry.selected[static_cast<std::size_t>(use)]) {
+      if (auto* body = function.*entry.member) {
+        visit(*body);
+      }
+    }
+  }
+}
+
 // 同一分流的 initial、resume、leaf 和恢复入口共享不可变分析结果。
+struct CollectionStoragePlan final {
+  std::vector<std::optional<std::size_t>> lookups;
+  std::size_t bytes = 0;
+  bool has_result = false;
+};
+
+CollectionStoragePlan PlanCollectionStorage(const ir::Function& function,
+                                            std::span<const ir::Function> functions);
+
 struct FunctionEmissionFacts final {
   NativeCodePlacement placement;
   const FieldTargets* field_targets = nullptr;
@@ -104,7 +192,9 @@ struct FunctionEmissionFacts final {
   std::vector<std::optional<std::uint32_t>> field_accesses;
   std::vector<FieldKindWrite> field_kind_writes;
   std::vector<std::optional<CallableTarget>> direct_calls;
+  std::vector<std::optional<std::uint32_t>> string_constants;
   std::vector<std::optional<reflection::Operation>> reflection_operations;
+  CollectionStoragePlan collections;
   ArrayEmissionFacts arrays;
   std::optional<std::size_t> frame_array;
   const GlobalAccessFacts* global_access = nullptr;
@@ -139,11 +229,12 @@ class FunctionEmitter final {
         field_kind_writes_(facts.field_kind_writes),
         direct_calls_(facts.direct_calls),
         generated_(generated),
-        body_(SelectBody(generated[function_index], kind)),
+        body_(generated[function_index].*EntryProperties(kind).body),
         kind_(kind),
         tier_(tier),
         builder_(module.getContext()),
-        string_constant_registers_(FindStringConstants(source_, program_.functions)),
+        string_constant_registers_(facts.string_constants),
+        collection_storage_(facts.collections),
         array_access_(facts.arrays),
         frame_array_instruction_(kind == NativeEntryKind::Initial ? facts.frame_array
                                                                   : std::nullopt),
@@ -165,10 +256,12 @@ class FunctionEmitter final {
   const ir::Instruction& CanonicalInstruction(std::size_t origin) const;
   llvm::Value* Payload(ir::RegisterId reg);
   llvm::Value* Reference(ir::RegisterId reg);
+  llvm::Value* CheckedReference(ir::RegisterId reg);
   const std::string* StringConstant(ir::RegisterId reg) const;
   void Store(ir::RegisterId reg, llvm::Value* value, const SourceType& type);
   void Check(llvm::Value* condition, ExecutionStatus failure);
   void CheckReference(llvm::Value* reference);
+  void CheckReference(llvm::Value* reference, ir::RegisterId reg);
   struct LeafFailure final {
     llvm::Value* status;
     llvm::Value* position;
@@ -253,7 +346,6 @@ class FunctionEmitter final {
   bool IsSynchronousTypedReturn(const ir::Instruction& instruction) const;
   void CacheRuntimeCalls();
   void PollAfterRuntimeCall();
-  static llvm::Function* SelectBody(const GeneratedFunction& function, NativeEntryKind kind);
   [[nodiscard]] bool IsRecovering() const noexcept;
   [[nodiscard]] bool IsBorrowedEntry() const noexcept;
   [[nodiscard]] bool IsLeafFragment() const noexcept;
@@ -377,9 +469,11 @@ class FunctionEmitter final {
                      llvm::Type* storage);
   void EmitRecordField(const ir::Instruction& instruction);
   void EmitArrayBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  void EmitArraySlice(const ir::Instruction& instruction);
   void EmitByteBuiltin(const ir::Instruction& instruction, Builtin builtin);
   llvm::Value* ByteOrderSwap(ir::RegisterId order);
   void EmitStringCodePointAt(const ir::Instruction& instruction);
+  void EmitStringLength(const ir::Instruction& instruction, Builtin builtin);
   void EmitStringBoundary(const ir::Instruction& instruction);
   void EmitAppendCodePoint(const ir::Instruction& instruction);
   void EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin);
@@ -418,8 +512,17 @@ class FunctionEmitter final {
   void EmitReflectedLookup(const ir::Instruction& instruction, reflection::Operation operation);
   void CacheReflectionMembers();
   llvm::Value* ReflectionCacheAddress(std::size_t offset);
-  llvm::Value* IsReflectionCacheReady(llvm::Value* epoch);
-  llvm::Value* IsReflectionEpochCurrent(llvm::Value& epoch_address, llvm::Value* epoch_observed);
+  llvm::Value* LoadReflectionCache(llvm::Type* type, llvm::Value* cache, std::size_t offset);
+  struct ReflectionEpochOffsets final {
+    std::size_t epoch;
+    std::size_t observed;
+  };
+  enum class ReflectionPoll : std::uint8_t { Ordinary, Bounded };
+  llvm::Value* GuardReflectionEpoch(llvm::Value* cache,
+                                    ReflectionEpochOffsets offsets,
+                                    llvm::BasicBlock& slow,
+                                    llvm::Value* eligible,
+                                    ReflectionPoll poll = ReflectionPoll::Ordinary);
   llvm::Value* IsReflectionReceiver(ir::RegisterId receiver);
   void GuardReflectionLayout(llvm::Value& receiver,
                              llvm::Value* receiver_layout_id,
@@ -440,10 +543,14 @@ class FunctionEmitter final {
                     const ir::StructReceiver* array_receiver);
   void EmitForwardedLeafCall(const ir::Instruction& instruction, CallableTarget selected);
   llvm::BasicBlock* EmitIntrinsicCall(const ir::Instruction& instruction, std::uint32_t target);
+  llvm::Value* BoundCallReceiver(ir::RegisterId callable, const ir::Function& callee);
   std::vector<llvm::Value*> CallArguments(const ir::Instruction& instruction,
                                           CallableTarget selected,
                                           std::optional<std::size_t> borrowed,
                                           const ir::StructReceiver* array_receiver = nullptr);
+  llvm::CallInst* CreateDirectCall(const ir::Instruction& instruction,
+                                   llvm::Function& target,
+                                   std::span<llvm::Value* const> arguments);
   void BindArguments();
   llvm::Value* StructCallReceiver(const ir::Instruction& instruction,
                                   ir::RegisterId reg,
@@ -493,7 +600,6 @@ class FunctionEmitter final {
   void CacheNativeStringViews();
   void CacheCollectionStorage();
   std::size_t PlanStringViewStorage();
-  std::size_t PlanCollectionStorage();
   llvm::Value* AllocateAuxiliary(std::size_t bytes);
   void CacheFields();
   void PlanCallableReceiverCaptures();
@@ -618,16 +724,15 @@ class FunctionEmitter final {
   std::optional<NativeFrameLayout> frame_plan_;
   absl::flat_hash_map<std::uint32_t, llvm::Value*> imports_;
   absl::flat_hash_map<std::uint32_t, llvm::Value*> constants_;
-  std::vector<std::optional<std::uint32_t>> string_constant_registers_;
+  std::span<const std::optional<std::uint32_t>> string_constant_registers_;
   std::vector<std::uint32_t> native_view_constants_;
   absl::flat_hash_map<std::uint32_t, llvm::Value*> constant_string_views_;
   std::vector<llvm::Value*> map_lookups_;
   llvm::Value* collection_result_ = nullptr;
-  bool has_collection_result_ = false;
   std::vector<llvm::Value*> fixed_arrays_;
   llvm::StructType* fixed_array_cache_type_ = nullptr;
   std::size_t fixed_array_cache_bytes_ = 0;
-  std::vector<std::optional<std::size_t>> map_lookup_pairs_;
+  const CollectionStoragePlan& collection_storage_;
   ArrayEmissionFacts array_access_;
   std::optional<std::size_t> frame_array_instruction_;
   const GlobalAccessFacts& global_access_;

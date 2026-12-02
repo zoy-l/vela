@@ -237,6 +237,7 @@ executable("vela_benchmarks") {
     "//base:temporary_directory",
     "//compiler:development",
     "//compiler:jit",
+    "//compiler:jit_external",
     "//compiler:native",
     "//compiler:testing",
     "//compiler:tooling",

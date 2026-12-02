@@ -26,6 +26,9 @@ class DevelopmentRepl final {
  public:
   DevelopmentRepl(DevelopmentSession& session, const std::string& path);
   [[nodiscard]] DevelopmentSubmission Submit(std::string_view input);
+  [[nodiscard]] DevelopmentSubmission SubmitLine(std::string_view line);
+  [[nodiscard]] bool HasPendingInput() const { return !pending_input_.empty(); }
+  void ClearPendingInput() { pending_input_.clear(); }
   // 源码拥有者提供不可变更新；Reset 移除交互模块，复用文件编辑的 Reload 事务重建运行。
   [[nodiscard]] DevelopmentResult Reset(SourceUpdate update);
   [[nodiscard]] std::string_view source() const noexcept;
@@ -40,6 +43,7 @@ class DevelopmentRepl final {
   std::string path_;
   ReplSource source_;
   std::string accepted_text_;
+  std::string pending_input_;
 };
 
 }  // namespace vela::compiler

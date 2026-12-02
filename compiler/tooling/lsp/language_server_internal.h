@@ -91,6 +91,26 @@ struct PublishedDiagnostics final {
   bool operator==(const PublishedDiagnostics&) const = default;
 };
 
+using SemanticIndices = absl::flat_hash_map<std::string, SemanticIndex>;
+
+template <typename ReadOverlays>
+[[nodiscard]] SemanticIndex& GetOrCreateSemanticIndex(
+    SemanticIndices& indices,
+    std::string_view uri,
+    std::string_view path,
+    frontend::ModuleCache& modules,
+    ReadOverlays read_overlays,
+    compiler::SourceConfigurationCache& configurations,
+    frontend::SourceLoadMode mode = frontend::SourceLoadMode::Editor) {
+  const auto found = indices.find(uri);
+  if (found != indices.end()) {
+    return found->second;
+  }
+  const auto overlays = read_overlays();
+  return indices.try_emplace(std::string(uri), path, modules, overlays, &configurations, mode)
+      .first->second;
+}
+
 class LanguageServer final {
  public:
   explicit LanguageServer(Streams streams)
@@ -118,6 +138,7 @@ class LanguageServer final {
   void Error(const yyjson_val* request_id, std::int64_t code, std::string_view message);
   void Log(std::string_view message);
   void Send(const JsonOutput& message);
+  void SendResult(const JsonOutput& response, yyjson_mut_val* result);
   [[nodiscard]] std::expected<void, std::string> Open(const yyjson_val* params);
   [[nodiscard]] std::expected<void, std::string> Change(const yyjson_val* params);
   [[nodiscard]] std::expected<void, std::string> Close(const yyjson_val* params);

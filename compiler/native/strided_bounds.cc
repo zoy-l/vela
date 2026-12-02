@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <utility>
 
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -20,7 +19,6 @@
 #include <llvm/Support/Casting.h>
 
 #include "compiler/native/memory_regions.h"
-#include "runtime/native/native_memory_layout.h"
 
 namespace vela::compiler::native {
 namespace {
@@ -85,16 +83,9 @@ bool HasImmutableLength(llvm::Value* value) {
     narrow = frozen->getOperand(0);
   }
   const auto* length = llvm::dyn_cast<llvm::LoadInst>(narrow);
-  if (length == nullptr ||
-      !length->getType()->isIntegerTy(std::numeric_limits<std::uint32_t>::digits) ||
-      length->getMetadata(llvm::LLVMContext::MD_invariant_load) == nullptr ||
-      !HasStorageTag(*length, MemoryRegion::HeapHeader)) {
-    return false;
-  }
-  std::int64_t offset = 0;
-  llvm::GetPointerBaseWithConstantOffset(length->getPointerOperand(), offset,
-                                         length->getDataLayout());
-  return std::cmp_equal(offset, runtime::NativeMemoryLayout::kObjectLength);
+  return length != nullptr &&
+         length->getMetadata(llvm::LLVMContext::MD_invariant_load) != nullptr &&
+         ArrayLengthOwner(*length) != nullptr;
 }
 
 bool CanCopy(llvm::Value* value,

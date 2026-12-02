@@ -17,6 +17,7 @@
 #include "base/execution_status.h"
 #include "base/json.h"
 #include "runtime/heap/heap.h"
+#include "runtime/heap/native_buffer.h"
 #include "runtime/json/json.h"
 #include "runtime/json/json_path.h"
 #include "runtime/value/value.h"
@@ -113,7 +114,7 @@ std::size_t ParsedJSON::Offset(const yyjson_val* value) const noexcept {
   std::unreachable();
 }
 
-Value ParsedJSON::Number(const yyjson_val* value) const noexcept {
+Value ParsedJSON::Number(const yyjson_val* value) noexcept {
   return yyjson_is_int(value) ? Value::Integer(yyjson_get_sint(value))
                               : Value::Double(yyjson_get_real(value));
 }
@@ -167,8 +168,8 @@ std::expected<void, JsonRuntimeError> ParsedJSON::IndexFields() {
   if (members_ != nullptr) {
     return {};
   }
-  auto storage = std::unique_ptr<NativeBuffer<Member, 16>>(
-      new (std::nothrow) NativeBuffer<Member, 16>(*heap_, std::bit_ceil(size())));
+  auto storage =
+      std::unique_ptr<MemberIndex>(new (std::nothrow) MemberIndex(*heap_, std::bit_ceil(size())));
   if (storage == nullptr || !storage->IsAllocated()) {
     return std::unexpected(JsonRuntimeError{
         .status = ExecutionStatus::OutOfMemory,

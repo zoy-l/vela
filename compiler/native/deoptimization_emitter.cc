@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <utility>
 
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -24,47 +23,20 @@
 
 namespace vela::compiler::native {
 
-llvm::Function* FunctionEmitter::SelectBody(const GeneratedFunction& function,
-                                            NativeEntryKind kind) {
-  switch (kind) {
-    case NativeEntryKind::Initial:
-      return function.body;
-    case NativeEntryKind::ScalarField:
-      return function.scalar_field_body;
-    case NativeEntryKind::IntegerCallback:
-      return function.integer_callback;
-    case NativeEntryKind::Resume:
-      return function.resume;
-    case NativeEntryKind::RecoverInitial:
-      return function.recovery;
-    case NativeEntryKind::RecoverResume:
-      return function.resume_recovery;
-    case NativeEntryKind::Borrowed:
-      return function.borrowed;
-    case NativeEntryKind::BorrowedLeaf:
-      return function.borrowed_leaf;
-    case NativeEntryKind::Leaf:
-      return function.leaf;
-    case NativeEntryKind::HostLeaf:
-      return function.host_leaf;
-  }
-  std::unreachable();
-}
-
 bool FunctionEmitter::IsRecovering() const noexcept {
-  return kind_ == NativeEntryKind::RecoverInitial || kind_ == NativeEntryKind::RecoverResume;
+  return EntryProperties(kind_).recovers;
 }
 
 bool FunctionEmitter::IsBorrowedEntry() const noexcept {
-  return kind_ == NativeEntryKind::Borrowed || kind_ == NativeEntryKind::BorrowedLeaf;
+  return EntryProperties(kind_).borrows;
 }
 
 bool FunctionEmitter::IsLeafFragment() const noexcept {
-  return kind_ == NativeEntryKind::Leaf || kind_ == NativeEntryKind::BorrowedLeaf;
+  return EntryProperties(kind_).leaf_fragment;
 }
 
 bool FunctionEmitter::IsResuming() const noexcept {
-  return kind_ == NativeEntryKind::Resume || kind_ == NativeEntryKind::RecoverResume;
+  return EntryProperties(kind_).resumes;
 }
 
 bool FunctionEmitter::HasRecovery() const {

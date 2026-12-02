@@ -183,7 +183,7 @@ TypeChecker::Type TypeChecker::CheckArrayMethod(const Expression& expression,
     AddDiagnostic(expression.location, "unknown Reactive.list method '" + name + "'");
     return InvalidType();
   }
-  if (name == "join") {
+  if (name == kArrayJoinName) {
     const auto formatted = ParameterCapability(element, expression.location);
     if (!CanFormatString(formatted)) {
       AddDiagnostic(expression.location,

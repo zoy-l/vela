@@ -8,9 +8,11 @@
 namespace vela {
 
 [[nodiscard]] constexpr std::uint32_t JSONFieldHash(std::string_view name) noexcept {
-  std::uint32_t hash = 2166136261U;
+  constexpr std::uint32_t kFnvOffsetBasis = 2166136261U;
+  constexpr std::uint32_t kFnvPrime = 16777619U;
+  std::uint32_t hash = kFnvOffsetBasis;
   for (const auto byte : name) {
-    hash = (hash ^ static_cast<std::uint8_t>(byte)) * 16777619U;
+    hash = (hash ^ static_cast<std::uint8_t>(byte)) * kFnvPrime;
   }
   return hash;
 }

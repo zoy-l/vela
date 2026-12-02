@@ -191,13 +191,15 @@ void FunctionEmitter::ClearRoot(std::size_t slot) {
 }
 
 const std::string* FunctionEmitter::StringConstant(ir::RegisterId reg) const {
+  if (string_constant_registers_.empty()) {
+    return nullptr;
+  }
   const auto constant = string_constant_registers_[reg];
   return constant ? &program_.strings.at(*constant) : nullptr;
 }
 
 void FunctionEmitter::EmitStringBoundary(const ir::Instruction& instruction) {
-  auto* string = Reference(instruction.lhs);
-  CheckReference(string);
+  auto* string = CheckedReference(instruction.lhs);
   auto* index = Payload(instruction.lhs + 1);
   llvm::Value* wide_length = nullptr;
   llvm::Value* data = nullptr;
@@ -237,8 +239,7 @@ void FunctionEmitter::EmitStringBoundary(const ir::Instruction& instruction) {
 
 void FunctionEmitter::EmitStringCodePointAt(const ir::Instruction& instruction) {
   using runtime::NativeMemoryLayout;
-  auto* string = Reference(instruction.lhs);
-  CheckReference(string);
+  auto* string = CheckedReference(instruction.lhs);
   auto* index = Payload(instruction.lhs + 1);
   if (const auto* text = StringConstant(instruction.lhs)) {
     if (Utf8Length(*text) == text->size()) {
@@ -291,7 +292,7 @@ void FunctionEmitter::EmitAppendCodePoint(const ir::Instruction& instruction) {
   constexpr std::uint64_t kAsciiLimit = 0x80;
   auto* output = Reference(instruction.lhs);
   auto* point = Payload(instruction.lhs + 1);
-  CheckReference(output);
+  CheckReference(output, instruction.lhs);
   auto* length_address = ByteAddress(output, NativeMemoryLayout::kObjectLength);
   auto* length = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);
   auto* capacity = LoadMemory(builder_.getInt64Ty(),
@@ -422,8 +423,7 @@ void FunctionEmitter::EmitScalarTextLength(const ir::Instruction& instruction) {
 }
 
 void FunctionEmitter::EmitReactiveFieldRead(const ir::Instruction& instruction, Builtin builtin) {
-  auto* owner = Reference(instruction.lhs);
-  CheckReference(owner);
+  auto* owner = CheckedReference(instruction.lhs);
   const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
   if (builtin == Builtin::ReactiveReadComputedField &&
       program_.native_mode == NativeProgramMode::Closed && storage != nullptr &&
@@ -458,6 +458,44 @@ void FunctionEmitter::EmitReactiveFieldRead(const ir::Instruction& instruction, 
                instruction.dst);
 }
 
+void FunctionEmitter::EmitArraySlice(const ir::Instruction& instruction) {
+  auto* array = CheckedReference(instruction.lhs);
+  auto helper = module_.getOrInsertFunction(runtime::kNativeSliceArraySymbol, builder_.getPtrTy(),
+                                            builder_.getPtrTy(), builder_.getPtrTy(),
+                                            builder_.getInt64Ty(), builder_.getInt64Ty());
+  MarkHeapAllocation(*llvm::cast<llvm::Function>(helper.getCallee()));
+  auto* copy = builder_.CreateCall(helper, {
+                                               body_->getArg(0),
+                                               array,
+                                               Payload(instruction.lhs + 1),
+                                               Payload(instruction.lhs + 2),
+                                           });
+  Check(builder_.CreateIsNotNull(copy), ExecutionStatus::OutOfMemory);
+  Store(instruction.dst, copy, source_.value_types.at(instruction.dst));
+  if (frame_array_instruction_ == instruction_index_) {
+    frame_array_ = copy;
+    frame_array_epoch_ = LoadMemory(
+        builder_.getInt64Ty(),
+        ByteAddress(ControlState(), offsetof(runtime::NativeControlState, observation_epoch)),
+        MemoryRegion::Execution);
+  }
+}
+
+void FunctionEmitter::EmitStringLength(const ir::Instruction& instruction, Builtin builtin) {
+  if (const auto* text = StringConstant(instruction.lhs)) {
+    const auto length = builtin == Builtin::StringLength ? Utf8Length(*text) : text->size();
+    Store(instruction.dst, builder_.getInt64(length),
+          {.kind = Kind::Int, .name = frontend::kIntTypeName});
+    return;
+  }
+  auto* string = CheckedReference(instruction.lhs);
+  const auto offset = builtin == Builtin::StringLength ? runtime::NativeMemoryLayout::kStringLength
+                                                       : runtime::NativeMemoryLayout::kObjectLength;
+  auto* length = builder_.CreateLoad(builder_.getInt32Ty(), ByteAddress(string, offset));
+  Store(instruction.dst, builder_.CreateZExt(length, builder_.getInt64Ty()),
+        {.kind = Kind::Int, .name = frontend::kIntTypeName});
+}
+
 std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruction& instruction) {
   const auto builtin = static_cast<Builtin>(instruction.index);
   if (IsByteStorageAccess(builtin) && builtin != Builtin::ByteDataSetFloat32) {
@@ -466,8 +504,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
   }
   switch (builtin) {
     case Builtin::ReactiveReadComputed: {
-      auto* cell = Reference(instruction.lhs);
-      CheckReference(cell);
+      auto* cell = CheckedReference(instruction.lhs);
       auto read = module_.getOrInsertFunction(runtime::kNativeReadComputedSymbol,
                                               builder_.getInt8Ty(), builder_.getPtrTy(),
                                               builder_.getPtrTy(), builder_.getPtrTy());
@@ -479,8 +516,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       EmitReactiveFieldRead(instruction, builtin);
       return {};
     case Builtin::ReactiveWriteField: {
-      auto* owner = Reference(instruction.lhs);
-      CheckReference(owner);
+      auto* owner = CheckedReference(instruction.lhs);
       auto write = module_.getOrInsertFunction(
           runtime::kNativeWriteSignalFieldSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
           builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getInt32Ty(), builder_.getPtrTy());
@@ -511,8 +547,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       EmitStringBoundary(instruction);
       return {};
     case Builtin::StringCodePoints: {
-      auto* string = Reference(instruction.lhs);
-      CheckReference(string);
+      auto* string = CheckedReference(instruction.lhs);
       auto* index = builder_.CreateTrunc(Payload(instruction.lhs + 1), builder_.getInt32Ty());
       auto* pointer = builder_.getPtrTy();
       auto allocate = module_.getOrInsertFunction(runtime::kNativeStringCodePointsSymbol, pointer,
@@ -524,8 +559,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       return {};
     }
     case Builtin::StringByteOffsetAt: {
-      auto* string = Reference(instruction.lhs);
-      CheckReference(string);
+      auto* string = CheckedReference(instruction.lhs);
       auto* index = Payload(instruction.lhs + 1);
       auto* length = LoadMemory(builder_.getInt32Ty(),
                                 ByteAddress(string, runtime::NativeMemoryLayout::kStringLength),
@@ -556,8 +590,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     }
     case Builtin::StringSlice:
     case Builtin::StringSliceBytes: {
-      auto* string = Reference(instruction.lhs);
-      CheckReference(string);
+      auto* string = CheckedReference(instruction.lhs);
       const auto symbol = builtin == Builtin::StringSlice ? runtime::kNativeStringSliceSymbol
                                                           : runtime::kNativeStringSliceBytesSymbol;
       auto slice = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
@@ -575,10 +608,8 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       return {};
     }
     case Builtin::StringIndexOf: {
-      auto* string = Reference(instruction.lhs);
-      auto* part = Reference(instruction.lhs + 1);
-      CheckReference(string);
-      CheckReference(part);
+      auto* string = CheckedReference(instruction.lhs);
+      auto* part = CheckedReference(instruction.lhs + 1);
       auto find = module_.getOrInsertFunction(
           runtime::kNativeStringIndexOfSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
           builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
@@ -588,8 +619,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       return {};
     }
     case Builtin::StringTrim: {
-      auto* string = Reference(instruction.lhs);
-      CheckReference(string);
+      auto* string = CheckedReference(instruction.lhs);
       auto trim = module_.getOrInsertFunction(runtime::kNativeStringTrimSymbol, builder_.getPtrTy(),
                                               builder_.getPtrTy(), builder_.getPtrTy());
       auto* result = builder_.CreateCall(trim, {body_->getArg(0), string});
@@ -599,10 +629,8 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     }
     case Builtin::StringStartsWith:
     case Builtin::StringEndsWith: {
-      auto* string = Reference(instruction.lhs);
-      auto* affix = Reference(instruction.lhs + 1);
-      CheckReference(string);
-      CheckReference(affix);
+      auto* string = CheckedReference(instruction.lhs);
+      auto* affix = CheckedReference(instruction.lhs + 1);
       auto compare = module_.getOrInsertFunction(runtime::kNativeStringAffixSymbol,
                                                  builder_.getInt8Ty(), builder_.getPtrTy(),
                                                  builder_.getPtrTy(), builder_.getInt8Ty());
@@ -632,8 +660,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::IntTryParse:
     case Builtin::DoubleParse:
     case Builtin::DoubleTryParse: {
-      auto* source = Reference(instruction.lhs);
-      CheckReference(source);
+      auto* source = CheckedReference(instruction.lhs);
       auto* radix = builtin == Builtin::IntParse || builtin == Builtin::IntTryParse
                         ? Pack(Encode(instruction.lhs + 1), 0)
                         : llvm::ConstantPointerNull::get(builder_.getPtrTy());
@@ -680,45 +707,13 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
         return {};
       }
       break;
-    case Builtin::ArraySlice: {
-      auto* array = Reference(instruction.lhs);
-      CheckReference(array);
-      auto helper = module_.getOrInsertFunction(
-          runtime::kNativeSliceArraySymbol, builder_.getPtrTy(), builder_.getPtrTy(),
-          builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getInt64Ty());
-      MarkHeapAllocation(*llvm::cast<llvm::Function>(helper.getCallee()));
-      auto* copy = builder_.CreateCall(
-          helper,
-          {body_->getArg(0), array, Payload(instruction.lhs + 1), Payload(instruction.lhs + 2)});
-      Check(builder_.CreateIsNotNull(copy), ExecutionStatus::OutOfMemory);
-      Store(instruction.dst, copy, source_.value_types.at(instruction.dst));
-      if (frame_array_instruction_ == instruction_index_) {
-        frame_array_ = copy;
-        frame_array_epoch_ = LoadMemory(
-            builder_.getInt64Ty(),
-            ByteAddress(ControlState(), offsetof(runtime::NativeControlState, observation_epoch)),
-            MemoryRegion::Execution);
-      }
+    case Builtin::ArraySlice:
+      EmitArraySlice(instruction);
       return {};
-    }
     case Builtin::StringLength:
-    case Builtin::StringByteLength: {
-      if (const auto* text = StringConstant(instruction.lhs)) {
-        const auto length = builtin == Builtin::StringLength ? Utf8Length(*text) : text->size();
-        Store(instruction.dst, builder_.getInt64(length),
-              {.kind = Kind::Int, .name = frontend::kIntTypeName});
-        return {};
-      }
-      auto* string = Reference(instruction.lhs);
-      CheckReference(string);
-      const auto offset = builtin == Builtin::StringLength
-                              ? runtime::NativeMemoryLayout::kStringLength
-                              : runtime::NativeMemoryLayout::kObjectLength;
-      auto* length = builder_.CreateLoad(builder_.getInt32Ty(), ByteAddress(string, offset));
-      Store(instruction.dst, builder_.CreateZExt(length, builder_.getInt64Ty()),
-            {.kind = Kind::Int, .name = frontend::kIntTypeName});
+    case Builtin::StringByteLength:
+      EmitStringLength(instruction, builtin);
       return {};
-    }
     case Builtin::MapGet:
     case Builtin::MapSet:
     case Builtin::CollectionHas:
@@ -727,8 +722,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       return {};
     case Builtin::ArrayReserve: {
       using runtime::NativeMemoryLayout;
-      auto* array = Reference(instruction.lhs);
-      CheckReference(array);
+      auto* array = CheckedReference(instruction.lhs);
       auto* length_address = ByteAddress(array, NativeMemoryLayout::kObjectLength);
       auto* length = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);
       auto* requested = Payload(instruction.lhs + 1);

@@ -17,6 +17,7 @@
 #include "base/json.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
+#include "compiler/aot/private_storage.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
@@ -148,32 +149,17 @@ class RecordAnalysis final {
     if (kind != Kind::Map && kind != Kind::Array) {
       return false;
     }
-    const auto& blocks = flow_.graph.instruction_blocks;
-    const auto block = blocks[consumer.instruction];
-    if (blocks[origin] != block) {
-      return false;
-    }
-    record.removed[origin] = 1;
     record.output() += kind == Kind::Map ? '{' : '[';
     absl::flat_hash_set<std::string_view> keys;
     std::int64_t count = 0;
-    for (const auto use : uses_[origin]) {
-      const auto& instruction = function_->instructions[use.instruction];
-      if (use.instruction == consumer.instruction && use.reg == consumer.reg) {
-        continue;
-      }
-      if (use.instruction <= origin || use.instruction >= consumer.instruction ||
-          blocks[use.instruction] != block ||
-          (instruction.opcode == Opcode::Move && Origin(instruction.dst) != origin)) {
-        return false;
-      }
-      record.removed[use.instruction] = 1;
-      if (instruction.opcode == Opcode::Move) {
-        continue;
-      }
-      if (!DescribeWrite(record, kind, instruction, use, keys, count++)) {
-        return false;
-      }
+    const auto accepted = CheckPrivateStorage(
+        *function_, flow_, origin, uses_[origin], consumer,
+        [&](std::size_t index) { record.removed[index] = 1; },
+        [&](const ir::Instruction& instruction, ir::OriginUse use) {
+          return DescribeWrite(record, kind, instruction, use, keys, count++);
+        });
+    if (!accepted) {
+      return false;
     }
     record.output() += kind == Kind::Map ? '}' : ']';
     return kind != Kind::Array || count == allocation.immediate;
@@ -208,15 +194,7 @@ class RecordAnalysis final {
       record.output() += ':';
       return DescribeValue(record, {.instruction = use.instruction, .reg = instruction.lhs + 2});
     }
-    if (instruction.opcode != Opcode::SetIndex || use.reg != instruction.dst) {
-      return false;
-    }
-    const auto index = Origin(instruction.lhs);
-    if (!index) {
-      return false;
-    }
-    const auto& index_load = function_->instructions[*index];
-    return index_load.opcode == Opcode::LoadInt && index_load.immediate == ordinal &&
+    return PrivateArraySlot(*function_, flow_.values, instruction, use.reg) == ordinal &&
            DescribeValue(record, {.instruction = use.instruction, .reg = instruction.rhs});
   }
 

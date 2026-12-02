@@ -64,7 +64,6 @@ class Suite final : public TestBridge {
       std::vector<runtime::FutureTraceFrame> trace) override;
 
  private:
-  static constexpr std::uint64_t kSession = 1;
   enum class NodeKind : std::uint8_t { Group, Test };
   enum class State : std::uint8_t { Registering, Running, Finished };
   enum class WaitStatus : std::uint8_t { Completed, TimedOut, Idle, Cancelled };
@@ -168,7 +167,9 @@ class Suite final : public TestBridge {
   std::expected<runtime::Value, std::string> CheckCallback(runtime::Value identity);
   [[nodiscard]] std::expected<CallbackExpectation*, std::string> FindCallback(
       runtime::Value identity);
-  [[nodiscard]] std::optional<std::uint64_t> CurrentTestScope() const;
+  [[nodiscard]] Node* ScopeFor(const runtime::ExecutionContext& context) const;
+  [[nodiscard]] Node* CurrentTest() const;
+  [[nodiscard]] Node* CurrentOpenTest() const;
   std::expected<runtime::Value, std::string> RegisterFinalizer(
       runtime::Value callback,
       std::vector<runtime::FutureTraceFrame> trace);
@@ -195,10 +196,7 @@ class Suite final : public TestBridge {
   Node* registration_scope_ = &root_;
   State state_ = State::Registering;
   std::uint64_t next_id_ = 1;
-  std::uint64_t next_invocation_ = 1;
   absl::flat_hash_map<std::uint64_t, Node*> scopes_;
-  absl::flat_hash_map<std::uint64_t, TestPhase> phases_;
-  absl::flat_hash_map<std::uint64_t, std::uint64_t> hook_invocations_;
   absl::flat_hash_set<std::uint64_t> reported_errors_;
   absl::flat_hash_set<std::string> declared_tags_;
   absl::flat_hash_set<std::string> warned_tags_;

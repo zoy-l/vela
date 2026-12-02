@@ -51,10 +51,7 @@ class LocalFunctionCompiler final : public FunctionCompiler {
     for (const auto& entry : symbols) {
       names_.insert(entry.implementations.begin(), entry.implementations.end());
     }
-    inputs = DescribeCodeInputs(*program_, plan_.calls, plan_.fields, options_.tier,
-                                static_cast<std::uint8_t>(options_.optimization),
-                                static_cast<std::uint8_t>(options_.debugging),
-                                static_cast<std::uint8_t>(options_.escape));
+    inputs = DescribeCodeInputs(*program_, plan_.calls, plan_.fields, options_);
   }
 
   std::expected<std::unique_ptr<llvm::MemoryBuffer>, std::string> Compile(
@@ -103,10 +100,7 @@ class LocalFunctionCompiler final : public FunctionCompiler {
       const auto environment = ContentFingerprint(EncodeCompilationEnvironment(*program_));
       identity.Write(environment.low);
       identity.Write(environment.high);
-      identity.Write(static_cast<std::uint8_t>(options_.optimization));
-      identity.Write(static_cast<std::uint8_t>(options_.debugging));
-      identity.Write(static_cast<std::uint8_t>(options_.tier));
-      identity.Write(static_cast<std::uint8_t>(options_.escape));
+      EncodeCompileModes(identity, options_);
       environment_ = ContentFingerprint(identity.bytes());
     });
 

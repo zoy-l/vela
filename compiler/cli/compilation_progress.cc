@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <iostream>
 #include <mutex>
 #include <ostream>
@@ -13,6 +14,7 @@
 #include "base/path.h"
 #include "compiler/cli/standard_streams.h"
 #include "compiler/frontend/modules/source_progress.h"
+#include "compiler/native/compile_progress.h"
 
 namespace vela::tooling {
 namespace {
@@ -107,6 +109,20 @@ void CompilationProgressDisplay::Animate() {
     frame_ = (frame_ + 1) % kAnimationFrames.size();
     Write(std::string("loading ") + kAnimationFrames[frame_]);
   }
+}
+
+void CompilationProgressDisplay::Report(const compiler::native::NativeCompileProgress& progress) {
+  const std::scoped_lock lock(mutex_);
+  loading_ = false;
+  Clear();
+  output_ << std::format("[jit] {} {}/{}", compiler::native::NativeCompilePhaseName(progress.phase),
+                         progress.completed, progress.total);
+  if (progress.completed != 0) {
+    output_ << std::format(" ({:.3f}s)", std::chrono::duration<double>(progress.elapsed).count());
+  }
+  output_ << '\n';
+  output_.flush();
+  changed_.notify_one();
 }
 
 void CompilationProgressDisplay::Finish() {

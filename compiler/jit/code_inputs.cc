@@ -19,6 +19,8 @@
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
+#include "compiler/jit/compiler.h"
+#include "compiler/jit/compiler_protocol.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/field_access.h"
 
@@ -283,10 +285,7 @@ void InstructionInputs(BinaryWriter& writer,
 std::vector<FunctionCodeInputs> DescribeCodeInputs(const ir::Program& program,
                                                    const native::NativeCallPlan& calls,
                                                    const native::FieldTargets& fields,
-                                                   NativeCodeTier tier,
-                                                   std::uint8_t optimization,
-                                                   std::uint8_t debugging,
-                                                   std::uint8_t escape) {
+                                                   const CompileOptions& options) {
   const auto classes = ClassInputs(program);
   const auto signatures = SignatureInputs(program);
   absl::flat_hash_map<std::string_view, std::size_t> class_indices;
@@ -317,10 +316,7 @@ std::vector<FunctionCodeInputs> DescribeCodeInputs(const ir::Program& program,
         });
       });
     }
-    Put(writer, tier);
-    Put(writer, optimization);
-    Put(writer, debugging);
-    Put(writer, escape);
+    EncodeCompileModes(writer, options);
     Put(writer, signatures.at(function_index));
     Put(writer, function.register_count);
     Put(writer, function.is_exported);
@@ -340,7 +336,8 @@ std::vector<FunctionCodeInputs> DescribeCodeInputs(const ir::Program& program,
     Sequence(writer, function.handlers,
              [](BinaryWriter& output, const auto& handler) { Put(output, handler.target); });
     FunctionCodeInputs input;
-    InstructionInputs(writer, function, program, tier, classes, signatures, fields.declarations);
+    InstructionInputs(writer, function, program, options.tier, classes, signatures,
+                      fields.declarations);
     Sequence(writer, calls.direct_calls.at(function_index),
              [&](BinaryWriter& output, const auto& target) {
                Put(output, target.has_value());

@@ -1,6 +1,7 @@
 #include "compiler/cli/repl_console.h"
 
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <istream>
 #include <ostream>
@@ -8,14 +9,18 @@
 #include <string_view>
 #include <utility>
 
+#include <absl/functional/function_ref.h>
+
 #include "base/path.h"
 #include "base/process_exit.h"
 #include "base/streams.h"
+#include "compiler/cli/compilation_progress.h"
 #include "compiler/cli/development_diagnostics.h"
 #include "compiler/development/development_repl.h"
 #include "compiler/development/development_session.h"
 #include "compiler/development/source_session.h"
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/frontend/modules/source_progress.h"
 #include "compiler/project/project_config.h"
 #include "compiler/repl/repl_source.h"
 #include "runtime/heap/heap.h"
@@ -57,52 +62,73 @@ CommandResult Command(std::string_view line,
   return CommandResult::Continue;
 }
 
-void ReportSubmission(const compiler::DevelopmentSubmission& result, std::ostream& errors) {
-  WriteDiagnostics(errors, result.diagnostics);
-  if (result.update && result.status == compiler::SubmissionStatus::Rejected) {
-    WriteDiagnostics(errors, result.update->diagnostics);
-    if (result.update->diagnostics.empty()) {
-      errors << "vela: " << result.update->message << '\n';
-    }
-  }
-  WriteExecutionFailure(errors, result.runtime_diagnostic, result.execution, "vela: ");
-}
-
 int ReadSubmissions(compiler::DevelopmentSession& session,
                     compiler::DevelopmentRepl& repl,
                     Streams streams) {
   auto& input = streams.input.get();
   auto& errors = streams.errors.get();
   errors << "Vela REPL (.help for commands)\n";
-  std::string pending;
   std::string line;
   for (;;) {
-    errors << (pending.empty() ? "> " : "... ") << std::flush;
+    const auto pending = repl.HasPendingInput();
+    errors << (pending ? "... " : "> ") << std::flush;
     if (!std::getline(input, line)) {
-      if (!pending.empty()) {
+      if (pending) {
         errors << "vela: incomplete submission at end of input\n";
         return kSourceErrorExitCode;
       }
       return input.bad() ? kIoErrorExitCode : 0;
     }
-    if (pending.empty() && line.starts_with('.')) {
+    if (!pending && line.starts_with('.')) {
       if (Command(line, session, repl, streams) == CommandResult::Quit) {
         return 0;
       }
       continue;
     }
-    pending += line;
-    pending += '\n';
-    const auto result = repl.Submit(pending);
+    const auto result = repl.SubmitLine(line);
     if (result.status == compiler::SubmissionStatus::Incomplete) {
       continue;
     }
-    ReportSubmission(result, errors);
-    pending.clear();
+    WriteReplSubmission(errors, result, "vela: ", [&](const auto& update) {
+      WriteDiagnostics(errors, update.diagnostics);
+      if (update.diagnostics.empty()) {
+        errors << "vela: " << update.message << '\n';
+      }
+    });
   }
 }
 
 }  // namespace
+
+std::expected<compiler::DevelopmentResult, compiler::DevelopmentResult> LoadReplSession(
+    compiler::DevelopmentSession& session,
+    compiler::SourceUpdate update,
+    CompilationProgressDisplay* progress) {
+  frontend::SourceProgressCallback report;
+  if (progress != nullptr) {
+    report = [progress](const frontend::SourceProgress& event) { progress->Report(event); };
+  }
+  auto candidate = session.Prepare(std::move(update), compiler::DevelopmentOperation::Load, report);
+  if (progress != nullptr) {
+    progress->Finish();
+  }
+  if (!candidate) {
+    return std::unexpected(std::move(candidate.error()));
+  }
+  (void)session.Submit(std::move(*candidate));
+  return session.Pump();
+}
+
+void WriteReplSubmission(std::ostream& output,
+                         const compiler::DevelopmentSubmission& result,
+                         std::string_view execution_prefix,
+                         absl::FunctionRef<void(const compiler::DevelopmentResult&)> write_update) {
+  WriteDiagnostics(output, result.diagnostics);
+  if (result.update && result.status == compiler::SubmissionStatus::Rejected) {
+    write_update(*result.update);
+  }
+  WriteExecutionFailure(output, result.runtime_diagnostic, result.execution, execution_prefix);
+}
 
 int RunRepl(const std::filesystem::path& directory, Streams streams) {
   auto& errors = streams.errors.get();
@@ -126,15 +152,10 @@ int RunRepl(const std::filesystem::path& directory, Streams streams) {
       .changes = {{.path = entry, .text = "func main(): void {}"}},
       .added_roots = {},
   };
-  auto candidate = session.Prepare(std::move(update), compiler::DevelopmentOperation::Load);
-  if (!candidate) {
-    errors << "vela: cannot initialize REPL: " << candidate.error().message << '\n';
-    return kSourceErrorExitCode;
-  }
-  (void)session.Submit(std::move(*candidate));
-  const auto loaded = session.Pump();
-  if (loaded.status != compiler::DevelopmentStatus::Accepted) {
-    errors << "vela: cannot initialize REPL: " << loaded.message << '\n';
+  const auto loaded = LoadReplSession(session, std::move(update));
+  if (!loaded || loaded->status != compiler::DevelopmentStatus::Accepted) {
+    const auto& failure = loaded ? *loaded : loaded.error();
+    errors << "vela: cannot initialize REPL: " << failure.message << '\n';
     return kSourceErrorExitCode;
   }
   compiler::DevelopmentRepl repl(session, PathText(repl_path));

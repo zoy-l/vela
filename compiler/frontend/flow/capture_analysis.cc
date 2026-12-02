@@ -119,20 +119,18 @@ void CaptureAnalysis::Walk(const Expression* expression, Access access) {
     Walk(*expression->function);
     --lambda_depth_;
   }
-  if (expression->kind == Expression::Kind::Match) {
-    Walk(expression->operand.get());
-    for (const auto& arm : expression->arms) {
-      Walk(arm.pattern.get());
-      scopes_.emplace_back();
-      if (arm.kind == MatchArm::Kind::Binding) {
-        Declare(arm.binding, &arm, BindingKind::Mutable);
-      }
-      Walk(arm.value.get());
-      scopes_.pop_back();
-    }
-    return;
-  }
-  VisitExpressionChildren(*expression, [this](const Expression* child) { Walk(child); });
+  const auto walk = [this](const Expression* child) { Walk(child); };
+  VisitExpressionParts(
+      *expression, walk, [&](const auto& arguments) { VisitCallArgumentValues(arguments, walk); },
+      [&](const MatchArm& arm) {
+        Walk(arm.pattern.get());
+        scopes_.emplace_back();
+        if (arm.kind == MatchArm::Kind::Binding) {
+          Declare(arm.binding, &arm, BindingKind::Mutable);
+        }
+        Walk(arm.value.get());
+        scopes_.pop_back();
+      });
 }
 
 void CaptureAnalysis::WalkScoped(const Statement* statement) {
@@ -151,32 +149,30 @@ void CaptureAnalysis::Walk(const Statement* statement) {
   if (has_scope) {
     scopes_.emplace_back();
   }
-  Walk(statement->initializer.get());
-  Walk(statement->expression.get());
-  Walk(statement->condition.get());
-  Walk(statement->iterable.get());
-  if (statement->kind == Statement::Kind::ForEach) {
-    Declare(statement->name, &statement->name, BindingKind::Constant);
-  }
-  WalkScoped(statement->then_branch.get());
-  WalkScoped(statement->else_branch.get());
-  WalkScoped(statement->finally_branch.get());
-  for (const auto& clause : statement->catches) {
-    scopes_.emplace_back();
-    if (!clause.name.empty()) {
-      Declare(clause.name, &clause, BindingKind::Mutable);
-    }
-    Walk(clause.body.get());
-    scopes_.pop_back();
-  }
-  Walk(statement->increment.get());
-  for (const auto& child : statement->statements) {
-    Walk(child.get());
-  }
-  for (const auto& branch : statement->cases) {
-    Walk(branch.label.get());
-    Walk(branch.body.get());
-  }
+  VisitStatementParts(
+      *statement, [&](auto field) { Walk(((*statement).*field).get()); },
+      [&](auto field) {
+        const auto* child = ((*statement).*field).get();
+        if (field == &Statement::initializer) {
+          Walk(child);
+        } else {
+          WalkScoped(child);
+        }
+      },
+      [&] { Declare(statement->name, &statement->name, BindingKind::Constant); },
+      [&](const Statement::Catch& clause) {
+        scopes_.emplace_back();
+        if (!clause.name.empty()) {
+          Declare(clause.name, &clause, BindingKind::Mutable);
+        }
+        Walk(clause.body.get());
+        scopes_.pop_back();
+      },
+      [&](const Statement* child) { Walk(child); },
+      [&](const Statement::Case& branch) {
+        Walk(branch.label.get());
+        Walk(branch.body.get());
+      });
   if (statement->kind == Statement::Kind::VariableDeclaration) {
     Declare(statement->name, statement, statement->binding, statement->reactivity);
   }

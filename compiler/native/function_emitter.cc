@@ -152,10 +152,9 @@ llvm::Value* FunctionEmitter::Load(ir::RegisterId reg) {
   }
   auto* value = builder_.CreateLoad(ValueType(module_.getContext(), type), slots_.at(reg));
   if (IsBorrowedEntry() && source_.value_types.front().kind == Kind::Function &&
-      std::ranges::find(escape_.borrowed_fields, reg) != escape_.borrowed_fields.end()) {
+      escape_.borrowed_field_slots.at(reg).has_value()) {
     // 原捕获槽保持绑定；投影后的 Cell 载荷可变，必须与不可变捕获引用分域。
-    const auto projected = std::ranges::find(escape_.mutable_borrowed_fields, reg) !=
-                           escape_.mutable_borrowed_fields.end();
+    const auto projected = escape_.mutable_borrowed_field_slots.at(reg) != 0;
     value->setMetadata(
         llvm::LLVMContext::MD_tbaa,
         MemoryTag(projected ? MemoryRegion::CaptureCellPayloads : MemoryRegion::CallableCaptures));
@@ -191,6 +190,18 @@ llvm::Value* FunctionEmitter::Reference(ir::RegisterId reg) {
   return DecodeValue(builder_, Encode(reg), {.kind = Kind::Class, .name = {}});
 }
 
+llvm::Value* FunctionEmitter::CheckedReference(ir::RegisterId reg) {
+  auto* reference = Reference(reg);
+  CheckReference(reference, reg);
+  return reference;
+}
+
+void FunctionEmitter::CheckReference(llvm::Value* reference, ir::RegisterId reg) {
+  if (!IsRequiredReference(source_.value_types[reg])) {
+    CheckReference(reference);
+  }
+}
+
 void FunctionEmitter::Store(ir::RegisterId reg, llvm::Value* value, const SourceType& type) {
   const auto& target = source_.value_types.at(reg);
   auto* converted = ConvertValue(value, type, target);
@@ -204,8 +215,7 @@ void FunctionEmitter::Store(ir::RegisterId reg, llvm::Value* value, const Source
   }
   auto* stored = builder_.CreateStore(IsRecovering() ? EncodeChecked(converted, target) : converted,
                                       slots_.at(reg));
-  if (IsBorrowedEntry() && std::ranges::find(escape_.mutable_borrowed_fields, reg) !=
-                               escape_.mutable_borrowed_fields.end()) {
+  if (IsBorrowedEntry() && escape_.mutable_borrowed_field_slots.at(reg) != 0) {
     stored->setMetadata(llvm::LLVMContext::MD_tbaa, MemoryTag(MemoryRegion::CaptureCellPayloads));
   }
   StoreFixedArrayStorage(reg, converted);
@@ -1112,9 +1122,9 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
                          readonly_globals);
 }
 
-std::vector<std::optional<reflection::Operation>> PlanReflectionOperations(
-    const ir::Function& function,
-    std::span<const ir::Function> functions);
+void PlanConstantOperands(const ir::Function& function,
+                          std::span<const ir::Function> functions,
+                          FunctionEmissionFacts& facts);
 
 std::vector<std::optional<CallableTarget>> ProjectCallTargets(
     const ir::Function& function,
@@ -1135,8 +1145,9 @@ std::vector<std::optional<CallableTarget>> ProjectCallTargets(
     const auto& instruction = function.instructions[index];
     const auto origin = origins[index];
     const auto& original = canonical.instructions[origin];
-    if (instruction.opcode != Opcode::CallVirtual || original.opcode != instruction.opcode ||
-        original.index != instruction.index || original.immediate != instruction.immediate) {
+    if ((instruction.opcode != Opcode::CallVirtual && instruction.opcode != Opcode::Call) ||
+        original.opcode != instruction.opcode || original.index != instruction.index ||
+        original.immediate != instruction.immediate) {
       continue;
     }
     const auto target = planned[origin];
@@ -1170,7 +1181,9 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       .field_accesses = {},
       .field_kind_writes = FindFieldKindWrites(function, program, field_targets, roots.safepoints),
       .direct_calls = {},
-      .reflection_operations = PlanReflectionOperations(function, program.functions),
+      .string_constants = {},
+      .reflection_operations = {},
+      .collections = {},
       .arrays = {},
       .frame_array = roots.bounded_polls && !roots.debug_values &&
                              IsClosedLinkedProgram(program.native_mode, placement)
@@ -1178,6 +1191,10 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
                          : std::nullopt,
       .global_access = &global_access,
   };
+  PlanConstantOperands(function, program.functions, facts);
+  if (roots.bounded_polls && IsClosedLinkedProgram(program.native_mode, placement)) {
+    facts.collections = PlanCollectionStorage(function, program.functions);
+  }
   for (const auto& suspended : roots.suspended) {
     facts.suspension_capacity = std::max(facts.suspension_capacity, suspended.size());
   }
@@ -1229,31 +1246,47 @@ void AccumulateMetrics(NativeFunctionMetrics& metrics,
   }
 }
 
-std::vector<std::optional<reflection::Operation>> PlanReflectionOperations(
-    const ir::Function& function,
-    std::span<const ir::Function> functions) {
-  if (std::ranges::none_of(function.instructions, [](const auto& instruction) {
-        return ir::IsBuiltinCall(instruction, Builtin::Reflection) ||
-               ir::IsBuiltinCall(instruction, Builtin::ReflectionInvoke);
-      })) {
-    return {};
+bool IsReflectionOperation(const ir::Instruction& instruction) {
+  return ir::IsBuiltinCall(instruction, Builtin::Reflection) ||
+         ir::IsBuiltinCall(instruction, Builtin::ReflectionInvoke);
+}
+
+void PlanConstantOperands(const ir::Function& function,
+                          std::span<const ir::Function> functions,
+                          FunctionEmissionFacts& facts) {
+  const auto& code = function.instructions;
+  const auto has_strings = std::ranges::any_of(
+      code, [](const auto& instruction) { return instruction.opcode == Opcode::LoadString; });
+  const auto has_reflection = std::ranges::any_of(code, IsReflectionOperation);
+  if (!has_strings && !has_reflection) {
+    return;
   }
   const auto accesses = ir::AnalyzeRegisterAccesses(function, functions);
   const auto flow = ir::AnalyzeRegisterFlow(function, accesses);
-  std::vector<std::optional<reflection::Operation>> operations(function.instructions.size());
-  for (std::size_t index = 0; index < function.instructions.size(); ++index) {
-    const auto& instruction = function.instructions[index];
-    if (!ir::IsBuiltinCall(instruction, Builtin::Reflection) &&
-        !ir::IsBuiltinCall(instruction, Builtin::ReflectionInvoke)) {
+  if (has_strings) {
+    facts.string_constants.resize(function.register_count);
+    for (ir::RegisterId reg = function.parameter_count; reg < function.register_count; ++reg) {
+      const auto position = flow.OriginDefinition(reg);
+      if (position && code[*position].opcode == Opcode::LoadString) {
+        facts.string_constants[reg] = code[*position].index;
+      }
+    }
+  }
+  if (!has_reflection) {
+    return;
+  }
+  facts.reflection_operations.resize(code.size());
+  for (std::size_t index = 0; index < code.size(); ++index) {
+    const auto& instruction = code[index];
+    if (!IsReflectionOperation(instruction)) {
       continue;
     }
     const auto definition = flow.OriginDefinition(instruction.lhs);
-    if (definition && function.instructions[*definition].opcode == Opcode::LoadInt) {
-      operations[index] =
-          static_cast<reflection::Operation>(function.instructions[*definition].immediate);
+    if (definition && code[*definition].opcode == Opcode::LoadInt) {
+      facts.reflection_operations[index] =
+          static_cast<reflection::Operation>(code[*definition].immediate);
     }
   }
-  return operations;
 }
 
 }  // namespace
@@ -1366,8 +1399,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
     if (const auto emitted = emitter.Emit(); !emitted) {
       return std::unexpected(emitted.error());
     }
-    if (entry.kind == NativeEntryKind::ScalarField || entry.kind == NativeEntryKind::HostLeaf ||
-        entry.kind == NativeEntryKind::Resume) {
+    if (EntryProperties(entry.kind).measures_frame) {
       metrics.frame_bytes = std::max(metrics.frame_bytes, emitter.frame_bytes());
     }
     if (entry.kind == NativeEntryKind::Leaf && function.leaf_guard != nullptr) {

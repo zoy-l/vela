@@ -85,6 +85,32 @@ TEST(RecordArrayTest, RejectsIdentityEscapeAndBorrowsAcrossCallsOrControlBoundar
   }
 }
 
+TEST(RecordArrayTest, KeepsSeparateStorageForTwoCandidatesUsedByTheSameFunction) {
+  auto prepared = Prepare(R"(
+class Point { x: int; }
+let left: Point[] = [];
+let right: Point[] = [];
+export func prepare(): void {
+  left.push(Point(x: 1));
+  right.push(Point(x: 2));
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  auto& program = prepared.program;
+  PackPrivateRecordArrays(program);
+  EXPECT_EQ(RecordLayouts(program), 2U);
+  const auto found = std::ranges::find(program.functions, "prepare", &ir::Function::name);
+  ASSERT_NE(found, program.functions.end());
+  const auto& code = found->instructions;
+  const auto first = std::ranges::find(code, Opcode::PushRecord, &ir::Instruction::opcode);
+  ASSERT_NE(first, code.end());
+  const auto second =
+      std::ranges::find(first + 1, code.end(), Opcode::PushRecord, &ir::Instruction::opcode);
+  ASSERT_NE(second, code.end());
+  EXPECT_NE(first->array_type, second->array_type);
+  EXPECT_EQ(std::ranges::count(code, Opcode::PushRecord, &ir::Instruction::opcode), 2);
+}
+
 TEST(RecordArrayTest, RejectsSharedInsertionsAndPostInsertionAliases) {
   constexpr std::array kWriters{
       "const point = Point(x: 1.0, count: 1); points.push(point); return points.push(point);",

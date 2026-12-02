@@ -88,13 +88,9 @@ std::vector<frontend::SourceInput> LanguageServer::OverlaysFor(
 }
 
 SemanticIndex& LanguageServer::IndexFor(std::string_view uri, const ServerDocument& opened) {
-  if (const auto found = semantic_indices_.find(uri); found != semantic_indices_.end()) {
-    return found->second;
-  }
-  const auto overlays = OverlaysFor(uri);
-  return semantic_indices_
-      .try_emplace(std::string(uri), opened.path, modules_, overlays, &configurations_)
-      .first->second;
+  return GetOrCreateSemanticIndex(
+      semantic_indices_, uri, opened.path, modules_, [&] { return OverlaysFor(uri); },
+      configurations_);
 }
 
 void LanguageServer::DocumentLinks(RpcCall call) {
@@ -115,8 +111,7 @@ void LanguageServer::DocumentLinks(RpcCall call) {
     AddJsonField(document, item, "tooltip", yyjson_mut_str(document, "Open imported Vela module"));
     yyjson_mut_arr_add_val(result, item);
   }
-  AddJsonField(document, response.root(), protocol::kResult, result);
-  Send(response);
+  SendResult(response, result);
 }
 
 std::vector<Completion> LanguageServer::CompletionsFor(std::string_view uri,
@@ -138,15 +133,15 @@ std::vector<Completion> LanguageServer::CompletionsFor(std::string_view uri,
       completion_indices_.erase(cached);
     }
     const auto overlays = OverlaysFor(uri, completion_text);
-    // 占位符只更新本次查询的模块快照；真实文档缓存仍供诊断与其它语义请求复用。
-    auto query_modules = modules_;
-    cached = completion_indices_
-                 .emplace(std::string(uri),
-                          CompletionIndex{
-                              .text = completion_text,
-                              .index = SemanticIndex(opened.path, query_modules, overlays),
-                          })
-                 .first;
+    cached =
+        completion_indices_
+            .emplace(std::string(uri),
+                     CompletionIndex{
+                         .text = completion_text,
+                         .index = SemanticIndex(opened.path, modules_, overlays, &configurations_,
+                                                frontend::SourceLoadMode::Completion),
+                     })
+            .first;
   }
   const auto& index = cached->second.index;
   auto completions = index.Complete(offset);
@@ -184,8 +179,7 @@ void LanguageServer::SemanticTokens(RpcCall call) {
     previous = position;
   }
   AddJsonField(document, result, "data", data);
-  AddJsonField(document, response.root(), protocol::kResult, result);
-  Send(response);
+  SendResult(response, result);
 }
 
 void LanguageServer::Query(RpcCall call, SymbolQuery query) {
@@ -249,8 +243,7 @@ void LanguageServer::Query(RpcCall call, SymbolQuery query) {
       result = JsonLocation(document, *definition);
     }
   }
-  AddJsonField(document, response.root(), protocol::kResult, result);
-  Send(response);
+  SendResult(response, result);
 }
 
 void LanguageServer::Rename(RpcCall call, SemanticIndex& index, std::size_t offset) {
@@ -282,8 +275,7 @@ void LanguageServer::Rename(RpcCall call, SemanticIndex& index, std::size_t offs
   }
   auto* result = yyjson_mut_obj(document);
   AddJsonField(document, result, "changes", changes);
-  AddJsonField(document, response.root(), protocol::kResult, result);
-  Send(response);
+  SendResult(response, result);
 }
 
 void LanguageServer::SdkSource(RpcCall call) {
@@ -294,9 +286,7 @@ void LanguageServer::SdkSource(RpcCall call) {
     return;
   }
   auto response = Response(call.identity);
-  AddJsonField(response.document(), response.root(), protocol::kResult,
-               yyjson_mut_strncpy(response.document(), source->data(), source->size()));
-  Send(response);
+  SendResult(response, yyjson_mut_strncpy(response.document(), source->data(), source->size()));
 }
 
 }  // namespace vela::tooling::internal

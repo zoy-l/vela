@@ -1,6 +1,5 @@
 #include "compiler/native/target_version_emitter.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -59,17 +58,11 @@ bool CanSeedWideVersion(const ir::Function& function) {
 }
 
 void AddFunctions(NativeTargetGroup& group, const GeneratedFunction& function) {
-  const std::array functions{
-      function.entry,           function.body,     function.leaf,
-      function.leaf_guard,      function.borrowed, function.baseline_body,
-      function.baseline_resume, function.resume,   function.recovery,
-      function.resume_recovery,
-  };
-  for (auto* value : functions) {
-    if (value != nullptr && !value->isDeclaration()) {
-      group.functions.push_back(value);
+  VisitGeneratedEntries(function, GeneratedEntryUse::TargetVersion, [&](llvm::Function& value) {
+    if (!value.isDeclaration()) {
+      group.functions.push_back(&value);
     }
-  }
+  });
 }
 
 void EmitDispatch(llvm::Module& module, llvm::Function& generic, llvm::Function& wide) {

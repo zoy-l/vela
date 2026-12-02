@@ -88,7 +88,8 @@ struct EscapePlan final {
   std::span<const std::optional<BorrowedLayout>> borrowable;
   std::vector<std::optional<BorrowedCall>> borrowed_calls;
   std::vector<ir::RegisterId> borrowed_fields;
-  std::vector<ir::RegisterId> mutable_borrowed_fields;
+  std::vector<std::optional<std::uint32_t>> borrowed_field_slots;
+  std::vector<std::uint8_t> mutable_borrowed_field_slots;
   // 按构造函数体事实改写的调用仍依赖具体版本，供 JIT 下一轮复用规划使用。
   std::vector<std::size_t> body_dependencies;
   std::size_t reference_count = 0;

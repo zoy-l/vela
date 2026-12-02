@@ -10,7 +10,6 @@
 
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/testing/result.h"
-#include "compiler/testing/settings.h"
 #include "gtest/gtest.h"
 
 #include "compiler/test_support/program_test_support.h"
@@ -104,17 +103,14 @@ func main(): void {
   EXPECT_EQ(output.str(), "after body\n");
 }
 
-TEST(ScriptSuiteTest, RejectsUnrepresentableSuiteLoadTimeout) {
+TEST(ScriptSuiteTest, RejectsRegistrationAfterTheLoadDeadline) {
   std::ostringstream output;
   SuiteOptions options;
-  options.settings.suite_load_timeout = {
-      .kind = TimeoutKind::Duration,
-      .duration = std::chrono::milliseconds::max(),
-  };
+  options.load_deadline = std::chrono::steady_clock::now();
   const auto result = Execute("func main(): void {}", output, std::move(options));
   ASSERT_EQ(result.errors.size(), 1U);
   EXPECT_EQ(result.errors.front().phase, TestPhase::Registration);
-  EXPECT_EQ(result.errors.front().message, "timeout duration is not representable");
+  EXPECT_EQ(result.errors.front().category, "TestTimeout");
 }
 
 TEST(ScriptSuiteTest, FiltersBeforeHooksAndListsWithoutExecutingBodies) {

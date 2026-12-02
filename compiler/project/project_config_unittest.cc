@@ -1,5 +1,6 @@
 #include "compiler/project/project_config.h"
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -65,6 +66,7 @@ TEST(ProjectConfigurationTest, PreservesTagSourceOrderAndExplicitFalseSkip) {
   const auto& settings = *configured_settings;
   EXPECT_EQ(settings.paths.size(), 2U);
   EXPECT_EQ(settings.filename, "*_spec.vela");
+  EXPECT_EQ(settings.suite_load_timeout, std::chrono::minutes(1));
   EXPECT_EQ(settings.concurrency, 3U);
   EXPECT_EQ(settings.reporter, testing::Reporter::Json);
   ASSERT_EQ(settings.tags.size(), 2U);
@@ -108,6 +110,7 @@ TEST(ProjectConfigurationTest, RejectsInvalidJsonTypesUnknownFieldsAndMalformedS
            R"({"test":{"concurrency":4294967296}})",
            R"({"test":{"timeout":"-1s"}})",
            R"({"test":{"suite_load_timeout":"2x"}})",
+           R"({"test":{"suite_load_timeout":"100000000000000ms"}})",
            R"({"test":{"reporter":"invalid"}})",
            R"({"test":{"include_tags":"unit &&"}})",
            R"({"test":{"tags":{"unit":{"bad":true}}}})",
@@ -149,15 +152,18 @@ class ProjectConfigurationFileTest : public test::DirectoryTest {
 };
 
 TEST(ProjectConfigurationTest, ResolvesModulePathsAgainstTheConfigurationFile) {
-  const auto config = ParseProjectConfiguration("project/vela.json",
-      R"({"imports":{"ui":"generated/ui.vela","tools":"../tools/api.vela"}})");
+  const auto config = ParseProjectConfiguration(
+      "project/vela.json", R"({"imports":{"ui":"generated/ui.vela","tools":"../tools/api.vela"}})");
   ASSERT_TRUE(config) << config.error().message;
   EXPECT_EQ(config->imports.at("ui"), "project/generated/ui.vela");
   EXPECT_EQ(config->imports.at("tools"), "tools/api.vela");
   for (const auto* source : {
-      R"({"imports":null})", R"({"imports":{"ui":1}})", R"({"imports":{"ui":""}})",
-      R"({"imports":{"sdk:test":"api.vela"}})", R"({"imports":{"ui":"a\u0000b"}})",
-  }) {
+           R"({"imports":null})",
+           R"({"imports":{"ui":1}})",
+           R"({"imports":{"ui":""}})",
+           R"({"imports":{"sdk:test":"api.vela"}})",
+           R"({"imports":{"ui":"a\u0000b"}})",
+       }) {
     EXPECT_FALSE(ParseProjectConfiguration("vela.json", source));
   }
 }

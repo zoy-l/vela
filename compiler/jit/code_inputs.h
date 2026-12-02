@@ -1,11 +1,9 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <vector>
 
 #include "base/fingerprint.h"
-#include "base/native_program_mode.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/field_access.h"
 
@@ -15,6 +13,8 @@ struct NativeCallPlan;
 
 namespace vela::compiler::jit {
 
+struct CompileOptions;
+
 struct FunctionCodeInputs final {
   Fingerprint fingerprint;
   std::vector<std::size_t> dependencies;
@@ -23,9 +23,6 @@ struct FunctionCodeInputs final {
 std::vector<FunctionCodeInputs> DescribeCodeInputs(const ir::Program& program,
                                                    const native::NativeCallPlan& calls,
                                                    const native::FieldTargets& fields,
-                                                   NativeCodeTier tier,
-                                                   std::uint8_t optimization,
-                                                   std::uint8_t debugging,
-                                                   std::uint8_t escape);
+                                                   const CompileOptions& options);
 
 }  // namespace vela::compiler::jit

@@ -290,67 +290,87 @@ TEST(AnalysisTest, CopyRemovalAndConstantBranchesShareStableInstructionPositions
 }
 
 TEST(AnalysisTest, ConstantEvaluationEliminatesPrivateEmptySnapshotsAndZeroTripLoops) {
+  constexpr RegisterId kCondition = 5;
+  constexpr std::uint32_t kLoopHeader = 7;
+  constexpr std::uint32_t kLoopExit = 12;
+  constexpr std::size_t kFirstOrigin = 100;
+  constexpr std::int64_t kResult = 42;
   Function function;
-  function.register_count = 6;
+  function.register_count = kCondition + 1;
   function.value_types.resize(function.register_count);
   function.value_types[0].kind = frontend::TypeDescriptor::Kind::Map;
   function.value_types[1].kind = frontend::TypeDescriptor::Kind::Array;
   function.instructions = {
       {.opcode = Opcode::NewCollection, .dst = 0, .location = {}},
-      {.opcode = Opcode::BuiltinCall,
-       .dst = 2,
-       .lhs = 0,
-       .index = static_cast<std::uint32_t>(Builtin::CollectionSize),
-       .location = {}},
+      {
+          .opcode = Opcode::BuiltinCall,
+          .dst = 2,
+          .lhs = 0,
+          .index = static_cast<std::uint32_t>(Builtin::CollectionSize),
+          .location = {},
+      },
       {.opcode = Opcode::NewDynamicArray, .dst = 1, .lhs = 2, .location = {}},
-      {.opcode = Opcode::BuiltinCall,
-       .dst = 1,
-       .lhs = 0,
-       .index = static_cast<std::uint32_t>(Builtin::CollectionValues),
-       .location = {}},
+      {
+          .opcode = Opcode::BuiltinCall,
+          .dst = 1,
+          .lhs = 0,
+          .index = static_cast<std::uint32_t>(Builtin::CollectionValues),
+          .location = {},
+      },
       {.opcode = Opcode::LoadInt, .dst = 3, .location = {}},
-      {.opcode = Opcode::BuiltinCall,
-       .dst = 4,
-       .lhs = 1,
-       .index = static_cast<std::uint32_t>(Builtin::ArrayLength),
-       .location = {}},
-      {.opcode = Opcode::Jump, .index = 7, .location = {}},
-      {.opcode = Opcode::LessInt, .dst = 5, .lhs = 3, .rhs = 4, .location = {}},
-      {.opcode = Opcode::JumpIfFalse, .lhs = 5, .index = 12, .location = {}},
+      {
+          .opcode = Opcode::BuiltinCall,
+          .dst = 4,
+          .lhs = 1,
+          .index = static_cast<std::uint32_t>(Builtin::ArrayLength),
+          .location = {},
+      },
+      {.opcode = Opcode::Jump, .index = kLoopHeader, .location = {}},
+      {.opcode = Opcode::LessInt, .dst = kCondition, .lhs = 3, .rhs = 4, .location = {}},
+      {.opcode = Opcode::JumpIfFalse, .lhs = kCondition, .index = kLoopExit, .location = {}},
       {.opcode = Opcode::GetIndex, .dst = 2, .lhs = 1, .rhs = 3, .location = {}},
       {.opcode = Opcode::AddInt, .dst = 3, .lhs = 3, .rhs = 2, .location = {}},
-      {.opcode = Opcode::Jump, .index = 7, .location = {}},
-      {.opcode = Opcode::LoadInt, .dst = 2, .immediate = 42, .location = {}},
+      {.opcode = Opcode::Jump, .index = kLoopHeader, .location = {}},
+      {.opcode = Opcode::LoadInt, .dst = 2, .immediate = kResult, .location = {}},
       {.opcode = Opcode::Return, .dst = 2, .location = {}},
   };
   std::vector<std::size_t> origins(function.instructions.size());
-  std::ranges::iota(origins, 100U);
+  std::ranges::iota(origins, kFirstOrigin);
   Optimize(function, {}, &origins);
   ASSERT_EQ(function.instructions.size(), 2U);
   EXPECT_EQ(function.instructions[0].opcode, Opcode::LoadInt);
-  EXPECT_EQ(function.instructions[0].immediate, 42);
+  EXPECT_EQ(function.instructions[0].immediate, kResult);
   EXPECT_EQ(function.instructions[1].opcode, Opcode::Return);
-  EXPECT_EQ(origins, (std::vector<std::size_t>{113, 113}));
+  EXPECT_EQ(origins, std::vector<std::size_t>(2, kFirstOrigin + kLoopExit + 1));
 }
 
 TEST(AnalysisTest, ConstantEvaluationRetainsEscapesMutationsUnknownCallsAndIntegerFailures) {
-  for (const auto operation : {Opcode::Return, Opcode::SetGlobal, Opcode::BuiltinCall,
-                               Opcode::CallIndirect, Opcode::DivInt}) {
+  constexpr RegisterId kRegisterCount = 5;
+  constexpr std::int64_t kStoredValue = 42;
+  for (const auto operation : {
+           Opcode::Return,
+           Opcode::SetGlobal,
+           Opcode::BuiltinCall,
+           Opcode::CallIndirect,
+           Opcode::DivInt,
+       }) {
     SCOPED_TRACE(static_cast<int>(operation));
     Function function;
-    function.register_count = 5;
+    function.register_count = kRegisterCount;
     function.value_types.resize(function.register_count);
     function.value_types[0].kind = frontend::TypeDescriptor::Kind::Map;
     function.instructions = {
         {.opcode = Opcode::NewCollection, .dst = 0, .location = {}},
-        {.opcode = Opcode::LoadInt, .dst = 1, .immediate = 42, .location = {}},
+        {.opcode = Opcode::LoadInt, .dst = 1, .immediate = kStoredValue, .location = {}},
         {.opcode = Opcode::LoadInt, .dst = 2, .location = {}},
-        {.opcode = operation,
-         .dst = 0,
-         .lhs = 0,
-         .rhs = 1,
-         .index = static_cast<std::uint32_t>(Builtin::MapSet),
-         .location = {}},
+        {
+            .opcode = operation,
+            .dst = 0,
+            .lhs = 0,
+            .rhs = 1,
+            .index = static_cast<std::uint32_t>(Builtin::MapSet),
+            .location = {},
+        },
         {.opcode = Opcode::Return, .dst = 1, .location = {}},
     };
     if (operation == Opcode::CallIndirect) {

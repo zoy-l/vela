@@ -53,7 +53,7 @@ TypeName TypeChecker::DescribeType(const Type& type) const {
         .name = type.kind == Type::Kind::ReactiveList ? std::string(kReactiveListTypeName) : "",
         .location = {},
         .kind = type.kind == Type::Kind::ReactiveList ? TypeName::Kind::ReactiveList
-                                                     : TypeName::Kind::Array,
+                                                      : TypeName::Kind::Array,
         .arguments = {DescribeType(array_elements_.at(type.name))},
         .parameter = {},
     };
@@ -728,7 +728,11 @@ TypeChecker::Type TypeChecker::CheckGenericApplication(
     argument = DescribeType(type);
     argument.location = callee.location;
   }
-  if (checking_definitions_ || std::ranges::any_of(arguments, HasTypeParameters)) {
+  const auto application_kind =
+      checking_definitions_ || std::ranges::any_of(arguments, HasTypeParameters)
+          ? Specializer::ApplicationKind::Abstract
+          : Specializer::ApplicationKind::Concrete;
+  if (application_kind == Specializer::ApplicationKind::Abstract) {
     const auto signature = ResolveAppliedSignature(source, arguments, callee);
     if (call == nullptr && specializer_->FunctionTemplate(callee.text) == nullptr) {
       if (const auto constructor = classes_.find(signature.return_type.name);
@@ -739,7 +743,8 @@ TypeChecker::Type TypeChecker::CheckGenericApplication(
     return call != nullptr ? CheckFunctionCall(signature, *call, checked_arguments)
                            : FunctionValueType(signature, expected);
   }
-  const auto name = specializer_->Specialize(callee.text, arguments, callee.location);
+  const auto name =
+      specializer_->Specialize(callee.text, arguments, callee.location, application_kind);
   RegisterSpecializations();
   facts_.generic_applications.insert_or_assign(&callee, name);
   if (call == nullptr) {

@@ -1,4 +1,5 @@
 #include "compiler/native/native_values.h"
+#include "base/callable.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/compile_options.h"
 #include "compiler/native/function_emitter.h"
@@ -9,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -64,21 +64,16 @@ void MarkHeapAllocation(llvm::Function& function) {
       function.getContext(), sizeof(runtime::HeapObject)));
 }
 
-void SetTypedArguments(std::span<llvm::Function* const> entries, const ir::Function& source) {
-  for (auto* entry : entries) {
-    if (entry == nullptr) {
-      continue;
-    }
-    // 类型化内部调用的结果独占调用者暂存槽，地址仅在同步 ABI 调用内借用。
-    const auto result = static_cast<unsigned>(entry->arg_size() - 1);
-    entry->addParamAttr(result, llvm::Attribute::NoAlias);
-    entry->addParamAttr(result, llvm::Attribute::getWithCaptureInfo(entry->getContext(),
-                                                                    llvm::CaptureInfo::none()));
-    for (std::size_t parameter = 0; parameter < source.parameter_count; ++parameter) {
-      const auto& type = source.value_types[parameter];
-      if (type.value_layout == nullptr && IsReferenceKind(type.kind) && !type.nullable) {
-        entry->addParamAttr(static_cast<unsigned>(parameter + 1), llvm::Attribute::NonNull);
-      }
+void SetTypedArguments(llvm::Function& entry, const ir::Function& source) {
+  // 类型化内部调用的结果独占调用者暂存槽，地址仅在同步 ABI 调用内借用。
+  const auto result = static_cast<unsigned>(entry.arg_size() - 1);
+  entry.addParamAttr(result, llvm::Attribute::NoAlias);
+  entry.addParamAttr(
+      result, llvm::Attribute::getWithCaptureInfo(entry.getContext(), llvm::CaptureInfo::none()));
+  for (std::size_t parameter = 0; parameter < source.parameter_count; ++parameter) {
+    const auto& type = source.value_types[parameter];
+    if (IsRequiredReference(type)) {
+      entry.addParamAttr(static_cast<unsigned>(parameter + 1), llvm::Attribute::NonNull);
     }
   }
 }
@@ -155,7 +150,7 @@ std::optional<llvm::CmpInst::Predicate> IntegerComparison(Opcode opcode) {
 }
 
 void AssumeNonNull(Builder& builder, llvm::Value* value, const SourceType& type) {
-  if (type.value_layout == nullptr && IsReferenceKind(type.kind) && !type.nullable) {
+  if (IsRequiredReference(type)) {
     // 已验证入口、成功返回和已初始化全局共享非空契约。字节对象头在借用期内
     // 固定可读；明确大小和对齐，允许将不可变长度读取移出逐元素检查分支。
     if (type.kind == Kind::ByteArray || type.kind == Kind::ByteData) {
@@ -171,24 +166,6 @@ void AssumeNonNull(Builder& builder, llvm::Value* value, const SourceType& type)
       builder.CreateAssumption(builder.CreateIsNotNull(value));
     }
   }
-}
-
-std::vector<std::optional<std::uint32_t>> FindStringConstants(
-    const ir::Function& function,
-    std::span<const ir::Function> functions) {
-  const auto accesses = ir::AnalyzeRegisterAccesses(function, functions);
-  const auto register_flow = ir::AnalyzeRegisterFlow(function, accesses);
-  std::vector<std::optional<std::uint32_t>> result(function.register_count);
-  for (ir::RegisterId reg = function.parameter_count; reg < function.register_count; ++reg) {
-    const auto position = register_flow.OriginDefinition(reg);
-    if (position) {
-      const auto& definition = function.instructions[*position];
-      if (definition.opcode == Opcode::LoadString) {
-        result[reg] = definition.index;
-      }
-    }
-  }
-  return result;
 }
 
 llvm::Value* LoadProgramData(Builder& builder, llvm::Value* execution) {
@@ -247,23 +224,42 @@ llvm::Value* LoadInlineObjectFields(Builder& builder, llvm::Value* object) {
                                    builder.CreateZExt(offset, builder.getInt64Ty()));
 }
 
+namespace {
+
+llvm::Value* ObjectFieldKinds(Builder& builder, llvm::Value* fields, llvm::LoadInst& count) {
+  auto* offset = builder.CreateMul(builder.CreateZExt(&count, builder.getInt64Ty()),
+                                   builder.getInt64(runtime::FieldStorage::kPayloadBytes));
+  return builder.CreateGEP(builder.getInt8Ty(), fields, offset);
+}
+
+}  // namespace
+
+llvm::LoadInst* LoadInlineObjectFieldCount(Builder& builder, llvm::Value* object) {
+  auto* address = builder.CreateConstGEP1_64(builder.getInt8Ty(), object,
+                                             runtime::NativeMemoryLayout::kObjectFieldCount);
+  auto* count = builder.CreateLoad(builder.getInt32Ty(), address);
+  count->setMetadata(llvm::LLVMContext::MD_tbaa,
+                     NativeMemoryTag(builder.getContext(), MemoryRegion::HeapHeader));
+  MarkInvariant(*count);
+  return count;
+}
+
+NativeObjectFields LoadInlineObjectFieldStorage(Builder& builder, llvm::Value* object) {
+  auto* fields = LoadInlineObjectFields(builder, object);
+  auto* count = LoadInlineObjectFieldCount(builder, object);
+  return {.payloads = fields, .kinds = ObjectFieldKinds(builder, fields, *count)};
+}
+
 NativeObjectFields LoadObjectFields(Builder& builder, llvm::Value* object, NativeProgramMode mode) {
   using runtime::NativeMemoryLayout;
   const auto address = [&](llvm::Value* base, std::size_t offset) {
     return builder.CreateConstGEP1_64(builder.getInt8Ty(), base, offset);
   };
-  const auto load = [&](llvm::Type* type, llvm::Value* from, MemoryRegion region) {
-    auto* value = builder.CreateLoad(type, from);
-    value->setMetadata(llvm::LLVMContext::MD_tbaa, NativeMemoryTag(builder.getContext(), region));
-    return value;
-  };
   auto* inline_count = address(object, NativeMemoryLayout::kObjectFieldCount);
   llvm::Value* fields = address(object, NativeMemoryLayout::kInlineObjectFields);
-  llvm::Value* count = nullptr;
+  llvm::LoadInst* count = nullptr;
   if (mode == NativeProgramMode::Closed) {
-    auto* physical = load(builder.getInt32Ty(), inline_count, MemoryRegion::HeapHeader);
-    MarkInvariant(*physical);
-    count = physical;
+    count = LoadInlineObjectFieldCount(builder, object);
   } else {
     auto* field_offset = LoadObjectFieldOffset(builder, object);
     // 混合表示的选择尚未确认 reloadable；内联首字段与该载荷槽重叠，不能添加 header TBAA。
@@ -278,9 +274,7 @@ NativeObjectFields LoadObjectFields(Builder& builder, llvm::Value* object, Nativ
     // 选择后的地址可属于任一区域，不能附加互斥的 header 标签。
     count = builder.CreateLoad(builder.getInt32Ty(), count_address);
   }
-  auto* offset = builder.CreateMul(builder.CreateZExt(count, builder.getInt64Ty()),
-                                   builder.getInt64(runtime::FieldStorage::kPayloadBytes));
-  return {.payloads = fields, .kinds = builder.CreateGEP(builder.getInt8Ty(), fields, offset)};
+  return {.payloads = fields, .kinds = ObjectFieldKinds(builder, fields, *count)};
 }
 
 llvm::Constant* EmitConstantTable(llvm::Module& module,
@@ -311,6 +305,10 @@ bool IsScalar(const SourceType& type) {
 
 bool IsReferenceKind(Kind kind) {
   return kind != Kind::Invalid && kind != Kind::Dynamic && !IsScalar({.kind = kind, .name = {}});
+}
+
+bool IsRequiredReference(const SourceType& type) {
+  return type.value_layout == nullptr && IsReferenceKind(type.kind) && !type.nullable;
 }
 
 bool HasValidity(const SourceType& type) {
@@ -1039,9 +1037,9 @@ llvm::Function* EmitValidatedJSONConstructor(llvm::Module& module,
   for (std::size_t index = 0; index < plan.parameters.size(); ++index) {
     const auto& parameter = plan.parameters[index];
     const auto& type = source.value_types[index];
-    auto* address = builder.CreateConstGEP1_64(
-        builder.getInt8Ty(), entry->getArg(2),
-        index * sizeof(runtime::NativeJSONArgument) + offsetof(runtime::NativeJSONArgument, value));
+    auto* address = builder.CreateConstGEP1_64(builder.getInt8Ty(), entry->getArg(2),
+                                               (index * sizeof(runtime::NativeJSONArgument)) +
+                                                   offsetof(runtime::NativeJSONArgument, value));
     auto* token = builder.CreateLoad(pointer, address);
     presence.push_back(parameter.optional ? builder.CreateIsNotNull(token) : builder.getTrue());
     arguments.push_back(
@@ -1056,11 +1054,36 @@ llvm::Function* EmitValidatedJSONConstructor(llvm::Module& module,
   return entry;
 }
 
+namespace {
+
+bool IsSmallJSONInitializer(const ir::Function& source,
+                            const ir::Program& program,
+                            std::uint32_t function_index) {
+  return ir::CanAnalyzeSynchronousFunction(source) &&
+         source.instructions.size() <= kMaximumInlineInstructions &&
+         std::ranges::none_of(source.instructions,
+                              [](const auto& instruction) {
+                                return instruction.opcode == Opcode::Call ||
+                                       instruction.opcode == Opcode::CallIndirect ||
+                                       instruction.opcode == Opcode::CallVirtual ||
+                                       instruction.opcode == Opcode::AsyncCall;
+                              }) &&
+         std::ranges::any_of(program.json_decode_plans, [&](const auto& plan) {
+           return plan.constructor != kInvalidFunctionTarget &&
+                  std::ranges::any_of(program.functions[plan.constructor].instructions,
+                                      [&](const auto& instruction) {
+                                        return instruction.opcode == Opcode::Call &&
+                                               instruction.index == function_index;
+                                      });
+         });
+}
+
+}  // namespace
+
 void EmitWrapper(llvm::Module& module,
                  const ir::Program& program,
                  std::uint32_t function_index,
                  const GeneratedFunction& function,
-                 llvm::Constant* image,
                  NativeCodePlacement placement,
                  NativeEntryContract contract) {
   const auto& source = program.functions[function_index];
@@ -1069,36 +1092,13 @@ void EmitWrapper(llvm::Module& module,
   const auto json_constructor =
       std::ranges::any_of(program.json_decode_plans,
                           [&](const auto& plan) { return plan.constructor == function_index; });
-  const auto json_initializer =
-      ir::CanAnalyzeSynchronousFunction(source) &&
-      source.instructions.size() <= kMaximumInlineInstructions &&
-      std::ranges::none_of(source.instructions,
-                           [](const auto& instruction) {
-                             return instruction.opcode == Opcode::Call ||
-                                    instruction.opcode == Opcode::CallIndirect ||
-                                    instruction.opcode == Opcode::CallVirtual ||
-                                    instruction.opcode == Opcode::AsyncCall;
-                           }) &&
-      std::ranges::any_of(program.json_decode_plans, [&](const auto& plan) {
-        return plan.constructor != kInvalidFunctionTarget &&
-               std::ranges::any_of(program.functions[plan.constructor].instructions,
-                                   [&](const auto& instruction) {
-                                     return instruction.opcode == Opcode::Call &&
-                                            instruction.index == function_index;
-                                   });
-      });
-  if (json_initializer && IsClosedLinkedProgram(program.native_mode, placement)) {
-    // 有界初始化体内联到构造工厂，保留全局惰性初始化、错误前缀和栈预算的完整检查。
+  const auto linked = IsClosedLinkedProgram(program.native_mode, placement);
+  if (linked && (json_constructor || IsSmallJSONInitializer(source, program, function_index))) {
+    // 构造工厂和有界初始化体内联后仍保留惰性初始化、错误前缀和栈预算的检查。
     function.body->removeFnAttr(llvm::Attribute::NoInline);
     function.body->addFnAttr(llvm::Attribute::AlwaysInline);
   }
-  if (json_constructor && IsClosedLinkedProgram(program.native_mode, placement)) {
-    // 构造工厂由 JSON 物化循环逐对象调用；在其装箱入口内消除宽 typed 参数的二次传递。
-    function.body->removeFnAttr(llvm::Attribute::NoInline);
-    function.body->addFnAttr(llvm::Attribute::AlwaysInline);
-  }
-  if (contract == NativeEntryContract::External &&
-      IsClosedLinkedProgram(program.native_mode, placement) && source.native_symbol.empty() &&
+  if (contract == NativeEntryContract::External && linked && source.native_symbol.empty() &&
       !json_constructor) {
     auto* adapter = ExternalAdapter(module, program, source, function);
     auto* entry = function.entry;
@@ -1152,10 +1152,6 @@ void EmitWrapper(llvm::Module& module,
     arguments = external ? ExternalArguments(builder, *entry, source)
                          : ReflectionArguments(builder, *entry, program, source);
   }
-  llvm::Value* current_image = image;
-  if (external && function.baseline_body != nullptr) {
-    current_image = LoadProgramImage(builder, entry->getArg(0));
-  }
   auto* result_type = ValueType(context, source.return_type);
   // 实参检查会创建多个块；结果槽仍放在真实入口，供内联后的 SROA/SSA 提升，
   // 避免把固定大小结果误生成为每次调用都调整 SP 的动态栈分配。
@@ -1167,6 +1163,7 @@ void EmitWrapper(llvm::Module& module,
   arguments.push_back(result);
   llvm::Value* status = nullptr;
   if (external && function.baseline_body != nullptr) {
+    auto* current_image = LoadProgramImage(builder, entry->getArg(0));
     auto helper = module.getOrInsertFunction(runtime::kNativeCanOptimizeSymbol, builder.getInt8Ty(),
                                              builder.getPtrTy(), builder.getPtrTy());
     auto* optimized = llvm::BasicBlock::Create(context, "optimized", entry);

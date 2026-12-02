@@ -13,45 +13,30 @@
 namespace vela::frontend {
 
 std::expected<std::size_t, Diagnostic> Specializer::SpecializeMethod(MethodRequest request) {
-  const auto depth = expansion_depth_;
-  for (auto& argument : request.arguments) {
-    Normalize(argument, {});
-  }
+  NormalizeArguments(request.arguments);
   const auto& source = *request.declaration;
   const auto name = SpecializationName(source.name, request.arguments);
   const auto key = std::pair(request.owner, name);
   if (const auto found = method_indices_.find(key); found != method_indices_.end()) {
     return found->second;
   }
-  if (depth >= kMaxGenericExpansionDepth) {
+  if (expansion_depth_ >= kMaxGenericExpansionDepth) {
     return std::unexpected(Diagnostic{
         .location = request.location,
         .message = ExpansionLimitMessage(),
         .source_path = {},
     });
   }
-  Function declaration;
-  declaration.name = name;
-  declaration.application =
-      Function::Application{.name = source.name, .arguments = request.arguments};
   methods_.push_back({
       .owner = request.owner,
       .kind = request.kind,
-      .function =
-          {
-              .declaration = std::move(declaration),
-              .substitutions = Bind(source.type_parameters, request.arguments, request.location),
-              .source = &source,
-              .expansion_depth = depth + 1,
-              .abstract = nullptr,
-          },
+      .function = MakeFunctionApplication(source, name, request.arguments, request.location),
   });
   const auto index = methods_.size() - 1;
   method_indices_.emplace(key, index);
-  expansion_depths_.emplace(request.owner + '.' + name, depth + 1);
+  expansion_depths_.emplace(request.owner + '.' + name, expansion_depth_ + 1);
   work_.push_back({.kind = Work::Kind::Method, .index = index});
   Expand();
-  expansion_depth_ = depth;
   return index;
 }
 

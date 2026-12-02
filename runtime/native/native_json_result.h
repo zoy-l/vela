@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -24,12 +23,14 @@ struct NativeJSONResult final {
   std::optional<JsonRuntimeError> error;
 };
 
-struct NativeJSONResultStorage final {
+struct alignas(NativeJSONResult) NativeJSONResultHeader final {
   bool active = false;
   bool success = false;
   Value value;
-  alignas(NativeJSONResult) std::array<std::byte, sizeof(NativeJSONResult)> bytes;
 };
+
+inline constexpr std::size_t kNativeJSONResultStorageSize =
+    sizeof(NativeJSONResultHeader) + sizeof(NativeJSONResult);
 
 inline constexpr std::string_view kNativeJSONResultParseSymbol = "vela_native_v1_json_result_parse";
 inline constexpr std::string_view kNativeJSONResultReadSymbol = "vela_native_v1_json_result_read";
@@ -40,17 +41,17 @@ inline constexpr std::string_view kNativeJSONResultReleaseSymbol =
 
 extern "C" std::uint8_t vela_native_v1_json_result_parse(NativeExecution* execution,
                                                          const NativeImage* image,
-                                                         const StringObject* source,
+                                                         StringObject* source,
                                                          std::uint32_t plan,
                                                          NativeJSONConstructor scalar_constructor,
-                                                         NativeJSONResultStorage* storage);
+                                                         NativeJSONResultHeader* storage);
 extern "C" std::uint8_t vela_native_v1_json_result_read(NativeExecution* execution,
-                                                        NativeJSONResultStorage* storage,
+                                                        NativeJSONResultHeader* storage,
                                                         std::uint32_t operation,
-                                                        NativeValue* result);
-extern "C" std::uint8_t vela_native_v1_json_result_compare(NativeJSONResultStorage* storage,
+                                                        NativeValue* output);
+extern "C" std::uint8_t vela_native_v1_json_result_compare(NativeJSONResultHeader* storage,
                                                            std::uint32_t field,
                                                            const NativeValue* other) noexcept;
-extern "C" void vela_native_v1_json_result_release(NativeJSONResultStorage* storage) noexcept;
+extern "C" void vela_native_v1_json_result_release(NativeJSONResultHeader* storage) noexcept;
 
 }  // namespace vela::runtime

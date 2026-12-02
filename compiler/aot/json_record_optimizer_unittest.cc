@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "base/builtin.h"
+#include "base/callable.h"
 #include "compiler/aot/native_compiler.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/ir/analysis.h"

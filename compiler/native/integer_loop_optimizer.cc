@@ -132,7 +132,6 @@ std::optional<CheckedUpdate> MatchCheckedUpdate(llvm::Value* result,
 namespace {
 
 constexpr auto kIntegerBits = std::numeric_limits<std::uint64_t>::digits;
-constexpr auto kArrayLengthBits = std::numeric_limits<std::uint32_t>::digits;
 constexpr auto kValueKindBits = std::numeric_limits<std::uint8_t>::digits;
 // 常见的归约只有两组受查更新，内联容纳其指令集合。
 constexpr unsigned kInlineAllowedValues = 16;
@@ -294,8 +293,11 @@ struct BoundedRegion final {
   std::vector<BoundedPoll> polls;
   std::vector<BoundedPoll> guards;
   llvm::SmallVector<llvm::BasicBlock*, kInlinePollBlocks> blocks;
+  llvm::SmallVector<const llvm::StoreInst*, kInlinePollBlocks> stores;
+  llvm::SmallVector<const llvm::CallBase*, kInlinePollBlocks> writing_calls;
   llvm::DenseMap<const llvm::Value*, llvm::Value*> projections;
   std::uint64_t instructions = 0;
+  bool has_other_writes = false;
 };
 
 llvm::Constant* PollReadyValue(llvm::Value* value, const llvm::DataLayout& layout) {
@@ -456,6 +458,25 @@ bool IsDeferredPollLoad(const llvm::LoadInst& load) {
          load.getMetadata(kNativePollReadyStateMetadata) != nullptr;
 }
 
+void CollectGuardWrites(BoundedRegion& region) {
+  for (const auto* block : region.blocks) {
+    for (const auto& instruction : *block) {
+      if (!instruction.mayWriteToMemory()) {
+        continue;
+      }
+      if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+        region.stores.push_back(store);
+      } else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+        region.writing_calls.push_back(call);
+      } else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+                 load == nullptr || !IsDeferredPollLoad(*load)) {
+        region.has_other_writes = true;
+        return;
+      }
+    }
+  }
+}
+
 bool IsGuardLoadPreserved(const llvm::LoadInst& load,
                           const llvm::MemoryLocation& location,
                           const llvm::StoreInst& store,
@@ -488,29 +509,19 @@ bool CanCopyGuardLoad(llvm::LoadInst& load,
   if (load.getMetadata(llvm::LLVMContext::MD_invariant_load) != nullptr) {
     return true;
   }
+  if (region.has_other_writes) {
+    return false;
+  }
   const auto location = llvm::MemoryLocation::get(&load);
   auto* expected = equalities.lookup(&load);
-  for (auto* block : region.blocks) {
-    for (auto& instruction : *block) {
-      if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
-        if (!IsGuardLoadPreserved(load, location, *store, expected, aliases)) {
-          return false;
-        }
-      } else if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
-        if (llvm::isModSet(aliases.getModRefInfo(call, location))) {
-          return false;
-        }
-      } else if (const auto* observed = llvm::dyn_cast<llvm::LoadInst>(&instruction);
-                 observed != nullptr && IsDeferredPollLoad(*observed)) {
-        // LLVM 将原子读取也视为潜在写入；这里仅忽略已由有界轮询协议推迟的
-        // 请求字观察。它不会写入脚本堆，实际请求处理不在成功片段内。
-        continue;
-      } else if (instruction.mayWriteToMemory()) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return std::ranges::all_of(region.stores,
+                             [&](const auto* store) {
+                               return IsGuardLoadPreserved(load, location, *store, expected,
+                                                           aliases);
+                             }) &&
+         std::ranges::none_of(region.writing_calls, [&](const auto* call) {
+           return llvm::isModSet(aliases.getModRefInfo(call, location));
+         });
 }
 
 template <class LoadPredicate>
@@ -601,20 +612,7 @@ llvm::LoadInst* ArrayLengthLoad(llvm::Value* value) {
   if (widened == nullptr) {
     return nullptr;
   }
-  auto* length = llvm::dyn_cast<llvm::LoadInst>(widened->getOperand(0));
-  if (length == nullptr || !length->isSimple() ||
-      !length->getType()->isIntegerTy(kArrayLengthBits) ||
-      !HasStorageTag(*length, MemoryRegion::HeapHeader)) {
-    return nullptr;
-  }
-  return length;
-}
-
-llvm::Value* ArrayLengthOwner(llvm::LoadInst& length) {
-  std::int64_t offset = 0;
-  auto* owner = llvm::GetPointerBaseWithConstantOffset(length.getPointerOperand(), offset,
-                                                       length.getDataLayout());
-  return std::cmp_equal(offset, runtime::NativeMemoryLayout::kObjectLength) ? owner : nullptr;
+  return llvm::dyn_cast<llvm::LoadInst>(widened->getOperand(0));
 }
 
 void CollectHeaderConditionReads(llvm::Loop& loop,
@@ -648,6 +646,7 @@ bool CanMoveGuards(llvm::Loop& loop,
                    llvm::AAResults& aliases,
                    llvm::DominatorTree& dominators,
                    llvm::SmallPtrSetImpl<llvm::Value*>& copied) {
+  CollectGuardWrites(region);
   ProjectStableHeaderLoads(loop, region, aliases);
   auto& guards = region.guards;
   // 冷查找可在后续参数检查前重新汇入；完整 CFG 的支配关系会包含这条已排除的边。
@@ -908,10 +907,11 @@ void FindRecheckedBounds(StripMinePlan& plan,
   const auto& counted = plan.counted;
   auto* snapshot = ArrayLengthLoad(counted.bound);
   const auto& loop = *counted.loop;
-  auto* owner = counted.direction == 1 && snapshot != nullptr && loop.isLoopInvariant(snapshot) &&
-                        loop.isLoopInvariant(snapshot->getPointerOperand())
-                    ? ArrayLengthOwner(*snapshot)
-                    : nullptr;
+  const auto* owner = counted.direction == 1 && snapshot != nullptr &&
+                              loop.isLoopInvariant(snapshot) &&
+                              loop.isLoopInvariant(snapshot->getPointerOperand())
+                          ? ArrayLengthOwner(*snapshot)
+                          : nullptr;
   for (auto* block : region.blocks) {
     auto* branch = llvm::dyn_cast<llvm::CondBrInst>(block->getTerminator());
     if (branch == nullptr || branch == counted.condition) {

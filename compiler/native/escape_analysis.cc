@@ -71,7 +71,7 @@ std::optional<std::size_t> Object(const Provenance& value) {
   if (value.other || !std::has_single_bit(value.objects)) {
     return std::nullopt;
   }
-  return static_cast<std::size_t>(std::countr_zero(value.objects));
+  return SingleObjectIndex(value);
 }
 
 std::optional<std::size_t> VirtualReceiver(const EscapePlan& plan,
@@ -106,25 +106,47 @@ std::optional<std::size_t> VirtualReceiver(const EscapePlan& plan,
              : std::nullopt;
 }
 
-bool MatchesType(const ir::Program& program,
-                 const AllocationSite& allocation,
-                 std::uint32_t type_index) {
+std::optional<bool> TestVirtualType(const ir::Program& program,
+                                    const AllocationSite& allocation,
+                                    std::uint32_t type_index) {
   const auto& type = program.layouts.types.at(type_index);
-  const auto class_index = allocation.type;
   if (type.kind == layout::Type::Kind::Dynamic) {
     return true;
   }
+  const auto class_index = allocation.type;
+  const auto& source = program.classes.at(class_index);
   if (type.kind == layout::Type::Kind::Class) {
-    return type.index == class_index;
+    if (type.index == class_index) {
+      return true;
+    }
+    if (source.base_class == DeclarationId{}) {
+      return false;
+    }
   }
-  const auto& interfaces = program.classes.at(class_index).interfaces;
-  return type.kind == layout::Type::Kind::Interface &&
-         std::ranges::find(interfaces, type.index) != interfaces.end();
+  if (type.kind == layout::Type::Kind::Interface) {
+    return std::ranges::contains(source.interfaces, type.index);
+  }
+  return std::nullopt;
 }
 
-std::optional<std::size_t> BorrowedReceiver(const EscapePlan& plan,
-                                            const ir::Instruction& instruction,
-                                            const State& values) {
+bool HasAmbiguousScalarOrigin(const EscapePlan& plan, const Provenance& value) {
+  if (!value.other && std::has_single_bit(value.objects)) {
+    return false;
+  }
+  auto objects = value.objects;
+  while (objects != 0) {
+    const auto index = static_cast<std::size_t>(std::countr_zero(objects));
+    if (IsVirtual(plan, index)) {
+      return true;
+    }
+    objects &= objects - 1;
+  }
+  return false;
+}
+
+std::optional<BorrowedObject> BorrowedReceiver(const EscapePlan& plan,
+                                               const ir::Instruction& instruction,
+                                               const State& values) {
   if (instruction.opcode != Opcode::Call || plan.borrowable.empty()) {
     return std::nullopt;
   }
@@ -151,57 +173,84 @@ std::optional<std::size_t> BorrowedReceiver(const EscapePlan& plan,
       }
       value = &values[projected.state_offset];
     }
-    if (!value->initialized || (value->objects & virtual_objects) != 0) {
+    if (!value->initialized || (value->objects & virtual_objects) != 0 ||
+        HasAmbiguousScalarOrigin(plan, *value)) {
       return std::nullopt;
     }
   }
-  return object;
+  return BorrowedObject{.allocation = *object, .layout = &*layout};
 }
 
 void InvalidateBorrowedFields(const EscapePlan& plan,
-                              const ir::Instruction& instruction,
+                              std::optional<BorrowedObject> receiver,
                               State& values) {
-  const auto receiver = BorrowedReceiver(plan, instruction, values);
   if (!receiver) {
     return;
   }
-  const auto& site = plan.allocations[*receiver];
-  const auto& layout = *plan.borrowable[instruction.index];
+  const auto& site = plan.allocations[receiver->allocation];
+  const auto& capture_cells = receiver->layout->capture_cells;
   for (std::size_t field = 0; field < site.fields.size(); ++field) {
     auto offset = site.state_offset + field;
-    if (layout.capture_cells[field]) {
-      offset = plan.allocations[*Object(values[offset])].state_offset;
+    if (capture_cells[field]) {
+      offset = plan.allocations[SingleObjectIndex(values[offset])].state_offset;
     }
     // 同步调用可写入真实引用；失效旧来源，不能沿用调用前的对象别名。
     values[offset] = {.initialized = true};
   }
 }
 
+struct EscapeOperands final {
+  std::optional<std::size_t> receiver;
+  std::optional<BorrowedObject> borrowed;
+  bool needs_heap;
+};
+
+EscapeOperands ClassifyOperands(const EscapePlan& plan,
+                                const ir::Program& program,
+                                const ir::Instruction& instruction,
+                                const State& values) {
+  EscapeOperands operands{.receiver = {}, .borrowed = {}, .needs_heap = true};
+  switch (instruction.opcode) {
+    case Opcode::Move:
+    case Opcode::JumpIfNull:
+      operands.needs_heap = false;
+      break;
+    case Opcode::IsType:
+    case Opcode::CheckedCast: {
+      const auto object = Object(values.at(instruction.lhs));
+      if (object) {
+        const auto match =
+            TestVirtualType(program, plan.allocations.at(*object), instruction.index);
+        operands.needs_heap = instruction.opcode == Opcode::IsType ? !match : match != true;
+      }
+      break;
+    }
+    case Opcode::Call:
+      operands.borrowed = BorrowedReceiver(plan, instruction, values);
+      operands.needs_heap =
+          !operands.borrowed && !ir::IsTrivialConstructor(program.functions.at(instruction.index));
+      break;
+    case Opcode::GetField:
+    case Opcode::SetField:
+      operands.receiver = VirtualReceiver(plan, instruction, values);
+      operands.needs_heap = !operands.receiver;
+      break;
+    case Opcode::EqualValue:
+    case Opcode::NotEqualValue:
+      operands.needs_heap =
+          !Object(values.at(instruction.lhs)) || !Object(values.at(instruction.rhs));
+      break;
+    default:
+      break;
+  }
+  return operands;
+}
+
 bool NeedsHeap(const EscapePlan& plan,
                const ir::Program& program,
                const ir::Instruction& instruction,
                const State& values) {
-  switch (instruction.opcode) {
-    case Opcode::Move:
-    case Opcode::JumpIfNull:
-    case Opcode::IsType:
-      return false;
-    case Opcode::CheckedCast: {
-      const auto object = Object(values.at(instruction.lhs));
-      return !object || !MatchesType(program, plan.allocations.at(*object), instruction.index);
-    }
-    case Opcode::Call:
-      return !ir::IsTrivialConstructor(program.functions.at(instruction.index)) &&
-             !BorrowedReceiver(plan, instruction, values);
-    case Opcode::GetField:
-    case Opcode::SetField:
-      return !VirtualReceiver(plan, instruction, values);
-    case Opcode::EqualValue:
-    case Opcode::NotEqualValue:
-      return !Object(values.at(instruction.lhs)) || !Object(values.at(instruction.rhs));
-    default:
-      return true;
-  }
+  return ClassifyOperands(plan, program, instruction, values).needs_heap;
 }
 
 bool Merge(BlockState& destination, const State& source) {
@@ -230,25 +279,19 @@ void Transfer(const ir::Instruction& instruction,
               const ir::RegisterAccess& access,
               std::optional<std::size_t> allocation,
               const EscapePlan& plan,
-              const ir::Program& program,
+              const EscapeOperands& operands,
               State& values) {
-  const auto receiver = VirtualReceiver(plan, instruction, values);
-  const bool virtual_receiver = receiver.has_value();
-  if (instruction.opcode == Opcode::SetField && virtual_receiver) {
-    const auto field = plan.allocations.at(*receiver).state_offset + instruction.index;
+  if (instruction.opcode == Opcode::SetField && operands.receiver) {
+    const auto field = plan.allocations.at(*operands.receiver).state_offset + instruction.index;
     values.at(field) = values.at(instruction.lhs);
     values.at(field).initialized = true;
     return;
   }
-  const auto needs_heap =
-      instruction.opcode == Opcode::GetField || instruction.opcode == Opcode::SetField
-          ? !virtual_receiver
-          : NeedsHeap(plan, program, instruction, values);
-  if (needs_heap) {
+  if (operands.needs_heap) {
     ir::ForEachUse(instruction, access,
                    [&](ir::RegisterId reg) { Publish(plan, values, values.at(reg).objects); });
   }
-  InvalidateBorrowedFields(plan, instruction, values);
+  InvalidateBorrowedFields(plan, operands.borrowed, values);
   if (!access.defines_value) {
     return;
   }
@@ -265,21 +308,31 @@ void Transfer(const ir::Instruction& instruction,
       Publish(plan, values, value.objects);
     }
   } else if (instruction.opcode == Opcode::Move ||
-             (instruction.opcode == Opcode::CheckedCast && !needs_heap)) {
+             (instruction.opcode == Opcode::CheckedCast && !operands.needs_heap)) {
     value = values.at(instruction.lhs);
-  } else if (instruction.opcode == Opcode::GetField && virtual_receiver) {
-    value = values.at(plan.allocations.at(*receiver).state_offset + instruction.index);
+  } else if (instruction.opcode == Opcode::GetField && operands.receiver) {
+    value = values.at(plan.allocations.at(*operands.receiver).state_offset + instruction.index);
   }
   values.at(instruction.dst) = value;
 }
 
+void Transfer(const ir::Instruction& instruction,
+              const ir::RegisterAccess& access,
+              std::optional<std::size_t> allocation,
+              const EscapePlan& plan,
+              const ir::Program& program,
+              State& values) {
+  Transfer(instruction, access, allocation, plan,
+           ClassifyOperands(plan, program, instruction, values), values);
+}
+
 State BeforeFailure(const EscapePlan& plan,
-                    const ir::Program& program,
                     const ir::Instruction& instruction,
                     const ir::RegisterAccess& access,
+                    const EscapeOperands& operands,
                     const State& values) {
   auto exceptional = values;
-  if (NeedsHeap(plan, program, instruction, values)) {
+  if (operands.needs_heap) {
     std::uint64_t published = 0;
     ir::ForEachUse(instruction, access,
                    [&](ir::RegisterId reg) { published |= values.at(reg).objects; });
@@ -287,7 +340,7 @@ State BeforeFailure(const EscapePlan& plan,
     // 异常合流必须保留这两种表示，不能假定失败意味着尚未物化。
     exceptional.at(exceptional.size() - 2).objects |= Reachable(plan, values, published);
   }
-  InvalidateBorrowedFields(plan, instruction, exceptional);
+  InvalidateBorrowedFields(plan, operands.borrowed, exceptional);
   return exceptional;
 }
 
@@ -320,11 +373,13 @@ std::vector<BlockState> Solve(const ir::Function& function,
     std::optional<std::size_t> handler;
     for (auto position = block.begin; position < block.end; ++position) {
       const auto& instruction = function.instructions.at(position);
-      if (instruction.handler && ir::AnalyzeEffects(function, instruction).may_fail) {
-        exceptional = BeforeFailure(plan, program, instruction, accesses[position], values);
+      const auto& access = accesses[position];
+      const auto operands = ClassifyOperands(plan, program, instruction, values);
+      if (instruction.handler && ir::AnalyzeEffects(function, instruction, access).may_fail) {
+        exceptional = BeforeFailure(plan, instruction, access, operands, values);
         handler = graph.instruction_blocks.at(function.handlers.at(*instruction.handler).target);
       }
-      Transfer(instruction, accesses[position], allocations[position], plan, program, values);
+      Transfer(instruction, access, allocations[position], plan, operands, values);
     }
     const auto propagate = [&](std::size_t successor, const State& incoming) {
       if (Merge(states.at(successor), incoming) && queued.at(successor) == 0) {
@@ -358,10 +413,9 @@ void InspectProvenance(EscapePlan& plan, const Provenance& value) {
 }
 
 std::vector<std::vector<ir::RegisterId>> LiveBefore(const ir::Function& function,
-                                                    const ir::Program& program,
                                                     const ir::FlowGraph& graph,
                                                     std::span<const ir::RegisterAccess> accesses) {
-  const auto blocks = ir::AnalyzeLiveness(function, graph, program.functions);
+  const auto blocks = ir::AnalyzeBlockLiveness(function, graph, accesses);
   std::vector<std::vector<ir::RegisterId>> result(function.instructions.size());
   for (std::size_t index = 0; index < graph.blocks.size(); ++index) {
     const auto& block = graph.blocks.at(index);
@@ -422,9 +476,10 @@ void InspectBoundary(EscapePlan& plan,
                      const ir::Program& program,
                      const ir::Instruction& instruction,
                      const ir::RegisterAccess& access,
-                     const State& values) {
+                     const State& values,
+                     bool needs_heap) {
   if (instruction.handler && !ir::AnalyzeEffects(plan.function.get(), instruction).may_fail &&
-      NeedsHeap(plan, program, instruction, values)) {
+      needs_heap) {
     ir::ForEachUse(instruction, access,
                    [&](ir::RegisterId reg) { Exclude(plan, values.at(reg).objects); });
   }
@@ -464,14 +519,15 @@ void InspectInstruction(EscapePlan& plan,
                         std::optional<std::size_t> allocation,
                         const State& values,
                         std::span<const ir::RegisterId> live) {
+  const auto needs_heap = NeedsHeap(plan, program, instruction, values);
   if (program.native_mode == NativeProgramMode::Reloadable) {
     InspectRecovery(plan, instruction, values, live);
   }
-  InspectBoundary(plan, program, instruction, access, values);
+  InspectBoundary(plan, program, instruction, access, values, needs_heap);
   InspectLifetime(plan, instruction, allocation, values, live);
   ir::ForEachUse(instruction, access,
                  [&](ir::RegisterId reg) { InspectProvenance(plan, values.at(reg)); });
-  if (NeedsHeap(plan, program, instruction, values)) {
+  if (needs_heap) {
     ir::ForEachUse(instruction, access, [&](ir::RegisterId reg) {
       if (const auto root = Object(values.at(reg))) {
         CheckMaterialization(plan, *root, values);
@@ -618,7 +674,7 @@ EscapePlan PlanEscapes(const ir::Program& program,
     return plan;
   }
   const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
-  const auto live = LiveBefore(function, program, graph, accesses);
+  const auto live = LiveBefore(function, graph, accesses);
   std::vector<BlockState> states;
   auto eligible = EligibleCount(plan);
   while (eligible != 0) {

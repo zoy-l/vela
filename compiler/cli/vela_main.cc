@@ -36,6 +36,7 @@
 #include "compiler/jit/compiler.h"
 #include "compiler/jit/compiler_protocol.h"
 #include "compiler/jit/source_compiler.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/host_header.h"
 #include "compiler/native/native_roots.h"
 #include "compiler/project/project_config.h"
@@ -71,7 +72,8 @@ void PrintUsage(std::ostream& output) {
          << "  mock API_FILE --interface NAME -o OUTPUT [--check]   Generate interface mocks\n"
          << "  dev FILE [--optimized] [--code-cache=DIR]   Run a JIT development session\n"
          << "  jit-cache FILE [--config=FILE] --code-cache=DIR   Prepare reloadable code caches\n"
-         << "  build FILE [--config=FILE] [--emit=exe|obj|staticlib] [--export=NAME] -o OUTPUT   "
+         << "  build FILE [--config=FILE] [--emit=exe|obj|staticlib] [--export=NAME] [--jobs=N] -o "
+            "OUTPUT   "
             "Build native code\n"
          << "  build --verify-manifest=FILE   Verify a native library and its header\n"
          << "  fmt [--write|--check] PATH   Format a Vela file or directory\n"
@@ -125,6 +127,10 @@ int RunFile(std::string_view path, ExecutionMode mode) {
   options.diagnostics = configuration->diagnostics;
   options.imports = configuration->imports;
   options.compilation.code_cache = ".cache/vela/native/run";
+  options.compilation.progress =
+      [&progress](const vela::compiler::native::NativeCompileProgress& event) {
+        progress.Report(event);
+      };
   if (mode == ExecutionMode::Debug) {
     options.compilation.debugging = vela::compiler::native::NativeDebugging::Instructions;
   }

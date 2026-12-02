@@ -10,12 +10,13 @@
 #include <thread>
 
 #include "compiler/frontend/modules/source_progress.h"
+#include "compiler/native/compile_progress.h"
 
 namespace vela::tooling {
 
 enum class CompilationProgressOutput : std::uint8_t { Plain, Interactive };
 
-// 状态输出只借用错误流；Finish 停止动画并在诊断或脚本输出前清除状态行。
+// 状态输出只借用错误流；Finish 停止源码动画，原生编译事件继续写入持久日志。
 class CompilationProgressDisplay final {
  public:
   explicit CompilationProgressDisplay(std::ostream& output);
@@ -27,6 +28,7 @@ class CompilationProgressDisplay final {
   CompilationProgressDisplay& operator=(CompilationProgressDisplay&&) = delete;
 
   void Report(const frontend::SourceProgress& progress);
+  void Report(const compiler::native::NativeCompileProgress& progress);
   void Finish();
 
  private:

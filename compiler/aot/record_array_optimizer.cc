@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 
 #include "base/builtin.h"
@@ -46,7 +47,8 @@ RecordAnalysis AnalyzeRecords(const ir::Function& function,
     const auto barrier =
         ir::IsBackJump(instruction, index) || instruction.opcode == Opcode::Return ||
         (instruction.opcode != Opcode::GetField && instruction.opcode != Opcode::SetField &&
-         ir::AnalyzeEffects(function, instruction).MayCollectOnSuccess());
+         ir::AnalyzeEffects(function, instruction, analysis.flow.accesses[index])
+             .MayCollectOnSuccess());
     analysis.borrow_barriers.push_back(analysis.borrow_barriers.back() +
                                        static_cast<std::size_t>(barrier));
   }
@@ -351,45 +353,79 @@ void RewriteFunction(ir::Function& function,
                      std::size_t function_index,
                      const RecordArray& array,
                      std::uint32_t array_type) {
-  const auto original = function.instructions;
+  auto& instructions = function.instructions;
   const auto is_element = [&](const ir::Instruction& instruction) {
     return instruction.opcode == Opcode::GetIndex &&
            IsArrayOrigin(function, analysis.flow.values, function_index, array, instruction.lhs);
   };
   RewriteElementTypes(function, analysis.flow.values, is_element);
-  for (std::size_t index = 0; index < original.size(); ++index) {
-    auto& instruction = function.instructions[index];
-    const auto& source = original[index];
-    if (is_element(source)) {
+  for (auto& instruction : instructions) {
+    if (is_element(instruction)) {
       instruction.opcode = Opcode::CheckRecordIndex;
       instruction.array_type = array_type;
-    } else if (ir::IsBuiltinCall(source, Builtin::ArrayPush) &&
-               IsArrayOrigin(function, analysis.flow.values, function_index, array, source.lhs)) {
+    } else if (ir::IsBuiltinCall(instruction, Builtin::ArrayPush) &&
+               IsArrayOrigin(function, analysis.flow.values, function_index, array,
+                             instruction.lhs)) {
       instruction.opcode = Opcode::PushRecord;
-      instruction.rhs = source.lhs + 1;
+      instruction.rhs = instruction.lhs + 1;
       instruction.array_type = array_type;
-    } else if (source.opcode == Opcode::GetField || source.opcode == Opcode::SetField) {
-      const auto reading = source.opcode == Opcode::GetField;
-      const auto receiver = reading ? source.lhs : source.dst;
+    } else if (instruction.opcode == Opcode::GetField || instruction.opcode == Opcode::SetField) {
+      const auto reading = instruction.opcode == Opcode::GetField;
+      const auto receiver = reading ? instruction.lhs : instruction.dst;
       const auto origin = analysis.flow.values.OriginDefinition(receiver);
-      if (!origin || !is_element(original[*origin])) {
+      if (!origin) {
         continue;
       }
-      const auto owner = original[*origin].lhs;
-      const auto record_index = original[*origin].dst;
+      const auto& index = instructions[*origin];
+      if (index.opcode != Opcode::CheckRecordIndex || index.array_type != array_type) {
+        continue;
+      }
+      const auto input = instruction.lhs;
       instruction.opcode = reading ? Opcode::GetRecordField : Opcode::SetRecordField;
       instruction.array_type = array_type;
       instruction.field_declaration.reset();
       if (reading) {
-        instruction.lhs = owner;
-        instruction.rhs = record_index;
+        instruction.lhs = index.lhs;
+        instruction.rhs = index.dst;
       } else {
-        instruction.dst = owner;
-        instruction.lhs = record_index;
-        instruction.rhs = source.lhs;
+        instruction.dst = index.lhs;
+        instruction.lhs = index.dst;
+        instruction.rhs = input;
       }
     }
   }
+}
+
+std::vector<std::vector<std::size_t>> IndexRecordArrayUsers(
+    const ir::Program& program,
+    std::span<const RecordArray> candidates) {
+  std::vector<std::optional<std::size_t>> globals(program.global_initializers.size());
+  std::vector<std::optional<std::size_t>> initializers(program.functions.size());
+  std::vector<std::vector<std::size_t>> users(candidates.size());
+  for (std::size_t index = 0; index < candidates.size(); ++index) {
+    const auto& candidate = candidates[index];
+    globals[candidate.global] = index;
+    initializers[candidate.initializer] = index;
+  }
+  for (std::size_t function = 0; function < program.functions.size(); ++function) {
+    const auto record = [&](std::optional<std::size_t> candidate) {
+      if (candidate) {
+        auto& functions = users[*candidate];
+        if (functions.empty() || functions.back() != function) {
+          functions.push_back(function);
+        }
+      }
+    };
+    record(initializers[function]);
+    for (const auto& instruction : program.functions[function].instructions) {
+      if (instruction.opcode == Opcode::GetGlobal || instruction.opcode == Opcode::SetGlobal) {
+        record(globals[instruction.index]);
+      } else if (instruction.opcode == Opcode::Call) {
+        record(initializers[instruction.index]);
+      }
+    }
+  }
+  return users;
 }
 
 }  // namespace
@@ -421,19 +457,24 @@ void PackPrivateRecordArrays(ir::Program& program) {
   if (candidates.empty()) {
     return;
   }
-  std::vector<RecordAnalysis> flows;
-  flows.reserve(program.functions.size());
-  for (const auto& function : program.functions) {
-    flows.push_back(AnalyzeRecords(function, program.functions));
+  const auto users = IndexRecordArrayUsers(program, candidates);
+  absl::flat_hash_map<std::size_t, RecordAnalysis> flows;
+  std::vector<std::size_t> eligible;
+  for (std::size_t index = 0; index < candidates.size(); ++index) {
+    if (std::ranges::all_of(users[index], [&](std::size_t function) {
+          auto analysis = flows.find(function);
+          if (analysis == flows.end()) {
+            analysis = flows.try_emplace(function, AnalyzeRecords(program.functions[function],
+                                                                  program.functions)).first;
+          }
+          return CanPackFunction(program, function, analysis->second, candidates[index]);
+        })) {
+      eligible.push_back(index);
+    }
   }
-  for (const auto& array : candidates) {
-    bool eligible = true;
-    for (std::size_t function = 0; function < program.functions.size(); ++function) {
-      eligible &= CanPackFunction(program, function, flows[function], array);
-    }
-    if (!eligible) {
-      continue;
-    }
+  for (const auto index : eligible) {
+    const auto& array = candidates[index];
+    const auto& functions = users[index];
     auto layout = program.layouts.arrays[program.layouts.array_types[array.array_type]];
     layout.name += "$records/" + std::to_string(program.global_declarations[array.global].value);
     layout.record_fields =
@@ -443,9 +484,8 @@ void PackPrivateRecordArrays(ir::Program& program) {
     const auto array_type = static_cast<std::uint32_t>(program.layouts.array_types.size());
     program.layouts.array_types.push_back(physical);
     program.array_types.push_back(program.array_types[array.array_type]);
-    // 先改写使用，再替换初始化器布局；来源分析继续使用同一份规范指令位置。
-    for (std::size_t function = 0; function < program.functions.size(); ++function) {
-      RewriteFunction(program.functions[function], flows[function], function, array, array_type);
+    for (const auto function : functions) {
+      RewriteFunction(program.functions[function], flows.at(function), function, array, array_type);
     }
     program.functions[array.initializer].instructions[array.allocation].index = array_type;
   }

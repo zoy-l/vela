@@ -1,4 +1,5 @@
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/node_hash_map.h>
 #include "base/builtin.h"
 #include "compiler/frontend/syntax/names.h"
 #include "compiler/frontend/syntax/token.h"
@@ -24,6 +25,77 @@
 #include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
+
+std::optional<TypeChecker::Type> TypeChecker::CheckDeclaredMethod(
+    const absl::flat_hash_map<std::string, MethodTemplate>& templates,
+    const absl::node_hash_map<std::string, FunctionInfo>& methods,
+    const Expression& member,
+    const Expression* call,
+    const Type* expected,
+    MethodAccess access) {
+  if (const auto applied = CheckMethodApplication(templates, member, call, expected, access)) {
+    return applied;
+  }
+  const auto found = methods.find(member.text);
+  if (found == methods.end()) {
+    return std::nullopt;
+  }
+  const auto& method = found->second;
+  if ((access == MethodAccess::Static && method.storage != MemberStorage::Static) ||
+      (access == MethodAccess::Super && method.is_getter && call != nullptr)) {
+    return std::nullopt;
+  }
+  CheckAccess(method.visibility, method.member_owner, member.location);
+  if (CheckMethodStorage(method.storage, access, member.location) == CheckStatus::Failed) {
+    return InvalidType();
+  }
+  if (method.is_getter && access == MethodAccess::Instance) {
+    auto type = method.return_type;
+    InvalidateCapturedRefinements();
+    if (call != nullptr) {
+      RecordExpressionType(member, type);
+      return CheckIndirectCall(*call, type);
+    }
+    return type;
+  }
+  RecordMethodReference(member, call, access,
+                        {.owner = method.member_owner, .member = member.text});
+  if (call != nullptr) {
+    return CheckFunctionCall(method, *call);
+  }
+  return method.is_getter ? method.return_type : FunctionValueType(method, expected);
+}
+
+TypeChecker::CheckStatus TypeChecker::CheckMethodStorage(MemberStorage storage,
+                                                         MethodAccess access,
+                                                         SourceLocation location) {
+  if ((storage == MemberStorage::Static) == (access == MethodAccess::Static)) {
+    return CheckStatus::Succeeded;
+  }
+  AddDiagnostic(location, "static method must be accessed through its class");
+  return CheckStatus::Failed;
+}
+
+void TypeChecker::RecordMethodReference(const Expression& member,
+                                        const Expression* call,
+                                        MethodAccess access,
+                                        MemberReference target) {
+  const auto* node = call == nullptr ? &member : call;
+  switch (access) {
+    case MethodAccess::Static:
+      facts_.static_members.insert_or_assign(node, std::move(target));
+      return;
+    case MethodAccess::Interface:
+      facts_.interface_members.insert_or_assign(node, std::move(target));
+      return;
+    case MethodAccess::Instance:
+      facts_.instance_members.insert_or_assign(node, std::move(target));
+      return;
+    case MethodAccess::Super:
+      facts_.super_members.insert_or_assign(&member, std::move(target));
+      return;
+  }
+}
 
 std::optional<TypeChecker::Type> TypeChecker::CheckMethodApplication(
     const absl::flat_hash_map<std::string, MethodTemplate>& methods,
@@ -122,16 +194,12 @@ void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
   }
   if (expression.kind == Expression::Kind::Conditional) {
     PrepareInferenceExpression(*expression.operand);
-    const auto true_branch = refinements_.BeginBranch();
-    RefineCondition(*expression.operand, ConditionTruth::AlwaysTrue);
-    PrepareInferenceReceiver(*expression.left);
-    auto true_facts = refinements_.Capture(true_branch);
-    const auto false_branch = refinements_.BeginBranch();
-    RefineCondition(*expression.operand, ConditionTruth::AlwaysFalse);
-    PrepareInferenceReceiver(*expression.right);
-    const auto false_facts = refinements_.Capture(false_branch);
-    refinements_.Intersect(true_facts, false_facts);
-    refinements_.Apply(true_facts);
+    auto true_facts = CaptureRefinedBranch(*expression.operand, ConditionTruth::AlwaysTrue,
+                                           [&] { PrepareInferenceReceiver(*expression.left); });
+    const auto false_facts =
+        CaptureRefinedBranch(*expression.operand, ConditionTruth::AlwaysFalse,
+                             [&] { PrepareInferenceReceiver(*expression.right); });
+    refinements_.MergeAlternatives(true_facts, false_facts, {.first = true, .second = true});
     return;
   }
   const auto& member = expression.kind == Expression::Kind::Call ? *expression.callee : expression;
@@ -245,8 +313,7 @@ TypeChecker::Type TypeChecker::CheckGenericMethod(const MethodTemplate& method,
                                                   MethodAccess access) {
   const auto& declaration = *method.declaration;
   CheckAccess(declaration.visibility, method.owner, member.location);
-  if ((access == MethodAccess::Static) != (declaration.storage == MemberStorage::Static)) {
-    AddDiagnostic(member.location, "static method must be accessed through its class");
+  if (CheckMethodStorage(declaration.storage, access, member.location) == CheckStatus::Failed) {
     return InvalidType();
   }
   ValidateTypeParameters(declaration.type_parameters);
@@ -290,7 +357,6 @@ TypeChecker::Type TypeChecker::CheckGenericMethod(const MethodTemplate& method,
       AddDiagnostic(target.error().location, target.error().message);
       return InvalidType();
     }
-    const auto* node = call == nullptr ? &member : call;
     if (json_decode) {
       json_decode_requests_.try_emplace(
           target->owner + '.' + target->member,
@@ -299,15 +365,7 @@ TypeChecker::Type TypeChecker::CheckGenericMethod(const MethodTemplate& method,
               .location = member.location,
           });
     }
-    if (owner_type.kind == Type::Kind::Interface) {
-      facts_.interface_members.insert_or_assign(node, *target);
-    } else if (access == MethodAccess::Static) {
-      facts_.static_members.insert_or_assign(node, *target);
-    } else if (access == MethodAccess::Super) {
-      facts_.super_members.insert_or_assign(&member, *target);
-    } else {
-      facts_.instance_members.insert_or_assign(node, *target);
-    }
+    RecordMethodReference(member, call, access, *target);
   }
   const auto function_type = FunctionValueType(signature, call == nullptr ? expected : nullptr);
   RecordExpressionType(member, function_type);

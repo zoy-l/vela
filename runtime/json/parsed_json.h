@@ -48,7 +48,7 @@ class ParsedJSON final {
   [[nodiscard]] yyjson_val* root() const noexcept { return root_; }
   [[nodiscard]] std::size_t size() const noexcept { return document_.value_count(); }
   [[nodiscard]] std::size_t Offset(const yyjson_val* value) const noexcept;
-  [[nodiscard]] Value Number(const yyjson_val* value) const noexcept;
+  [[nodiscard]] static Value Number(const yyjson_val* value) noexcept;
   [[nodiscard]] std::expected<void, JsonRuntimeError> IndexFields();
   // Field 和 IsFirstKey 只消费成功建立的索引；类解码直接使用映像的 schema 索引。
   [[nodiscard]] yyjson_val* Field(const yyjson_val* object, std::string_view key) const noexcept;
@@ -60,6 +60,8 @@ class ParsedJSON final {
     const yyjson_val* key = nullptr;
     yyjson_val* value = nullptr;
   };
+  static constexpr std::size_t kInlineMembers = 16;
+  using MemberIndex = NativeBuffer<Member, kInlineMembers>;
   ParsedJSON(JsonDocument document, std::string_view source, Heap& heap);
   [[nodiscard]] std::expected<void, JsonRuntimeError> ValidateNumbers() const;
   [[nodiscard]] std::size_t Slot(const yyjson_val* object, std::string_view key) const noexcept;
@@ -68,7 +70,7 @@ class ParsedJSON final {
   yyjson_val* root_;
   std::string_view source_;
   Heap* heap_;
-  std::unique_ptr<NativeBuffer<Member, 16>> members_;
+  std::unique_ptr<MemberIndex> members_;
 };
 
 }  // namespace vela::runtime

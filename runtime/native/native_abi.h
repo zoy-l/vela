@@ -374,7 +374,7 @@ extern "C" std::uint8_t vela_native_v2_leaf_failure(NativeExecution* execution,
                                                     const Value* roots,
                                                     std::uint64_t root_count);
 extern "C" std::uint8_t vela_native_v1_forwarded_leaf_failure(NativeExecution* execution,
-                                                              std::uint8_t status,
+                                                              ExecutionStatus status,
                                                               std::uint64_t failure,
                                                               std::uint64_t call);
 extern "C" std::uint8_t vela_native_v1_failure(NativeExecution* execution, std::uint8_t status);

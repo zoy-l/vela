@@ -51,7 +51,7 @@ std::size_t FunctionEmitter::PlanJsonViewStorage() {
         return ir::IsBuiltinCall(instruction, Builtin::JsonPrivateSafeParse);
       })) {
     json_result_bytes_ =
-        ((sizeof(runtime::NativeJSONResultStorage) + alignment - 1) / alignment) * alignment;
+        ((runtime::kNativeJSONResultStorageSize + alignment - 1) / alignment) * alignment;
   }
   return json_view_bytes_ + json_result_bytes_;
 }
@@ -61,7 +61,7 @@ void FunctionEmitter::InitializeJsonView() {
     json_result_ = AllocateAuxiliary(json_result_bytes_);
     builder_.CreateStore(
         builder_.getFalse(),
-        ByteAddress(json_result_, offsetof(runtime::NativeJSONResultStorage, active)));
+        ByteAddress(json_result_, offsetof(runtime::NativeJSONResultHeader, active)));
     Builder cleanup(&*cleanup_->getFirstNonPHIIt());
     const auto release = module_.getOrInsertFunction(runtime::kNativeJSONResultReleaseSymbol,
                                                      cleanup.getVoidTy(), cleanup.getPtrTy());
@@ -87,18 +87,21 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
     CheckInlinedJsonCallDepth();
     const auto& plans = program_.json_decode_plans;
     auto plan = static_cast<std::uint32_t>(instruction.immediate);
-    while (plans[plan].kind == JSONDecodeKind::Nullable)
+    while (plans[plan].kind == JSONDecodeKind::Nullable) {
       plan = plans[plan].element;
+    }
     llvm::Value* constructor = llvm::ConstantPointerNull::get(pointer);
     if (plans[plan].kind == JSONDecodeKind::Array) {
       plan = plans[plan].element;
-      while (plans[plan].kind == JSONDecodeKind::Nullable)
+      while (plans[plan].kind == JSONDecodeKind::Nullable) {
         plan = plans[plan].element;
+      }
       const auto scalar = plans[plan].kind == JSONDecodeKind::Class &&
                           std::ranges::all_of(plans[plan].parameters, [&](const auto& parameter) {
                             auto node = parameter.node;
-                            while (plans[node].kind == JSONDecodeKind::Nullable)
+                            while (plans[node].kind == JSONDecodeKind::Nullable) {
                               node = plans[node].element;
+                            }
                             const auto kind = plans[node].kind;
                             return kind >= JSONDecodeKind::Bool && kind <= JSONDecodeKind::String;
                           });
@@ -112,9 +115,14 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
                                                    builder_.getInt8Ty(), pointer, pointer, pointer,
                                                    builder_.getInt32Ty(), pointer, pointer);
     CheckStatus(builder_.CreateCall(
-        parse, {body_->getArg(0), image_, Reference(instruction.lhs),
-                builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)), constructor,
-                json_result_}));
+        parse, {
+                   body_->getArg(0),
+                   image_,
+                   Reference(instruction.lhs),
+                   builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)),
+                   constructor,
+                   json_result_,
+               }));
     Store(instruction.dst, builder_.CreatePtrToInt(json_result_, builder_.getInt64Ty()),
           {.kind = Kind::Int, .name = frontend::kIntTypeName});
     return;
@@ -124,7 +132,7 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
     const auto operation = static_cast<JsonResultRead>(instruction.immediate);
     auto* success = builder_.CreateLoad(
         builder_.getInt1Ty(),
-        ByteAddress(result, offsetof(runtime::NativeJSONResultStorage, success)));
+        ByteAddress(result, offsetof(runtime::NativeJSONResultHeader, success)));
     if (operation == JsonResultRead::Success) {
       Store(instruction.dst, success, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
       return;
@@ -138,8 +146,12 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
         module_.getOrInsertFunction(runtime::kNativeJSONResultReadSymbol, builder_.getInt8Ty(),
                                     pointer, pointer, builder_.getInt32Ty(), pointer);
     CheckStatus(builder_.CreateCall(
-        read, {body_->getArg(0), result,
-               builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)), result_}));
+        read, {
+                  body_->getArg(0),
+                  result,
+                  builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)),
+                  result_,
+              }));
     builder_.CreateBr(ready);
     builder_.SetInsertPoint(ready);
     if (operation == JsonResultRead::Error) {
@@ -147,20 +159,23 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
             {.kind = Kind::Int, .name = frontend::kIntTypeName});
     } else {
       UnpackFrom(instruction.dst,
-                 ByteAddress(result, offsetof(runtime::NativeJSONResultStorage, value)));
+                 ByteAddress(result, offsetof(runtime::NativeJSONResultHeader, value)));
     }
     return;
   }
   const auto compare =
       module_.getOrInsertFunction(runtime::kNativeJSONResultCompareSymbol, builder_.getInt8Ty(),
                                   pointer, builder_.getInt32Ty(), pointer);
+  const auto comparison = static_cast<std::uint64_t>(instruction.immediate);
   auto* equal = builder_.CreateICmpNE(
-      builder_.CreateCall(
-          compare,
-          {result, builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate >> 1)),
-           Pack(Encode(instruction.rhs), 0)}),
+      builder_.CreateCall(compare,
+                          {
+                              result,
+                              builder_.getInt32(static_cast<std::uint32_t>(comparison >> 1U)),
+                              Pack(Encode(instruction.rhs), 0),
+                          }),
       builder_.getInt8(0));
-  Store(instruction.dst, (instruction.immediate & 1) != 0 ? builder_.CreateNot(equal) : equal,
+  Store(instruction.dst, (comparison & 1U) != 0 ? builder_.CreateNot(equal) : equal,
         {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
 }
 

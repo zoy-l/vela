@@ -56,6 +56,16 @@ DevelopmentResult DevelopmentRepl::Publish(DevelopmentCandidate candidate) {
   return result;
 }
 
+DevelopmentSubmission DevelopmentRepl::SubmitLine(std::string_view line) {
+  pending_input_.append(line);
+  pending_input_.push_back('\n');
+  auto submission = Submit(pending_input_);
+  if (submission.status != SubmissionStatus::Incomplete) {
+    ClearPendingInput();
+  }
+  return submission;
+}
+
 DevelopmentSubmission DevelopmentRepl::Submit(std::string_view input) {
   Synchronize();
   auto prepared = source_.Prepare(input);

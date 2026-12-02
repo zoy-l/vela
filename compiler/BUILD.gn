@@ -267,6 +267,7 @@ source_set("tooling") {
     "tooling/mock/mock_command.cc",
     "tooling/mock/mock_generator.cc",
     "tooling/mock/mock_generator.h",
+    "tooling/parameter_list.h",
     "tooling/semantic/semantic_arguments.cc",
     "tooling/semantic/semantic_completion.cc",
     "tooling/semantic/semantic_declarations.cc",
@@ -305,7 +306,10 @@ source_set("compilation_progress") {
     "cli/compilation_progress.cc",
     "cli/compilation_progress.h",
   ]
-  public_deps = [ ":frontend" ]
+  public_deps = [
+    ":frontend",
+    ":native_contracts",
+  ]
   deps = [
     ":standard_streams",
     "//base",
@@ -321,6 +325,7 @@ source_set("interactive") {
   ]
   public_deps = [ ":development" ]
   deps = [
+    ":compilation_progress",
     ":development_diagnostics",
     ":project_configuration",
     "//base:json",
@@ -468,6 +473,8 @@ source_set("native") {
     "native/native_roots.cc",
     "native/native_values.cc",
     "native/native_values.h",
+    "native/parallel_optimizer.cc",
+    "native/parallel_optimizer.h",
     "native/recursive_inliner.cc",
     "native/recursive_inliner.h",
     "native/reference_emitter.cc",
@@ -537,6 +544,8 @@ source_set("jit") {
 source_set("native_contracts") {
   sources = [
     "native/compile_options.h",
+    "native/compile_progress.cc",
+    "native/compile_progress.h",
     "native/development_builtin.h",
     "native/escape_analysis.h",
     "native/field_access.h",
@@ -589,9 +598,11 @@ source_set("jit_loading") {
     "jit/code_reuse.cc",
     "jit/engine.cc",
     "jit/engine.h",
+    "jit/function_compiler.cc",
     "jit/image_ownership.cc",
     "jit/image_ownership.h",
     "jit/lazy_compiler.cc",
+    "jit/link_resources.h",
     "jit/object_buffer.cc",
     "jit/object_buffer.h",
     "jit/platform_support.h",
@@ -709,6 +720,7 @@ source_set("development_tools") {
   deps = [
     ":compilation_progress",
     ":development_diagnostics",
+    ":interactive",
     ":project_configuration",
   ]
 }
@@ -790,6 +802,7 @@ source_set("aot") {
   sources = [
     "aot/ascii_string_optimizer.cc",
     "aot/ascii_string_optimizer.h",
+    "aot/json_borrow_analysis.h",
     "aot/json_record_optimizer.cc",
     "aot/json_record_optimizer.h",
     "aot/json_result_optimizer.cc",
@@ -804,6 +817,7 @@ source_set("aot") {
     "aot/native_reflection_optimizer.h",
     "aot/native_type_optimizer.cc",
     "aot/native_type_optimizer.h",
+    "aot/private_storage.h",
     "aot/reachability.cc",
     "aot/reachability.h",
     "aot/record_array_optimizer.cc",
@@ -880,10 +894,12 @@ executable("vela_aot_tests") {
     "native/loop_cloning_unittest.cc",
     "native/map_analysis_unittest.cc",
     "native/native_roots_unittest.cc",
+    "native/parallel_optimizer_unittest.cc",
     "native/recursive_inliner_unittest.cc",
     "native/reflection_unittest.cc",
     "native/repeated_field_optimizer_unittest.cc",
     "native/root_store_optimizer_unittest.cc",
+    "native/runtime_helper_inliner_unittest.cc",
     "native/strided_bounds_unittest.cc",
   ]
   deps = [

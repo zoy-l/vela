@@ -1,8 +1,11 @@
 #include "compiler/aot/build_command.h"
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -16,6 +19,7 @@
 #include "base/diagnostic.h"
 #include "base/file.h"
 #include "base/fingerprint.h"
+#include "base/integer_parse.h"
 #include "base/path.h"
 #include "base/process_exit.h"
 #include "base/source_location.h"
@@ -24,7 +28,9 @@
 #include "compiler/aot/target_support.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_loader.h"
+#include "compiler/frontend/modules/source_progress.h"
 #include "compiler/ir/preparation.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/project/project_config.h"
 
 namespace vela::compiler::aot {
@@ -44,6 +50,19 @@ struct BuildArguments final {
   std::filesystem::path support_path = DefaultTargetSupportPath();
 };
 
+void WriteBuildProgress(std::ostream& output,
+                        std::string_view phase,
+                        std::uint32_t completed = 0,
+                        std::uint32_t total = 1,
+                        std::chrono::nanoseconds elapsed = {}) {
+  output << std::format("[aot] {} {}/{}", phase, completed, total);
+  if (completed != 0) {
+    output << std::format(" ({:.3f}s)", std::chrono::duration<double>(elapsed).count());
+  }
+  output << '\n';
+  output.flush();
+}
+
 std::expected<BuildArguments, std::string> ParseArguments(std::span<char*> arguments) {
   BuildArguments result;
   std::string_view emit = kExecutableFormat;
@@ -55,6 +74,13 @@ std::expected<BuildArguments, std::string> ParseArguments(std::span<char*> argum
       emit = argument.substr(kEmitOption.size());
     } else if (argument.starts_with(kExportOption)) {
       result.options.exports.emplace_back(argument.substr(kExportOption.size()));
+    } else if (argument.starts_with("--jobs=")) {
+      const auto value = argument.substr(std::string_view("--jobs=").size());
+      const auto jobs = ParseUint32(value);
+      if (!jobs || *jobs == 0) {
+        return std::unexpected("--jobs requires a positive integer");
+      }
+      result.options.jobs = *jobs;
     } else if (auto support_path = ReadPathOption(argument, kTargetSupportOption)) {
       result.support_path = std::move(*support_path);
     } else if (auto configuration = ReadPathOption(argument, kConfigurationOption)) {
@@ -95,24 +121,38 @@ std::expected<void, std::string> PublishBuild(const BuildArguments& arguments,
 }
 
 int ExecuteBuild(BuildArguments arguments, std::ostream& errors) {
+  using Clock = std::chrono::steady_clock;
+  const auto started = Clock::now();
   const auto kind = arguments.kind;
   std::optional<TargetSupport> support;
   const TargetSupport* target_support = nullptr;
   if (kind != NativeOutputKind::Object) {
+    WriteBuildProgress(errors, "target support");
+    const auto supporting = Clock::now();
     auto loaded = LoadTargetSupport(arguments.support_path, kind);
     if (!loaded) {
       errors << "vela: " << loaded.error() << '\n';
       return kIoErrorExitCode;
     }
     target_support = &support.emplace(std::move(*loaded));
+    WriteBuildProgress(errors, "target support", 1, 1, Clock::now() - supporting);
   }
   const auto configuration =
       ReadSourceConfiguration(Utf8Path(arguments.source), errors, arguments.configuration);
   if (!configuration) {
     return configuration.error().exit_code;
   }
-  auto parsed = frontend::LoadProgram(arguments.source, {}, frontend::SourceLoadMode::Compilation,
-                                      {}, configuration->imports);
+  WriteBuildProgress(errors, "frontend");
+  const auto checking = Clock::now();
+  auto parsed =
+      frontend::LoadProgram(arguments.source, {}, frontend::SourceLoadMode::Compilation, {},
+                            configuration->imports, [&](const frontend::SourceProgress& progress) {
+                              if (progress.kind == frontend::SourceProgressKind::File) {
+                                errors << "[aot] source " << progress.completed << '/'
+                                       << progress.total << ' ' << progress.path << '\n';
+                                errors.flush();
+                              }
+                            });
   BinaryWriter identity;
   for (const auto& file : parsed.program.sources) {
     identity.Write(file.path);
@@ -125,10 +165,19 @@ int ExecuteBuild(BuildArguments arguments, std::ostream& errors) {
   if (!prepared.Succeeded()) {
     return kSourceErrorExitCode;
   }
+  WriteBuildProgress(errors, "frontend", 1, 1, Clock::now() - checking);
+  options.progress = [&](const native::NativeCompileProgress& progress) {
+    WriteBuildProgress(errors, native::NativeCompilePhaseName(progress.phase), progress.completed,
+                       progress.total, progress.elapsed);
+  };
   auto artifact = Compile(std::move(prepared.program), options);
   if (!artifact) {
     frontend::WriteDiagnostics(errors, artifact.error());
     return kSourceErrorExitCode;
+  }
+  const auto linking = Clock::now();
+  if (kind != NativeOutputKind::Object) {
+    WriteBuildProgress(errors, "link");
   }
   auto binary =
       kind == NativeOutputKind::Object
@@ -138,11 +187,18 @@ int ExecuteBuild(BuildArguments arguments, std::ostream& errors) {
     errors << "vela: " << binary.error() << '\n';
     return kIoErrorExitCode;
   }
+  if (kind != NativeOutputKind::Object) {
+    WriteBuildProgress(errors, "link", 1, 1, Clock::now() - linking);
+  }
+  WriteBuildProgress(errors, "publish");
+  const auto publishing = Clock::now();
   const auto written = PublishBuild(arguments, *artifact, *binary, target_support);
   if (!written) {
     WriteError(errors, arguments.output, SourceLocation(), written.error());
     return kIoErrorExitCode;
   }
+  WriteBuildProgress(errors, "publish", 1, 1, Clock::now() - publishing);
+  WriteBuildProgress(errors, "build complete", 1, 1, Clock::now() - started);
   return 0;
 }
 

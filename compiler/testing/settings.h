@@ -63,7 +63,7 @@ struct Settings final {
   std::vector<std::string> paths;
   std::string filename = "*_test.vela";
   Timeout timeout;
-  Timeout suite_load_timeout{.kind = TimeoutKind::None};
+  std::optional<std::chrono::milliseconds> suite_load_timeout = std::nullopt;
   std::uint32_t concurrency;
 #ifdef _WIN32
   Reporter reporter = Reporter::Expanded;

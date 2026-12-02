@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -35,7 +36,14 @@ struct TypeParameterId final {
 
 struct TypeName final {
   enum class Kind : std::uint8_t {
-    Inferred, Named, Array, Nullable, Function, Generic, Parameter, ReactiveList,
+    Inferred,
+    Named,
+    Array,
+    Nullable,
+    Function,
+    Generic,
+    Parameter,
+    ReactiveList,
   };
   // 仅命名类型、泛型构造器和参数保留名字；结构类型从 arguments 渲染。
   std::string name;
@@ -223,13 +231,47 @@ struct Attribute final {
   SourceLocation location;
 };
 
-// 仅枚举六个可选操作数；元素、Map 条目、lambda、match 的遍历和作用域由访问者处理。
+inline constexpr std::array kExpressionOperandFields{
+    &Expression::left,   &Expression::right,  &Expression::operand,
+    &Expression::callee, &Expression::object, &Expression::index,
+};
+
 template <class Node>
 [[nodiscard]] auto ExpressionOperands(Node& expression) noexcept {
-  return std::array{
-      expression.left.get(),   expression.right.get(),  expression.operand.get(),
-      expression.callee.get(), expression.object.get(), expression.index.get(),
-  };
+  std::array<Expression*, kExpressionOperandFields.size()> operands{};
+  for (std::size_t index = 0; index < operands.size(); ++index) {
+    operands[index] = (expression.*kExpressionOperandFields[index]).get();
+  }
+  return operands;
+}
+
+// Match 和具名参数可有独立的绑定处理，普通表达式节点共用同一访问顺序。
+template <typename Node, typename Visit, typename Arguments, typename Arm>
+void VisitExpressionParts(Node& expression,
+                          const Visit& visit,
+                          const Arguments& visit_arguments,
+                          const Arm& visit_arm) {
+  for (auto* child : ExpressionOperands(expression)) {
+    visit(child);
+  }
+  for (const auto& element : expression.elements) {
+    visit(element.get());
+  }
+  for (const auto& entry : expression.entries) {
+    visit(entry.key.get());
+    visit(entry.value.get());
+  }
+  visit_arguments(expression.arguments);
+  for (auto& arm : expression.arms) {
+    visit_arm(arm);
+  }
+}
+
+template <typename Visit>
+void VisitCallArgumentValues(std::span<const CallArgument> arguments, const Visit& visit) {
+  for (const auto& argument : arguments) {
+    visit(argument.value.get());
+  }
 }
 
 struct Parameter final {
@@ -312,6 +354,49 @@ struct Statement final {
     return kind == Kind::Block || kind == Kind::For || kind == Kind::ForEach;
   }
 };
+
+inline constexpr std::array kScopedStatementFields{
+    &Statement::then_branch,
+    &Statement::else_branch,
+    &Statement::finally_branch,
+};
+
+// ForEach 在求值 iterable 之后绑定循环变量。catch 和 switch 的局部声明由访问者决定。
+template <typename Node,
+          typename ExpressionField,
+          typename StatementField,
+          typename Binding,
+          typename Catch,
+          typename Child,
+          typename Case>
+void VisitStatementParts(Node& statement,
+                         const ExpressionField& expression,
+                         const StatementField& child_field,
+                         const Binding& bind_iteration,
+                         const Catch& caught,
+                         const Child& child,
+                         const Case& branch) {
+  child_field(&Statement::initializer);
+  expression(&Statement::expression);
+  expression(&Statement::condition);
+  expression(&Statement::iterable);
+  if (statement.kind == Statement::Kind::ForEach) {
+    bind_iteration();
+  }
+  for (const auto field : kScopedStatementFields) {
+    child_field(field);
+  }
+  for (auto& clause : statement.catches) {
+    caught(clause);
+  }
+  expression(&Statement::increment);
+  for (auto& node : statement.statements) {
+    child(node.get());
+  }
+  for (auto& node : statement.cases) {
+    branch(node);
+  }
+}
 
 struct Function final {
   struct Application final {

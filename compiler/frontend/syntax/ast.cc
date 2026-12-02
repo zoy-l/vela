@@ -75,54 +75,25 @@ bool ContainsSuperCall(const Statement* statement) {
 
 void VisitExpressionChildren(const Expression& expression,
                              absl::FunctionRef<void(const Expression*)> visit) {
-  for (const auto* child : ExpressionOperands(expression)) {
-    visit(child);
-  }
-  for (const auto& child : expression.elements) {
-    visit(child.get());
-  }
-  for (const auto& entry : expression.entries) {
-    visit(entry.key.get());
-    visit(entry.value.get());
-  }
-  for (const auto& argument : expression.arguments) {
-    visit(argument.value.get());
-  }
-  for (const auto& arm : expression.arms) {
-    visit(arm.pattern.get());
-    visit(arm.value.get());
-  }
+  VisitExpressionParts(
+      expression, visit, [&](const auto& arguments) { VisitCallArgumentValues(arguments, visit); },
+      [&](const MatchArm& arm) {
+        visit(arm.pattern.get());
+        visit(arm.value.get());
+      });
 }
 
 void VisitStatementChildren(const Statement& statement,
                             absl::FunctionRef<void(const Expression*)> expression,
                             absl::FunctionRef<void(const Statement*)> child) {
-  for (const auto* node : {
-           statement.expression.get(),
-           statement.condition.get(),
-           statement.increment.get(),
-           statement.iterable.get(),
-       }) {
-    expression(node);
-  }
-  for (const auto* node : {
-           statement.then_branch.get(),
-           statement.else_branch.get(),
-           statement.initializer.get(),
-           statement.finally_branch.get(),
-       }) {
-    child(node);
-  }
-  for (const auto& node : statement.statements) {
-    child(node.get());
-  }
-  for (const auto& branch : statement.cases) {
-    expression(branch.label.get());
-    child(branch.body.get());
-  }
-  for (const auto& caught : statement.catches) {
-    child(caught.body.get());
-  }
+  VisitStatementParts(
+      statement, [&](auto field) { expression((statement.*field).get()); },
+      [&](auto field) { child((statement.*field).get()); }, [] {},
+      [&](const Statement::Catch& caught) { child(caught.body.get()); }, child,
+      [&](const Statement::Case& branch) {
+        expression(branch.label.get());
+        child(branch.body.get());
+      });
 }
 
 void VisitFunctionChildren(const Function& function,

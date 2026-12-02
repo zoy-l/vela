@@ -12,6 +12,8 @@ namespace llvm {
 class LLVMContext;
 class MDNode;
 class Instruction;
+class LoadInst;
+class Value;
 }  // namespace llvm
 
 namespace vela::compiler::native {
@@ -43,6 +45,7 @@ llvm::MDNode* NativeMemoryTag(llvm::LLVMContext& context,
                               MemoryRegion region,
                               DeclarationId field = {});
 [[nodiscard]] bool HasStorageTag(const llvm::Instruction& instruction, MemoryRegion region);
+[[nodiscard]] const llvm::Value* ArrayLengthOwner(const llvm::LoadInst& length);
 [[nodiscard]] bool IsFloatingFieldStore(const llvm::Instruction& instruction);
 DeclarationId ClosedFieldDeclaration(const ir::Program& program,
                                      std::string_view type,

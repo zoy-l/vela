@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -170,18 +171,31 @@ SuiteResult ExecuteSuite(runtime::NativeInstance& instance,
   return result;
 }
 
-void PublishFailure(SessionReporter& reporter,
-                    SuiteResult& result,
-                    std::uint64_t identity,
-                    const std::string& file,
-                    TestError error,
-                    int code) {
+struct RegistrationFailure final {
+  std::string_view category;
+  int exit_code;
+};
+
+void PublishRegistrationFailure(SessionReporter& reporter,
+                                SuiteResult& result,
+                                std::uint64_t identity,
+                                const std::string& file,
+                                RegistrationFailure failure,
+                                std::string message,
+                                std::vector<runtime::FutureTraceFrame> trace = {}) {
+  TestError error{
+      .phase = TestPhase::Registration,
+      .category = std::string(failure.category),
+      .message = std::move(message),
+      .trace = std::move(trace),
+      .difference = std::nullopt,
+  };
   ReportEvent event(ReportEventType::Error, identity);
   event.file = file;
   event.error = error;
   reporter.Emit(event);
   result.errors.push_back(std::move(error));
-  result.exit_code = code;
+  result.exit_code = failure.exit_code;
 }
 
 SuiteResult CompileSuite(const std::filesystem::path& path,
@@ -190,8 +204,7 @@ SuiteResult CompileSuite(const std::filesystem::path& path,
                          const TestCommandOptions& command,
                          std::uint64_t identity,
                          SessionReporter& reporter,
-                         std::unique_ptr<compiler::jit::Compiler>& compiler,
-                         const SuiteHostFactory& create_host) {
+                         std::unique_ptr<compiler::jit::Compiler>& compiler) {
   SuiteResult result;
   const auto file = PathText(path.lexically_proximate(configuration.root));
   ReportEvent event(ReportEventType::Suite, identity);
@@ -204,35 +217,27 @@ SuiteResult CompileSuite(const std::filesystem::path& path,
   options.file = file;
   options.is_cancelled = IsCancelled;
   options.select = [&command](const TestResult& test) { return command.IsSelected(test.name); };
-  const auto timeout = options.settings.suite_load_timeout.Apply(kDefaultTimeout);
-  if (!timeout) {
-    PublishFailure(reporter, result, identity, file,
-                   {
-                       .phase = TestPhase::Registration,
-                       .category = "RegistrationError",
-                       .message = timeout.error(),
-                       .trace = {},
-                       .difference = std::nullopt,
-                   },
-                   kRuntimeErrorExitCode);
-    return result;
-  }
-  if (*timeout) {
-    options.load_deadline = runtime::FutureScheduler::Clock::now() + **timeout;
+  using Clock = runtime::FutureScheduler::Clock;
+  if (const auto timeout = settings.suite_load_timeout) {
+    const auto now = Clock::now();
+    const auto schedulable =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
+    if (*timeout >= schedulable) {
+      PublishRegistrationFailure(
+          reporter, result, identity, file,
+          {.category = "RegistrationError", .exit_code = kRuntimeErrorExitCode},
+          "timeout duration is not representable");
+      return result;
+    }
+    options.load_deadline = now + *timeout;
   }
   runtime::Isolate isolate;
   if (compiler == nullptr) {
     auto created = compiler::jit::Compiler::Create();
     if (!created) {
-      PublishFailure(reporter, result, identity, file,
-                     {
-                         .phase = TestPhase::Registration,
-                         .category = "CodeError",
-                         .message = frontend::DiagnosticsText(created.error()),
-                         .trace = {},
-                         .difference = std::nullopt,
-                     },
-                     kRuntimeErrorExitCode);
+      PublishRegistrationFailure(reporter, result, identity, file,
+                                 {.category = "CodeError", .exit_code = kRuntimeErrorExitCode},
+                                 frontend::DiagnosticsText(created.error()));
       return result;
     }
     compiler = std::move(*created);
@@ -253,71 +258,36 @@ SuiteResult CompileSuite(const std::filesystem::path& path,
       reporter.Emit(warning);
       continue;
     }
-    PublishFailure(
+    PublishRegistrationFailure(
         reporter, result, identity, file,
+        {.category = "SourceError", .exit_code = kSourceErrorExitCode}, diagnostic.message,
         {
-            .phase = TestPhase::Registration,
-            .category = "SourceError",
-            .message = diagnostic.message,
-            .trace =
-                {
-                    {
-                        .function = {},
-                        .source_path =
-                            diagnostic.source_path.empty() ? source_path : diagnostic.source_path,
-                        .line = diagnostic.location.line,
-                        .column = diagnostic.location.column,
-                        .instruction = 0,
-                        .identity = {},
-                    },
-                },
-            .difference = std::nullopt,
-        },
-        kSourceErrorExitCode);
+            {
+                .function = {},
+                .source_path =
+                    diagnostic.source_path.empty() ? source_path : diagnostic.source_path,
+                .line = diagnostic.location.line,
+                .column = diagnostic.location.column,
+                .instruction = 0,
+                .identity = {},
+            },
+        });
   }
   if (!result.errors.empty()) {
     return result;
   }
-  if (options.load_deadline && runtime::FutureScheduler::Clock::now() >= *options.load_deadline) {
-    PublishFailure(reporter, result, identity, file,
-                   {
-                       .phase = TestPhase::Registration,
-                       .category = "SuiteLoadTimeout",
-                       .message = "suite compilation exceeded suite_load_timeout",
-                       .trace = {},
-                       .difference = std::nullopt,
-                   },
-                   1);
+  if (options.load_deadline && Clock::now() >= *options.load_deadline) {
+    PublishRegistrationFailure(reporter, result, identity, file,
+                               {.category = "SuiteLoadTimeout", .exit_code = 1},
+                               "suite compilation exceeded suite_load_timeout");
     return result;
-  }
-  std::unique_ptr<SuiteHost> host;
-  if (create_host) {
-    auto created = create_host(isolate);
-    if (!created) {
-      PublishFailure(reporter, result, identity, file,
-                     {
-                         .phase = TestPhase::Registration,
-                         .category = "HostSetupError",
-                         .message = created.error(),
-                         .trace = {},
-                         .difference = std::nullopt,
-                     },
-                     kRuntimeErrorExitCode);
-      return result;
-    }
-    host = std::move(*created);
   }
   auto instance = runtime::NativeInstance::Instantiate(isolate, compiled.code.image);
   if (!instance) {
-    PublishFailure(reporter, result, identity, file,
-                   {
-                       .phase = TestPhase::Registration,
-                       .category = "InstantiationError",
-                       .message = instance.error().message,
-                       .trace = {},
-                       .difference = std::nullopt,
-                   },
-                   kSourceErrorExitCode);
+    PublishRegistrationFailure(
+        reporter, result, identity, file,
+        {.category = "InstantiationError", .exit_code = kSourceErrorExitCode},
+        instance.error().message);
     return result;
   }
   return ExecuteSuite(**instance, std::move(options), reporter);
@@ -399,9 +369,7 @@ int RunDirectSuite(runtime::NativeInstance& instance,
   return Complete(std::span(&result, 1), reporter, RunMode::Execute);
 }
 
-int TestCommand(std::span<const std::string_view> arguments,
-                CommandStreams streams,
-                const SuiteHostFactory& create_host) {
+int TestCommand(std::span<const std::string_view> arguments, CommandStreams streams) {
   auto& output = streams.output.get();
   auto& errors = streams.errors.get();
   auto command = ParseTestCommandOptions(arguments);
@@ -459,22 +427,16 @@ int TestCommand(std::span<const std::string_view> arguments,
           return;
         }
         results.at(index) = CompileSuite(paths->at(index), *configuration, settings, *command,
-                                         index + 1, reporter, compiler, create_host);
+                                         index + 1, reporter, compiler);
       }
     });
   }
   workers.clear();
   if (paths->empty()) {
     SuiteResult empty;
-    PublishFailure(reporter, empty, 0, PathText(configuration->file),
-                   {
-                       .phase = TestPhase::Registration,
-                       .category = "EmptyResult",
-                       .message = "no test suites discovered",
-                       .trace = {},
-                       .difference = std::nullopt,
-                   },
-                   1);
+    PublishRegistrationFailure(reporter, empty, 0, PathText(configuration->file),
+                               {.category = "EmptyResult", .exit_code = 1},
+                               "no test suites discovered");
     results.push_back(std::move(empty));
   }
   return Complete(results, reporter, command->list ? RunMode::List : RunMode::Execute);

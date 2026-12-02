@@ -150,7 +150,7 @@ NativeFrameLayout PlanNativeFrame(llvm::Module& module,
       fields.at(temporary_field),
       fields.at(temporary_field + 1),
   };
-  if (roots.debug_values) {
+  if (debug_storage != nullptr) {
     recovery_fields.push_back(debug_storage);
   }
   if (requirements.recovery) {
@@ -163,7 +163,7 @@ NativeFrameLayout PlanNativeFrame(llvm::Module& module,
     fields.push_back(llvm::ArrayType::get(llvm::Type::getInt8Ty(context), virtual_state_bytes));
   }
   const auto root_bytes = (roots.count * sizeof(runtime::Value)) + erased_root_bytes;
-  if (kind == NativeEntryKind::RecoverInitial || kind == NativeEntryKind::RecoverResume) {
+  if (EntryProperties(kind).recovers) {
     auto* type = llvm::StructType::get(context, recovery_fields);
     return NativeFrameLayout{
         .type = type,
@@ -191,7 +191,7 @@ NativeFrameLayout PlanNativeFrame(llvm::Module& module,
     const auto alignment = runtime::kNativeFrameAlignment;
     fields.push_back(llvm::ArrayType::get(unit, (auxiliary_bytes + alignment - 1) / alignment));
   }
-  if (roots.debug_values) {
+  if (debug_storage != nullptr) {
     fields.push_back(debug_storage);
   }
   auto* type = llvm::StructType::get(context, fields);

@@ -23,7 +23,7 @@ struct NativeJSONArgument final {
 
 // 生成的构造入口只借用完整验证后的参数；缓存和所有字符串实参由会话保根。
 struct NativeJSONMaterialization final {
-  Heap* heap;
+  Heap* heap{};
   Value cached_string;
   std::span<Value> references;
 

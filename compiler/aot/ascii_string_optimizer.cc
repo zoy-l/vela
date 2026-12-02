@@ -149,7 +149,7 @@ class PrivateAsciiStrings final {
 
   void CheckLifetimes() {
     const auto& graph = flow_.graph;
-    const auto live = ir::AnalyzeLiveness(*function_, graph, functions_);
+    const auto live = ir::AnalyzeBlockLiveness(*function_, graph, flow_.accesses);
     for (Reg reg = 0; reg < function_->register_count; ++reg) {
       const auto producer = Site(reg);
       if (!producer) {

@@ -69,7 +69,6 @@ yyjson_mut_val* JsonDiagnostic(yyjson_mut_doc* document, const EditorDiagnostic&
   return diagnostic_object;
 }
 
-using SemanticIndices = absl::flat_hash_map<std::string, SemanticIndex>;
 using DiagnosticBuckets = absl::flat_hash_map<std::string, std::vector<EditorDiagnostic>>;
 using DiagnosticKey = std::tuple<std::string, std::uint32_t, std::uint32_t, std::string>;
 
@@ -109,14 +108,8 @@ class DiagnosticCollection final {
 
 void DiagnosticCollection::Collect(std::string_view uri, const ServerDocument& document) {
   const auto& path = document.path;
-  if (const auto cached = indices_->find(uri); cached != indices_->end()) {
-    const auto& index = cached->second;
-    CollectDiagnostics(index.diagnostics(), index.source_files(), path);
-    return;
-  }
-  const auto& index =
-      indices_->try_emplace(std::string(uri), path, *modules_, overlays_, configurations_)
-          .first->second;
+  const auto& index = GetOrCreateSemanticIndex(
+      *indices_, uri, path, *modules_, [&] { return std::span(overlays_); }, *configurations_);
   CollectDiagnostics(index.diagnostics(), index.source_files(), path);
 }
 

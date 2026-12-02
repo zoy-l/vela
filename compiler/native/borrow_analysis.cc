@@ -90,23 +90,22 @@ ir::Instruction BorrowedInstruction(const EscapePlan& plan,
   auto instruction = original;
   const auto left = Object(values.at(original.lhs));
   const auto destination = Object(values.at(original.dst));
-  if ((original.opcode == Opcode::GetField && left) ||
-      (original.opcode == Opcode::SetField && destination)) {
+  if (original.opcode == Opcode::GetField && left) {
     instruction.opcode = Opcode::Move;
-    if (original.opcode == Opcode::GetField) {
-      const auto& receiver = plan.allocations[*left];
-      if (ScalarObject(plan, values[receiver.state_offset + original.index])) {
-        instruction.opcode = Opcode::LoadNull;
-      } else {
-        instruction.lhs = receiver.fields[original.index];
-      }
+    const auto& receiver = plan.allocations[*left];
+    if (ScalarObject(plan, values[receiver.state_offset + original.index])) {
+      instruction.opcode = Opcode::LoadNull;
     } else {
-      instruction.dst = plan.allocations[*destination].fields[original.index];
+      instruction.lhs = receiver.fields[original.index];
     }
+  } else if (original.opcode == Opcode::SetField && destination) {
+    instruction.opcode = Opcode::Move;
+    instruction.dst = plan.allocations[*destination].fields[original.index];
   } else if (original.opcode == Opcode::IsType && left) {
-    instruction.opcode = Opcode::LoadBool;
-    instruction.immediate =
-        static_cast<std::int64_t>(MatchesType(program, plan.allocations.at(*left), original.index));
+    if (const auto match = TestVirtualType(program, plan.allocations.at(*left), original.index)) {
+      instruction.opcode = Opcode::LoadBool;
+      instruction.immediate = static_cast<std::int64_t>(*match);
+    }
   } else if ((original.opcode == Opcode::EqualValue || original.opcode == Opcode::NotEqualValue) &&
              left) {
     instruction.opcode = Opcode::LoadBool;
@@ -136,6 +135,8 @@ std::optional<BorrowedFunction> PlanBorrow(const ir::Program& program,
     return std::nullopt;
   }
   const auto state_size = source.register_count + fields.size() + cells + 2;
+  plan.borrowed_field_slots.resize(state_size);
+  plan.mutable_borrowed_field_slots.resize(state_size);
   const auto graph = ir::BuildFlowGraph(source);
   if (state_size * graph.blocks.size() > kMaximumStateCells) {
     return std::nullopt;
@@ -150,6 +151,7 @@ std::optional<BorrowedFunction> PlanBorrow(const ir::Program& program,
   for (std::size_t field = 0; field < fields.size(); ++field) {
     const auto reg = static_cast<ir::RegisterId>(source.register_count + field);
     plan.allocations.front().fields[field] = reg;
+    plan.borrowed_field_slots[reg] = static_cast<std::uint32_t>(field);
     plan.borrowed_fields.push_back(reg);
     auto& value = entry[reg];
     value.initialized = true;
@@ -160,7 +162,7 @@ std::optional<BorrowedFunction> PlanBorrow(const ir::Program& program,
       entry[offset].initialized = true;
       plan.allocations.push_back({.type = *cell, .fields = {reg}, .state_offset = offset});
       fields[field] = {.kind = Kind::Dynamic, .name = frontend::kDynamicTypeName};
-      plan.mutable_borrowed_fields.push_back(reg);
+      plan.mutable_borrowed_field_slots[reg] = 1;
     }
   }
   const auto marker = static_cast<ir::RegisterId>(source.register_count + fields.size());
@@ -210,13 +212,13 @@ std::vector<std::optional<BorrowedFunction>> PlanBorrows(const ir::Program& prog
   std::vector<std::size_t> closure_layouts(program.functions.size());
   for (std::size_t index = 0; index < program.classes.size(); ++index) {
     const auto& type = program.classes[index];
-    const auto id = static_cast<ir::ClassId>(index);
-    classes.emplace(type.name, id);
+    const auto class_id = static_cast<ir::ClassId>(index);
+    classes.emplace(type.name, class_id);
     if (type.callable && type.callable->mode == CallableMode::Closure) {
       const auto target = type.callable->function;
       auto& closure = closures[target];
       if (++closure_layouts[target] == 1) {
-        closure = id;
+        closure = class_id;
       } else {
         closure.reset();
       }
@@ -228,7 +230,8 @@ std::vector<std::optional<BorrowedFunction>> PlanBorrows(const ir::Program& prog
       const auto& owner = program.classes[*type];
       BorrowedLayout layout{
           .type = *type,
-          .capture_cells = std::vector<std::optional<ir::ClassId>>(owner.field_types.size())};
+          .capture_cells = std::vector<std::optional<ir::ClassId>>(owner.field_types.size()),
+      };
       if (owner.callable) {
         for (std::size_t field = 0; field < owner.field_types.size(); ++field) {
           const auto& captured = owner.field_types[field];

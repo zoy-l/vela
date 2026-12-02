@@ -1,6 +1,8 @@
 #include "compiler/frontend/builtins/builtins.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -23,6 +25,57 @@ namespace vela::frontend {
 namespace {
 
 using Kind = TypeDescriptor::Kind;
+
+struct PairedMethod final {
+  std::string_view name;
+  Builtin first;
+  Builtin second;
+};
+
+constexpr auto kSequenceMethods = std::to_array<PairedMethod>({
+    {.name = "slice", .first = Builtin::ArraySlice, .second = Builtin::ReactiveListSlice},
+    {.name = "includes", .first = Builtin::ArrayIncludes, .second = Builtin::Count},
+    {.name = "fill", .first = Builtin::ArrayFill, .second = Builtin::ReactiveListFill},
+    {.name = "reverse", .first = Builtin::ArrayReverse, .second = Builtin::ReactiveListReverse},
+    {.name = "push", .first = Builtin::ArrayPush, .second = Builtin::ReactiveListPush},
+    {.name = "pop", .first = Builtin::ArrayPop, .second = Builtin::ReactiveListPop},
+    {.name = "shift", .first = Builtin::ArrayShift, .second = Builtin::ReactiveListShift},
+    {.name = "unshift", .first = Builtin::ArrayUnshift, .second = Builtin::ReactiveListUnshift},
+    {.name = "splice", .first = Builtin::ArraySplice, .second = Builtin::ReactiveListSplice},
+    {.name = "clear", .first = Builtin::ArrayClear, .second = Builtin::ReactiveListClear},
+    {.name = "reserve", .first = Builtin::ArrayReserve, .second = Builtin::ReactiveListReserve},
+    {.name = "replaceAll", .first = Builtin::Count, .second = Builtin::ReactiveListReplaceAll},
+    {.name = "clone", .first = Builtin::Count, .second = Builtin::ReactiveListClone},
+    {.name = "toArray", .first = Builtin::Count, .second = Builtin::ReactiveListToArray},
+});
+
+constexpr auto kAssociativeMethods = std::to_array<PairedMethod>({
+    {.name = "has", .first = Builtin::CollectionHas, .second = Builtin::CollectionHas},
+    {.name = "delete", .first = Builtin::CollectionDelete, .second = Builtin::CollectionDelete},
+    {.name = "clear", .first = Builtin::CollectionClear, .second = Builtin::CollectionClear},
+    {.name = "values", .first = Builtin::CollectionKeys, .second = Builtin::CollectionValues},
+    {.name = "add", .first = Builtin::SetAdd, .second = Builtin::Count},
+    {.name = "union", .first = Builtin::SetUnion, .second = Builtin::Count},
+    {.name = "intersection", .first = Builtin::SetIntersection, .second = Builtin::Count},
+    {.name = "difference", .first = Builtin::SetDifference, .second = Builtin::Count},
+    {.name = "keys", .first = Builtin::Count, .second = Builtin::CollectionKeys},
+    {.name = "get", .first = Builtin::Count, .second = Builtin::MapGet},
+    {.name = "set", .first = Builtin::Count, .second = Builtin::MapSet},
+});
+
+template <std::size_t Size>
+consteval auto ProjectMethods(const std::array<PairedMethod, Size>& methods,
+                              Builtin PairedMethod::* operation) {
+  std::array<std::pair<std::string_view, Builtin>, Size> result{};
+  std::size_t count = 0;
+  for (const auto& method : methods) {
+    const auto builtin = method.*operation;
+    if (builtin != Builtin::Count) {
+      result[count++] = {method.name, builtin};
+    }
+  }
+  return std::pair{result, count};
+}
 
 template <typename Member>
 std::optional<Member> FindMember(std::span<const std::pair<std::string_view, Member>> members,
@@ -142,47 +195,18 @@ std::span<const std::pair<std::string_view, ArrayAlgorithm>> ArrayAlgorithms() n
 }
 
 std::span<const std::pair<std::string_view, Builtin>> CollectionMethods(Kind receiver) noexcept {
-  static constexpr auto kSet = std::to_array<std::pair<std::string_view, Builtin>>({
-      {"has", Builtin::CollectionHas},
-      {"delete", Builtin::CollectionDelete},
-      {"clear", Builtin::CollectionClear},
-      {"values", Builtin::CollectionKeys},
-      {"add", Builtin::SetAdd},
-      {"union", Builtin::SetUnion},
-      {"intersection", Builtin::SetIntersection},
-      {"difference", Builtin::SetDifference},
-  });
-  static constexpr auto kMap = std::to_array<std::pair<std::string_view, Builtin>>({
-      {"has", Builtin::CollectionHas},
-      {"delete", Builtin::CollectionDelete},
-      {"clear", Builtin::CollectionClear},
-      {"values", Builtin::CollectionValues},
-      {"keys", Builtin::CollectionKeys},
-      {"get", Builtin::MapGet},
-      {"set", Builtin::MapSet},
-  });
+  static constexpr auto kSet = ProjectMethods(kAssociativeMethods, &PairedMethod::first);
+  static constexpr auto kMap = ProjectMethods(kAssociativeMethods, &PairedMethod::second);
   if (receiver == Kind::Set) {
-    return kSet;
+    return std::span(kSet.first).first(kSet.second);
   }
-  return receiver == Kind::Map ? std::span(kMap)
+  return receiver == Kind::Map ? std::span(kMap.first).first(kMap.second)
                                : std::span<const std::pair<std::string_view, Builtin>>{};
 }
 
 std::span<const std::pair<std::string_view, Builtin>> ArrayMethods() noexcept {
-  static constexpr auto kMethods = std::to_array<std::pair<std::string_view, Builtin>>({
-      {"slice", Builtin::ArraySlice},
-      {"includes", Builtin::ArrayIncludes},
-      {"fill", Builtin::ArrayFill},
-      {"reverse", Builtin::ArrayReverse},
-      {"push", Builtin::ArrayPush},
-      {"pop", Builtin::ArrayPop},
-      {"shift", Builtin::ArrayShift},
-      {"unshift", Builtin::ArrayUnshift},
-      {"splice", Builtin::ArraySplice},
-      {"clear", Builtin::ArrayClear},
-      {"reserve", Builtin::ArrayReserve},
-  });
-  return kMethods;
+  static constexpr auto kMethods = ProjectMethods(kSequenceMethods, &PairedMethod::first);
+  return std::span(kMethods.first).first(kMethods.second);
 }
 
 FunctionDescriptor ArrayMethodSignature(Builtin builtin, const TypeDescriptor& element) {
@@ -243,57 +267,49 @@ FunctionDescriptor ArrayMethodSignature(Builtin builtin, const TypeDescriptor& e
 }
 
 std::span<const std::pair<std::string_view, Builtin>> ReactiveListMethods() noexcept {
-  static constexpr auto kMethods = std::to_array<std::pair<std::string_view, Builtin>>({
-      {"slice", Builtin::ReactiveListSlice},
-      {"fill", Builtin::ReactiveListFill},
-      {"reverse", Builtin::ReactiveListReverse},
-      {"push", Builtin::ReactiveListPush},
-      {"pop", Builtin::ReactiveListPop},
-      {"shift", Builtin::ReactiveListShift},
-      {"unshift", Builtin::ReactiveListUnshift},
-      {"splice", Builtin::ReactiveListSplice},
-      {"clear", Builtin::ReactiveListClear},
-      {"reserve", Builtin::ReactiveListReserve},
-      {"replaceAll", Builtin::ReactiveListReplaceAll},
-      {"clone", Builtin::ReactiveListClone},
-      {"toArray", Builtin::ReactiveListToArray},
-  });
-  return kMethods;
+  static constexpr auto kMethods = ProjectMethods(kSequenceMethods, &PairedMethod::second);
+  return std::span(kMethods.first).first(kMethods.second);
 }
 
 std::optional<CollectionMethod> ResolveReactiveListBuiltin(const TypeDescriptor& receiver,
                                                            std::string_view name,
                                                            const TypeDescriptor& element) {
-  const auto operation = FindMember(ReactiveListMethods(), name);
-  if (!operation) {
+  const auto method = std::ranges::find(kSequenceMethods, name, &PairedMethod::name);
+  if (method == kSequenceMethods.end() || method->second == Builtin::Count) {
     return std::nullopt;
   }
+  const auto operation = method->second;
   FunctionDescriptor signature;
   signature.return_type = {.kind = Kind::Void, .name = kVoidTypeName};
-  if (name == "clone") {
-    signature.return_type = receiver;
-  } else if (name == "toArray") {
-    signature.return_type = MakeArrayType(element);
-  } else if (name == "replaceAll") {
-    signature.AddParameter("values", MakeArrayType(element));
-  } else if (name == "splice") {
-    const TypeDescriptor integer{.kind = Kind::Int, .name = kIntTypeName};
-    signature.return_type = MakeArrayType(element);
-    signature.AddParameter("start", integer);
-    signature.AddParameter("deleteCount", integer);
-    signature.AddParameter("items", MakeArrayType(element),
-                           FunctionDescriptor::ParameterPresence::Optional);
-  } else {
-    const auto shared = FindArrayMethod(name);
-    if (!shared) {
-      std::unreachable();
-    }
-    signature = ArrayMethodSignature(*shared, element);
-    if (name == "fill" || name == "reverse") {
+  switch (operation) {
+    case Builtin::ReactiveListClone:
       signature.return_type = receiver;
+      break;
+    case Builtin::ReactiveListToArray:
+      signature.return_type = MakeArrayType(element);
+      break;
+    case Builtin::ReactiveListReplaceAll:
+      signature.AddParameter("values", MakeArrayType(element));
+      break;
+    case Builtin::ReactiveListSplice: {
+      const TypeDescriptor integer{.kind = Kind::Int, .name = kIntTypeName};
+      signature.return_type = MakeArrayType(element);
+      signature.AddParameter("start", integer);
+      signature.AddParameter("deleteCount", integer);
+      signature.AddParameter("items", MakeArrayType(element),
+                             FunctionDescriptor::ParameterPresence::Optional);
+      break;
     }
+    case Builtin::ReactiveListFill:
+    case Builtin::ReactiveListReverse:
+      signature = ArrayMethodSignature(method->first, element);
+      signature.return_type = receiver;
+      break;
+    default:
+      signature = ArrayMethodSignature(method->first, element);
+      break;
   }
-  return CollectionMethod{.operation = *operation, .signature = std::move(signature)};
+  return CollectionMethod{.operation = operation, .signature = std::move(signature)};
 }
 
 std::optional<ArrayAlgorithm> FindArrayAlgorithm(std::string_view name) {

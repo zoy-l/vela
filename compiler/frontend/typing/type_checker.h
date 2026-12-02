@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -219,13 +220,28 @@ class TypeChecker final : private InferenceTypeRelations {
   const InferenceSignature* GenericSignature(const Expression& callee);
   const InferenceSignature& FunctionInferenceSignature(const Function& function);
   void NormalizeInferenceSignature(InferenceSignature& source);
-  enum class MethodAccess : std::uint8_t { Instance, Static, Super };
+  enum class CheckStatus : std::uint8_t { Succeeded, Failed };
+  enum class MethodAccess : std::uint8_t { Instance, Interface, Static, Super };
+  std::optional<Type> CheckDeclaredMethod(
+      const absl::flat_hash_map<std::string, MethodTemplate>& templates,
+      const absl::node_hash_map<std::string, FunctionInfo>& methods,
+      const Expression& member,
+      const Expression* call,
+      const Type* expected,
+      MethodAccess access);
   std::optional<Type> CheckMethodApplication(
       const absl::flat_hash_map<std::string, MethodTemplate>& methods,
       const Expression& member,
       const Expression* call,
       const Type* expected,
       MethodAccess access);
+  void RecordMethodReference(const Expression& member,
+                             const Expression* call,
+                             MethodAccess access,
+                             MemberReference target);
+  CheckStatus CheckMethodStorage(MemberStorage storage,
+                                 MethodAccess access,
+                                 SourceLocation location);
   Type CheckGenericMethod(const MethodTemplate& method,
                           const Expression& member,
                           const Expression* call,
@@ -565,7 +581,6 @@ class TypeChecker final : private InferenceTypeRelations {
                            const Type& receiver,
                            const Type* expected);
   Type CheckInstanceCall(const Expression& expression, const Type& object, const Type* expected);
-  enum class CheckStatus : std::uint8_t { Succeeded, Failed };
   enum class MemberWrite : std::uint8_t { Assignment, Mutation };
   void CheckMemberAssignment(const Expression& member, MemberWrite mode = MemberWrite::Mutation);
   void CheckInstanceMemberAssignment(const Expression& member,
@@ -592,6 +607,8 @@ class TypeChecker final : private InferenceTypeRelations {
                          const ClassInfo& owner,
                          const Type* expected);
   Type CheckObjectMember(const Expression& expression, const Type& object, const Type* expected);
+  Type CheckReceiverExpression(const Expression& receiver, const Type* expected = nullptr);
+  Type CheckMemberReceiver(const Expression& member, const Type* expected = nullptr);
   Type ResolvePrivateReceiver(const Expression& member, Type receiver);
   Type CheckBuiltinMethodValue(const Expression& expression,
                                const Type& receiver,
@@ -603,6 +620,7 @@ class TypeChecker final : private InferenceTypeRelations {
                              const FunctionInfo& signature);
   enum class VoidTypePolicy : std::uint8_t { Allowed, Forbidden };
   Type ResolveType(const TypeName& type_name, VoidTypePolicy void_type);
+  Type ResolveType(std::string_view name, SourceLocation location, VoidTypePolicy void_type);
   Type ResolveWrappedValueType(const TypeName& type_name);
   Type ResolveNamedType(const TypeName& type_name);
   Type ResolveFunctionType(const TypeName& type_name);
@@ -610,6 +628,7 @@ class TypeChecker final : private InferenceTypeRelations {
   Type ReactiveListType(const Type& element);
   void PreferReactiveListLiterals(const Expression& expression);
   Type LookupName(const Expression& expression, const Type* expected);
+  std::optional<Type> ResolveConstructibleAlias(std::string_view name, SourceLocation location);
   [[nodiscard]] const LocalBinding* LookupLocal(std::string_view name) const;
   void BeginScope();
   void EndScope();
@@ -624,8 +643,11 @@ class TypeChecker final : private InferenceTypeRelations {
   // 不含 dynamic 边界；约束证明只使用此关系，普通赋值另外接受受检查的 dynamic 转换。
   [[nodiscard]] bool IsSubtype(const Type& subtype, const Type& supertype) const;
   [[nodiscard]] bool IsFunctionSubtype(const Type& subtype, const Type& supertype) const;
-  [[nodiscard]] bool IsSubtypeThroughParents(std::vector<Type> pending,
-                                             const Type& supertype) const;
+  [[nodiscard]] bool IsSubtypeThroughParents(Type current, const Type& supertype) const;
+  [[nodiscard]] bool IsClassSubtype(std::string_view subtype, const Type& supertype) const;
+  enum class ParentNullability : std::uint8_t { Declared, Nullable, NonNullable };
+  [[nodiscard]] static ParentNullability ParentNullabilityFor(const Type& subtype);
+  [[nodiscard]] static Type ParentType(Type parent, ParentNullability nullability);
   void AppendDirectSupertypes(const Type& type, std::vector<Type>& result) const;
   [[nodiscard]] bool CanAssign(const Type& target, const Type& value) const;
   void RecordConversion(const Expression& expression, const Type& target, const Type& actual);
@@ -634,6 +656,18 @@ class TypeChecker final : private InferenceTypeRelations {
                                  const Type& actual);
   [[nodiscard]] static Type NonNullable(Type type);
   void RefineCondition(const Expression& condition, ConditionTruth outcome);
+  Refinements::Checkpoint BeginRefinedBranch(const Expression& condition, ConditionTruth truth);
+  template <typename Check>
+  auto CaptureRefinedBranch(const Expression& condition, ConditionTruth truth, const Check& check) {
+    const auto checkpoint = BeginRefinedBranch(condition, truth);
+    if constexpr (std::is_void_v<std::invoke_result_t<Check>>) {
+      check();
+      return refinements_.Capture(checkpoint);
+    } else {
+      auto result = check();
+      return std::pair{std::move(result), refinements_.Capture(checkpoint)};
+    }
+  }
   [[nodiscard]] ConditionFacts CaptureCondition(const Expression& expression);
   void RefineNullComparison(const Expression& condition, ConditionTruth outcome);
   void RefinePredicateCall(const Expression& condition, ConditionTruth outcome);
@@ -720,6 +754,15 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckIndex(const Expression& expression);
   Type CheckArrayLiteral(const Expression& expression, const Type* expected);
   Type CheckArrayElements(const Expression& expression, Type element_type);
+  enum class LiteralContext : std::uint8_t { Inferred, Expected };
+  struct LiteralElementLabels final {
+    std::string_view subject;
+    std::string_view void_error;
+  };
+  void CheckLiteralElement(const Expression& element,
+                           Type& target,
+                           LiteralContext context,
+                           LiteralElementLabels labels);
   Type CheckMapLiteral(const Expression& expression, const Type* expected);
 
   Type CheckUnary(const Expression& expression);
@@ -825,7 +868,6 @@ class TypeChecker final : private InferenceTypeRelations {
   absl::node_hash_map<TypeParameterId, TypeParameterInfo> type_parameters_;
   std::vector<BoundCheck> bound_checks_;
   std::vector<PendingApplication> pending_applications_;
-  absl::flat_hash_set<std::string> checked_applications_;
   // 定义检查失败的模板不再检查其具体特化的函数体，避免同一错误以不同形式重复报告。
   absl::flat_hash_set<std::variant<const Function*, const Class*>> failed_templates_;
   // 模板声明在检查期间地址稳定；构造签名保留调用位置，按表达式缓存。

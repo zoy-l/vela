@@ -44,6 +44,8 @@ RetainedSpecializations(const Program& program,
 // 实参含类型参数时产生抽象应用：它只为定义检查提供成员签名，不发布为可执行声明。
 class Specializer final : public AstCloneTransform {
  public:
+  enum class ApplicationKind : std::uint8_t { Concrete, Abstract };
+
   // 特化与别名展开产生的类型应用；类型检查器在声明关系建立后验证其实参满足上界。
   struct Application final {
     std::string name;
@@ -75,7 +77,8 @@ class Specializer final : public AstCloneTransform {
   [[nodiscard]] TypeName DescribeType(TypeName type) const;
   std::string Specialize(const std::string& name,
                          const std::vector<TypeName>& arguments,
-                         SourceLocation location);
+                         SourceLocation location,
+                         ApplicationKind application_kind);
   [[nodiscard]] std::expected<std::size_t, Diagnostic> SpecializeMethod(MethodRequest request);
   [[nodiscard]] Diagnostics TakeDiagnostics();
   [[nodiscard]] std::vector<Application> TakeApplications();
@@ -128,8 +131,25 @@ class Specializer final : public AstCloneTransform {
   void CollectDeclarations();
   void CollectAliases();
   void CollectFunctionTemplates();
-  void CollectClassTemplates();
-  void CollectInterfaceTemplates();
+  template <typename T, typename Describe>
+  void CollectNominalTemplates(std::vector<T>& declarations,
+                               absl::flat_hash_map<std::string, T*>& index,
+                               std::vector<T>& templates,
+                               std::deque<Pending<T>>& pending,
+                               Work::Kind kind,
+                               const Describe& describe);
+  template <typename T>
+  void QueueNominal(const T& source,
+                    const std::string& key,
+                    std::span<const TypeName> arguments,
+                    SourceLocation location,
+                    T* application,
+                    std::deque<Pending<T>>& pending,
+                    Work::Kind kind);
+  Pending<Function> MakeFunctionApplication(const Function& source,
+                                            const std::string& key,
+                                            const std::vector<TypeName>& arguments,
+                                            SourceLocation location);
   void DescribeClassTemplate(const Class& owner);
   void DescribeInterfaceTemplate(const Interface& owner);
   void DescribeParameters(DeclarationOrigin& origin, std::span<const TypeParameter> parameters);
@@ -147,17 +167,11 @@ class Specializer final : public AstCloneTransform {
                                      const std::string& owner,
                                      TypeSubstitutions& substitutions);
   static void AssignMethodParameters(std::vector<Function>& methods, const std::string& owner);
-  void RecordApplication(const std::string& name,
-                         const std::vector<TypeName>& arguments,
-                         SourceLocation location);
+  void NormalizeArguments(std::span<TypeName> arguments);
   void Normalize(TypeName& type, const TypeSubstitutions& substitutions);
   void NormalizeType(TypeName& type, const TypeSubstitutions& substitutions);
-  struct AliasExpansion final {
-    std::string key;
-    TypeSubstitutions substitutions;
-  };
-  std::optional<AliasExpansion> BeginAliasExpansion(const TypeName& type,
-                                                    const Program::TypeAlias& alias);
+  enum class AliasExpansionMode : std::uint8_t { Normalize, Substitute };
+  std::optional<TypeName> ExpandAliasHead(const TypeName& type, AliasExpansionMode mode);
   void NormalizeTypeHead(TypeName& type);
   TypeName CloneNormalizedType(const TypeName& source, const TypeSubstitutions& substitutions);
   void NormalizeExpressionHead(Expression& expression,
@@ -181,17 +195,19 @@ class Specializer final : public AstCloneTransform {
   [[nodiscard]] bool IsGenericDeclaration(std::string_view name) const;
   std::string Instantiate(const std::string& name,
                           const std::vector<TypeName>& arguments,
-                          SourceLocation location);
+                          SourceLocation location,
+                          ApplicationKind application_kind);
 
   Program& program_;
   Diagnostics diagnostics_;
   std::vector<Application> applications_;
+  enum class ApplicationState : std::uint8_t { Recorded, Instantiated };
+  absl::flat_hash_map<std::string, ApplicationState> application_states_;
   // 模板节点由 Program::templates 拥有，应用只借用来源并创建独立声明。
   absl::flat_hash_map<std::string, Function*> function_templates_;
   absl::flat_hash_map<std::string, Class*> class_templates_;
   absl::flat_hash_map<std::string, Interface*> interface_templates_;
   absl::flat_hash_map<std::string, Program::TypeAlias> aliases_;
-  absl::flat_hash_set<std::string> instantiated_;
   absl::flat_hash_map<std::string, std::size_t> expansion_depths_;
   absl::flat_hash_map<std::string, TypeName> generic_types_;
   absl::flat_hash_set<std::string> active_aliases_;

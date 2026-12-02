@@ -12,9 +12,9 @@ import tempfile
 import unittest
 
 from tools.config import ROOT, executable_name, static_library_name
-from tools.test_support import (NATIVE_PACKAGE_AVAILABLE, closed_output_command, compile_native_c_object,
-                                compilation_diagnostics, compile_native_host, create_native_package,
-                                native_command,
+from tools.test_support import (NATIVE_PACKAGE_AVAILABLE, build_diagnostics, closed_output_command,
+                                compilation_diagnostics, compile_native_c_object, compile_native_host,
+                                create_native_package, native_command,
                                 native_test_libraries, pending_command, vela_executable)
 from tools.aot_c_fixture import host_source as c_host_source
 from tools.program_fixtures import (OUTPUT_FAILURE_SOURCE, PENDING_OUTPUT_PREFIX, PENDING_SOURCE,
@@ -115,16 +115,17 @@ class NativeDistributionTest(unittest.TestCase):
                         built = subprocess.run([str(compiler), "build", str(source), "-o", str(application)],
                                                cwd=work, env=environment, capture_output=True,
                                                text=True, encoding="utf-8", timeout=30)
+                        built_errors = build_diagnostics(built.stderr)
                         if jit.returncode == 65:
                             self.assertEqual(built.returncode, 65, built.stderr)
-                            self.assertEqual(built.stderr, jit_errors)
+                            self.assertEqual(built_errors, jit_errors)
                         else:
                             self.assertEqual(built.returncode, 0, built.stderr)
                             native = subprocess.run([str(application)], cwd=work, env=environment,
                                                     capture_output=True, text=True, encoding="utf-8", timeout=30)
                             self.assertEqual(native.returncode, jit.returncode, native.stderr + jit.stderr)
                             self.assertEqual(native.stdout, jit.stdout)
-                            self.assertEqual(built.stderr + native.stderr, jit_errors)
+                            self.assertEqual(built_errors + native.stderr, jit_errors)
                         source.unlink()
                         count += 1
                         compared += 1

@@ -358,49 +358,66 @@ std::expected<void, frontend::Diagnostics> LocalDevelopmentFiles::Accept(
   return {};
 }
 
-std::expected<frontend::CapturedSources, frontend::Diagnostics> LocalDevelopmentFiles::ReadGraph(
-    const CompiledSourceSnapshot& previous) {
+template <class Capture>
+std::expected<frontend::CapturedSources, frontend::Diagnostics>
+LocalDevelopmentFiles::ReadTrackedGraph(const std::string& root, GraphRead mode, Capture capture) {
+  std::optional<frontend::CapturedSources> previous;
   while (true) {
-    absl::flat_hash_set<std::string> paths{entry_};
-    for (const auto& [path, source] : cache_.sources) {
-      paths.insert(path);
+    auto graph = capture(previous);
+    if (!graph) {
+      return graph;
     }
-    for (const auto& [path, text] : previous.sources) {
-      if (!previous.prepared_sources.contains(path)) {
-        paths.insert(path);
-      }
-    }
-    auto read = ReadKnownFiles(paths, cache_);
-    if (!read) {
-      return std::unexpected(std::move(read.error()));
-    }
-    const auto& texts = *read;
-    std::vector<frontend::SourceInput> inputs;
-    for (const auto& [path, text] : texts) {
-      inputs.push_back({.path = path, .text = text});
-    }
-    std::vector<std::string> roots{entry_};
-    for (const auto& [path, text] : previous.sources) {
-      if (path != entry_ && texts.contains(path) && !previous.prepared_sources.contains(path)) {
-        roots.push_back(path);
-      }
-    }
-    // 文件解析缓存不固定路径解析；symlink 等文件身份变化在本次捕获中重新确认。
-    cache_.resolutions.clear();
-    auto graph = frontend::CaptureSourceFiles(roots, cache_, inputs);
-    const auto tracked = TrackGraph(entry_, graph);
+    const auto tracked = TrackGraph(root, *graph);
     if (!tracked) {
       return std::unexpected(tracked.error());
     }
-    if (!graph.diagnostics.empty()) {
-      return std::unexpected(std::move(graph.diagnostics));
+    if (mode == GraphRead::Full) {
+      if (!graph->diagnostics.empty()) {
+        return std::unexpected(std::move(graph->diagnostics));
+      }
+      entry_ = graph->sources.front().path;
     }
-    entry_ = graph.sources.front().path;
     if (!watcher_ || *tracked == GraphTracking::Existing) {
       return graph;
     }
-    // 新目录已开始报告事件，再次捕获关闭“先读取、后登记”之间的窗口。
+    // 新目录已开始报告事件，再次捕获关闭先读取后订阅的窗口。
+    previous = std::move(*graph);
   }
+}
+
+std::expected<frontend::CapturedSources, frontend::Diagnostics> LocalDevelopmentFiles::ReadGraph(
+    const CompiledSourceSnapshot& previous) {
+  return ReadTrackedGraph(
+      entry_, GraphRead::Full,
+      [&](const auto&) -> std::expected<frontend::CapturedSources, frontend::Diagnostics> {
+        absl::flat_hash_set<std::string> paths{entry_};
+        for (const auto& [path, source] : cache_.sources) {
+          paths.insert(path);
+        }
+        for (const auto& [path, text] : previous.sources) {
+          if (!previous.prepared_sources.contains(path)) {
+            paths.insert(path);
+          }
+        }
+        auto read = ReadKnownFiles(paths, cache_);
+        if (!read) {
+          return std::unexpected(std::move(read.error()));
+        }
+        const auto& texts = *read;
+        std::vector<frontend::SourceInput> inputs;
+        for (const auto& [path, text] : texts) {
+          inputs.push_back({.path = path, .text = text});
+        }
+        std::vector<std::string> roots{entry_};
+        for (const auto& [path, text] : previous.sources) {
+          if (path != entry_ && texts.contains(path) && !previous.prepared_sources.contains(path)) {
+            roots.push_back(path);
+          }
+        }
+        // 文件解析缓存不固定路径解析；symlink 等文件身份变化在本次捕获中重新确认。
+        cache_.resolutions.clear();
+        return frontend::CaptureSourceFiles(roots, cache_, inputs);
+      });
 }
 
 std::expected<LocalDevelopmentFiles::GraphTracking, frontend::Diagnostics>
@@ -432,33 +449,29 @@ LocalDevelopmentFiles::TrackGraph(const std::string& root, const frontend::Captu
 std::expected<frontend::CapturedSources, frontend::Diagnostics>
 LocalDevelopmentFiles::ReadWatchedGraph(const std::string& root,
                                         std::span<const frontend::SourceInput> inputs) {
-  absl::flat_hash_map<std::string, std::string> texts;
-  std::vector<frontend::SourceInput> captured(inputs.begin(), inputs.end());
-  while (true) {
-    auto graph =
-        frontend::CaptureSourceFiles(std::span(&root, 1), cache_, captured, &accepted_->modules);
-    const auto tracked = TrackGraph(root, graph);
-    if (!tracked) {
-      return std::unexpected(tracked.error());
-    }
-    if (!watcher_ || *tracked == GraphTracking::Existing) {
-      return graph;
-    }
-    // 新发现的依赖先订阅再读取，关闭初次解析与订阅之间的文件写入窗口。
-    absl::flat_hash_set<std::string> paths{root};
-    for (const auto& source : graph.sources) {
-      paths.insert(source.path);
-    }
-    auto read = ReadKnownFiles(paths, cache_);
-    if (!read) {
-      return std::unexpected(std::move(read.error()));
-    }
-    texts = std::move(*read);
-    captured.clear();
-    for (const auto& [path, text] : texts) {
-      captured.push_back({.path = path, .text = text});
-    }
-  }
+  return ReadTrackedGraph(
+      root, GraphRead::Watched,
+      [&](const auto& previous) -> std::expected<frontend::CapturedSources, frontend::Diagnostics> {
+        if (!previous) {
+          return frontend::CaptureSourceFiles(std::span(&root, 1), cache_, inputs,
+                                              &accepted_->modules);
+        }
+        absl::flat_hash_set<std::string> paths{root};
+        for (const auto& source : previous->sources) {
+          paths.insert(source.path);
+        }
+        auto read = ReadKnownFiles(paths, cache_);
+        if (!read) {
+          return std::unexpected(std::move(read.error()));
+        }
+        std::vector<frontend::SourceInput> captured;
+        captured.reserve(read->size());
+        for (const auto& [path, text] : *read) {
+          captured.push_back({.path = path, .text = text});
+        }
+        return frontend::CaptureSourceFiles(std::span(&root, 1), cache_, captured,
+                                            &accepted_->modules);
+      });
 }
 
 std::expected<SourceUpdate, frontend::Diagnostics> LocalDevelopmentFiles::Capture(

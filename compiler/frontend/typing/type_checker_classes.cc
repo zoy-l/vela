@@ -566,9 +566,7 @@ TypeChecker::Type TypeChecker::CheckMemberAccess(const Expression& expression,
     return InvalidType();
   }
 
-  auto object = CheckExpression(*expression.object, nullptr);
-  object = ParameterCapability(object, expression.object->location);
-  object = ResolvePrivateReceiver(expression, object);
+  auto object = CheckMemberReceiver(expression);
   if (!IsValid(object)) {
     return InvalidType();
   }
@@ -589,21 +587,12 @@ TypeChecker::Type TypeChecker::CheckSuperMember(const Expression& expression,
   if (base == nullptr) {
     return InvalidType();
   }
-  if (const auto applied = CheckMethodApplication(base->method_templates, expression, nullptr,
-                                                  expected, MethodAccess::Super)) {
-    return *applied;
+  if (const auto method = CheckDeclaredMethod(base->method_templates, base->methods, expression,
+                                              nullptr, expected, MethodAccess::Super)) {
+    return *method;
   }
-  const auto method = base->methods.find(expression.text);
-  if (method == base->methods.end()) {
-    AddDiagnostic(expression.location, "unknown super member '" + expression.text + "'");
-    return InvalidType();
-  }
-  facts_.super_members.insert_or_assign(&expression, MemberReference{
-                                                         .owner = method->second.member_owner,
-                                                         .member = expression.text,
-                                                     });
-  return method->second.is_getter ? method->second.return_type
-                                  : FunctionValueType(method->second, expected);
+  AddDiagnostic(expression.location, "unknown super member '" + expression.text + "'");
+  return InvalidType();
 }
 
 TypeChecker::Type TypeChecker::CheckStaticMember(const Expression& expression,
@@ -614,10 +603,6 @@ TypeChecker::Type TypeChecker::CheckStaticMember(const Expression& expression,
     CheckAccess(Visibility::Private, owner.type.name, expression.location);
     return InvalidType();
   }
-  if (const auto applied = CheckMethodApplication(owner.method_templates, expression, nullptr,
-                                                  expected, MethodAccess::Static)) {
-    return *applied;
-  }
   const auto field = owner.static_fields.find(expression.text);
   if (field != owner.static_fields.end()) {
     CheckAccess(field->second.visibility, owner.type.name, expression.location);
@@ -626,13 +611,9 @@ TypeChecker::Type TypeChecker::CheckStaticMember(const Expression& expression,
         MemberReference{.owner = std::string(owner.type.name), .member = expression.text});
     return field->second.type;
   }
-  const auto method = owner.methods.find(expression.text);
-  if (method != owner.methods.end() && method->second.storage == MemberStorage::Static) {
-    CheckAccess(method->second.visibility, method->second.member_owner, expression.location);
-    facts_.static_members.insert_or_assign(
-        &expression,
-        MemberReference{.owner = method->second.member_owner, .member = expression.text});
-    return FunctionValueType(method->second, expected);
+  if (const auto method = CheckDeclaredMethod(owner.method_templates, owner.methods, expression,
+                                              nullptr, expected, MethodAccess::Static)) {
+    return *method;
   }
   AddDiagnostic(expression.location, "class access requires a declared static member");
   return InvalidType();
@@ -660,16 +641,9 @@ TypeChecker::Type TypeChecker::CheckObjectMember(const Expression& expression,
   }
   if (object.kind == Type::Kind::Interface) {
     const auto& owner = interfaces_.at(object.name);
-    if (const auto applied = CheckMethodApplication(owner.method_templates, expression, nullptr,
-                                                    expected, MethodAccess::Instance)) {
-      return *applied;
-    }
-    const auto method = owner.methods.find(expression.text);
-    if (method != owner.methods.end()) {
-      facts_.interface_members.insert_or_assign(
-          &expression,
-          MemberReference{.owner = std::string(object.name), .member = expression.text});
-      return FunctionValueType(method->second, expected);
+    if (const auto method = CheckDeclaredMethod(owner.method_templates, owner.methods, expression,
+                                                nullptr, expected, MethodAccess::Interface)) {
+      return *method;
     }
   }
   if (object.kind != Type::Kind::Class) {
@@ -683,26 +657,11 @@ TypeChecker::Type TypeChecker::CheckObjectMember(const Expression& expression,
 TypeChecker::Type TypeChecker::CheckClassMember(const Expression& expression,
                                                 const ClassInfo& owner,
                                                 const Type* expected) {
-  if (const auto applied = CheckMethodApplication(owner.method_templates, expression, nullptr,
-                                                  expected, MethodAccess::Instance)) {
-    return *applied;
-  }
   const auto* field = owner.FindField(expression.text);
   if (field == nullptr) {
-    const auto method = owner.methods.find(expression.text);
-    if (method != owner.methods.end()) {
-      CheckAccess(method->second.visibility, method->second.member_owner, expression.location);
-      if (method->second.is_getter) {
-        InvalidateCapturedRefinements();
-        return method->second.return_type;
-      }
-      if (method->second.storage == MemberStorage::Static) {
-        AddDiagnostic(expression.location, "static method must be accessed through its class");
-      }
-      facts_.instance_members.insert_or_assign(
-          &expression,
-          MemberReference{.owner = method->second.member_owner, .member = expression.text});
-      return FunctionValueType(method->second, expected);
+    if (const auto method = CheckDeclaredMethod(owner.method_templates, owner.methods, expression,
+                                                nullptr, expected, MethodAccess::Instance)) {
+      return *method;
     }
     AddDiagnostic(expression.location, "unknown field '" + expression.text + "'");
     return InvalidType();
@@ -727,6 +686,10 @@ void TypeChecker::CheckAccess(Visibility visibility,
     AddDiagnostic(location,
                   "private member is accessible only inside class '" + std::string(owner) + "'");
   }
+}
+
+TypeChecker::Type TypeChecker::CheckMemberReceiver(const Expression& member, const Type* expected) {
+  return ResolvePrivateReceiver(member, CheckReceiverExpression(*member.object, expected));
 }
 
 TypeChecker::Type TypeChecker::ResolvePrivateReceiver(const Expression& member, Type receiver) {

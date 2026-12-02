@@ -45,11 +45,12 @@ std::optional<TypeChecker::FunctionInfo> TypeChecker::InferBuiltinMethod(const T
     return BuiltinSignature(*builtin);
   }
   if (receiver.kind == Type::Kind::ReactiveList) {
-    const auto method = ResolveReactiveListBuiltin(receiver, name, array_elements_.at(receiver.name));
+    const auto method =
+        ResolveReactiveListBuiltin(receiver, name, array_elements_.at(receiver.name));
     return method ? std::optional(method->signature) : std::nullopt;
   }
   if (receiver.kind == Type::Kind::Array) {
-    if (name == "join") {
+    if (name == kArrayJoinName) {
       return BuiltinSignature(Builtin::ArrayJoin);
     }
     if (const auto builtin = FindArrayMethod(name)) {

@@ -49,6 +49,7 @@ constexpr std::size_t kPages = 128;
 constexpr std::int64_t kPageLoopSum = 43;
 
 enum class MainResult : std::uint8_t { Integer, Printed };
+enum class CompilerLocation : std::uint8_t { Local, External };
 
 struct Workload final {
   std::string_view name;
@@ -137,8 +138,11 @@ std::expected<std::filesystem::path, std::string> PreparePath(
   return path;
 }
 
-std::expected<PreparedSession, std::string> PrepareSession(const std::filesystem::path& path,
-                                                           NativeOptimization optimization) {
+std::expected<PreparedSession, std::string> PrepareSession(
+    const std::filesystem::path& path,
+    NativeOptimization optimization,
+    CompilerLocation location = CompilerLocation::Local,
+    std::uint32_t jobs = 0) {
   const auto entry = PathText(path);
   compiler::LocalDevelopmentFiles files(entry);
   auto update = files.Capture(compiler::CompiledSourceSnapshot{});
@@ -150,7 +154,21 @@ std::expected<PreparedSession, std::string> PrepareSession(const std::filesystem
   options.compilation.debugging = native::NativeDebugging::SourceLines;
   options.compilation.tier = NativeCodeTier::Baseline;
   options.compilation.materialization = compiler::jit::Materialization::Eager;
-  auto created = compiler::DevelopmentSession::Create(files.entry(), {}, std::move(options));
+  options.compilation.jobs = jobs;
+#ifdef _WIN32
+  const auto executable = std::filesystem::current_path() / "vela.exe";
+#else
+  const auto executable = std::filesystem::current_path() / "vela";
+#endif
+  auto backend =
+      location == CompilerLocation::External
+          ? compiler::jit::Compiler::CreateExternal({.executable = executable, .cache = {}})
+          : compiler::jit::Compiler::Create();
+  if (!backend) {
+    return std::unexpected(frontend::DiagnosticsText(backend.error()));
+  }
+  auto created = compiler::DevelopmentSession::Create(files.entry(), {}, std::move(options),
+                                                      std::move(*backend));
   if (!created) {
     return std::unexpected(frontend::DiagnosticsText(created.error()));
   }
@@ -219,7 +237,11 @@ std::expected<bool, std::string> ProbeFastISel(NativeOptimization optimization) 
   return module->machine->Options.EnableFastISel != 0;
 }
 
-void Startup(benchmark::State& state, Workload workload, Policy policy) {
+void Startup(benchmark::State& state,
+             Workload workload,
+             Policy policy,
+             CompilerLocation location,
+             std::uint32_t jobs) {
   const BenchmarkDirectory directory(state);
   if (!directory.IsValid()) {
     return;
@@ -234,7 +256,7 @@ void Startup(benchmark::State& state, Workload workload, Policy policy) {
   for (auto iteration : state) {
     benchmark::DoNotOptimize(iteration);
     {
-      auto prepared = PrepareSession(*path, policy.optimization);
+      auto prepared = PrepareSession(*path, policy.optimization, location, jobs);
       state.PauseTiming();
       if (!prepared) {
         state.ResumeTiming();
@@ -311,11 +333,19 @@ int RegisterPolicies() {
   for (const auto& workload : kWorkloads) {
     for (const auto& policy : kPolicies) {
       const auto suffix = std::string(workload.name) + "/" + std::string(policy.name);
-      benchmark::RegisterBenchmark("jit_policy/startup/" + suffix, Startup, workload, policy)
+      benchmark::RegisterBenchmark("jit_policy/startup/" + suffix, Startup, workload, policy,
+                                   CompilerLocation::Local, 0U)
           ->UseRealTime();
       benchmark::RegisterBenchmark("jit_policy/steady/" + suffix, Steady, workload, policy)
           ->UseRealTime();
     }
+  }
+  for (const auto jobs : {1U, 0U}) {
+    const auto* const mode = jobs == 1 ? "serial" : "parallel";
+    benchmark::RegisterBenchmark(std::string("jit_policy/external_startup/pages128/O3/") + mode,
+                                 Startup, kWorkloads.back(), kPolicies.front(),
+                                 CompilerLocation::External, jobs)
+        ->UseRealTime();
   }
   return 0;
 }

@@ -19,6 +19,7 @@
 #include "compiler/jit/code_resources.h"
 #include "compiler/jit/code_reuse.h"
 #include "compiler/native/compile_options.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/native_roots.h"
 #include "runtime/native/native_image.h"
@@ -46,6 +47,8 @@ struct CompileOptions final {
   bool preserve_ir = false;
   native::EscapeOptimization escape = native::EscapeOptimization::Enabled;
   Materialization materialization = Materialization::Eager;
+  std::uint32_t jobs = 0;
+  native::NativeCompileProgressCallback progress = nullptr;
 };
 
 struct CompileTimings final {

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "compiler/jit/code_resources.h"
 #include "compiler/jit/code_reuse.h"
 #include "compiler/jit/compiler.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/function_symbols.h"
 #include "compiler/native/native_image_data.h"
 
@@ -34,6 +36,11 @@ class FunctionCompiler {
   virtual ~FunctionCompiler() = default;
   virtual std::expected<std::unique_ptr<llvm::MemoryBuffer>, std::string> Compile(
       std::size_t function) = 0;
+  // 批量结果按请求顺序返回；工作全部结束后才报告失败，单函数编译持有独立 LLVM 状态。
+  virtual std::expected<std::vector<std::unique_ptr<llvm::MemoryBuffer>>, std::string> CompileBatch(
+      std::span<const std::size_t> functions,
+      std::uint32_t jobs,
+      const native::NativeCompileProgressCallback& progress);
   std::vector<native::FunctionEntrySymbols> symbols;
   std::vector<FunctionCodeInputs> inputs;
 };

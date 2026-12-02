@@ -2,8 +2,6 @@
 
 #include <windows.h>  // IWYU pragma: keep
 
-#include <llvm/ExecutionEngine/Orc/CoreContainers.h>
-
 #include <minwindef.h>
 #include <winnt.h>
 
@@ -12,20 +10,17 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
 
-#include <absl/container/flat_hash_map.h>
-
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
 #include <llvm/ExecutionEngine/Orc/Core.h>
-#include <llvm/ExecutionEngine/Orc/LinkGraphLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h>
 #include <llvm/Support/Error.h>
 #include "compiler/jit/engine.h"
+#include "compiler/jit/link_resources.h"
 
 namespace vela::compiler::jit {
 namespace {
@@ -35,21 +30,17 @@ struct Registration final {
   std::vector<RUNTIME_FUNCTION> frames;
 };
 
-class CoffRegistrationPlugin final : public llvm::orc::LinkGraphLinkingLayer::Plugin {
+using PendingRegistration = std::unique_ptr<Registration>;
+using Registrations = std::vector<PendingRegistration>;
+
+class CoffRegistrationPlugin final : public LinkResources<PendingRegistration, Registrations> {
  public:
   CoffRegistrationPlugin() = default;
   CoffRegistrationPlugin(const CoffRegistrationPlugin&) = delete;
   CoffRegistrationPlugin& operator=(const CoffRegistrationPlugin&) = delete;
   CoffRegistrationPlugin(CoffRegistrationPlugin&&) = delete;
   CoffRegistrationPlugin& operator=(CoffRegistrationPlugin&&) = delete;
-  ~CoffRegistrationPlugin() override {
-    const std::scoped_lock lock(mutex_);
-    for (auto& [key, registrations] : registered_) {
-      for (auto& registration : registrations) {
-        Release(*registration);
-      }
-    }
-  }
+  ~CoffRegistrationPlugin() override { ReleaseAll(); }
 
   void modifyPassConfig(llvm::orc::MaterializationResponsibility& responsibility,
                         llvm::jitlink::LinkGraph& /*G*/,
@@ -109,25 +100,13 @@ class CoffRegistrationPlugin final : public llvm::orc::LinkGraphLinkingLayer::Pl
       }
       std::ranges::sort(registration->frames, {}, &RUNTIME_FUNCTION::BeginAddress);
     }
-    const std::scoped_lock lock(mutex_);
-    pending_.emplace(&responsibility, std::move(registration));
+    Prepare(responsibility, std::move(registration));
     return llvm::Error::success();
   }
 
-  llvm::Error notifyEmitted(llvm::orc::MaterializationResponsibility& responsibility) override {
-    llvm::Error result = llvm::Error::success();
-    if (auto error = responsibility.withResourceKeyDo(
-            [&](llvm::orc::ResourceKey key) { result = Register(responsibility, key); })) {
-      return error;
-    }
-    return result;
-  }
-
-  llvm::Error Register(llvm::orc::MaterializationResponsibility& responsibility,
-                       llvm::orc::ResourceKey key) {
-    const std::scoped_lock lock(mutex_);
-    const auto found = pending_.find(&responsibility);
-    auto& registration = *found->second;
+ private:
+  llvm::Error Register(Registrations& registered, PendingRegistration& pending) override {
+    auto& registration = *pending;
     if (!registration.frames.empty() &&
         (RtlAddFunctionTable(registration.frames.data(),
                              static_cast<DWORD>(registration.frames.size()),
@@ -136,59 +115,23 @@ class CoffRegistrationPlugin final : public llvm::orc::LinkGraphLinkingLayer::Pl
           "RtlAddFunctionTable rejected the JIT unwind table", llvm::inconvertibleErrorCode());
       return error;
     }
-    registered_.try_emplace(key).first->second.push_back(std::move(found->second));
-    pending_.erase(found);
+    registered.push_back(std::move(pending));
     return llvm::Error::success();
   }
 
-  llvm::Error notifyFailed(llvm::orc::MaterializationResponsibility& responsibility) override {
-    const std::scoped_lock lock(mutex_);
-    pending_.erase(&responsibility);
-    return llvm::Error::success();
-  }
-
-  llvm::Error notifyRemovingResources(llvm::orc::JITDylib& /*JD*/,
-                                      llvm::orc::ResourceKey key) override {
-    const std::scoped_lock lock(mutex_);
-    const auto found = registered_.find(key);
-    if (found != registered_.end()) {
-      for (auto& registration : found->second) {
-        Release(*registration);
-      }
-      registered_.erase(found);
-    }
-    return llvm::Error::success();
-  }
-
-  void notifyTransferringResources(llvm::orc::JITDylib& /*JD*/,
-                                   llvm::orc::ResourceKey destination,
-                                   llvm::orc::ResourceKey source) override {
-    if (destination == source) {
-      return;
-    }
-    const std::scoped_lock lock(mutex_);
-    const auto found = registered_.find(source);
-    if (found != registered_.end()) {
-      auto registrations = std::move(found->second);
-      registered_.erase(found);
-      auto& target = registered_.try_emplace(destination).first->second;
-      for (auto& registration : registrations) {
-        target.push_back(std::move(registration));
+  void Release(Registrations& registrations) noexcept override {
+    for (const auto& registration : registrations) {
+      if (!registration->frames.empty()) {
+        RtlDeleteFunctionTable(registration->frames.data());
       }
     }
   }
 
- private:
-  static void Release(Registration& registration) noexcept {
-    if (!registration.frames.empty()) {
-      RtlDeleteFunctionTable(registration.frames.data());
+  void Merge(Registrations& target, Registrations source) override {
+    for (auto& registration : source) {
+      target.push_back(std::move(registration));
     }
   }
-  std::mutex mutex_;
-  absl::flat_hash_map<llvm::orc::MaterializationResponsibility*, std::unique_ptr<Registration>>
-      pending_;
-  absl::flat_hash_map<llvm::orc::ResourceKey, std::vector<std::unique_ptr<Registration>>>
-      registered_;
 };
 
 }  // namespace

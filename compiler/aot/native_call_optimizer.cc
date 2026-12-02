@@ -19,6 +19,7 @@
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
+#include "compiler/aot/private_storage.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
@@ -42,10 +43,13 @@ DynamicMethods IndexDynamicMethods(const ir::Program& program) {
     if (member.kind != MemberKind::Method || receiver.kind != layout::Type::Kind::Class) {
       continue;
     }
-    const auto& callable = *program.classes[member.target].callable;
-    const auto target = callable.mode == CallableMode::VirtualMethod
-                            ? program.classes[receiver.index].dispatch_targets[callable.function]
-                            : callable.function;
+    const auto& callable = program.classes[member.target].callable;
+    if (!callable) {
+      continue;
+    }
+    const auto target = callable->mode == CallableMode::VirtualMethod
+                            ? program.classes[receiver.index].dispatch_targets[callable->function]
+                            : callable->function;
     if (target != kInvalidFunctionTarget) {
       methods.emplace(std::pair{receiver.index, std::string_view(member.name)}, target);
     }
@@ -54,9 +58,10 @@ DynamicMethods IndexDynamicMethods(const ir::Program& program) {
 }
 
 enum class DynamicStorageKind : std::uint8_t { Plan, Array };
+constexpr auto kMissingStore = std::numeric_limits<std::size_t>::max();
 
 struct PrivateCallStorage final {
-  std::vector<std::optional<std::size_t>> stores;
+  std::vector<std::size_t> stores;
   std::vector<std::size_t> removed;
 };
 
@@ -64,13 +69,11 @@ std::optional<PrivateCallStorage> CollectPrivateCallStorage(
     const ir::Function& function,
     const ir::FunctionFlow& flow,
     std::span<const std::vector<ir::OriginUse>> uses,
-    ir::RegisterId reg,
-    std::size_t call,
-    std::size_t count,
-    DynamicStorageKind kind) {
-  const auto definition = flow.values.OriginDefinition(reg);
-  if (!definition || *definition >= call ||
-      flow.graph.instruction_blocks[*definition] != flow.graph.instruction_blocks[call]) {
+    ir::OriginUse consumer,
+    DynamicStorageKind kind,
+    std::size_t count) {
+  const auto definition = flow.values.OriginDefinition(consumer.reg);
+  if (!definition) {
     return std::nullopt;
   }
   const auto& code = function.instructions;
@@ -79,46 +82,30 @@ std::optional<PrivateCallStorage> CollectPrivateCallStorage(
       (allocation.opcode != Opcode::NewArray || !std::cmp_equal(allocation.immediate, count))) {
     return std::nullopt;
   }
-  const auto origin = flow.values.origins[reg];
   PrivateCallStorage storage{
-      .stores = std::vector<std::optional<std::size_t>>(count),
-      .removed = {*definition},
+      .stores = std::vector<std::size_t>(count, kMissingStore),
+      .removed = {},
   };
-  for (const auto& use : uses[*definition]) {
-    const auto index = use.instruction;
-    if (index == call) {
-      continue;
-    }
-    if (index <= *definition || index >= call ||
-        flow.graph.instruction_blocks[index] != flow.graph.instruction_blocks[call]) {
-      return std::nullopt;
-    }
-    const auto& instruction = code[index];
-    if (instruction.opcode == Opcode::Move && flow.values.origins[instruction.dst] == origin) {
-      storage.removed.push_back(index);
-      continue;
-    }
-    if (kind != DynamicStorageKind::Array || instruction.opcode != Opcode::SetIndex ||
-        use.reg != instruction.dst || flow.values.origins[instruction.dst] != origin ||
-        flow.values.origins[instruction.rhs] == origin) {
-      return std::nullopt;
-    }
-    const auto position = flow.values.OriginDefinition(instruction.lhs);
-    if (!position || code[*position].opcode != Opcode::LoadInt) {
-      return std::nullopt;
-    }
-    const auto slot = code[*position].immediate;
-    if (slot < 0 || std::cmp_greater_equal(slot, count)) {
-      return std::nullopt;
-    }
-    auto& stored = storage.stores[static_cast<std::size_t>(slot)];
-    if (stored) {
-      return std::nullopt;
-    }
-    stored = index;
-    storage.removed.push_back(index);
-  }
-  if (std::ranges::any_of(storage.stores, [](const auto& store) { return !store; })) {
+  const auto accepted = CheckPrivateStorage(
+      function, flow, *definition, uses[*definition], consumer,
+      [&](std::size_t index) { storage.removed.push_back(index); },
+      [&](const ir::Instruction& instruction, ir::OriginUse use) {
+        if (kind != DynamicStorageKind::Array) {
+          return false;
+        }
+        const auto slot = PrivateArraySlot(function, flow.values, instruction, use.reg);
+        if (!slot || *slot < 0 || std::cmp_greater_equal(*slot, count) ||
+            flow.values.OriginDefinition(instruction.rhs) == definition) {
+          return false;
+        }
+        auto& stored = storage.stores[static_cast<std::size_t>(*slot)];
+        if (stored != kMissingStore) {
+          return false;
+        }
+        stored = use.instruction;
+        return true;
+      });
+  if (!accepted || std::ranges::contains(storage.stores, kMissingStore)) {
     return std::nullopt;
   }
   return storage;
@@ -126,6 +113,7 @@ std::optional<PrivateCallStorage> CollectPrivateCallStorage(
 
 struct DynamicMethodCall final {
   std::uint32_t target;
+  std::size_t resolution;
   PrivateCallStorage plan;
   PrivateCallStorage arguments;
   PrivateCallStorage names;
@@ -171,18 +159,20 @@ std::optional<DynamicMethodCall> BindDynamicMethodCall(
     return std::nullopt;
   }
   const auto count = signature->parameters.size();
-  auto plan =
-      CollectPrivateCallStorage(function, flow, uses, call.lhs, index, 0, DynamicStorageKind::Plan);
-  auto arguments = CollectPrivateCallStorage(function, flow, uses, call.lhs + 1, index, count,
-                                             DynamicStorageKind::Array);
-  auto names = CollectPrivateCallStorage(function, flow, uses, call.lhs + 2, index, count,
-                                         DynamicStorageKind::Array);
+  auto plan = CollectPrivateCallStorage(
+      function, flow, uses, {.instruction = index, .reg = call.lhs}, DynamicStorageKind::Plan, 0);
+  auto arguments =
+      CollectPrivateCallStorage(function, flow, uses, {.instruction = index, .reg = call.lhs + 1},
+                                DynamicStorageKind::Array, count);
+  auto names =
+      CollectPrivateCallStorage(function, flow, uses, {.instruction = index, .reg = call.lhs + 2},
+                                DynamicStorageKind::Array, count);
   if (!plan || !arguments || !names) {
     return std::nullopt;
   }
   for (std::size_t parameter = 0; parameter < count; ++parameter) {
-    const auto value = code[*arguments->stores[parameter]].rhs;
-    const auto text = flow.values.OriginDefinition(code[*names->stores[parameter]].rhs);
+    const auto value = code[arguments->stores[parameter]].rhs;
+    const auto text = flow.values.OriginDefinition(code[names->stores[parameter]].rhs);
     if (!frontend::IsSameType(function.value_types[value], callee.value_types[parameter + 1]) ||
         !text || code[*text].opcode != Opcode::LoadString ||
         !program.strings[code[*text].index].empty()) {
@@ -191,6 +181,7 @@ std::optional<DynamicMethodCall> BindDynamicMethodCall(
   }
   return DynamicMethodCall{
       .target = target,
+      .resolution = *resolve,
       .plan = std::move(*plan),
       .arguments = std::move(*arguments),
       .names = std::move(*names),
@@ -238,10 +229,10 @@ void DevirtualizeDynamicMethodCalls(ir::Function& function,
       };
     };
     // 在原求值位置保存接收者与每个参数；后续参数的副作用不能改变先前快照。
-    const auto resolve = *flow.values.OriginDefinition(call.lhs);
+    const auto resolve = bound->resolution;
     snapshot(resolve, base, code[resolve].lhs);
     for (std::size_t parameter = 0; parameter < bound->arguments.stores.size(); ++parameter) {
-      const auto store = *bound->arguments.stores[parameter];
+      const auto store = bound->arguments.stores[parameter];
       snapshot(store, base + static_cast<ir::RegisterId>(parameter + 1), code[store].rhs);
     }
     for (const auto* storage : {&bound->plan, &bound->arguments, &bound->names}) {
@@ -302,7 +293,7 @@ ir::ClassId ReturnedClosure(const ir::Program& program, const ir::Function& func
 class ClosureOrigins final {
  public:
   explicit ClosureOrigins(const ir::Program& program)
-      : program_(program),
+      : program_(&program),
         results_(program.functions.size(), kNoClass),
         receivers_(program.functions.size(), kNoClass),
         captures_(program.classes.size()) {
@@ -315,9 +306,9 @@ class ClosureOrigins final {
     }
   }
 
-  std::optional<CallableTarget> Resolve(std::size_t function,
-                                        const ir::Instruction& source,
-                                        const ir::RegisterFlow& flow) const {
+  [[nodiscard]] std::optional<CallableTarget> Resolve(std::size_t function,
+                                                      const ir::Instruction& source,
+                                                      const ir::RegisterFlow& flow) const {
     if (source.opcode == Opcode::Call) {
       return Callable(results_[source.index]);
     }
@@ -340,11 +331,11 @@ class ClosureOrigins final {
     std::vector<ir::ClassId> slots;
   };
 
-  std::optional<CallableTarget> Callable(ir::ClassId type) const {
-    return type == kNoClass ? std::nullopt : program_.classes[type].callable;
+  [[nodiscard]] std::optional<CallableTarget> Callable(ir::ClassId type) const {
+    return type == kNoClass ? std::nullopt : program_->classes[type].callable;
   }
 
-  bool HasCallableCapture(const ir::Class& type) const {
+  [[nodiscard]] static bool HasCallableCapture(const ir::Class& type) {
     return type.callable && type.callable->mode == CallableMode::Closure &&
            std::ranges::any_of(type.field_types, [](const auto& field) {
              return field.kind == TypeKind::Function && !field.nullable;
@@ -353,8 +344,8 @@ class ClosureOrigins final {
 
   void FindReceivers() {
     std::vector<std::size_t> layouts(receivers_.size());
-    for (std::size_t index = 0; index < program_.classes.size(); ++index) {
-      const auto& type = program_.classes[index];
+    for (std::size_t index = 0; index < program_->classes.size(); ++index) {
+      const auto& type = program_->classes[index];
       if (type.callable && type.callable->mode != CallableMode::VirtualMethod) {
         const auto function = type.callable->function;
         ++layouts[function];
@@ -370,9 +361,9 @@ class ClosureOrigins final {
     }
   }
 
-  ir::ClassId InitializerClosure(const ir::Function& function,
-                                 const ir::RegisterFlow& flow,
-                                 ir::RegisterId value) const {
+  [[nodiscard]] ir::ClassId InitializerClosure(const ir::Function& function,
+                                               const ir::RegisterFlow& flow,
+                                               ir::RegisterId value) const {
     const auto origin = flow.OriginDefinition(value);
     if (!origin) {
       return kNoClass;
@@ -382,7 +373,7 @@ class ClosureOrigins final {
       return results_[source.index];
     }
     if (source.opcode == Opcode::NewInstance) {
-      const auto& callable = program_.classes[source.index].callable;
+      const auto& callable = program_->classes[source.index].callable;
       if (callable && callable->mode == CallableMode::Closure) {
         return source.index;
       }
@@ -402,7 +393,7 @@ class ClosureOrigins final {
       return;
     }
     const auto block = flow.graph.instruction_blocks[index];
-    const auto& fields = program_.classes[allocation.index].field_types;
+    const auto& fields = program_->classes[allocation.index].field_types;
     const auto end = flow.graph.blocks[block].end;
     if (end - (index + 1) < fields.size()) {
       capture.state = CaptureState::Unknown;
@@ -432,7 +423,7 @@ class ClosureOrigins final {
     const auto& code = function.instructions;
     const auto is_candidate = [&](const ir::Instruction& instruction) {
       return instruction.opcode == Opcode::NewInstance &&
-             HasCallableCapture(program_.classes[instruction.index]);
+             HasCallableCapture(program_->classes[instruction.index]);
     };
     for (const auto& instruction : code) {
       if (instruction.class_index_constant) {
@@ -443,7 +434,7 @@ class ClosureOrigins final {
     if (std::ranges::none_of(code, is_candidate)) {
       return;
     }
-    const auto flow = ir::AnalyzeFunctionFlow(function, program_.functions);
+    const auto flow = ir::AnalyzeFunctionFlow(function, program_->functions);
     for (std::size_t index = 0; index < code.size(); ++index) {
       if (is_candidate(code[index])) {
         RecordCaptures(function, flow, index);
@@ -451,7 +442,7 @@ class ClosureOrigins final {
     }
   }
 
-  const ir::Program& program_;
+  const ir::Program* program_;
   std::vector<ir::ClassId> results_;
   std::vector<ir::ClassId> receivers_;
   std::vector<Captures> captures_;

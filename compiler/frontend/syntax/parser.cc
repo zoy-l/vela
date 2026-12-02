@@ -1,4 +1,5 @@
 #include "compiler/frontend/syntax/parser.h"
+#include "compiler/frontend/syntax/names.h"
 
 #include <cstddef>
 
@@ -370,10 +371,10 @@ Reactivity Parser::ReactiveDeclaration() const {
     return Reactivity::None;
   }
   const auto name = Peek().lexeme;
-  if (name == "signal") {
+  if (name == kSignalName) {
     return Reactivity::Signal;
   }
-  return name == "computed" ? Reactivity::Computed : Reactivity::None;
+  return name == kComputedName ? Reactivity::Computed : Reactivity::None;
 }
 
 std::unique_ptr<Statement> Parser::ParseStatement() {

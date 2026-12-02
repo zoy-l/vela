@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/Twine.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/Attributes.h>
@@ -63,6 +64,7 @@
 #include "compiler/native/call_loop_optimizer.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/closure_update_specializer.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/field_access.h"
 #include "compiler/native/field_loop_optimizer.h"
@@ -78,6 +80,7 @@
 #include "compiler/native/native_image_emitter.h"
 #include "compiler/native/native_roots.h"
 #include "compiler/native/native_values.h"
+#include "compiler/native/parallel_optimizer.h"
 #include "compiler/native/recursive_inliner.h"
 #include "compiler/native/repeated_field_optimizer.h"
 #include "compiler/native/root_store_optimizer.h"
@@ -85,6 +88,7 @@
 #include "compiler/native/struct_values.h"
 #include "compiler/native/target_version_emitter.h"
 #include "runtime/native/host_callback.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 
 namespace vela::compiler::native {
@@ -478,6 +482,12 @@ bool HasScalarClosureBoundary(const ir::Function& function) {
              std::span(function.value_types).first(function.parameter_count).subspan(1), IsScalar);
 }
 
+bool HasLeafEffects(const ir::Function& function, const ir::Instruction& instruction) {
+  const auto effects = ir::AnalyzeEffects(function, instruction);
+  return effects.MayCollectOnSuccess() || effects.reads_state || effects.writes_state ||
+         effects.may_suspend || effects.changes_control;
+}
+
 bool CanUseScalarCaptureLeaf(const ir::Function& function, NativeDebugging debugging) {
   if (debugging != NativeDebugging::Safepoints || !HasScalarClosureBoundary(function) ||
       !CanInlineSmallFunction(function)) {
@@ -494,26 +504,31 @@ bool CanUseScalarCaptureLeaf(const ir::Function& function, NativeDebugging debug
     if (instruction.opcode == Opcode::GetField) {
       const auto& result = function.value_types[instruction.dst];
       const auto& receiver = function.value_types[instruction.lhs];
-      return !instruction.field_declaration &&
-             ((instruction.lhs == 0 && (IsCaptureCell(result) || IsScalar(result))) ||
-              (IsCaptureCell(receiver) && instruction.index == 0 && IsScalar(result)));
+      const auto capture = instruction.lhs == 0 && (IsCaptureCell(result) || IsScalar(result));
+      const auto cell = IsCaptureCell(receiver) && instruction.index == 0 && IsScalar(result);
+      return !instruction.field_declaration && (capture || cell);
     }
     if (instruction.opcode == Opcode::SetField) {
       return !instruction.field_declaration && instruction.index == 0 &&
              IsCaptureCell(function.value_types[instruction.dst]) &&
              IsScalar(function.value_types[instruction.lhs]);
     }
-    const auto effects = ir::AnalyzeEffects(function, instruction);
-    return !effects.MayCollectOnSuccess() && !effects.reads_state && !effects.writes_state &&
-           !effects.may_suspend && !effects.changes_control;
+    return !HasLeafEffects(function, instruction);
   });
 }
 
-bool CanUseBorrowedValueLeaf(const EscapePlan& plan, NativeDebugging debugging) {
+bool CanUseBorrowedLeaf(const EscapePlan& plan, NativeDebugging debugging) {
   const auto& function = plan.function.get();
+  if (debugging != NativeDebugging::Safepoints) {
+    return false;
+  }
+  if (PlanNonrecursiveLeaf(function, debugging) == LeafKind::Bounded) {
+    return true;
+  }
+  const auto scalar_capture = HasScalarClosureBoundary(function);
   const auto& result = function.return_type;
-  if (debugging != NativeDebugging::Safepoints || result.value_layout == nullptr ||
-      ManagedSlotCount(result) != 0 || !CanInlineSmallFunction(function)) {
+  const auto value_result = result.value_layout != nullptr && ManagedSlotCount(result) == 0;
+  if ((!scalar_capture && !value_result) || !CanInlineSmallFunction(function)) {
     return false;
   }
   return std::ranges::all_of(function.instructions, [&](const auto& instruction) {
@@ -526,13 +541,11 @@ bool CanUseBorrowedValueLeaf(const EscapePlan& plan, NativeDebugging debugging) 
     }
     // 借用字段是调用者的位置；叶调用期间只允许标量写入，保持调用者的引用根有效。
     if (instruction.opcode == Opcode::Move &&
-        std::ranges::find(plan.borrowed_fields, instruction.dst) != plan.borrowed_fields.end() &&
+        plan.borrowed_field_slots.at(instruction.dst).has_value() &&
         ManagedSlotCount(function.value_types[instruction.dst]) != 0) {
       return false;
     }
-    const auto effects = ir::AnalyzeEffects(function, instruction);
-    return !effects.MayCollectOnSuccess() && !effects.reads_state && !effects.writes_state &&
-           !effects.may_suspend && !effects.changes_control;
+    return !HasLeafEffects(function, instruction);
   });
 }
 
@@ -550,8 +563,8 @@ std::optional<std::uint32_t> FindForwardingClosureCall(const ir::Function& funct
     switch (instruction.opcode) {
       case Opcode::GetField: {
         const auto& type = function.value_types[instruction.dst];
-        if (instruction.lhs != 0 || instruction.field_declaration ||
-            !(IsScalar(type) || (type.kind == Kind::Function && !type.nullable))) {
+        const auto supported = IsScalar(type) || (type.kind == Kind::Function && !type.nullable);
+        if (instruction.lhs != 0 || instruction.field_declaration || !supported) {
           return std::nullopt;
         }
         break;
@@ -926,6 +939,45 @@ void SetLinkedEntrySections(const llvm::Module& module,
   }
 }
 
+void DeclareBorrowedEntries(llvm::Module& module,
+                            const ir::Function& function,
+                            std::string_view borrowed_name,
+                            const BorrowedFunction& borrow,
+                            NativeDebugging debugging,
+                            GeneratedFunction& baseline,
+                            GeneratedFunction& current) {
+  auto* type = baseline.body->getFunctionType();
+  std::vector<llvm::Type*> parameters(type->param_begin(), type->param_end());
+  const LeafEntryLayout layout(function.parameter_count);
+  parameters.insert(parameters.begin() + layout.depth, llvm::Type::getInt64Ty(module.getContext()));
+  auto* borrowed_type = llvm::FunctionType::get(type->getReturnType(), parameters, false);
+  baseline.borrowed = llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
+                                             borrowed_name, module);
+  current.borrowed = baseline.borrowed;
+  if (CanUseBorrowedLeaf(borrow.plan, debugging)) {
+    baseline.borrowed_leaf =
+        llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
+                               llvm::Twine(borrowed_name) + "_leaf", module);
+    baseline.borrowed_leaf->addFnAttr(llvm::Attribute::AlwaysInline);
+    current.borrowed_leaf = baseline.borrowed_leaf;
+  }
+}
+
+void SetEntryContracts(llvm::Function& baseline,
+                       const GeneratedFunction& current,
+                       const ir::Function& function) {
+  SetTypedArguments(baseline, function);
+  for (const auto& entry : kNativeEntryProperties) {
+    if (!entry.typed_call) {
+      continue;
+    }
+    auto* typed = current.*entry.body;
+    if (typed != nullptr && typed != &baseline) {
+      SetTypedArguments(*typed, function);
+    }
+  }
+}
+
 std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
     llvm::Module& module,
     const ir::Program& program,
@@ -1017,36 +1069,11 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
       current.scalar_field_body->addFnAttr(llvm::Attribute::AlwaysInline);
     }
     if (const auto& borrow = borrows[index]) {
-      auto* type = *body_type;
-      std::vector<llvm::Type*> parameters(type->param_begin(), type->param_end());
-      const LeafEntryLayout layout(function.parameter_count);
-      parameters.insert(parameters.begin() + layout.depth,
-                        llvm::Type::getInt64Ty(module.getContext()));
-      auto* borrowed_type = llvm::FunctionType::get(type->getReturnType(), parameters, false);
-      baseline.borrowed = llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
-                                                 symbol(FunctionRole::Borrowed), module);
-      const auto& borrowed_source = borrow->plan.function.get();
-      if (PlanNonrecursiveLeaf(borrowed_source, debugging) == LeafKind::Bounded ||
-          CanUseScalarCaptureLeaf(function, debugging) ||
-          CanUseBorrowedValueLeaf(borrow->plan, debugging)) {
-        baseline.borrowed_leaf =
-            llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
-                                   symbol(FunctionRole::Borrowed) + "_leaf", module);
-        baseline.borrowed_leaf->addFnAttr(llvm::Attribute::AlwaysInline);
-        current.borrowed_leaf = baseline.borrowed_leaf;
-      }
+      DeclareBorrowedEntries(module, function, symbol(FunctionRole::Borrowed), *borrow, debugging,
+                             baseline, current);
       borrowable.at(index) = borrow->layout;
-      current.borrowed = baseline.borrowed;
     }
-    const std::array typed_entries{
-        body,
-        current.body,
-        current.leaf,
-        baseline.borrowed,
-        baseline.borrowed_leaf,
-        current.scalar_field_body,
-    };
-    SetTypedArguments(typed_entries, function);
+    SetEntryContracts(*baseline.body, current, function);
     generated[index] = baseline;
     optimized[index] = current;
   }
@@ -1113,39 +1140,16 @@ std::vector<std::string> FunctionSymbols(const GeneratedFunction& baseline,
                                          const GeneratedFunction& optimized,
                                          const GeneratedFunction* specialized) {
   std::vector<std::string> symbols;
-  const std::array functions{
-      baseline.body,
-      baseline.entry,
-      baseline.nullary_entry,
-      baseline.reflection_entry,
-      baseline.resume,
-      baseline.recovery,
-      baseline.resume_recovery,
-      baseline.borrowed,
-      baseline.borrowed_leaf,
-      optimized.body,
-      optimized.scalar_field_body,
-      optimized.resume,
-      optimized.leaf,
-      optimized.leaf_guard,
-      optimized.host_leaf,
-      optimized.host_guard,
-      optimized.host_entry,
-      optimized.host_wide_entry,
-      optimized.host_entry_selector,
-      optimized.integer_callback,
-      specialized == nullptr ? nullptr : specialized->body,
-      specialized == nullptr ? nullptr : specialized->leaf,
-      specialized == nullptr ? nullptr : specialized->leaf_guard,
-  };
-  for (const auto* function : functions) {
-    if (function == nullptr) {
-      continue;
-    }
-    const auto name = function->getName().str();
+  const auto append = [&](const llvm::Function& function) {
+    const auto name = function.getName().str();
     if (std::ranges::find(symbols, name) == symbols.end()) {
       symbols.push_back(name);
     }
+  };
+  VisitGeneratedEntries(baseline, GeneratedEntryUse::Baseline, append);
+  VisitGeneratedEntries(optimized, GeneratedEntryUse::Optimized, append);
+  if (specialized != nullptr) {
+    VisitGeneratedEntries(*specialized, GeneratedEntryUse::Specialized, append);
   }
   return symbols;
 }
@@ -1230,13 +1234,10 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
     emitted = std::move(optimized_metrics);
   }
   const auto function_index = static_cast<std::uint32_t>(index);
-  EmitWrapper(module, program, function_index, target, image, placement,
-              NativeEntryContract::External);
-  EmitWrapper(module, program, function_index, target, image, placement,
-              NativeEntryContract::Reflection);
+  EmitWrapper(module, program, function_index, target, placement, NativeEntryContract::External);
+  EmitWrapper(module, program, function_index, target, placement, NativeEntryContract::Reflection);
   if (target.nullary_entry != nullptr) {
-    EmitWrapper(module, program, function_index, target, image, placement,
-                NativeEntryContract::Nullary);
+    EmitWrapper(module, program, function_index, target, placement, NativeEntryContract::Nullary);
   }
   return emitted;
 }
@@ -1717,7 +1718,35 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   return output;
 }
 
-std::expected<void, std::string> Finalize(NativeModule& generated) {
+namespace {
+
+std::expected<void, std::string> OptimizeReleasePartitions(
+    NativeModule& generated,
+    std::uint32_t jobs,
+    const NativeCompileProgressCallback& progress) {
+  generated.machine->setOptLevel(llvm::CodeGenOptLevel::Aggressive);
+  const CpuProfile cpu{
+      .name = generated.machine->getTargetCPU().str(),
+      .features = generated.machine->getTargetFeatureString().str(),
+  };
+  return OptimizeModulePartitions(
+      generated.module, jobs,
+      [&](llvm::Module& partition) -> std::expected<void, std::string> {
+        auto target = CreateTarget(generated.placement, generated.optimization, cpu);
+        if (!target) {
+          return std::unexpected(std::move(target.error()));
+        }
+        Optimize(partition, **target, generated.mode, generated.placement);
+        return {};
+      },
+      progress);
+}
+
+}  // namespace
+
+std::expected<void, std::string> Finalize(NativeModule& generated,
+                                          std::uint32_t jobs,
+                                          const NativeCompileProgressCallback& progress) {
   auto& module = *generated.module;
   std::string verification;
   llvm::raw_string_ostream verifier(verification);
@@ -1732,11 +1761,27 @@ std::expected<void, std::string> Finalize(NativeModule& generated) {
     EmitTargetVersions(module, generated.target_functions, generated.function_symbols);
     generated.target_functions.clear();
     if (generated.placement == NativeCodePlacement::Linked) {
+      // 先折叠 Vela 的强制内联入口，再按最终调用位置约束运行时主体的复制量。
+      llvm::legacy::PassManager entries;
+      entries.add(llvm::createAlwaysInlinerLegacyPass());
+      entries.run(module);
       if (auto imported = ImportRuntimeHelpers(module); !imported) {
         return std::unexpected(std::move(imported.error()));
       }
+      BoundRuntimeHelperInlining(module);
+      // 在分区前完成预算内的强制内联，让各分区直接保有热循环及运行时主体的完整 IR。
+      llvm::legacy::PassManager helpers;
+      helpers.add(llvm::createAlwaysInlinerLegacyPass());
+      helpers.run(module);
     }
-    Optimize(module, *generated.machine, generated.mode, generated.placement);
+    if (jobs != 1) {
+      const auto optimized = OptimizeReleasePartitions(generated, jobs, progress);
+      if (!optimized) {
+        return optimized;
+      }
+    } else {
+      Optimize(module, *generated.machine, generated.mode, generated.placement);
+    }
   } else if (generated.optimization == NativeOptimization::Baseline) {
     // 基线只整理本函数的 SSA 和控制流，不做模块内联、向量化或推测性特化。
     llvm::LoopAnalysisManager loops;
@@ -1758,7 +1803,7 @@ std::expected<void, std::string> Finalize(NativeModule& generated) {
       canonicalization.run(function, functions);
     }
   }
-  if (llvm::verifyModule(module, &verifier)) {
+  if (llvm::verifyModule(*generated.module, &verifier)) {
     return std::unexpected(verification);
   }
   return {};

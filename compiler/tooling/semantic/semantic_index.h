@@ -121,6 +121,7 @@ struct ArgumentCompletionQuery final {
 };
 
 // 使用生产 lexer 定位当前调用，并仅修复查询快照中的实参和末尾分隔符。
+// 调用方已经确认光标位于代码中；字符串插值内的代码由生产 lexer 区分。
 [[nodiscard]] std::optional<ArgumentCompletionQuery> PrepareArgumentCompletion(
     const frontend::SourceSnapshot& snapshot,
     std::size_t offset);
@@ -139,7 +140,8 @@ class SemanticIndex final {
   SemanticIndex(std::string_view path,
                 frontend::ModuleCache& modules,
                 std::span<const frontend::SourceInput> overlays,
-                compiler::SourceConfigurationCache* configurations = nullptr);
+                compiler::SourceConfigurationCache* configurations = nullptr,
+                frontend::SourceLoadMode mode = frontend::SourceLoadMode::Editor);
   [[nodiscard]] std::vector<Completion> Complete(std::size_t offset) const;
   [[nodiscard]] std::optional<Definition> FindDefinition(std::size_t offset,
                                                          PositionEncoding encoding) const;
@@ -177,7 +179,8 @@ class SemanticIndex final {
   static LoadedProgram Load(std::string_view path,
                             frontend::ModuleCache& modules,
                             std::span<const frontend::SourceInput> overlays,
-                            compiler::SourceConfigurationCache* configurations);
+                            compiler::SourceConfigurationCache* configurations,
+                            frontend::SourceLoadMode mode = frontend::SourceLoadMode::Editor);
   using Key = std::pair<std::uint32_t, std::size_t>;
   Definition LocationFor(Key key, std::size_t length, PositionEncoding encoding) const;
   struct Source final {
@@ -364,7 +367,7 @@ class SemanticIndex final {
   bool has_load_errors_ = false;
   std::vector<Source> sources_;
   absl::flat_hash_map<std::string, std::uint32_t> source_ids_;
-  absl::flat_hash_map<std::string, std::string> resolutions_;
+  absl::flat_hash_set<std::string> resolved_paths_;
   std::vector<Symbol> symbols_;
   absl::flat_hash_map<Key, std::size_t> declarations_;
   absl::flat_hash_map<Key, Reference> references_;

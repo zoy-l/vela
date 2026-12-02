@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -15,6 +16,10 @@ struct Provenance final {
   bool initialized = false;
   bool operator==(const Provenance&) const = default;
 };
+// 只用于分析已证明 objects 含有单个分配标记的位置。
+inline std::size_t SingleObjectIndex(const Provenance& value) {
+  return static_cast<std::size_t>(std::countr_zero(value.objects));
+}
 using State = std::vector<Provenance>;
 struct BlockState final {
   State values;
@@ -29,16 +34,20 @@ std::optional<std::size_t> ScalarObject(const EscapePlan& plan, const Provenance
 std::optional<std::size_t> VirtualReceiver(const EscapePlan& plan,
                                            const ir::Instruction& instruction,
                                            const State& values);
-bool MatchesType(const ir::Program& program,
-                 const AllocationSite& allocation,
-                 std::uint32_t type_index);
+std::optional<bool> TestVirtualType(const ir::Program& program,
+                                    const AllocationSite& allocation,
+                                    std::uint32_t type_index);
 bool NeedsHeap(const EscapePlan& plan,
                const ir::Program& program,
                const ir::Instruction& instruction,
                const State& values);
-std::optional<std::size_t> BorrowedReceiver(const EscapePlan& plan,
-                                            const ir::Instruction& instruction,
-                                            const State& values);
+struct BorrowedObject final {
+  std::size_t allocation;
+  const BorrowedLayout* layout;
+};
+std::optional<BorrowedObject> BorrowedReceiver(const EscapePlan& plan,
+                                               const ir::Instruction& instruction,
+                                               const State& values);
 void Transfer(const ir::Instruction& instruction,
               const ir::RegisterAccess& access,
               std::optional<std::size_t> allocation,

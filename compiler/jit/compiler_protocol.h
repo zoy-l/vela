@@ -19,16 +19,23 @@
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/ir/ir.h"
 #include "compiler/jit/code_inputs.h"
+#include "compiler/jit/compiler.h"
 #include "compiler/jit/function_compiler.h"
 #include "compiler/native/function_symbols.h"
 
 namespace vela::compiler::jit {
 
-enum class CompilerMessage : std::uint8_t { Response, FilesChanged, SourceProgress };
+enum class CompilerMessage : std::uint8_t {
+  Response,
+  FilesChanged,
+  SourceProgress,
+  NativeProgress,
+};
 
 enum class CompilerCommand : std::uint8_t {
   Prepare,
   Compile,
+  CompileBatch,
   Release,
   CreateSources,
   PrepareSources,
@@ -45,6 +52,8 @@ enum class CompilerCommand : std::uint8_t {
 };
 
 BinaryWriter CompilerRequest(CompilerCommand command, std::uint64_t resource_id);
+void EncodeCompileModes(BinaryWriter& writer, const CompileOptions& options);
+std::expected<CompileOptions, std::string> DecodeCompileModes(BinaryReader& reader);
 
 struct SourcePreparationRequest final {
   std::uint64_t committed = 0;

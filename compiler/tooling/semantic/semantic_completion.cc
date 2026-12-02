@@ -19,6 +19,7 @@
 #include "compiler/frontend/builtins/builtins.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/syntax/lexer.h"
+#include "compiler/frontend/syntax/names.h"
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
@@ -106,9 +107,9 @@ void AddArrayElementMethods(std::vector<Completion>& result,
         .documentation = {},
     });
   }
-  if (std::string_view("join").starts_with(prefix) && frontend::CanFormatString(element)) {
+  if (frontend::kArrayJoinName.starts_with(prefix) && frontend::CanFormatString(element)) {
     result.push_back({
-        .label = "join",
+        .label = std::string(frontend::kArrayJoinName),
         .detail = BuiltinDetail(frontend::BuiltinSignature(Builtin::ArrayJoin)),
         .kind = CompletionKind::Method,
         .documentation = {},
@@ -450,7 +451,7 @@ std::vector<Completion> SemanticIndex::ScopeCompletions(std::size_t offset,
   for (auto& [name, completion] : selected) {
     result.push_back(std::move(completion));
   }
-  for (const std::string_view keyword : {"signal", "computed"}) {
+  for (const std::string_view keyword : {frontend::kSignalName, frontend::kComputedName}) {
     if (keyword.starts_with(prefix) && !selected.contains(keyword)) {
       result.push_back({
           .label = std::string(keyword),

@@ -40,6 +40,7 @@
 #include "compiler/ir/ir.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/code_generator.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/field_access.h"
 #include "compiler/native/native_roots.h"
@@ -190,12 +191,20 @@ std::expected<NativeArtifact, frontend::Diagnostics> Compile(ir::Program program
   }
   using Clock = std::chrono::steady_clock;
   NativeCompileTimings timings;
+  const auto report = [&](native::NativeCompilePhase phase, std::uint32_t completed = 0,
+                          std::chrono::nanoseconds elapsed = {}) {
+    if (options.progress) {
+      options.progress({.phase = phase, .completed = completed, .elapsed = elapsed});
+    }
+  };
+  report(native::NativeCompilePhase::Preparation);
   const auto preparing = Clock::now();
   const auto prepared = PrepareNativeProgram(program, options);
   timings.preparation = Clock::now() - preparing;
   if (!prepared) {
     return diagnostic(prepared.error());
   }
+  report(native::NativeCompilePhase::Preparation, 1, timings.preparation);
   const auto main = *prepared;
   std::vector<NativeExport> exports;
   for (std::size_t index = 0; index < program.functions.size(); ++index) {
@@ -208,6 +217,7 @@ std::expected<NativeArtifact, frontend::Diagnostics> Compile(ir::Program program
       });
     }
   }
+  report(native::NativeCompilePhase::Generation);
   const auto generating = Clock::now();
   const auto calls = native::PlanNativeCalls(program, NativeCodeTier::Baseline);
   const auto fields = native::FindFieldTargets(program);
@@ -218,32 +228,40 @@ std::expected<NativeArtifact, frontend::Diagnostics> Compile(ir::Program program
     return std::unexpected(std::move(generated.error()));
   }
   timings.generation = Clock::now() - generating;
-  auto& module = *generated->module;
+  report(native::NativeCompilePhase::Generation, 1, timings.generation);
+  auto& initial_module = *generated->module;
   auto& machine = *generated->machine;
-  auto export_interface = EmitNativeExports(
-      module, program, exports, *module.getFunction(generated->image_symbol), options.module_name);
+  auto export_interface =
+      EmitNativeExports(initial_module, program, exports,
+                        *initial_module.getFunction(generated->image_symbol), options.module_name);
   if (!export_interface) {
     return diagnostic(export_interface.error());
   }
   if (main) {
-    EmitMain(module, *module.getFunction(generated->image_symbol), *main);
+    EmitMain(initial_module, *initial_module.getFunction(generated->image_symbol), *main);
   }
+  report(native::NativeCompilePhase::Optimization);
   const auto optimizing = Clock::now();
-  if (const auto finalized = native::Finalize(*generated); !finalized) {
+  if (const auto finalized = native::Finalize(*generated, options.jobs, options.progress);
+      !finalized) {
     return diagnostic(finalized.error());
   }
   timings.optimization = Clock::now() - optimizing;
+  report(native::NativeCompilePhase::Optimization, 1, timings.optimization);
   std::string llvm_ir;
+  auto& module = *generated->module;
   if (options.preserve_ir) {
     llvm::raw_string_ostream ir_output(llvm_ir);
     module.print(ir_output, nullptr);
   }
+  report(native::NativeCompilePhase::Emission);
   const auto emitting = Clock::now();
   auto object = native::EmitObject(*generated);
   timings.emission = Clock::now() - emitting;
   if (!object) {
     return diagnostic(object.error());
   }
+  report(native::NativeCompilePhase::Emission, 1, timings.emission);
   const auto buffer = (*object)->getBuffer();
   const auto bytes = std::as_bytes(std::span(buffer.data(), buffer.size()));
   return NativeArtifact{

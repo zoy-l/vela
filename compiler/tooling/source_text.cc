@@ -117,15 +117,19 @@ TextPosition SourceLineIndex::PositionAt(std::string_view text,
   return {.line = line, .character = character};
 }
 
-TextPosition SourceLineIndex::PositionAt(std::string_view text,
-                                         SourceLocation location,
-                                         PositionEncoding encoding) const {
+std::size_t SourceLineIndex::LocationOffset(std::string_view text, SourceLocation location) const {
   const auto& lines = *lines_;
   const auto line = std::min(static_cast<std::size_t>(location.line - 1), lines.size() - 1);
   const auto begin = lines.at(line);
   const auto bytes =
       std::min(static_cast<std::size_t>(location.column - 1), LineEnd(text, line) - begin);
-  return PositionAt(text, begin + bytes, encoding);
+  return Utf8Boundary(text, begin + bytes, begin);
+}
+
+TextPosition SourceLineIndex::PositionAt(std::string_view text,
+                                         SourceLocation location,
+                                         PositionEncoding encoding) const {
+  return PositionAt(text, LocationOffset(text, location), encoding);
 }
 
 TextRange SourceLineIndex::RangeAt(std::string_view text,
@@ -147,9 +151,7 @@ TextRange SourceLineIndex::RangeAt(std::string_view text,
                                    SourceLocation location,
                                    std::size_t length,
                                    PositionEncoding encoding) const {
-  const auto start = PositionAt(text, location, PositionEncoding::Utf8);
-  const auto offset = *OffsetAt(text, start, PositionEncoding::Utf8);
-  return RangeAt(text, offset, length, encoding);
+  return RangeAt(text, LocationOffset(text, location), length, encoding);
 }
 
 TextPosition SourceText::PositionAt(std::size_t offset, PositionEncoding encoding) const {

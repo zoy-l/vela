@@ -428,9 +428,10 @@ extern "C" std::uint8_t vela_native_v1_numeric_parse(std::uint32_t operation,
 }
 
 extern "C" HeapObject* vela_native_v1_integer_future(NativeExecution* execution,
-                                                     std::uint32_t type,
+                                                     NativeFutureTypeIndex type,
                                                      std::int64_t integer) noexcept {
-  const auto* signature = execution->instance().layouts().types[type].signature;
+  const auto index = static_cast<std::uint32_t>(type);
+  const auto* signature = execution->instance().layouts().types[index].signature;
   return execution->isolate().heap().AllocateIntegerFuture(integer, signature);
 }
 

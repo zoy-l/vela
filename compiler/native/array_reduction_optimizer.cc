@@ -98,7 +98,7 @@ struct ArrayReduction final {
   }
 };
 
-using ArrayLengths = llvm::DenseMap<llvm::Value*, llvm::SmallVector<llvm::LoadInst*, 2>>;
+using ArrayLengths = llvm::DenseMap<const llvm::Value*, llvm::SmallVector<llvm::LoadInst*, 2>>;
 
 std::optional<ArrayReduction> MatchReductionPhis(ArrayReduction reduction) {
   auto& loop = *reduction.loop;
@@ -831,15 +831,7 @@ class ArrayReductionPass : public llvm::PassInfoMixin<ArrayReductionPass> {
     ArrayLengths lengths;
     for (auto& instruction : llvm::instructions(function)) {
       auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
-      if (load == nullptr || !load->isSimple() ||
-          !load->getType()->isIntegerTy(std::numeric_limits<std::uint32_t>::digits) ||
-          !HasStorageTag(*load, MemoryRegion::HeapHeader)) {
-        continue;
-      }
-      std::int64_t offset = 0;
-      auto* owner = llvm::GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset,
-                                                           function.getParent()->getDataLayout());
-      if (std::cmp_equal(offset, runtime::NativeMemoryLayout::kObjectLength)) {
+      if (const auto* owner = load == nullptr ? nullptr : ArrayLengthOwner(*load)) {
         lengths[owner].push_back(load);
       }
     }

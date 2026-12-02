@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -59,13 +58,9 @@ struct HostEntryLayout final {
   unsigned return_position;
 };
 
-// 只追踪单定义和 Move 链；返回的字符串常量由实例保根，不依赖函数栈根槽。
-std::vector<std::optional<std::uint32_t>> FindStringConstants(
-    const ir::Function& function,
-    std::span<const ir::Function> functions);
-
 bool IsScalar(const SourceType& type);
 bool IsReferenceKind(Kind kind);
+bool IsRequiredReference(const SourceType& type);
 bool HasValidity(const SourceType& type);
 runtime::NativeFunction::Intrinsic FindMathIntrinsic(const ir::Function& function,
                                                      const layout::Program& layouts);
@@ -92,6 +87,8 @@ struct NativeObjectFields final {
 };
 // 只接受普通脚本实例；不接受宿主对象或 native callable 环境，地址不跨安全点借用。
 NativeObjectFields LoadObjectFields(Builder& builder, llvm::Value* object, NativeProgramMode mode);
+NativeObjectFields LoadInlineObjectFieldStorage(Builder& builder, llvm::Value* object);
+llvm::LoadInst* LoadInlineObjectFieldCount(Builder& builder, llvm::Value* object);
 llvm::LoadInst* LoadInstanceStorage(Builder& builder, llvm::Value* object);
 llvm::LoadInst* LoadInstanceUnready(Builder& builder, llvm::Value* storage);
 llvm::LoadInst* LoadObjectFieldOffset(Builder& builder, llvm::Value* object);
@@ -105,7 +102,7 @@ llvm::Value* MakeOptional(Builder& builder,
 void MarkInvariant(llvm::LoadInst& load);
 // 托管分配返回新对象或空指针，不与调用者仍存活的对象别名。
 void MarkHeapAllocation(llvm::Function& function);
-void SetTypedArguments(std::span<llvm::Function* const> entries, const ir::Function& source);
+void SetTypedArguments(llvm::Function& entry, const ir::Function& source);
 struct NativeStackReservation final {
   std::size_t additional_frames = 0;
   std::uint64_t bytes = 0;
@@ -155,7 +152,6 @@ void EmitWrapper(llvm::Module& module,
                  const ir::Program& program,
                  std::uint32_t function_index,
                  const GeneratedFunction& function,
-                 llvm::Constant* image,
                  NativeCodePlacement placement,
                  NativeEntryContract contract);
 // 仅供完整 schema 校验后的 JSON 物化调用；保留原构造工厂的全部副作用与失败边。

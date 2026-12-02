@@ -1,7 +1,8 @@
+#include "compiler/ir/ir.h"
 #include "compiler/native/function_emitter.h"
 
 #include <llvm/IR/BasicBlock.h>
-#include <llvm/IR/Constants.h>
+#include <llvm/IR/Constant.h>
 #include <llvm/IR/Instructions.h>
 
 #include "compiler/frontend/typing/type_names.h"
@@ -13,8 +14,7 @@ namespace vela::compiler::native {
 
 void FunctionEmitter::EmitArrayIncludes(const ir::Instruction& instruction) {
   using runtime::NativeMemoryLayout;
-  auto* array = Reference(instruction.lhs);
-  CheckReference(array);
+  auto* array = CheckedReference(instruction.lhs);
   // IR 证明 receiver 的元素契约与查询值完全相同；只读取其已有物理表示。
   const auto& element = source_.value_types[instruction.lhs + 1];
   auto* searched = Load(instruction.lhs + 1);

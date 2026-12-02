@@ -448,31 +448,17 @@ void MockGenerator::DefaultNames(const frontend::Expression* expression,
   for (const auto& type : expression->type_arguments) {
     DefaultNames(type, edits);
   }
-  for (const auto* operand : frontend::ExpressionOperands(*expression)) {
-    DefaultNames(operand, edits);
-  }
-  for (const auto& element : expression->elements) {
-    DefaultNames(element.get(), edits);
-  }
-  for (const auto& entry : expression->entries) {
-    DefaultNames(entry.key.get(), edits);
-    DefaultNames(entry.value.get(), edits);
-  }
-  for (const auto& argument : expression->arguments) {
-    DefaultNames(argument.value.get(), edits);
-  }
-  for (const auto& arm : expression->arms) {
-    DefaultNames(arm.pattern.get(), edits);
-    DefaultNames(arm.value.get(), edits);
-  }
+  frontend::VisitExpressionChildren(
+      *expression, [&](const frontend::Expression* child) { DefaultNames(child, edits); });
   if (expression->function) {
     const auto& function = *expression->function;
     DefaultNames(function.return_type, edits);
     for (const auto& parameter : function.parameters) {
       DefaultNames(parameter.type, edits);
-      DefaultNames(parameter.initializer.get(), edits);
     }
-    DefaultNames(function.body.get(), edits);
+    frontend::VisitFunctionChildren(
+        function, [&](const frontend::Expression* child) { DefaultNames(child, edits); },
+        [&](const frontend::Statement* child) { DefaultNames(child, edits); });
   }
 }
 
@@ -481,32 +467,11 @@ void MockGenerator::DefaultNames(const frontend::Statement* statement, DefaultRe
     return;
   }
   DefaultNames(statement->type, edits);
-  for (const auto* expression : {
-           statement->expression.get(),
-           statement->condition.get(),
-           statement->increment.get(),
-           statement->iterable.get(),
-       }) {
-    DefaultNames(expression, edits);
-  }
-  for (const auto* child : {
-           statement->initializer.get(),
-           statement->then_branch.get(),
-           statement->else_branch.get(),
-           statement->finally_branch.get(),
-       }) {
-    DefaultNames(child, edits);
-  }
-  for (const auto& child : statement->statements) {
-    DefaultNames(child.get(), edits);
-  }
-  for (const auto& branch : statement->cases) {
-    DefaultNames(branch.label.get(), edits);
-    DefaultNames(branch.body.get(), edits);
-  }
+  frontend::VisitStatementChildren(
+      *statement, [&](const frontend::Expression* child) { DefaultNames(child, edits); },
+      [&](const frontend::Statement* child) { DefaultNames(child, edits); });
   for (const auto& caught : statement->catches) {
     DefaultNames(caught.type, edits);
-    DefaultNames(caught.body.get(), edits);
   }
 }
 

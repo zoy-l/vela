@@ -35,6 +35,7 @@
 #include "compiler/jit/compiler_protocol.h"
 #include "compiler/jit/test_support.h"
 #include "compiler/native/compile_options.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/test_support/development_test_support.h"
 #include "runtime/async/future.h"
 #include "runtime/isolate/isolate.h"
@@ -55,6 +56,48 @@ class ExternalCompilerTest : public vela::test::DirectoryTest {
 #endif
   }
 };
+
+TEST_F(ExternalCompilerTest, EagerBatchesReportEveryFunctionAndReuseAnUnchangedImage) {
+  SourceSession source("main.vela");
+  constexpr std::size_t kFunctions = 32;
+  constexpr std::size_t kFirstValue = 5;
+  std::string text = "export func answer(): int { return value31() + value0(); }\n";
+  for (std::size_t index = 0; index < kFunctions; ++index) {
+    text.append("func value")
+        .append(std::to_string(index))
+        .append("(): int { return ")
+        .append(std::to_string(index + kFirstValue))
+        .append("; }\n");
+  }
+  const auto prepared = test::PrepareText(source, std::move(text));
+  ASSERT_TRUE(prepared);
+  auto compiler = Compiler::CreateExternal({.executable = Executable(), .cache = directory()});
+  ASSERT_TRUE(compiler) << frontend::DiagnosticsText(compiler.error());
+  CodeReuseCache reuse;
+  std::uint32_t completed = 0;
+  CompileOptions options;
+  options.jobs = 4;
+  options.progress = [&](const native::NativeCompileProgress& event) {
+    if (event.phase == native::NativeCompilePhase::Functions && event.completed != 0) {
+      EXPECT_EQ(event.completed, ++completed);
+      EXPECT_EQ(event.total, kFunctions + 1);
+    }
+  };
+  auto first = (*compiler)->Compile(*prepared->snapshot().program, options, &reuse);
+  ASSERT_TRUE(first) << frontend::DiagnosticsText(first.error());
+  EXPECT_EQ(completed, kFunctions + 1);
+  EXPECT_EQ(first->compiled_functions, kFunctions + 1);
+  auto second = (*compiler)->Compile(*prepared->snapshot().program, options, &reuse);
+  ASSERT_TRUE(second) << frontend::DiagnosticsText(second.error());
+  EXPECT_EQ(second->compiled_functions, 0U);
+  EXPECT_EQ(completed, kFunctions + 1);
+  compiler->reset();
+  runtime::Isolate isolate;
+  ASSERT_TRUE(test::PublishImage(isolate, second->image));
+  const auto answer = isolate.native_dispatch().FindEntry("main.vela", "answer");
+  ASSERT_TRUE(answer);
+  EXPECT_TRUE(test::ReturnsInteger(*answer, 41));
+}
 
 TEST_F(ExternalCompilerTest, RejectsInvalidWireEnumsAtTheirByteOffset) {
   BinaryWriter writer;

@@ -376,6 +376,42 @@ std::optional<EvaluatedValue> EvaluateConstantInstruction(const Function& functi
   return value ? std::optional(EvaluatedValue(*value)) : std::nullopt;
 }
 
+void MaterializeConstantReturn(Function& function,
+                               std::size_t position,
+                               const Constants& constants,
+                               std::vector<std::size_t>* origins) {
+  const auto returned = function.instructions[position];
+  const auto value = constants.find(returned.dst);
+  if (value == constants.end() || std::holds_alternative<std::string_view>(value->second)) {
+    return;
+  }
+  Instruction load{.dst = returned.dst, .location = returned.location};
+  Materialize(load, value->second);
+  if (origins != nullptr) {
+    const auto origin = origins->at(position);
+    *origins = {origin, origin};
+  }
+  function.instructions = {load, returned};
+}
+
+std::optional<std::size_t> EvaluateBranch(const Instruction& instruction,
+                                          const Constants& constants,
+                                          std::size_t position) {
+  const auto condition = constants.find(instruction.lhs);
+  if (condition == constants.end()) {
+    return std::nullopt;
+  }
+  const auto& value = condition->second;
+  if (instruction.opcode == Opcode::JumpIfNull) {
+    return std::holds_alternative<std::monostate>(value) ? instruction.index : position + 1;
+  }
+  const auto* tested = std::get_if<bool>(&value);
+  if (tested == nullptr) {
+    return std::nullopt;
+  }
+  return *tested ? position + 1 : instruction.index;
+}
+
 void FoldConstantFunction(Function& function, std::vector<std::size_t>* origins) {
   if (function.parameter_count != 0 || !CanAnalyzeSynchronousFunction(function)) {
     return;
@@ -393,18 +429,7 @@ void FoldConstantFunction(Function& function, std::vector<std::size_t>* origins)
       return;
     }
     if (instruction.opcode == Opcode::Return) {
-      const auto value = constants.find(instruction.dst);
-      if (value == constants.end() || std::holds_alternative<std::string_view>(value->second)) {
-        return;
-      }
-      const auto returned = instruction;
-      Instruction load{.dst = instruction.dst, .location = instruction.location};
-      Materialize(load, value->second);
-      if (origins != nullptr) {
-        const auto origin = origins->at(position);
-        *origins = {origin, origin};
-      }
-      function.instructions = {load, returned};
+      MaterializeConstantReturn(function, position, constants, origins);
       return;
     }
     if (instruction.opcode == Opcode::Jump) {
@@ -412,18 +437,11 @@ void FoldConstantFunction(Function& function, std::vector<std::size_t>* origins)
       continue;
     }
     if (instruction.opcode == Opcode::JumpIfFalse || instruction.opcode == Opcode::JumpIfNull) {
-      const auto condition = constants.find(instruction.lhs);
-      if (condition == constants.end()) {
+      const auto next = EvaluateBranch(instruction, constants, position);
+      if (!next) {
         return;
       }
-      const auto& value = condition->second;
-      if (instruction.opcode == Opcode::JumpIfFalse && !std::holds_alternative<bool>(value)) {
-        return;
-      }
-      const auto taken = instruction.opcode == Opcode::JumpIfNull
-                             ? std::holds_alternative<std::monostate>(value)
-                             : !std::get<bool>(value);
-      position = taken ? instruction.index : position + 1;
+      position = *next;
       continue;
     }
     const auto value = EvaluateConstantInstruction(function, instruction, constants, aggregates);
@@ -589,19 +607,9 @@ void FuseTemporaryStrings(Function& function, std::span<const Function> function
     return;
   }
   auto& code = function.instructions;
-  std::vector<std::size_t> definitions(function.register_count);
-  std::ranges::fill(std::span(definitions).first(function.parameter_count), 1U);
-  std::vector<RegisterUse> uses(function.register_count);
-  for (std::size_t index = 0; index < code.size(); ++index) {
-    const auto& instruction = code[index];
-    const auto access = AnalyzeRegisters(instruction, functions);
-    ForEachDefinition(instruction, access, [&](RegisterId reg) { ++definitions[reg]; });
-    ForEachUse(instruction, access, [&](RegisterId reg) {
-      auto& use = uses[reg];
-      ++use.count;
-      use.last_instruction = index;
-    });
-  }
+  const auto accesses = AnalyzeRegisterAccesses(function, functions);
+  const auto definitions = FindRegisterDefinitions(function, accesses);
+  const auto uses = FindRegisterUses(function, accesses);
   using Kind = frontend::TypeDescriptor::Kind;
   for (auto& producer : code) {
     if (!CanScalarizeTemporaryString(producer, function)) {
@@ -609,7 +617,7 @@ void FuseTemporaryStrings(Function& function, std::span<const Function> function
     }
     std::vector<RegisterId> path;
     auto reg = producer.dst;
-    while (definitions[reg] == 1 && uses[reg].count == 1) {
+    while (definitions[reg].count == 1 && uses[reg].count == 1) {
       path.push_back(reg);
       auto& consumer = code[uses[reg].last_instruction];
       if (consumer.opcode == Opcode::Move) {

@@ -64,7 +64,16 @@ LookupState MergeLookupPredecessors(const ir::BasicBlock& block,
 std::vector<std::optional<std::size_t>> FindMapLookups(const ir::Function& function,
                                                        std::span<const ir::Function> functions) {
   std::vector<std::optional<std::size_t>> result(function.instructions.size());
-  if (function.instructions.empty() || !ir::CanAnalyzeSynchronousFunction(function)) {
+  bool has_get = false;
+  bool has_set = false;
+  for (const auto& instruction : function.instructions) {
+    has_get |= ir::IsBuiltinCall(instruction, Builtin::MapGet);
+    has_set |= ir::IsBuiltinCall(instruction, Builtin::MapSet);
+    if (has_get && has_set) {
+      break;
+    }
+  }
+  if (!has_get || !has_set || !ir::CanAnalyzeSynchronousFunction(function)) {
     return result;
   }
   const auto accesses = ir::AnalyzeRegisterAccesses(function, functions);

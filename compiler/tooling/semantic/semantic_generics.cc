@@ -10,6 +10,7 @@
 
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/semantic_model.h"
+#include "compiler/tooling/parameter_list.h"
 
 namespace vela::tooling {
 
@@ -141,14 +142,16 @@ void SemanticIndex::MarkTypeParameters(std::span<const frontend::TypeParameter> 
 }
 
 std::string SemanticIndex::DisplaySignature(const frontend::FunctionDescriptor& signature) const {
-  std::string text = "(";
+  ParameterList parameters;
   for (const auto& parameter : signature.parameters) {
-    text += text.size() == 1 ? "" : ", ";
-    text += parameter.rest ? "..." : "";
-    text += parameter.name + (signature.optional_parameters.contains(parameter.name) ? "?" : "") +
-            ": " + DisplayType(parameter.type);
+    parameters.Add(parameter.name, DisplayType(parameter.type),
+                   {
+                       .rest = parameter.rest,
+                       .optional = signature.optional_parameters.contains(parameter.name),
+                       .default_value = {},
+                   });
   }
-  return text + "): " + DisplayType(signature.return_type);
+  return parameters.ToString() + ": " + DisplayType(signature.return_type);
 }
 
 void SemanticIndex::VisitDefinitions(const Scope& root) {

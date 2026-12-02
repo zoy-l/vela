@@ -489,12 +489,14 @@ TEST(StringGcTest, FixedInterpolationShapesPreserveUtf8AndCollection) {
   ASSERT_NE(roots[0].AsString(), nullptr);
   roots[1] = Value::String(heap.AllocateString(kSuffix));
   ASSERT_NE(roots[1].AsString(), nullptr);
-  const std::array values{Value::Integer(std::numeric_limits<std::int64_t>::min()),
-                          Value::Integer(std::numeric_limits<std::int64_t>::max()),
-                          Value::Boolean(true),
-                          Value::Double(-0.0),
-                          Value::Double(kRoundTripValue),
-                          Value::Double(std::numeric_limits<double>::quiet_NaN())};
+  const std::array values{
+      Value::Integer(std::numeric_limits<std::int64_t>::min()),
+      Value::Integer(std::numeric_limits<std::int64_t>::max()),
+      Value::Boolean(true),
+      Value::Double(-0.0),
+      Value::Double(kRoundTripValue),
+      Value::Double(std::numeric_limits<double>::quiet_NaN()),
+  };
   for (const auto value : values) {
     std::ostringstream output;
     WriteValue(output, value);

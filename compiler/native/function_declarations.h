@@ -4,7 +4,7 @@
 #include <optional>
 #include <vector>
 
-#include "compiler/ir/ir.h"
+#include "compiler/native/escape_analysis.h"
 #include "compiler/native/function_emitter.h"
 
 namespace vela::compiler::native {

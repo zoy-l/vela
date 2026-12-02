@@ -7,6 +7,7 @@
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -131,9 +132,10 @@ done:
                                  {index, modify.getInt64(kByteStride)});
       offset = modify.CreateExtractValue(checked, 0);
     } else {
-      offset =
-          modify.CreateMul(index, shape == GuardShape::Nonlinear ? static_cast<llvm::Value*>(index)
-                                                                 : modify.getInt64(-kByteStride));
+      offset = modify.CreateMul(
+          index, shape == GuardShape::Nonlinear
+                     ? static_cast<llvm::Value*>(index)
+                     : llvm::ConstantInt::getSigned(modify.getInt64Ty(), -kByteStride));
     }
     fits->setOperand(0, offset);
   } else if (shape == GuardShape::IndexedOwner) {

@@ -23,6 +23,7 @@
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_checker.h"
+#include "compiler/tooling/parameter_list.h"
 #include "compiler/tooling/semantic/semantic_index.h"
 #include "compiler/tooling/semantic/semantic_syntax.h"
 
@@ -47,38 +48,26 @@ void TypeParameters(std::ostream& output, const std::vector<frontend::TypeParame
   output << '>';
 }
 
-template <class Parameters, class Render>
-void RenderParameters(std::ostream& output, const Parameters& parameters, const Render& render) {
-  output << '(';
-  std::string_view separator;
-  for (const auto& parameter : parameters) {
-    output << separator;
-    const auto default_value = render(parameter);
-    if (!default_value.empty()) {
-      output << " = " << default_value;
-    }
-    separator = ", ";
-  }
-  output << ')';
-}
-
 void Parameters(std::ostream& output,
                 const std::vector<frontend::Parameter>& parameters,
                 std::span<const std::string> optional = {}) {
-  RenderParameters(output, parameters, [&](const auto& parameter) -> std::string_view {
+  ParameterList list;
+  for (const auto& parameter : parameters) {
     if (parameter.binding != frontend::Parameter::Binding::Local) {
       const bool is_field = parameter.binding == frontend::Parameter::Binding::Field;
-      output << (is_field ? "this." : "super.")
-             << (is_field ? parameter.member_name : parameter.name);
-      return {};
+      list.Add((is_field ? "this." : "super.") +
+               (is_field ? parameter.member_name : parameter.name));
+      continue;
     }
-    output << parameter.name << ": " << parameter.type.ToString();
-    const auto* initial = parameter.initializer.get();
-    if (initial != nullptr) {
-      return initial->kind == frontend::Expression::Kind::NullLiteral ? "null" : "…";
+    std::string_view default_value;
+    if (const auto* initial = parameter.initializer.get()) {
+      default_value = initial->kind == frontend::Expression::Kind::NullLiteral ? "null" : "…";
+    } else if (std::ranges::find(optional, parameter.name) != optional.end()) {
+      default_value = "null";
     }
-    return std::ranges::find(optional, parameter.name) != optional.end() ? "null" : "";
-  });
+    list.Add(parameter.name, parameter.type.ToString(), {.default_value = default_value});
+  }
+  output << list.ToString();
 }
 
 void Signature(std::ostream& output, const frontend::Function& function) {
@@ -337,12 +326,13 @@ void Documentation::Constructor(const frontend::Class& declaration) {
   const auto& bound =
       declaration.type_parameters.empty() ? declaration : *class_templates_.at(declaration.name);
   const auto& signature = model_->FindClassDescriptor(bound)->constructor;
-  output_ << "```vela\n" << declaration.name;
-  RenderParameters(output_, signature.parameters, [&](const auto& parameter) -> std::string_view {
-    output_ << parameter.name << ": " << DisplayType(*model_, parameter.type);
-    return signature.optional_parameters.contains(parameter.name) ? "…" : "";
-  });
-  output_ << ";\n```\n\n";
+  ParameterList parameters;
+  for (const auto& parameter : signature.parameters) {
+    parameters.Add(
+        parameter.name, DisplayType(*model_, parameter.type),
+        {.default_value = signature.optional_parameters.contains(parameter.name) ? "…" : ""});
+  }
+  output_ << "```vela\n" << declaration.name << parameters.ToString() << ";\n```\n\n";
 }
 
 void Documentation::Emit(Declaration declaration) {

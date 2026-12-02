@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -114,7 +115,7 @@ void DescribeDeclarations(Program& program,
                           std::span<const frontend::DeclarationRecord> records) {
   absl::flat_hash_map<DeclarationId, std::vector<std::string>> type_parameters;
   absl::flat_hash_map<DeclarationId, std::string> signatures;
-  absl::flat_hash_map<std::tuple<DeclarationId, DeclarationKind, std::string>,
+  absl::flat_hash_map<std::tuple<DeclarationId, DeclarationKind, std::string_view>,
                       const frontend::DeclarationOrigin::Member*>
       member_contracts;
   absl::flat_hash_map<DeclarationId, std::vector<std::string>> enum_members;
@@ -133,7 +134,8 @@ void DescribeDeclarations(Program& program,
         identity, frontend::DescribeTypeParameterContracts(origin.type_parameters, source.origins));
     signatures.emplace(identity, origin.generic_signature);
     for (const auto& member : origin.members) {
-      member_contracts.emplace(std::tuple(identity, member.kind, member.name), &member);
+      member_contracts.emplace(std::tuple(identity, member.kind, std::string_view(member.name)),
+                               &member);
     }
   }
   for (std::size_t index = 0; index < records.size(); ++index) {

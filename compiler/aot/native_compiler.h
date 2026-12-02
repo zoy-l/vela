@@ -10,6 +10,7 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/compile_options.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/native_roots.h"
 
@@ -26,6 +27,9 @@ struct NativeOptions final {
   bool preserve_ir = false;
   native::EscapeOptimization escape = native::EscapeOptimization::Enabled;
   NativeCodePlacement placement = NativeCodePlacement::Linked;
+  // 0 按 IR 工作量和物理核心数选择并行度，1 显式选择单任务。
+  std::uint32_t jobs = 0;
+  native::NativeCompileProgressCallback progress = nullptr;
 };
 
 struct NativeExport final {

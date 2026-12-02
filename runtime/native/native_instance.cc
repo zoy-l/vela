@@ -727,12 +727,18 @@ NativeInstance::Instantiate(Isolate& isolate,
   auto members = DescribeMembers(image, state.layouts);
   state.members = MemberTable(state.layouts.types, std::move(members));
   state.class_name_indices.reserve(state.layouts.classes.size());
+  const auto classes = image.classes.values();
   for (std::size_t index = 0; index < state.layouts.classes.size(); ++index) {
-    const auto* nominal = &state.layouts.classes[index]->nominal_type();
+    auto* type = state.layouts.classes[index];
+    if (type->callable() != nullptr) {
+      type->BindCodeIdentity(*state.code_identity);
+    }
+    const auto* nominal = &type->nominal_type();
     state.class_indices.emplace(nominal, static_cast<std::uint32_t>(index));
-    state.class_name_indices.emplace(image.classes.values()[index].name.text(),
+    const auto& class_description = classes[index];
+    state.class_name_indices.emplace(class_description.name.text(),
                                      static_cast<std::uint32_t>(index));
-    const auto names = image.classes.values()[index].enum_members.values();
+    const auto names = class_description.enum_members.values();
     for (std::size_t ordinal = 0; ordinal < names.size(); ++ordinal) {
       state.enum_members.emplace(std::pair(nominal, names[ordinal].text()),
                                  static_cast<std::uint32_t>(ordinal));
@@ -743,11 +749,6 @@ NativeInstance::Instantiate(Isolate& isolate,
   for (std::size_t index = 0; index < interfaces.size(); ++index) {
     state.interface_name_indices.emplace(interfaces[index].text(),
                                          static_cast<std::uint32_t>(index));
-  }
-  for (auto* type : state.layouts.classes) {
-    if (type->callable() != nullptr) {
-      type->BindCodeIdentity(*state.code_identity);
-    }
   }
   auto* anchor = isolate.heap().AllocateNativeProgram(std::move(data));
   if (anchor == nullptr) {

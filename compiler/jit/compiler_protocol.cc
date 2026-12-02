@@ -37,8 +37,12 @@
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
 #include "compiler/jit/code_inputs.h"
+#include "compiler/jit/compiler.h"
 #include "compiler/jit/function_compiler.h"
+#include "compiler/native/compile_options.h"
+#include "compiler/native/escape_analysis.h"
 #include "compiler/native/function_symbols.h"
+#include "compiler/native/native_roots.h"
 
 #ifndef _WIN32
 #include <pthread.h>
@@ -59,6 +63,11 @@ extern "C" {
 
 namespace vela::compiler::jit {
 namespace {
+
+template <typename Options>
+auto CompileModeFields(Options& options) {
+  return std::tie(options.optimization, options.debugging, options.tier, options.escape);
+}
 
 // 成员顺序是 SDK 内部 IPC 契约；枚举、数字和长度都显式编码。
 using binary::Fields;
@@ -584,6 +593,34 @@ class Decoder final : public BinaryDecoder<Decoder, WireRecords> {
 constexpr auto kMaximumCompilerFrame = kMaximumBinaryPayloadBytes;
 
 }  // namespace
+
+void EncodeCompileModes(BinaryWriter& writer, const CompileOptions& options) {
+  std::apply([&](auto... modes) { (writer.Write(static_cast<std::uint8_t>(modes)), ...); },
+             CompileModeFields(options));
+}
+
+std::expected<CompileOptions, std::string> DecodeCompileModes(BinaryReader& reader) {
+  CompileOptions options;
+  const auto read = [&]<typename Mode>(Mode& mode) {
+    const auto value = reader.Read<std::uint8_t>();
+    if (!value) {
+      return false;
+    }
+    mode = static_cast<Mode>(*value);
+    return true;
+  };
+  if (!std::apply([&](auto&... modes) { return (read(modes) && ...); },
+                  CompileModeFields(options))) {
+    return std::unexpected("invalid compiler preparation options");
+  }
+  if (options.optimization > NativeOptimization::Release ||
+      options.debugging > native::NativeDebugging::Instructions ||
+      options.tier != NativeCodeTier::Baseline ||
+      options.escape > native::EscapeOptimization::Enabled) {
+    return std::unexpected("unsupported compiler preparation options");
+  }
+  return options;
+}
 
 BinaryWriter CompilerRequest(CompilerCommand command, std::uint64_t resource_id) {
   BinaryWriter writer;

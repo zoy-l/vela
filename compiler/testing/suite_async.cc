@@ -63,16 +63,22 @@ Suite::WaitStatus Suite::WaitUntil(Node& scope,
   using Clock = runtime::FutureScheduler::Clock;
   auto& scheduler = isolate_->scheduler();
   const bool cleanup = IsCleanupPhase(phase);
+  const auto deadline_for = [&] {
+    if (phase == TestPhase::Registration) {
+      return options_.load_deadline;
+    }
+    return timeout.transform([&](auto duration) { return scope.heartbeat + duration; });
+  };
   while (pending()) {
     if (!cleanup && options_.is_cancelled && options_.is_cancelled()) {
       scope.cancelled = true;
       return WaitStatus::Cancelled;
     }
     std::optional<std::chrono::milliseconds> interval;
-    if (timeout) {
-      interval = std::max(std::chrono::milliseconds(0),
-                          std::chrono::duration_cast<std::chrono::milliseconds>(
-                              scope.heartbeat + *timeout - Clock::now()));
+    if (const auto deadline = deadline_for()) {
+      interval =
+          std::max(std::chrono::milliseconds(0),
+                   std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - Clock::now()));
     }
     if (options_.is_cancelled) {
       constexpr std::chrono::milliseconds kCancellationPoll{50};
@@ -81,7 +87,7 @@ Suite::WaitStatus Suite::WaitUntil(Node& scope,
     if (PumpToBoundary(scheduler, pending, interval) == PumpResult::Idle) {
       return WaitStatus::Idle;
     }
-    if (pending() && timeout && Clock::now() >= scope.heartbeat + *timeout) {
+    if (const auto deadline = deadline_for(); pending() && deadline && Clock::now() >= *deadline) {
       return WaitStatus::TimedOut;
     }
   }
@@ -195,11 +201,17 @@ runtime::ExecutionResult Suite::Await(runtime::ExecutionResult result,
 std::expected<runtime::ExecutionContext, std::string> Suite::ExecutingContext(ScopeUse use) {
   const bool cleanup = use == ScopeUse::Cleanup;
   const auto context = isolate_->scheduler().context();
-  if (!context || state_ != State::Running) {
+  const auto required = [&] {
     return std::unexpected(cleanup ? "addTearDown requires an executing test or setup scope"
                                    : "asynchronous expectations require an executing test or hook");
+  };
+  if (!context || state_ != State::Running) {
+    return required();
   }
-  auto* scope = scopes_.at(context->scope);
+  const auto* scope = ScopeFor(*context);
+  if (scope == nullptr) {
+    return required();
+  }
   if (scope->closed) {
     return std::unexpected(cleanup ? "the cleanup scope has already closed"
                                    : "the test execution scope has already closed");
@@ -231,7 +243,7 @@ std::expected<runtime::Value, std::string> Suite::TrackExpectation(
   });
   ++scope->pending_expectations;
   const auto identity = scope->id;
-  const auto phase = phases_.at(executing->invocation);
+  const auto phase = static_cast<TestPhase>(executing->phase);
   future.ObserveResult([this, identity, index, phase, kind](const auto& completion) {
     auto& owner = *scopes_.at(identity);
     auto& expectation = owner.expectations.at(index);
@@ -355,8 +367,10 @@ std::expected<runtime::Value, std::string> Suite::Control(
       return ExitCallback(arguments.front());
     case TestControl::CheckCallback:
       return CheckCallback(arguments.front());
-    case TestControl::CurrentTestScope:
-      return runtime::Value::Integer(static_cast<std::int64_t>(CurrentTestScope().value_or(0)));
+    case TestControl::CurrentTestScope: {
+      const auto* test = CurrentOpenTest();
+      return runtime::Value::Integer(test == nullptr ? 0 : static_cast<std::int64_t>(test->id));
+    }
     case TestControl::RegisterFinalizer:
       return RegisterFinalizer(arguments.front(), std::move(trace));
     case TestControl::ReleaseFinalizer:
@@ -368,41 +382,45 @@ std::expected<runtime::Value, std::string> Suite::Control(
   std::unreachable();
 }
 
-std::optional<std::uint64_t> Suite::CurrentTestScope() const {
-  if (state_ != State::Running) {
-    return std::nullopt;
-  }
-  const auto identity = CurrentTestId();
-  if (!identity || scopes_.at(*identity)->closed) {
-    return std::nullopt;
-  }
-  return identity;
+Suite::Node* Suite::ScopeFor(const runtime::ExecutionContext& context) const {
+  return context.owner == runtime::ExecutionContext::Owner::Test && context.suite == options_.suite
+             ? scopes_.at(context.scope)
+             : nullptr;
+}
+
+Suite::Node* Suite::CurrentTest() const {
+  const auto context = isolate_->scheduler().context();
+  auto* scope = context ? ScopeFor(*context) : nullptr;
+  return scope != nullptr && scope->kind == NodeKind::Test ? scope : nullptr;
+}
+
+Suite::Node* Suite::CurrentOpenTest() const {
+  auto* test = CurrentTest();
+  return state_ == State::Running && test != nullptr && !test->closed ? test : nullptr;
 }
 
 std::expected<runtime::Value, std::string> Suite::RegisterFinalizer(
     runtime::Value callback,
     std::vector<runtime::FutureTraceFrame> trace) {
-  const auto identity = CurrentTestScope();
-  if (!identity) {
+  auto* scope = CurrentOpenTest();
+  if (scope == nullptr) {
     return std::unexpected("SDK finalizers require an executing test scope");
   }
-  auto& scope = *scopes_.at(*identity);
   auto captured = Capture(callback, std::move(trace));
   if (!captured) {
     return std::unexpected(std::move(captured.error()));
   }
   const auto registration = captured->id;
-  scope.finalizers.push_back(std::move(*captured));
+  scope->finalizers.push_back(std::move(*captured));
   return runtime::Value::Integer(static_cast<std::int64_t>(registration));
 }
 
 std::expected<runtime::Value, std::string> Suite::ReleaseFinalizer(runtime::Value identity) {
-  const auto scope_id = CurrentTestScope();
-  if (!scope_id || !identity.IsInteger()) {
+  auto* scope = CurrentOpenTest();
+  if (scope == nullptr || !identity.IsInteger()) {
     return std::unexpected("SDK finalizer release requires its executing test scope");
   }
-  auto& scope = *scopes_.at(*scope_id);
-  std::erase_if(scope.finalizers, [identity](const Callback& callback) {
+  std::erase_if(scope->finalizers, [identity](const Callback& callback) {
     return std::cmp_equal(callback.id, identity.AsInteger());
   });
   return runtime::Value::Null();

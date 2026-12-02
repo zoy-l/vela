@@ -458,15 +458,15 @@ void FunctionEmitter::EmitField(const ir::Instruction& instruction) {
     }
     return;
   }
-  auto* object = Reference(reading ? instruction.lhs : instruction.dst);
-  CheckReference(object);
+  const auto receiver_reg = reading ? instruction.lhs : instruction.dst;
+  auto* object = CheckedReference(receiver_reg);
   if (instruction.field_declaration) {
     EmitReloadableField(instruction, object);
     return;
   }
   // 字段编号由静态成员解析确定，实际对象布局在入口边界验证；无需逐次查找布局。
   using runtime::NativeMemoryLayout;
-  const auto& receiver = source_.value_types.at(reading ? instruction.lhs : instruction.dst);
+  const auto& receiver = source_.value_types.at(receiver_reg);
   const auto storage = field_targets_.Describe(source_, instruction);
   const auto* owner = storage.owner;
   const auto slot =
@@ -820,7 +820,7 @@ void FunctionEmitter::EmitIndex(const ir::Instruction& instruction) {
   auto* array = Reference(array_reg);
   auto* index = Payload(reading ? instruction.rhs : instruction.lhs);
   if (!HasRangeProof(array_access_.in_bounds)) {
-    CheckReference(array);
+    CheckReference(array, array_reg);
     auto* length = ReadArrayStorage(array, array_reg, ArrayStorageField::Length);
     // 无符号比较同时拒绝负数与超过 uint32 长度域的索引，保留精确失败位置。
     Check(builder_.CreateICmpULT(index, builder_.CreateZExt(length, builder_.getInt64Ty())),
@@ -950,8 +950,7 @@ void FunctionEmitter::WriteElement(llvm::Value* address,
 
 void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Builtin builtin) {
   using runtime::NativeMemoryLayout;
-  auto* array = Reference(instruction.lhs);
-  CheckReference(array);
+  auto* array = CheckedReference(instruction.lhs);
   if (builtin == Builtin::ArrayPop) {
     auto* length_address = ByteAddress(array, NativeMemoryLayout::kObjectLength);
     auto* length = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);
@@ -970,8 +969,8 @@ void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Built
     auto* data = LoadArrayStorageField(array, ArrayStorageField::Data);
     const auto element = ElementValueType(program_, ArrayElement(instruction));
     auto* storage = ElementStorage(element);
-    auto* address = builder_.CreateInBoundsGEP(
-        storage, data, builder_.CreateZExt(last, builder_.getInt64Ty()));
+    auto* address =
+        builder_.CreateInBoundsGEP(storage, data, builder_.CreateZExt(last, builder_.getInt64Ty()));
     EmitIndexRead(instruction, address, element, storage);
     StoreMemory(last, length_address, MemoryRegion::HeapHeader);
     auto* mutation_address = ByteAddress(array, NativeMemoryLayout::kArrayMutation);

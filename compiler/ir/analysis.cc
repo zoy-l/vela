@@ -14,7 +14,6 @@
 #include "base/json_decode.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
-#include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/register_set.h"
 
@@ -217,11 +216,13 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::BuiltinCall:
       if (IsBuiltinCall(instruction, Builtin::JsonPrivateResultRead) ||
           IsBuiltinCall(instruction, Builtin::JsonPrivateErrorCompare)) {
-        return {.defines_value = true,
-                .uses = {Field::Left, Field::Right},
-                .use_count = IsBuiltinCall(instruction, Builtin::JsonPrivateErrorCompare)
-                                 ? std::uint8_t{2}
-                                 : std::uint8_t{1}};
+        return {
+            .defines_value = true,
+            .uses = {Field::Left, Field::Right},
+            .use_count = IsBuiltinCall(instruction, Builtin::JsonPrivateErrorCompare)
+                             ? std::uint8_t{2}
+                             : std::uint8_t{1},
+        };
       }
       if (IsBuiltinCall(instruction, Builtin::JsonPrivateRead)) {
         const auto operation = static_cast<JsonReadOperation>(instruction.immediate);
@@ -491,9 +492,22 @@ struct BlockTransfer final {
   std::optional<ExceptionalTransfer> exceptional;
 };
 
+std::optional<ExceptionalTransfer> FindExceptionalTransfer(const Function& function,
+                                                            const FlowGraph& graph,
+                                                            const Instruction& instruction,
+                                                            const InstructionEffects& effects) {
+  const auto exceptional = ExceptionalBlock(function, graph, instruction, effects);
+  if (!exceptional) {
+    return std::nullopt;
+  }
+  // CFG 在受查指令之后切块；旧目标值只在异常边上保留。
+  return ExceptionalTransfer{.successor = *exceptional, .destination = instruction.dst};
+}
+
 std::vector<BlockTransfer> SummarizeBlocks(const Function& function,
                                            const FlowGraph& graph,
-                                           std::span<const Function> functions,
+                                           std::span<const RegisterAccess> accesses,
+                                           std::span<const InstructionEffects> effects,
                                            std::span<const std::vector<RegisterId>> required,
                                            std::span<const RegisterId> uniform_required) {
   std::vector<BlockTransfer> transfers;
@@ -510,16 +524,12 @@ std::vector<BlockTransfer> SummarizeBlocks(const Function& function,
     };
     for (auto position = block.begin; position < block.end; ++position) {
       const auto& instruction = function.instructions.at(position);
-      const auto access = AnalyzeRegisters(instruction, functions);
-      if (position + 1 == block.end && access.defines_value &&
+      const auto& access = accesses[position];
+      if (instruction.handler && position + 1 == block.end && access.defines_value &&
           !transfer.killed.Has(instruction.dst)) {
-        const auto exceptional = ExceptionalBlock(function, graph, instruction,
-                                                  AnalyzeEffects(function, instruction, access));
-        if (exceptional) {
-          // CFG 在受查指令之后切块；只有尚未被前序定义覆盖的旧目标值需要补回。
-          transfer.exceptional =
-              ExceptionalTransfer{.successor = *exceptional, .destination = instruction.dst};
-        }
+        const auto effect =
+            effects.empty() ? AnalyzeEffects(function, instruction, access) : effects[position];
+        transfer.exceptional = FindExceptionalTransfer(function, graph, instruction, effect);
       }
       const auto record_use = [&](RegisterId reg) {
         if (!transfer.killed.Has(reg)) {
@@ -598,7 +608,18 @@ std::vector<BlockLiveness> AnalyzeLiveness(const Function& function,
                                            std::span<const Function> functions,
                                            std::span<const std::vector<RegisterId>> required,
                                            std::span<const RegisterId> uniform_required) {
-  const auto transfers = SummarizeBlocks(function, graph, functions, required, uniform_required);
+  return AnalyzeBlockLiveness(function, graph, AnalyzeRegisterAccesses(function, functions), {},
+                              required, uniform_required);
+}
+
+std::vector<BlockLiveness> AnalyzeBlockLiveness(const Function& function,
+                                                const FlowGraph& graph,
+                                                std::span<const RegisterAccess> accesses,
+                                                std::span<const InstructionEffects> effects,
+                                                std::span<const std::vector<RegisterId>> required,
+                                                std::span<const RegisterId> uniform_required) {
+  const auto transfers =
+      SummarizeBlocks(function, graph, accesses, effects, required, uniform_required);
   return SolveLiveness<LivenessStorage::InputsAndOutputs>(
       function, graph, [&](std::size_t index, const auto& live, auto& live_in) {
         const auto& transfer = transfers.at(index);
@@ -657,11 +678,14 @@ void TransferLiveness(const Function& function,
                       const Instruction& instruction,
                       const RegisterAccess& access,
                       RegisterSet& live,
-                      LivenessRequirements requirements) {
-  const auto exceptional = instruction.handler
-                               ? ExceptionalBlock(function, graph, instruction,
-                                                  AnalyzeEffects(function, instruction, access))
-                               : std::nullopt;
+                      LivenessRequirements requirements,
+                      const InstructionEffects* effects) {
+  std::optional<std::size_t> exceptional;
+  if (instruction.handler) {
+    const auto effect =
+        effects == nullptr ? AnalyzeEffects(function, instruction, access) : *effects;
+    exceptional = ExceptionalBlock(function, graph, instruction, effect);
+  }
   TransferInstruction(instruction, access, exceptional, blocks, live);
   for (const auto reg : requirements.at_instruction) {
     live.Insert(reg);

@@ -1,4 +1,3 @@
-#include "base/native_program_mode.h"
 #include "compiler/development/source_session.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_progress.h"
@@ -6,9 +5,7 @@
 #include "compiler/jit/compiler.h"
 #include "compiler/jit/compiler_protocol.h"
 #include "compiler/jit/function_compiler.h"
-#include "compiler/native/compile_options.h"
-#include "compiler/native/escape_analysis.h"
-#include "compiler/native/native_roots.h"
+#include "compiler/native/compile_progress.h"
 
 #include <chrono>
 #include <cstddef>
@@ -63,6 +60,17 @@ class ServiceOutput final {
       std::println(stderr, "Vela compiler progress: {}", sent.error());
     }
   }
+  void NativeProgress(const native::NativeCompileProgress& progress) {
+    BinaryWriter message;
+    message.Write(static_cast<std::uint8_t>(progress.phase));
+    message.Write(progress.completed);
+    message.Write(progress.total);
+    message.Write(static_cast<std::uint64_t>(progress.elapsed.count()));
+    message.Write(static_cast<std::uint8_t>(CompilerMessage::NativeProgress));
+    if (const auto sent = Send(message.bytes()); !sent) {
+      std::println(stderr, "Vela native compiler progress: {}", sent.error());
+    }
+  }
 
  private:
   std::mutex mutex_;
@@ -86,17 +94,13 @@ std::expected<void, std::string> PrepareCode(BinaryReader& reader,
                                              BinaryWriter& output,
                                              CompilerCommand command,
                                              std::uint64_t resource_id) {
-  const auto modes = reader.Record<std::uint8_t, std::uint8_t, std::uint8_t, std::uint8_t>();
-  const auto cache = reader.Text();
-  if (!modes || !cache) {
-    return std::unexpected("invalid compiler preparation options");
+  auto modes = DecodeCompileModes(reader);
+  if (!modes) {
+    return std::unexpected(std::move(modes.error()));
   }
-  const auto [optimization, debugging, tier, escape] = *modes;
-  if (optimization > static_cast<std::uint8_t>(NativeOptimization::Release) ||
-      debugging > static_cast<std::uint8_t>(native::NativeDebugging::Instructions) ||
-      tier != static_cast<std::uint8_t>(NativeCodeTier::Baseline) ||
-      escape > static_cast<std::uint8_t>(native::EscapeOptimization::Enabled)) {
-    return std::unexpected("unsupported compiler preparation options");
+  const auto cache = reader.Text();
+  if (!cache) {
+    return std::unexpected("invalid compiler preparation options");
   }
   std::shared_ptr<const ir::Program> program;
   if (command == CompilerCommand::PrepareSourceCode) {
@@ -118,11 +122,7 @@ std::expected<void, std::string> PrepareCode(BinaryReader& reader,
     }
     program = std::make_shared<const ir::Program>(std::move(*decoded));
   }
-  CompileOptions options;
-  options.optimization = static_cast<NativeOptimization>(optimization);
-  options.debugging = static_cast<native::NativeDebugging>(debugging);
-  options.tier = static_cast<NativeCodeTier>(tier);
-  options.escape = static_cast<native::EscapeOptimization>(escape);
+  auto& options = *modes;
   options.materialization = Materialization::OnDemand;
   if (!cache->empty()) {
     options.code_cache = Utf8Path(*cache);
@@ -159,6 +159,52 @@ std::expected<void, std::string> CompileFunction(BinaryReader& reader,
   const auto buffer = (*object)->getBuffer();
   const auto payload = std::as_bytes(std::span(buffer.data(), buffer.size()));
   output.Write(payload);
+  return {};
+}
+
+std::expected<void, std::string> CompileFunctionBatch(BinaryReader& reader,
+                                                      ServiceState& state,
+                                                      BinaryWriter& output,
+                                                      std::uint64_t resource_id) {
+  const auto count = reader.Count(sizeof(std::uint64_t));
+  const auto found = state.programs.find(resource_id);
+  if (!count || found == state.programs.end()) {
+    return std::unexpected("invalid compiler function batch");
+  }
+  const auto& compiler = found->second;
+  std::vector<std::size_t> functions;
+  functions.reserve(*count);
+  for (std::size_t index = 0; index < *count; ++index) {
+    const auto function = reader.Read<std::uint64_t>();
+    if (!function || *function >= compiler->symbols.size()) {
+      return std::unexpected("invalid compiler function batch index");
+    }
+    functions.push_back(static_cast<std::size_t>(*function));
+  }
+  const auto options = reader.Record<std::uint32_t, std::uint8_t>();
+  if (!options || reader.remaining() != 0) {
+    return std::unexpected("invalid compiler function batch options");
+  }
+  const auto [jobs, report_progress] = *options;
+  if (report_progress > 1) {
+    return std::unexpected("invalid compiler function batch progress flag");
+  }
+  native::NativeCompileProgressCallback progress;
+  if (report_progress != 0) {
+    progress = [messages = state.output](const native::NativeCompileProgress& event) {
+      messages->NativeProgress(event);
+    };
+  }
+  auto objects = compiler->CompileBatch(functions, jobs, progress);
+  if (!objects) {
+    return std::unexpected(std::move(objects.error()));
+  }
+  output.Write(static_cast<std::uint64_t>(objects->size()));
+  for (const auto& object : *objects) {
+    const auto buffer = object->getBuffer();
+    output.Write(static_cast<std::uint64_t>(buffer.size()));
+    output.Write(std::as_bytes(std::span(buffer.data(), buffer.size())));
+  }
   return {};
 }
 
@@ -381,6 +427,8 @@ std::expected<void, std::string> HandleRequest(std::span<const std::byte> bytes,
       return PrepareCode(reader, state, output, kind, resource_id);
     case CompilerCommand::Compile:
       return CompileFunction(reader, state, output, resource_id);
+    case CompilerCommand::CompileBatch:
+      return CompileFunctionBatch(reader, state, output, resource_id);
     case CompilerCommand::Release:
       if (reader.remaining() != 0 || state.programs.erase(resource_id) != 1) {
         return std::unexpected("invalid compiler program release");

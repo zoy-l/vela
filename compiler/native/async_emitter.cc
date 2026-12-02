@@ -27,7 +27,6 @@
 #include "base/execution_status.h"
 #include "base/integer_arithmetic.h"
 #include "base/layout_description.h"
-#include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"

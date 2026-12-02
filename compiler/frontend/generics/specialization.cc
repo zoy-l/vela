@@ -137,32 +137,71 @@ void Specializer::AssignMethodParameters(std::vector<Function>& methods, const s
   }
 }
 
-void Specializer::RecordApplication(const std::string& name,
-                                    const std::vector<TypeName>& arguments,
-                                    SourceLocation location) {
-  applications_.push_back({.name = name, .arguments = arguments, .location = location});
+Specializer::Pending<Function> Specializer::MakeFunctionApplication(
+    const Function& source,
+    const std::string& key,
+    const std::vector<TypeName>& arguments,
+    SourceLocation location) {
+  Function declaration;
+  declaration.name = key;
+  declaration.application = Function::Application{.name = source.name, .arguments = arguments};
+  return {
+      .declaration = std::move(declaration),
+      .substitutions = Bind(source.type_parameters, arguments, location),
+      .source = &source,
+      .expansion_depth = expansion_depth_ + 1,
+      .abstract = nullptr,
+  };
+}
+
+template <typename T>
+void Specializer::QueueNominal(const T& source,
+                               const std::string& key,
+                               std::span<const TypeName> arguments,
+                               SourceLocation location,
+                               T* application,
+                               std::deque<Pending<T>>& pending,
+                               Work::Kind kind) {
+  T declaration;
+  declaration.name = key;
+  auto substitutions = Bind(source.type_parameters, arguments, location);
+  RenameMethodParameters(source.method_templates, key, substitutions);
+  if (application != nullptr) {
+    application->name = key;
+  }
+  pending.push_back({
+      .declaration = std::move(declaration),
+      .substitutions = std::move(substitutions),
+      .source = &source,
+      .expansion_depth = expansion_depth_ + 1,
+      .abstract = application,
+  });
+  work_.push_back({.kind = kind, .index = pending.size() - 1});
 }
 
 std::string Specializer::Instantiate(const std::string& name,
                                      const std::vector<TypeName>& arguments,
-                                     SourceLocation location) {
+                                     SourceLocation location,
+                                     ApplicationKind application_kind) {
   const auto key = SpecializationName(name, arguments);
-  if (instantiated_.contains(key)) {
+  const auto [state, inserted] = application_states_.try_emplace(key, ApplicationState::Recorded);
+  if (state->second == ApplicationState::Instantiated) {
     return key;
   }
-  RecordApplication(name, arguments, location);
+  if (inserted) {
+    applications_.push_back({.name = name, .arguments = arguments, .location = location});
+  }
   // 限制单条依赖链的展开深度，不限制项目中彼此独立的具体特化数量。
   if (expansion_depth_ >= kMaxGenericExpansionDepth) {
     Error(location, ExpansionLimitMessage());
     return key;
   }
-  const bool abstract = std::ranges::any_of(arguments, HasTypeParameters);
   const auto function = function_templates_.find(name);
   // 泛型函数的抽象应用只需要替换后的签名，由类型检查器直接求解，不产生声明。
-  if (abstract && function != function_templates_.end()) {
+  if (application_kind == ApplicationKind::Abstract && function != function_templates_.end()) {
     return key;
   }
-  instantiated_.insert(key);
+  state->second = ApplicationState::Instantiated;
   expansion_depths_.emplace(key, expansion_depth_ + 1);
   generic_types_.emplace(key, TypeName{
                                   .name = name,
@@ -171,7 +210,7 @@ std::string Specializer::Instantiate(const std::string& name,
                                   .arguments = arguments,
                                   .parameter = {},
                               });
-  if (!abstract) {
+  if (application_kind == ApplicationKind::Concrete) {
     if (const auto origin = program_.origins.find(name); origin != program_.origins.end()) {
       auto concrete_origin = origin->second;
       concrete_origin.arguments = arguments;
@@ -182,63 +221,26 @@ std::string Specializer::Instantiate(const std::string& name,
   // 模板表在 Collect 后不再插入或改写，队列借用的节点地址保持稳定。
   // 只排入模板引用；取出队列项时融合克隆与规范化，不沿泛型调用链递归展开 C++ 栈。
   if (function != function_templates_.end()) {
-    Function declaration;
-    declaration.name = key;
-    declaration.application = Function::Application{.name = name, .arguments = arguments};
-    functions_.push_back({
-        .declaration = std::move(declaration),
-        .substitutions = Bind(function->second->type_parameters, arguments, location),
-        .source = function->second,
-        .expansion_depth = expansion_depth_ + 1,
-        .abstract = nullptr,
-    });
+    functions_.push_back(MakeFunctionApplication(*function->second, key, arguments, location));
     work_.push_back({.kind = Work::Kind::Function, .index = functions_.size() - 1});
   } else if (const auto owner = class_templates_.find(name); owner != class_templates_.end()) {
-    auto* source = owner->second;
     Class* application = nullptr;
-    if (abstract) {
+    if (application_kind == ApplicationKind::Abstract) {
       application =
           program_.templates.class_applications.emplace_back(std::make_unique<Class>()).get();
     }
-    Class declaration;
-    declaration.name = key;
-    auto substitutions = Bind(source->type_parameters, arguments, location);
-    RenameMethodParameters(source->method_templates, key, substitutions);
-    classes_.push_back({
-        .declaration = std::move(declaration),
-        .substitutions = std::move(substitutions),
-        .source = source,
-        .expansion_depth = expansion_depth_ + 1,
-        .abstract = application,
-    });
-    if (application != nullptr) {
-      application->name = key;
-    }
-    work_.push_back({.kind = Work::Kind::Class, .index = classes_.size() - 1});
+    QueueNominal(*owner->second, key, arguments, location, application, classes_,
+                 Work::Kind::Class);
   } else if (const auto interface = interface_templates_.find(name);
              interface != interface_templates_.end()) {
-    auto* source = interface->second;
     Interface* application = nullptr;
-    if (abstract) {
+    if (application_kind == ApplicationKind::Abstract) {
       application =
           program_.templates.interface_applications.emplace_back(std::make_unique<Interface>())
               .get();
     }
-    Interface declaration;
-    declaration.name = key;
-    auto substitutions = Bind(source->type_parameters, arguments, location);
-    RenameMethodParameters(source->method_templates, key, substitutions);
-    interfaces_.push_back({
-        .declaration = std::move(declaration),
-        .substitutions = std::move(substitutions),
-        .source = source,
-        .expansion_depth = expansion_depth_ + 1,
-        .abstract = application,
-    });
-    if (application != nullptr) {
-      application->name = key;
-    }
-    work_.push_back({.kind = Work::Kind::Interface, .index = interfaces_.size() - 1});
+    QueueNominal(*interface->second, key, arguments, location, application, interfaces_,
+                 Work::Kind::Interface);
   } else {
     Error(location, "unknown generic declaration '" + name + "'");
   }
@@ -291,33 +293,37 @@ void Specializer::NormalizeType(TypeName& type, const TypeSubstitutions& substit
   NormalizeTypeHead(type);
 }
 
-std::optional<Specializer::AliasExpansion> Specializer::BeginAliasExpansion(
-    const TypeName& type,
-    const Program::TypeAlias& alias) {
-  auto key = SpecializationName(type.name, type.arguments);
-  if (active_aliases_.size() >= kMaxTypeNesting || !active_aliases_.insert(key).second) {
-    Error(type.location, "cyclic or expanding type alias '" + type.name + "'");
+std::optional<TypeName> Specializer::ExpandAliasHead(const TypeName& type,
+                                                     AliasExpansionMode mode) {
+  if (type.kind != TypeName::Kind::Named && type.kind != TypeName::Kind::Generic) {
     return std::nullopt;
   }
-  if (!alias.type_parameters.empty()) {
-    RecordApplication(type.name, type.arguments, type.location);
+  const auto found = aliases_.find(type.name);
+  if (found == aliases_.end()) {
+    return std::nullopt;
   }
-  return AliasExpansion{
-      .key = std::move(key),
-      .substitutions = Bind(alias.type_parameters, type.arguments, type.location),
-  };
+  const auto& alias = found->second;
+  const auto key = SpecializationName(type.name, type.arguments);
+  if (active_aliases_.size() >= kMaxTypeNesting || !active_aliases_.insert(key).second) {
+    Error(type.location, "cyclic or expanding type alias '" + type.name + "'");
+    return type;
+  }
+  if (!alias.type_parameters.empty() &&
+      application_states_.try_emplace(key, ApplicationState::Recorded).second) {
+    applications_.push_back(
+        {.name = type.name, .arguments = type.arguments, .location = type.location});
+  }
+  const auto substitutions = Bind(alias.type_parameters, type.arguments, type.location);
+  auto expanded = mode == AliasExpansionMode::Normalize
+                      ? CloneNormalizedType(alias.target, substitutions)
+                      : ExpandAlias(SubstituteTypeName(alias.target, substitutions));
+  active_aliases_.erase(key);
+  return expanded;
 }
 
 void Specializer::NormalizeTypeHead(TypeName& type) {
-  const auto alias = aliases_.find(type.name);
-  if ((type.kind == TypeName::Kind::Named || type.kind == TypeName::Kind::Generic) &&
-      alias != aliases_.end()) {
-    const auto expansion = BeginAliasExpansion(type, alias->second);
-    if (!expansion) {
-      return;
-    }
-    type = CloneNormalizedType(alias->second.target, expansion->substitutions);
-    active_aliases_.erase(expansion->key);
+  if (auto expanded = ExpandAliasHead(type, AliasExpansionMode::Normalize)) {
+    type = std::move(*expanded);
     return;
   }
   if (type.kind == TypeName::Kind::Generic) {
@@ -325,7 +331,7 @@ void Specializer::NormalizeTypeHead(TypeName& type) {
     if (IsBuiltinGenericName(type.name) || std::ranges::any_of(type.arguments, HasTypeParameters)) {
       return;
     }
-    type.name = Instantiate(type.name, type.arguments, type.location);
+    type.name = Instantiate(type.name, type.arguments, type.location, ApplicationKind::Concrete);
     type.kind = TypeName::Kind::Named;
     type.arguments.clear();
   }
@@ -333,37 +339,8 @@ void Specializer::NormalizeTypeHead(TypeName& type) {
 
 TypeName Specializer::CloneNormalizedType(const TypeName& source,
                                           const TypeSubstitutions& substitutions) {
-  if (type_depth_ >= kMaxTypeNesting) {
-    ReportNestingLimit(source.location);
-    return source;
-  }
-  ++type_depth_;
-  TypeName result;
-  if (source.kind == TypeName::Kind::Parameter) {
-    const auto found = substitutions.find(source.parameter);
-    result = found == substitutions.end() ? source : found->second;
-    if (result.kind == TypeName::Kind::Parameter) {
-      result.location = source.location;
-    }
-  } else {
-    result.name = source.name;
-    result.location = source.location;
-    result.kind = source.kind;
-    result.arguments.reserve(source.arguments.size());
-    for (const auto& argument : source.arguments) {
-      result.arguments.push_back(CloneNormalizedType(argument, substitutions));
-    }
-    if (SubstitutesNullableElement(source, substitutions) &&
-        IsNullableTypeName(result.arguments.front())) {
-      result = TypeName(result.arguments.front());
-    } else {
-      NormalizeTypeHead(result);
-    }
-  }
-  if (type_depth_ == 1 && diagnostics_.empty() && !IsTypeWithinLimit(result)) {
-    ReportNestingLimit(result.location);
-  }
-  --type_depth_;
+  auto result = source;
+  Normalize(result, substitutions);
   return result;
 }
 
@@ -421,7 +398,8 @@ void Specializer::NormalizeExpressionHead(Expression& expression,
       Error(expression.location, "type alias does not name a constructible type");
     }
   } else if (IsGenericDeclaration(expression.text)) {
-    expression.text = Instantiate(expression.text, expression.type_arguments, expression.location);
+    expression.text = Instantiate(expression.text, expression.type_arguments, expression.location,
+                                  ApplicationKind::Concrete);
     expression.type_arguments.clear();
   } else if (!IsBuiltinGenericExpression(expression, object)) {
     Error(expression.location, "type arguments require a generic declaration");
@@ -439,28 +417,19 @@ void Specializer::Normalize(Expression* expression, const TypeSubstitutions& sub
     Normalize(argument, substitutions);
   }
   NormalizeExpressionHead(*expression, substitutions, expression->object.get());
-  for (auto* child : ExpressionOperands(*expression)) {
-    Normalize(child, substitutions);
-  }
-  for (auto& element : expression->elements) {
-    Normalize(element.get(), substitutions);
-  }
-  for (auto& entry : expression->entries) {
-    Normalize(entry.key.get(), substitutions);
-    Normalize(entry.value.get(), substitutions);
-  }
-  for (auto& argument : expression->arguments) {
-    Normalize(argument.value.get(), substitutions);
-  }
-  for (auto& arm : expression->arms) {
-    scopes_.emplace_back();
-    if (arm.kind == MatchArm::Kind::Binding) {
-      scopes_.back().insert(arm.binding);
-    }
-    Normalize(arm.pattern.get(), substitutions);
-    Normalize(arm.value.get(), substitutions);
-    scopes_.pop_back();
-  }
+  const auto normalize = [&](Expression* child) { Normalize(child, substitutions); };
+  VisitExpressionParts(
+      *expression, normalize,
+      [&](const auto& arguments) { VisitCallArgumentValues(arguments, normalize); },
+      [&](const MatchArm& arm) {
+        BeginScope();
+        if (arm.kind == MatchArm::Kind::Binding) {
+          Declare(arm.binding);
+        }
+        normalize(arm.pattern.get());
+        normalize(arm.value.get());
+        EndScope();
+      });
   if (expression->function) {
     Normalize(*expression->function, substitutions);
   }
@@ -477,33 +446,31 @@ void Specializer::Normalize(Statement* statement, const TypeSubstitutions& subst
   if (statement->type.kind != TypeName::Kind::Inferred) {
     Normalize(statement->type, substitutions);
   }
-  Normalize(statement->initializer.get(), substitutions);
-  Normalize(statement->expression.get(), substitutions);
-  Normalize(statement->condition.get(), substitutions);
-  Normalize(statement->iterable.get(), substitutions);
-  if (statement->kind == Statement::Kind::ForEach) {
-    scopes_.back().insert(statement->name);
-  }
-  NormalizeScoped(statement->then_branch.get(), substitutions);
-  NormalizeScoped(statement->else_branch.get(), substitutions);
-  NormalizeScoped(statement->finally_branch.get(), substitutions);
-  for (auto& clause : statement->catches) {
-    scopes_.emplace_back();
-    if (!clause.name.empty()) {
-      Normalize(clause.type, substitutions);
-      scopes_.back().insert(clause.name);
-    }
-    Normalize(clause.body.get(), substitutions);
-    scopes_.pop_back();
-  }
-  Normalize(statement->increment.get(), substitutions);
-  for (auto& child : statement->statements) {
-    Normalize(child.get(), substitutions);
-  }
-  for (auto& branch : statement->cases) {
-    Normalize(branch.label.get(), substitutions);
-    Normalize(branch.body.get(), substitutions);
-  }
+  VisitStatementParts(
+      *statement, [&](auto field) { Normalize(((*statement).*field).get(), substitutions); },
+      [&](auto field) {
+        auto* child = ((*statement).*field).get();
+        if (field == &Statement::initializer) {
+          Normalize(child, substitutions);
+        } else {
+          NormalizeScoped(child, substitutions);
+        }
+      },
+      [&] { Declare(statement->name); },
+      [&](Statement::Catch& clause) {
+        BeginScope();
+        if (!clause.name.empty()) {
+          Normalize(clause.type, substitutions);
+          Declare(clause.name);
+        }
+        Normalize(clause.body.get(), substitutions);
+        EndScope();
+      },
+      [&](Statement* child) { Normalize(child, substitutions); },
+      [&](const Statement::Case& branch) {
+        Normalize(branch.label.get(), substitutions);
+        Normalize(branch.body.get(), substitutions);
+      });
   if (statement->kind == Statement::Kind::VariableDeclaration) {
     scopes_.back().insert(statement->name);
   }
@@ -521,8 +488,8 @@ void Specializer::NormalizeScoped(Statement* statement, const TypeSubstitutions&
 }
 
 void Specializer::NormalizeInitializedType(TypeName& type,
-                                          std::unique_ptr<Expression>& initializer,
-                                          const TypeSubstitutions& substitutions) {
+                                           std::unique_ptr<Expression>& initializer,
+                                           const TypeSubstitutions& substitutions) {
   Normalize(type, substitutions);
   InitializeNullableDefault(type, initializer);
   Normalize(initializer.get(), substitutions);
@@ -647,52 +614,32 @@ void Specializer::CollectFunctionTemplates() {
   }
 }
 
-void Specializer::CollectClassTemplates() {
-  for (auto& owner : program_.classes) {
-    if (IsBuiltinName(owner.name) && !IsStandardTypeNamespace(program_, owner)) {
-      Error(owner.location, "type name is reserved for a builtin");
-    }
+template <typename T, typename Describe>
+void Specializer::CollectNominalTemplates(std::vector<T>& declarations,
+                                          absl::flat_hash_map<std::string, T*>& index,
+                                          std::vector<T>& templates,
+                                          std::deque<Pending<T>>& pending,
+                                          Work::Kind kind,
+                                          const Describe& describe) {
+  for (auto& owner : declarations) {
     owner.method_templates = ExtractMethodTemplates(owner.methods);
-    DescribeClassTemplate(owner);
+    describe(owner);
     if (owner.type_parameters.empty()) {
-      classes_.push_back({
+      pending.push_back({
           .declaration = std::move(owner),
           .substitutions = {},
           .source = nullptr,
           .expansion_depth = 0,
           .abstract = nullptr,
       });
-      work_.push_back({.kind = Work::Kind::Class, .index = classes_.size() - 1});
+      work_.push_back({.kind = kind, .index = pending.size() - 1});
     } else {
-      program_.templates.classes.push_back(std::move(owner));
+      templates.push_back(std::move(owner));
     }
   }
-  program_.classes.clear();
-  for (auto& owner : program_.templates.classes) {
-    class_templates_.emplace(owner.name, &owner);
-  }
-}
-
-void Specializer::CollectInterfaceTemplates() {
-  for (auto& interface : program_.interfaces) {
-    interface.method_templates = ExtractMethodTemplates(interface.methods);
-    DescribeInterfaceTemplate(interface);
-    if (interface.type_parameters.empty()) {
-      interfaces_.push_back({
-          .declaration = std::move(interface),
-          .substitutions = {},
-          .source = nullptr,
-          .expansion_depth = 0,
-          .abstract = nullptr,
-      });
-      work_.push_back({.kind = Work::Kind::Interface, .index = interfaces_.size() - 1});
-    } else {
-      program_.templates.interfaces.push_back(std::move(interface));
-    }
-  }
-  program_.interfaces.clear();
-  for (auto& interface : program_.templates.interfaces) {
-    interface_templates_.emplace(interface.name, &interface);
+  declarations.clear();
+  for (auto& owner : templates) {
+    index.emplace(owner.name, &owner);
   }
 }
 
@@ -713,8 +660,17 @@ Diagnostics Specializer::Initialize() {
   CollectDeclarations();
   CollectAliases();
   CollectFunctionTemplates();
-  CollectClassTemplates();
-  CollectInterfaceTemplates();
+  CollectNominalTemplates(
+      program_.classes, class_templates_, program_.templates.classes, classes_, Work::Kind::Class,
+      [this](const Class& owner) {
+        if (IsBuiltinName(owner.name) && !IsStandardTypeNamespace(program_, owner)) {
+          Error(owner.location, "type name is reserved for a builtin");
+        }
+        DescribeClassTemplate(owner);
+      });
+  CollectNominalTemplates(program_.interfaces, interface_templates_, program_.templates.interfaces,
+                          interfaces_, Work::Kind::Interface,
+                          [this](const Interface& owner) { DescribeInterfaceTemplate(owner); });
   NormalizeAliases();
   for (auto& declaration : program_.enums) {
     NormalizeAttributes(declaration.attributes, {});
@@ -733,8 +689,13 @@ Diagnostics Specializer::Initialize() {
   }
   Expand();
   Publish();
-  expansion_depth_ = 0;
   return TakeDiagnostics();
+}
+
+void Specializer::NormalizeArguments(std::span<TypeName> arguments) {
+  for (auto& argument : arguments) {
+    Normalize(argument, {});
+  }
 }
 
 Diagnostics Specializer::Retain(std::span<const GenericSpecialization> retained) {
@@ -743,18 +704,19 @@ Diagnostics Specializer::Retain(std::span<const GenericSpecialization> retained)
       continue;
     }
     auto arguments = request.arguments;
-    for (auto& argument : arguments) {
-      Normalize(argument, {});
-    }
-    (void)Instantiate(request.name, arguments, {});
+    NormalizeArguments(arguments);
+    const auto application_kind = std::ranges::any_of(arguments, HasTypeParameters)
+                                      ? ApplicationKind::Abstract
+                                      : ApplicationKind::Concrete;
+    (void)Instantiate(request.name, arguments, {}, application_kind);
   }
   Expand();
   Publish();
-  expansion_depth_ = 0;
   return TakeDiagnostics();
 }
 
 void Specializer::Expand() {
+  const auto depth = expansion_depth_;
   // 深度优先处理依赖，保证指数分叉的展开递归先触达深度边界，而非耗尽整个宽度。
   while (diagnostics_.empty() && !work_.empty()) {
     const auto work = work_.back();
@@ -769,6 +731,7 @@ void Specializer::Expand() {
       ExpandFunction(methods_.at(work.index).function);
     }
   }
+  expansion_depth_ = depth;
 }
 
 void Specializer::ExpandFunction(Pending<Function>& pending) {
@@ -843,26 +806,21 @@ void Specializer::Publish() {
   for (auto& function : functions_) {
     program_.functions.push_back(std::move(function.declaration));
   }
-  for (auto& owner : classes_) {
-    if (owner.abstract == nullptr) {
-      program_.classes.push_back(std::move(owner.declaration));
-    }
-  }
-  for (auto& interface : interfaces_) {
-    if (interface.abstract == nullptr) {
-      program_.interfaces.push_back(std::move(interface.declaration));
-    }
-  }
   functions_.clear();
-  classes_.clear();
-  interfaces_.clear();
   methods_.clear();
-  for (auto& owner : program_.classes) {
-    class_declarations_.insert_or_assign(owner.name, &owner);
-  }
-  for (auto& owner : program_.interfaces) {
-    interface_declarations_.insert_or_assign(owner.name, &owner);
-  }
+  const auto publish_nominal = [](auto& pending, auto& declarations, auto& index) {
+    for (auto& item : pending) {
+      if (item.abstract == nullptr) {
+        declarations.push_back(std::move(item.declaration));
+      }
+    }
+    pending.clear();
+    for (auto& owner : declarations) {
+      index.insert_or_assign(owner.name, &owner);
+    }
+  };
+  publish_nominal(classes_, program_.classes, class_declarations_);
+  publish_nominal(interfaces_, program_.interfaces, interface_declarations_);
 }
 
 const Function* Specializer::FunctionTemplate(std::string_view name) const {
@@ -887,16 +845,8 @@ const Program::TypeAlias* Specializer::AliasTemplate(std::string_view name) cons
 }
 
 TypeName Specializer::ExpandAlias(TypeName type) {
-  const auto alias = aliases_.find(type.name);
-  if ((type.kind == TypeName::Kind::Named || type.kind == TypeName::Kind::Generic) &&
-      alias != aliases_.end()) {
-    const auto expansion = BeginAliasExpansion(type, alias->second);
-    if (!expansion) {
-      return type;
-    }
-    type = ExpandAlias(SubstituteTypeName(alias->second.target, expansion->substitutions));
-    active_aliases_.erase(expansion->key);
-    return type;
+  if (auto expanded = ExpandAliasHead(type, AliasExpansionMode::Substitute)) {
+    return std::move(*expanded);
   }
   for (auto& argument : type.arguments) {
     argument = ExpandAlias(std::move(argument));
@@ -918,15 +868,12 @@ TypeName Specializer::DescribeType(TypeName type) const {
 
 std::string Specializer::Specialize(const std::string& name,
                                     const std::vector<TypeName>& arguments,
-                                    SourceLocation location) {
-  const auto depth = expansion_depth_;
+                                    SourceLocation location,
+                                    ApplicationKind application_kind) {
   auto normalized = arguments;
-  for (auto& argument : normalized) {
-    Normalize(argument, {});
-  }
-  const auto result = Instantiate(name, normalized, location);
+  NormalizeArguments(normalized);
+  const auto result = Instantiate(name, normalized, location, application_kind);
   Expand();
-  expansion_depth_ = depth;
   return result;
 }
 

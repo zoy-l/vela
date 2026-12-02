@@ -66,15 +66,7 @@ TypeCheckResult TypeChecker::CheckPrepared(Program& program,
   CheckImplementations(program);
   ResolveGlobals(program);
   for (const auto& alias : program.aliases) {
-    static_cast<void>(ResolveType(
-        {
-            .name = alias.name,
-            .location = alias.location,
-            .kind = TypeName::Kind::Named,
-            .arguments = {},
-            .parameter = {},
-        },
-        VoidTypePolicy::Allowed));
+    static_cast<void>(ResolveType(alias.name, alias.location, VoidTypePolicy::Allowed));
   }
   // 泛型定义先在抽象参数环境下检查，具体特化之后只验证具体布局与执行契约。
   CheckDefinitions(program);
@@ -541,24 +533,14 @@ TypeChecker::Type TypeChecker::CheckNamedCall(const Expression& expression, cons
     return {.kind = Type::Kind::Void, .name = kVoidTypeName};
   }
   std::string constructor_name = callee.text;
-  if (aliases_.contains(callee.text)) {
-    const auto alias_type = ResolveType(
-        {
-            .name = callee.text,
-            .location = callee.location,
-            .kind = TypeName::Kind::Named,
-            .arguments = {},
-            .parameter = {},
-        },
-        VoidTypePolicy::Forbidden);
-    if (alias_type.nullable) {
-      AddDiagnostic(callee.location, "nullable type aliases are not constructible");
+  if (const auto alias_type = ResolveConstructibleAlias(callee.text, callee.location)) {
+    if (!IsValid(*alias_type)) {
       return InvalidType();
     }
-    if (alias_type.kind == Type::Kind::Set || alias_type.kind == Type::Kind::Map) {
-      return CheckCollectionConstruction(expression, &alias_type);
+    if (alias_type->kind == Type::Kind::Set || alias_type->kind == Type::Kind::Map) {
+      return CheckCollectionConstruction(expression, &*alias_type);
     }
-    constructor_name = alias_type.name;
+    constructor_name = alias_type->name;
   }
   if (constructor_name != callee.text) {
     if (const auto builtin = FindBuiltin(Type::Kind::Invalid, constructor_name)) {
@@ -588,12 +570,10 @@ TypeChecker::Type TypeChecker::CheckMethodCall(const Expression& expression, con
   }
   Type context;
   if (receiver.kind == Expression::Kind::ArrayLiteral && receiver.elements.empty() &&
-      expression.callee->text == "join") {
+      expression.callee->text == kArrayJoinName) {
     context = ArrayType({.kind = Type::Kind::String, .name = kStringTypeName});
   }
-  auto object = CheckExpression(receiver, IsValid(context) ? &context : nullptr);
-  object = ParameterCapability(object, receiver.location);
-  object = ResolvePrivateReceiver(*expression.callee, object);
+  auto object = CheckMemberReceiver(*expression.callee, IsValid(context) ? &context : nullptr);
   if (!IsValid(object)) {
     return InvalidType();
   }
@@ -627,21 +607,13 @@ TypeChecker::Type TypeChecker::CheckSuperMethodCall(const Expression& expression
   if (base == nullptr) {
     return InvalidType();
   }
-  if (const auto applied = CheckMethodApplication(base->method_templates, *expression.callee,
-                                                  &expression, expected, MethodAccess::Super)) {
-    return *applied;
+  if (const auto method =
+          CheckDeclaredMethod(base->method_templates, base->methods, *expression.callee,
+                              &expression, expected, MethodAccess::Super)) {
+    return *method;
   }
-  const auto method = base->methods.find(expression.callee->text);
-  if (method == base->methods.end() || method->second.is_getter) {
-    AddDiagnostic(expression.location, "unknown super method '" + expression.callee->text + "'");
-    return InvalidType();
-  }
-  facts_.super_members.insert_or_assign(expression.callee.get(),
-                                        MemberReference{
-                                            .owner = method->second.member_owner,
-                                            .member = expression.callee->text,
-                                        });
-  return CheckFunctionCall(method->second, expression);
+  AddDiagnostic(expression.location, "unknown super method '" + expression.callee->text + "'");
+  return InvalidType();
 }
 
 TypeChecker::Type TypeChecker::CheckMethodReceiver(const Expression& expression,
@@ -662,20 +634,13 @@ TypeChecker::Type TypeChecker::CheckMethodReceiver(const Expression& expression,
   }
   if (receiver.kind == Type::Kind::Interface) {
     const auto& owner = interfaces_.at(receiver.name);
-    if (const auto applied =
-            CheckMethodApplication(owner.method_templates, *expression.callee, &expression,
-                                   expected, MethodAccess::Instance)) {
-      return *applied;
+    if (const auto method =
+            CheckDeclaredMethod(owner.method_templates, owner.methods, *expression.callee,
+                                &expression, expected, MethodAccess::Interface)) {
+      return *method;
     }
-    const auto method = owner.methods.find(expression.callee->text);
-    if (method == owner.methods.end()) {
-      AddDiagnostic(expression.location, "expression is not callable");
-      return InvalidType();
-    }
-    facts_.interface_members.insert_or_assign(
-        &expression,
-        MemberReference{.owner = std::string(receiver.name), .member = expression.callee->text});
-    return CheckFunctionCall(method->second, expression);
+    AddDiagnostic(expression.location, "expression is not callable");
+    return InvalidType();
   }
   if (receiver.kind == Type::Kind::Class) {
     return CheckInstanceCall(expression, receiver, expected);
@@ -687,17 +652,10 @@ TypeChecker::Type TypeChecker::CheckMethodReceiver(const Expression& expression,
 TypeChecker::Type TypeChecker::CheckStaticCall(const Expression& expression,
                                                const ClassInfo& owner,
                                                const Type* expected) {
-  if (const auto applied = CheckMethodApplication(owner.method_templates, *expression.callee,
-                                                  &expression, expected, MethodAccess::Static)) {
-    return *applied;
-  }
-  const auto method = owner.methods.find(expression.callee->text);
-  if (method != owner.methods.end() && method->second.storage == MemberStorage::Static) {
-    CheckAccess(method->second.visibility, method->second.member_owner, expression.location);
-    facts_.static_members.insert_or_assign(
-        &expression,
-        MemberReference{.owner = method->second.member_owner, .member = expression.callee->text});
-    return CheckFunctionCall(method->second, expression);
+  if (const auto method =
+          CheckDeclaredMethod(owner.method_templates, owner.methods, *expression.callee,
+                              &expression, expected, MethodAccess::Static)) {
+    return *method;
   }
   return CheckIndirectCall(expression, CheckExpression(*expression.callee, nullptr));
 }
@@ -708,27 +666,10 @@ TypeChecker::Type TypeChecker::CheckInstanceCall(const Expression& expression,
   const auto class_info = classes_.find(object.name);
   if (class_info != classes_.end()) {
     const auto& owner = class_info->second;
-    if (const auto applied =
-            CheckMethodApplication(owner.method_templates, *expression.callee, &expression,
-                                   expected, MethodAccess::Instance)) {
-      return *applied;
-    }
-    const auto method = owner.methods.find(expression.callee->text);
-    if (method != owner.methods.end()) {
-      CheckAccess(method->second.visibility, method->second.member_owner, expression.location);
-      if (method->second.storage == MemberStorage::Static) {
-        AddDiagnostic(expression.location, "static method must be accessed through its class");
-      }
-      if (method->second.is_getter) {
-        const auto type = method->second.return_type;
-        RecordExpressionType(*expression.callee, type);
-        InvalidateCapturedRefinements();
-        return CheckIndirectCall(expression, type);
-      }
-      facts_.instance_members.insert_or_assign(
-          &expression,
-          MemberReference{.owner = method->second.member_owner, .member = expression.callee->text});
-      return CheckFunctionCall(method->second, expression);
+    if (const auto method =
+            CheckDeclaredMethod(owner.method_templates, owner.methods, *expression.callee,
+                                &expression, expected, MethodAccess::Instance)) {
+      return *method;
     }
     const auto* field = owner.FindField(expression.callee->text);
     if (field != nullptr && (field->type.kind == Type::Kind::Dynamic ||
@@ -869,27 +810,30 @@ TypeChecker::Type TypeChecker::LookupName(const Expression& expression, const Ty
     return FunctionValueType(function->second, expected);
   }
   auto name = std::string_view(expression.text);
-  if (aliases_.contains(name)) {
-    const auto type = ResolveType(
-        {
-            .name = expression.text,
-            .location = expression.location,
-            .kind = TypeName::Kind::Named,
-            .arguments = {},
-            .parameter = {},
-        },
-        VoidTypePolicy::Forbidden);
-    if (type.nullable) {
-      AddDiagnostic(expression.location, "nullable type aliases are not constructible");
+  if (const auto alias_type = ResolveConstructibleAlias(name, expression.location)) {
+    if (!IsValid(*alias_type)) {
       return InvalidType();
     }
-    name = type.name;
+    name = alias_type->name;
   }
   if (const auto constructor = classes_.find(name); constructor != classes_.end()) {
     return CheckConstructorValue(expression, constructor->second, expected);
   }
   AddDiagnostic(expression.location, "unknown name '" + expression.text + "'");
   return InvalidType();
+}
+
+std::optional<TypeChecker::Type> TypeChecker::ResolveConstructibleAlias(std::string_view name,
+                                                                        SourceLocation location) {
+  if (!aliases_.contains(name)) {
+    return std::nullopt;
+  }
+  auto type = ResolveType(name, location, VoidTypePolicy::Forbidden);
+  if (type.nullable) {
+    AddDiagnostic(location, "nullable type aliases are not constructible");
+    return InvalidType();
+  }
+  return type;
 }
 
 const TypeChecker::LocalBinding* TypeChecker::LookupLocal(std::string_view name) const {
@@ -1074,8 +1018,7 @@ TypeChecker::Type TypeChecker::CheckIntegerLiteral(const Expression& expression)
 }
 
 TypeChecker::Type TypeChecker::CheckIndex(const Expression& expression) {
-  Type object = CheckExpression(*expression.object, nullptr);
-  object = ParameterCapability(object, expression.object->location);
+  auto object = CheckReceiverExpression(*expression.object);
   const Type index = CheckExpression(*expression.index, nullptr);
   const Type integer{.kind = Type::Kind::Int, .name = kIntTypeName};
   RecordConversion(*expression.index, integer, index);
@@ -1130,23 +1073,11 @@ void TypeChecker::PreferReactiveListLiterals(const Expression& expression) {
 }
 
 TypeChecker::Type TypeChecker::CheckArrayElements(const Expression& expression, Type element_type) {
-  const bool has_context = IsValid(element_type);
+  const auto context = IsValid(element_type) ? LiteralContext::Expected : LiteralContext::Inferred;
   for (const auto& element : expression.elements) {
-    const Type actual = CheckExpression(*element, IsValid(element_type) ? &element_type : nullptr);
-    if (IsValid(element_type)) {
-      RecordConversion(*element, element_type, actual);
-    }
-    if (!IsValid(actual)) {
-      continue;
-    }
-    if (actual.kind == Type::Kind::Void) {
-      AddDiagnostic(element->location, "array elements must be values");
-    } else if (!IsValid(element_type) || (!has_context && element_type.kind == Type::Kind::Never)) {
-      element_type = actual;
-    } else if (!CanAssign(element_type, actual)) {
-      AddDiagnostic(element->location,
-                    "array element type does not match '" + TypeNameFor(element_type) + "'");
-    }
+    CheckLiteralElement(
+        *element, element_type, context,
+        {.subject = "array element", .void_error = "array elements must be values"});
   }
   return element_type;
 }
@@ -1232,10 +1163,8 @@ TypeChecker::Type TypeChecker::CheckConditional(const Expression& expression,
   CheckBooleanOperand(*expression.operand, condition, "conditional condition must be bool");
   const auto check_branch = [&](const Expression& branch, ConditionTruth truth,
                                 const Type* context) {
-    const auto transaction = refinements_.BeginBranch();
-    RefineCondition(*expression.operand, truth);
-    const auto type = CheckExpression(branch, context);
-    return std::pair{type, refinements_.Capture(transaction)};
+    return CaptureRefinedBranch(*expression.operand, truth,
+                                [&] { return CheckExpression(branch, context); });
   };
   // 先取得无需上下文的分支证据，再检查空字面量或未定型回调；两条分支的流事实仍独立。
   const bool defer_true = expected == nullptr && !CanCheckExpression(*expression.left, nullptr) &&
@@ -1357,23 +1286,19 @@ TypeChecker::Type TypeChecker::CheckBinary(const Expression& expression, const T
   Type left = CheckExpression(*expression.left, coalesce ? &left_context : nullptr);
   const bool logical =
       expression.operation == TokenKind::AndAnd || expression.operation == TokenKind::OrOr;
+  const auto right_branch = expression.operation == TokenKind::AndAnd ? ConditionTruth::AlwaysTrue
+                                                                      : ConditionTruth::AlwaysFalse;
   std::optional<Refinements::Checkpoint> after_left;
   if (logical) {
-    after_left = refinements_.BeginBranch();
-    RefineCondition(*expression.left, expression.operation == TokenKind::AndAnd
-                                          ? ConditionTruth::AlwaysTrue
-                                          : ConditionTruth::AlwaysFalse);
+    after_left = BeginRefinedBranch(*expression.left, right_branch);
   }
   const Type right = CheckExpression(*expression.right, coalesce ? expected : nullptr);
   if (logical) {
     auto changes = refinements_.Capture(*after_left);
     if (ExpressionCanComplete(*expression.right)) {
-      refinements_.Intersect(changes, {});
-      refinements_.Apply(changes);
+      refinements_.MergeAlternatives(changes, {}, {.first = true, .second = true});
     } else {
-      RefineCondition(*expression.left, expression.operation == TokenKind::AndAnd
-                                            ? ConditionTruth::AlwaysFalse
-                                            : ConditionTruth::AlwaysTrue);
+      RefineCondition(*expression.left, NegateConditionTruth(right_branch));
     }
   }
   if (!IsValid(left) || !IsValid(right)) {
@@ -1603,6 +1528,11 @@ std::optional<TypeChecker::LocalBinding> TypeChecker::CheckAssignedBinding(
   }
   // 后续表达式检查可扩展 lambda 作用域表，调用方跨检查持有绑定值。
   return *local;
+}
+
+TypeChecker::Type TypeChecker::CheckReceiverExpression(const Expression& receiver,
+                                                       const Type* expected) {
+  return ParameterCapability(CheckExpression(receiver, expected), receiver.location);
 }
 
 TypeChecker::CheckStatus TypeChecker::CheckReceiverNullability(const Expression& access,

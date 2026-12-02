@@ -4,12 +4,15 @@
 #include <expected>
 #include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "base/builtin.h"
 #include "base/callable.h"
 #include "base/execution_status.h"
 #include "compiler/frontend/builtins/test_operation.h"
 #include "compiler/testing/test_bridge.h"
+#include "runtime/async/future.h"
 #include "runtime/isolate/host_data.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
@@ -124,7 +127,11 @@ std::expected<Value, ExecutionStatus> Control(NativeExecution& execution,
     }
     return Failure(execution, "asynchronous expectations require a test execution session");
   }
-  const auto controlled = bridge->Control(operation, values.subspan(1), execution.CaptureTrace());
+  const auto trace_required =
+      operation == TestControl::TrackExpectation || operation == TestControl::RegisterCallback ||
+      operation == TestControl::RegisterFinalizer || operation == TestControl::TrackCallWait;
+  auto trace = trace_required ? execution.CaptureTrace() : std::vector<runtime::FutureTraceFrame>{};
+  const auto controlled = bridge->Control(operation, values.subspan(1), std::move(trace));
   if (!controlled) {
     return Failure(execution, controlled.error());
   }

@@ -47,7 +47,7 @@ void PropagateCopies(std::span<const std::vector<ir::RegisterId>> copies,
 }
 
 std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
-                                                   std::span<const ir::Function> functions,
+                                                   std::span<const ir::RegisterAccess> accesses,
                                                    std::span<const std::uint8_t> readonly_globals,
                                                    std::span<const ir::RegisterId> materialized) {
   const auto count = function.register_count;
@@ -65,8 +65,9 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
   for (const auto reg : materialized) {
     unknown[reg] = 1;
   }
-  for (const auto& instruction : function.instructions) {
-    if (!ir::AnalyzeRegisters(instruction, functions).defines_value) {
+  for (std::size_t index = 0; index < function.instructions.size(); ++index) {
+    const auto& instruction = function.instructions[index];
+    if (!accesses[index].defines_value) {
       continue;
     }
     const auto reg = instruction.dst;
@@ -176,7 +177,10 @@ void AssignImportRoots(NativeRootPlan& plan, const ir::Function& function) {
   }
 }
 
-void PlanSafepoints(NativeRootPlan& plan, const ir::Function& function, NativeDebugging debugging) {
+void PlanSafepoints(NativeRootPlan& plan,
+                    const ir::Function& function,
+                    std::span<const ir::InstructionEffects> effects,
+                    NativeDebugging debugging) {
   const auto& instructions = function.instructions;
   for (std::size_t index = 0; index < instructions.size(); ++index) {
     const auto& instruction = instructions.at(index);
@@ -188,7 +192,7 @@ void PlanSafepoints(NativeRootPlan& plan, const ir::Function& function, NativeDe
         instruction.opcode == Opcode::Return) {
       plan.safepoints.at(index) |= kNativeSafepointBoundary;
     }
-    if (ir::AnalyzeEffects(function, instruction).MayCollectOnSuccess()) {
+    if (effects[index].MayCollectOnSuccess()) {
       plan.safepoints.at(index) |= kNativeSafepointBeforeRuntime;
       if (index + 1 < instructions.size()) {
         plan.safepoints.at(index + 1) |= kNativeSafepointAfterRuntime;
@@ -228,7 +232,7 @@ void RecordSuspension(NativeRootPlan& plan,
 
 void PlanRematerialization(NativeRootPlan& plan,
                            const ir::Function& function,
-                           std::span<const ir::Function> functions) {
+                           std::span<const ir::RegisterAccess> accesses) {
   if (std::ranges::none_of(plan.suspended, [](const auto& values) { return !values.empty(); })) {
     return;
   }
@@ -236,7 +240,7 @@ void PlanRematerialization(NativeRootPlan& plan,
   std::vector<std::size_t> positions(function.register_count);
   for (std::size_t index = 0; index < function.instructions.size(); ++index) {
     const auto& instruction = function.instructions.at(index);
-    if (ir::AnalyzeRegisters(instruction, functions).defines_value) {
+    if (accesses[index].defines_value) {
       ++definitions.at(instruction.dst);
       positions.at(instruction.dst) = index;
     }
@@ -261,7 +265,8 @@ void PlanRematerialization(NativeRootPlan& plan,
 NativeRootPlan InitializeRoots(const ir::Function& function,
                                NativeProgramMode mode,
                                NativeDebugging debugging,
-                               NativeRecoveryRequirements recovery) {
+                               NativeRecoveryRequirements recovery,
+                               std::span<const ir::InstructionEffects> effects) {
   NativeRootPlan plan;
   plan.debug_values = debugging == NativeDebugging::Instructions;
   plan.bounded_polls = debugging == NativeDebugging::Safepoints;
@@ -275,7 +280,7 @@ NativeRootPlan InitializeRoots(const ir::Function& function,
   if (!recovery.safepoints.empty()) {
     plan.safepoints.assign(recovery.safepoints.begin(), recovery.safepoints.end());
   } else if (mode == NativeProgramMode::Reloadable || plan.debug_values) {
-    PlanSafepoints(plan, function, debugging);
+    PlanSafepoints(plan, function, effects, debugging);
   } else {
     // Closed AOT 的宿主入口和运行时调用已有控制边界；纯脚本回边仍须观察跨线程请求，
     // 否则无分配循环会阻止所属 Isolate 停止。它不需要热更新或逐行调试元数据。
@@ -297,14 +302,14 @@ void RecordLiveRoots(NativeRootPlan& plan,
                      const ir::Function& function,
                      std::size_t index,
                      const ir::RegisterAccess& access,
+                     const ir::InstructionEffects& effects,
                      InstructionLiveness liveness,
                      std::span<const std::uint8_t> instance_roots,
                      std::span<RootLifetime> lifetimes) {
   const auto& instruction = function.instructions[index];
   auto& stores = plan.stores[index];
   auto& clears = plan.clears[index];
-  const auto safepoint =
-      plan.safepoints[index] != 0 || ir::AnalyzeEffects(function, instruction).MayCollect();
+  const auto safepoint = plan.safepoints[index] != 0 || effects.MayCollect();
   const auto& after = liveness.after.get();
   liveness.before.get().ForEach([&](ir::RegisterId reg) {
     if (!HasManagedValue(function, reg) || instance_roots[reg] != 0) {
@@ -337,7 +342,21 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
                                NativeDebugging debugging,
                                NativeRecoveryRequirements recovery,
                                std::span<const std::uint8_t> readonly_globals) {
-  auto plan = InitializeRoots(function, mode, debugging, recovery);
+  std::vector<ir::RegisterAccess> accesses;
+  std::vector<ir::InstructionEffects> effects;
+  const auto needs_function_analysis =
+      function.native_symbol.empty() ||
+      (recovery.safepoints.empty() &&
+       (mode == NativeProgramMode::Reloadable || debugging == NativeDebugging::Instructions));
+  if (needs_function_analysis) {
+    accesses = ir::AnalyzeRegisterAccesses(function, functions);
+    effects.reserve(function.instructions.size());
+    for (std::size_t index = 0; index < function.instructions.size(); ++index) {
+      effects.push_back(
+          ir::AnalyzeEffects(function, function.instructions[index], accesses[index]));
+    }
+  }
+  auto plan = InitializeRoots(function, mode, debugging, recovery, effects);
   if (!function.native_symbol.empty()) {
     AssignImportRoots(plan, function);
     return plan;
@@ -347,10 +366,10 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
     readonly_globals = {};
   }
   const auto instance_roots =
-      FindInstanceRootedValues(function, functions, readonly_globals, recovery.materialized);
+      FindInstanceRootedValues(function, accesses, readonly_globals, recovery.materialized);
   const auto required = recovery.values;
-  const auto blocks =
-      ir::AnalyzeLiveness(function, graph, functions, required, recovery.uniform_values);
+  const auto blocks = ir::AnalyzeBlockLiveness(function, graph, accesses, effects, required,
+                                               recovery.uniform_values);
   std::vector<RootLifetime> lifetimes(function.register_count);
   ir::RegisterSet after(function.register_count);
   for (std::size_t block_index = 0; block_index < graph.blocks.size(); ++block_index) {
@@ -359,7 +378,7 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
     for (auto position = block.end; position > block.begin;) {
       const auto index = --position;
       const auto& instruction = function.instructions.at(index);
-      const auto access = ir::AnalyzeRegisters(instruction, functions);
+      const auto& access = accesses[index];
       after = live;
       RecordSuspension(plan, function, graph, blocks, index, after);
       ir::TransferLiveness(
@@ -368,17 +387,18 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
               .at_instruction =
                   required.empty() ? std::span<const ir::RegisterId>{} : required[index],
               .uniform = recovery.uniform_values,
-          });
+          },
+          &effects[index]);
       if (mode == NativeProgramMode::Reloadable || plan.debug_values) {
         live.ForEach([&](ir::RegisterId reg) { plan.checkpoints[index].push_back(reg); });
       }
-      RecordLiveRoots(plan, function, index, access, {.before = live, .after = after},
-                      instance_roots, lifetimes);
+      RecordLiveRoots(plan, function, index, access, effects[index],
+                      {.before = live, .after = after}, instance_roots, lifetimes);
     }
   }
   AssignRootSlots(plan, function, lifetimes);
   plan.count = std::max(plan.count, recovery.minimum_root_count);
-  PlanRematerialization(plan, function, functions);
+  PlanRematerialization(plan, function, accesses);
   return plan;
 }
 

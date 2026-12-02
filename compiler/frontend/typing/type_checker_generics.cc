@@ -261,10 +261,6 @@ void TypeChecker::ResolveNominalArguments(const Program& program) {
 
 void TypeChecker::RegisterApplications() {
   for (auto& application : specializer_->TakeApplications()) {
-    const auto key = SpecializationName(application.name, application.arguments);
-    if (!checked_applications_.insert(key).second) {
-      continue;
-    }
     std::span<const TypeParameter> parameters;
     if (const auto* function = specializer_->FunctionTemplate(application.name)) {
       parameters = function->type_parameters;
@@ -326,7 +322,9 @@ void TypeChecker::RegisterInterface(const Interface& source, bool abstract) {
     interface.index = next_interface_index_++;
   }
   for (const auto& method : source.methods) {
-    if (!interface.methods.emplace(method.name, ResolveSignature(method)).second) {
+    auto signature = ResolveSignature(method);
+    signature.member_owner = source.name;
+    if (!interface.methods.emplace(method.name, std::move(signature)).second) {
       AddDiagnostic(method.location, "duplicate interface method '" + method.name + "'");
     }
   }
@@ -501,7 +499,11 @@ TypeChecker::Type TypeChecker::ResolveClassInstantiation(const TypeName& type_na
     }
     arguments.push_back(DescribeType(type));
   }
-  const auto name = specializer_->Specialize(type_name.name, arguments, type_name.location);
+  const auto application_kind = std::ranges::any_of(arguments, HasTypeParameters)
+                                    ? Specializer::ApplicationKind::Abstract
+                                    : Specializer::ApplicationKind::Concrete;
+  const auto name =
+      specializer_->Specialize(type_name.name, arguments, type_name.location, application_kind);
   RegisterSpecializations();
   const auto found = types_.find(name);
   return found == types_.end() ? InvalidType() : found->second;

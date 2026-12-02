@@ -25,6 +25,13 @@
 namespace vela::compiler::test {
 namespace {
 
+InstanceResult CompileTestSource(std::string_view source,
+                                 runtime::Isolate& isolate,
+                                 const jit::SourceOptions& options) {
+  const frontend::SourceInput input{.path = "main.vela", .text = source};
+  return CompileModules(std::span(&input, 1), input.path, isolate, options);
+}
+
 std::expected<std::unique_ptr<runtime::NativeInstance>, std::string> Clean(InstanceResult result) {
   if (!result.Succeeded() || !result.diagnostics.empty()) {
     return std::unexpected(frontend::DiagnosticsText(result.diagnostics));
@@ -59,21 +66,19 @@ InstanceResult CompileParsed(frontend::ParseResult parsed,
 InstanceResult CompileSource(std::string_view source,
                              runtime::Isolate& isolate,
                              frontend::DiagnosticOptions options) {
-  const frontend::SourceInput input{.path = "main.vela", .text = source};
-  return CompileModules(
-      std::span(&input, 1), input.path, isolate,
+  return CompileTestSource(
+      source, isolate,
       {.diagnostics = options, .compilation = {}, .reflection = {}, .imports = {}});
 }
 
 InstanceResult CompileDebugSource(std::string_view source, runtime::Isolate& isolate) {
-  const frontend::SourceInput input{.path = "main.vela", .text = source};
-  return CompileModules(std::span(&input, 1), input.path, isolate,
-                        {
-                            .diagnostics = {},
-                            .compilation = {.debugging = native::NativeDebugging::Instructions},
-                            .reflection = {},
-                            .imports = {},
-                        });
+  return CompileTestSource(source, isolate,
+                           {
+                               .diagnostics = {},
+                               .compilation = {.debugging = native::NativeDebugging::Instructions},
+                               .reflection = {},
+                               .imports = {},
+                           });
 }
 
 InstanceResult CompileModules(std::span<const frontend::SourceInput> sources,

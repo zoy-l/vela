@@ -50,12 +50,17 @@ SourceSessionConfiguration SessionConfiguration(const std::string& entry,
   };
 }
 
-void AddTimings(DevelopmentTimings& total, const DevelopmentTimings& addition) {
+void MergeRetryResult(DevelopmentResult& retry,
+                      const DevelopmentResult& original,
+                      Clock::duration pause = {}) {
+  retry.request = original.request;
+  auto& total = retry.timings;
+  const auto& addition = original.timings;
   total.source += addition.source;
   total.code += addition.code;
   total.preparation += addition.preparation;
   total.waiting += addition.waiting;
-  total.pause += addition.pause;
+  total.pause += addition.pause + pause;
   total.stopping += addition.stopping;
   total.refresh += addition.refresh;
   total.entry += addition.entry;
@@ -320,15 +325,12 @@ DevelopmentResult DevelopmentSession::Submit(DevelopmentCandidate candidate) {
     const auto original = candidate.result_;
     candidate.update_.base_revision = snapshot()->revision;
     auto prepared = Prepare(std::move(candidate.update_), candidate.result_.operation);
+    MergeRetryResult(prepared ? prepared->result_ : prepared.error(), original);
     if (!prepared) {
       result_ = std::move(prepared.error());
-      result_.request = original.request;
-      AddTimings(result_.timings, original.timings);
       Report(result_);
       return result_;
     }
-    prepared->result_.request = original.request;
-    AddTimings(prepared->result_.timings, original.timings);
     candidate = std::move(*prepared);
   }
   result_ = candidate.result_;
@@ -402,17 +404,13 @@ void DevelopmentSession::Publish() {
       isolate_->heap().Collect();
       const auto retained = isolate_->native_dispatch().RetainedDeclarations();
       auto candidate = Prepare(std::move(update), operation, retained, {});
+      MergeRetryResult(candidate ? candidate->result_ : candidate.error(), original,
+                       Clock::now() - recompiling);
       if (!candidate) {
         result_ = std::move(candidate.error());
-        result_.request = original.request;
-        AddTimings(result_.timings, original.timings);
-        result_.timings.pause += Clock::now() - recompiling;
         Report(result_);
         return;
       }
-      candidate->result_.request = original.request;
-      AddTimings(candidate->result_.timings, original.timings);
-      candidate->result_.timings.pause += Clock::now() - recompiling;
       (void)Submit(std::move(*candidate));
       return;
     }

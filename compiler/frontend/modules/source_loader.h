@@ -26,7 +26,7 @@ struct SourceInput final {
 };
 
 // 编辑器消费生产 parser 保留的完整声明，同时保留诊断；编译入口始终拒绝语法错误。
-enum class SourceLoadMode : std::uint8_t { Compilation, Editor };
+enum class SourceLoadMode : std::uint8_t { Compilation, Editor, Completion };
 
 using ModulePaths = absl::flat_hash_map<std::string, std::string>;
 

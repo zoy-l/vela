@@ -33,6 +33,7 @@
 #include "compiler/jit/code_reuse.h"
 #include "compiler/jit/source_compiler.h"
 #include "compiler/jit/test_support.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/test_support/test_sources.h"
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
@@ -93,6 +94,48 @@ void ExpectRootedFailure(runtime::Isolate& isolate,
   const auto caught = dispatch.FindEntry("main.vela", "caught");
   ASSERT_TRUE(caught);
   ASSERT_TRUE(test::ReturnsInteger(*caught, 42));
+}
+
+TEST(JitCompilerTest, ParallelPartitionsPreserveEntrySymbolsAndCodeReuseAcrossEdits) {
+  auto compiler = Compiler::Create();
+  ASSERT_TRUE(compiler);
+  SourceSession source("main.vela");
+  CodeReuseCache reuse;
+  runtime::Isolate isolate;
+  constexpr auto kInitialValue = 40;
+  for (const auto value : {kInitialValue, kInitialValue + 1}) {
+    const auto prepared = test::PrepareText(
+        source, "let base = 1; func value(): int { return " + std::to_string(value) +
+                    "; } export func answer(): int { return value() + base; } "
+                    "export func independent(): int { return 42; }");
+    ASSERT_TRUE(prepared);
+    std::uint32_t partitions = 0;
+    CompileOptions options;
+    options.jobs = 4;
+    options.preserve_ir = true;
+    options.progress = [&](const native::NativeCompileProgress& event) {
+      if (event.phase == native::NativeCompilePhase::Partitions && event.completed != 0) {
+        EXPECT_EQ(event.completed, ++partitions);
+        EXPECT_EQ(event.total, 4U);
+      }
+    };
+    auto code = (*compiler)->Compile(*prepared->snapshot().program, options, &reuse);
+    ASSERT_TRUE(code) << DiagnosticsText(code.error());
+    EXPECT_EQ(partitions, 4U);
+    EXPECT_FALSE(code->llvm_ir.empty());
+    ASSERT_TRUE(source.Commit(*prepared));
+    ASSERT_TRUE(test::PublishImage(isolate, code->image,
+                                   static_cast<std::uint64_t>(value - kInitialValue)));
+    const auto answer = isolate.native_dispatch().FindEntry("main.vela", "answer");
+    ASSERT_TRUE(answer);
+    EXPECT_TRUE(test::ReturnsInteger(*answer, value + 1));
+    const auto independent = isolate.native_dispatch().FindEntry("main.vela", "independent");
+    ASSERT_TRUE(independent);
+    EXPECT_TRUE(test::ReturnsInteger(*independent, 42));
+    if (value != kInitialValue) {
+      EXPECT_LT(code->compiled_functions, prepared->snapshot().program->functions.size());
+    }
+  }
 }
 
 TEST(JitCompilerTest, OptimizedFieldLoopsPreserveInvariantInputsAcrossClonedRecoveryExits) {

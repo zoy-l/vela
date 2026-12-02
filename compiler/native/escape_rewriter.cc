@@ -59,7 +59,7 @@ class ScalarRewriter final {
         allocation.fields.at(field) =
             AddValue(type.kind == ir::Class::Kind::CaptureCell
                          ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Dynamic,
-                                                    .name = frontend::kDynamicTypeName}
+                                                    .name = frontend::kDynamicTypeName,}
                          : types.at(field));
       }
       allocation.reference = AddValue(frontend::MakeNullableType({
@@ -295,24 +295,45 @@ class ScalarRewriter final {
     Emit(instruction);
   }
 
+  void RewriteBorrowedCall(const ir::Instruction& instruction,
+                           const BorrowedObject& receiver,
+                           const State& values) {
+    auto& site = plan_->allocations.at(receiver.allocation);
+    site.stack_record = true;
+    BorrowedCall record{.fields = {}};
+    const auto& capture_cells = receiver.layout->capture_cells;
+    for (std::size_t field = 0; field < site.fields.size(); ++field) {
+      auto storage = site.fields[field];
+      auto offset = site.state_offset + field;
+      if (capture_cells[field]) {
+        const auto child = SingleObjectIndex(values[offset]);
+        const auto& cell = plan_->allocations[child];
+        storage = cell.fields.front();
+        offset = cell.state_offset;
+      }
+      if (const auto referenced = ScalarObject(*plan_, values[offset])) {
+        // 对象可能在捕获后才物化，借用槽中仍是标量替换的空占位。
+        Emit({
+            .opcode = Opcode::Move,
+            .dst = storage,
+            .lhs = plan_->allocations[*referenced].reference,
+            .location = {},
+        });
+      }
+      record.fields.push_back(storage);
+    }
+    Emit({.opcode = Opcode::LoadNull, .dst = instruction.lhs, .location = {}});
+    const auto call = Emit(instruction);
+    plan_->borrowed_calls.at(call) = std::move(record);
+  }
+
   void RewriteInstruction(ir::Instruction instruction,
                           const ir::RegisterAccess& access,
                           std::optional<std::size_t> allocation,
                           const State& values) {
     const auto left = ScalarObject(*plan_, values.at(instruction.lhs));
-    if (const auto object = BorrowedReceiver(*plan_, instruction, values)) {
-      auto& site = plan_->allocations.at(*object);
-      site.stack_record = true;
-      BorrowedCall record{.fields = {}};
-      const auto& layout = *plan_->borrowable[instruction.index];
-      for (std::size_t field = 0; field < site.fields.size(); ++field) {
-        const auto child =
-            layout.capture_cells[field] ? Object(values[site.state_offset + field]) : std::nullopt;
-        record.fields.push_back(child ? plan_->allocations[*child].fields[0] : site.fields[field]);
-      }
-      Emit({.opcode = Opcode::LoadNull, .dst = instruction.lhs, .location = {}});
-      const auto call = Emit(instruction);
-      plan_->borrowed_calls.at(call) = std::move(record);
+    if (const auto receiver = BorrowedReceiver(*plan_, instruction, values)) {
+      RewriteBorrowedCall(instruction, *receiver, values);
       return;
     }
     if (instruction.opcode == Opcode::GetField || instruction.opcode == Opcode::SetField) {
@@ -337,16 +358,18 @@ class ScalarRewriter final {
     if ((instruction.opcode == Opcode::Move || instruction.opcode == Opcode::JumpIfNull) && left) {
       return;
     }
-    if (instruction.opcode == Opcode::IsType && left) {
-      instruction.opcode = Opcode::LoadBool;
-      instruction.immediate = static_cast<std::int64_t>(
-          MatchesType(*program_, plan_->allocations.at(*left), instruction.index));
-      Emit(instruction);
+    if (instruction.opcode == Opcode::CheckedCast && left &&
+        TestVirtualType(*program_, plan_->allocations.at(*left), instruction.index) == true) {
       return;
     }
-    if (instruction.opcode == Opcode::CheckedCast && left &&
-        MatchesType(*program_, plan_->allocations.at(*left), instruction.index)) {
-      return;
+    if (instruction.opcode == Opcode::IsType && left) {
+      if (const auto match =
+              TestVirtualType(*program_, plan_->allocations.at(*left), instruction.index)) {
+        instruction.opcode = Opcode::LoadBool;
+        instruction.immediate = static_cast<std::int64_t>(*match);
+        Emit(instruction);
+        return;
+      }
     }
     if (instruction.opcode == Opcode::Call && left &&
         ir::IsTrivialConstructor(program_->functions.at(instruction.index))) {

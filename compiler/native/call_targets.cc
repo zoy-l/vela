@@ -602,9 +602,12 @@ std::vector<std::optional<CallableTarget>> FindDirectCalls(const ir::Function& f
       continue;
     }
     const auto& source = function.instructions[*definition];
-    const auto target = source.opcode == Opcode::NewInstance
-                            ? program.classes[source.index].callable
-                            : (resolve ? resolve(source, register_flow) : std::nullopt);
+    std::optional<CallableTarget> target;
+    if (source.opcode == Opcode::NewInstance) {
+      target = program.classes[source.index].callable;
+    } else if (resolve) {
+      target = resolve(source, register_flow);
+    }
     if (!target || target->mode == CallableMode::VirtualMethod) {
       continue;
     }

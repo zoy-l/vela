@@ -21,6 +21,7 @@
 #include "compiler/tooling/source_text.h"
 
 namespace vela::tooling::internal {
+
 namespace {
 
 using protocol::kInvalidParams;
@@ -110,6 +111,11 @@ void LanguageServer::Send(const JsonOutput& message) {
   if (!written) {
     output_error_ = written.error();
   }
+}
+
+void LanguageServer::SendResult(const JsonOutput& response, yyjson_mut_val* result) {
+  AddJsonField(response.document(), response.root(), protocol::kResult, result);
+  Send(response);
 }
 
 void LanguageServer::Error(const yyjson_val* request_id,
@@ -208,8 +214,7 @@ void LanguageServer::Initialize(RpcCall call) {
   AddJsonField(document, info, "version",
                yyjson_mut_strncpy(document, kVersion.data(), kVersion.size()));
   AddJsonField(document, result, "serverInfo", info);
-  AddJsonField(document, response.root(), protocol::kResult, result);
-  Send(response);
+  SendResult(response, result);
   state_ = State::Initialized;
 }
 
@@ -229,9 +234,7 @@ void LanguageServer::Request(std::string_view method, RpcCall call) {
   }
   if (method == "shutdown") {
     auto response = Response(request_id);
-    AddJsonField(response.document(), response.root(), protocol::kResult,
-                 yyjson_mut_null(response.document()));
-    Send(response);
+    SendResult(response, yyjson_mut_null(response.document()));
     state_ = State::Shutdown;
   } else if (method == "textDocument/formatting") {
     Format(call);

@@ -216,8 +216,7 @@ void LanguageServer::Format(RpcCall call) {
                  yyjson_mut_strncpy(document, formatted->data(), formatted->size()));
     yyjson_mut_arr_add_val(edits, edit);
   }
-  AddJsonField(document, response.root(), protocol::kResult, edits);
-  Send(response);
+  SendResult(response, edits);
 }
 
 }  // namespace vela::tooling::internal

@@ -52,6 +52,7 @@ class SourceLineIndex final {
                                   PositionEncoding encoding) const;
 
  private:
+  [[nodiscard]] std::size_t LocationOffset(std::string_view text, SourceLocation location) const;
   [[nodiscard]] std::size_t LineEnd(std::string_view text, std::size_t line) const;
   SourceLines lines_ = IndexSourceLines({});
 };

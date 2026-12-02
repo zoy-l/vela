@@ -3,18 +3,29 @@
 #include "compiler/frontend/typing/type_checker.h"
 
 #include <cstddef>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <absl/container/flat_hash_set.h>
-
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
+
+TypeChecker::Type TypeChecker::ResolveType(std::string_view name,
+                                           SourceLocation location,
+                                           VoidTypePolicy void_type) {
+  return ResolveType(
+      {
+          .name = std::string(name),
+          .location = location,
+          .kind = TypeName::Kind::Named,
+          .arguments = {},
+          .parameter = {},
+      },
+      void_type);
+}
 
 TypeChecker::Type TypeChecker::ResolveType(const TypeName& type_name, VoidTypePolicy void_type) {
   if (type_name.kind == TypeName::Kind::Named && type_name.name == kNullTypeName) {
@@ -162,7 +173,7 @@ bool TypeChecker::IsSubtype(const Type& subtype, const Type& supertype) const {
                : (!subtype.nullable || supertype.nullable) &&
                      IsSameType(NonNullable(subtype), NonNullable(supertype));
   }
-  return IsSubtypeThroughParents({subtype}, supertype);
+  return IsSubtypeThroughParents(subtype, supertype);
 }
 
 bool TypeChecker::IsFunctionSubtype(const Type& subtype, const Type& supertype) const {
@@ -193,30 +204,22 @@ bool TypeChecker::IsFunctionSubtype(const Type& subtype, const Type& supertype) 
   return matched && unmatched;
 }
 
-bool TypeChecker::IsSubtypeThroughParents(std::vector<Type> pending, const Type& supertype) const {
-  absl::flat_hash_set<std::string_view> visited;
+bool TypeChecker::IsSubtypeThroughParents(Type current, const Type& supertype) const {
   const auto nonnullable_supertype = NonNullable(supertype);
-  while (!pending.empty()) {
-    const auto current = pending.back();
-    pending.pop_back();
-    if (!visited.insert(current.name).second) {
-      continue;
-    }
-    if (IsSameType(current, supertype)) {
-      return true;
-    }
+  auto remaining_bounds = type_parameters_.size();
+  while (true) {
     if (current.kind == Type::Kind::Null) {
-      return supertype.nullable;
+      return IsSameType(current, supertype) || supertype.nullable;
     }
     if (current.nullable && !supertype.nullable) {
-      continue;
+      return false;
+    }
+    if (current.kind == Type::Kind::Class) {
+      return IsClassSubtype(NonNullableTypeName(current), nonnullable_supertype);
     }
     const auto nonnullable_current = NonNullable(current);
     if (IsSameType(nonnullable_current, nonnullable_supertype)) {
       return true;
-    }
-    if (current.kind == Type::Kind::Dynamic || supertype.kind == Type::Kind::Dynamic) {
-      continue;
     }
     if (current.kind == Type::Kind::Future && supertype.kind == Type::Kind::Future) {
       const auto& payload = generic_arguments_.at(nonnullable_current.name).front();
@@ -225,32 +228,68 @@ bool TypeChecker::IsSubtypeThroughParents(std::vector<Type> pending, const Type&
       return (payload.kind != Type::Kind::Dynamic || expected.kind == Type::Kind::Dynamic) &&
              CanAssign(expected, payload);
     }
-    AppendDirectSupertypes(current, pending);
+    const auto* parameter = FindTypeParameter(current);
+    if (parameter == nullptr || !parameter->bound || remaining_bounds == 0) {
+      return false;
+    }
+    --remaining_bounds;
+    current = ParentType(*parameter->bound, ParentNullabilityFor(current));
   }
-  // 重复的参数转发或继承路径不能提供新的静态证明。
+}
+
+bool TypeChecker::IsClassSubtype(std::string_view subtype, const Type& supertype) const {
+  const auto interface = supertype.kind == Type::Kind::Interface;
+  if (!interface && supertype.kind != Type::Kind::Class) {
+    return false;
+  }
+  auto name = subtype;
+  // 关系在类合并前也会被查询，此时无效源码仍可能形成继承环。
+  for (auto remaining = classes_.size(); remaining > 0; --remaining) {
+    if (!interface && name == supertype.name) {
+      return true;
+    }
+    const auto& owner = classes_.at(name);
+    if (interface && owner.interfaces.contains(supertype.name)) {
+      return true;
+    }
+    if (!owner.base_class) {
+      return false;
+    }
+    name = *owner.base_class;
+  }
   return false;
 }
 
+TypeChecker::ParentNullability TypeChecker::ParentNullabilityFor(const Type& subtype) {
+  if (subtype.known_non_null) {
+    return ParentNullability::NonNullable;
+  }
+  return subtype.nullable ? ParentNullability::Nullable : ParentNullability::Declared;
+}
+
+TypeChecker::Type TypeChecker::ParentType(Type parent, ParentNullability nullability) {
+  if (nullability == ParentNullability::NonNullable) {
+    return NonNullable(std::move(parent));
+  }
+  if (nullability == ParentNullability::Nullable) {
+    return MakeNullableType(std::move(parent));
+  }
+  return parent;
+}
+
 void TypeChecker::AppendDirectSupertypes(const Type& type, std::vector<Type>& result) const {
-  const auto start = result.size();
+  const auto nullability = ParentNullabilityFor(type);
   if (const auto* parameter = FindTypeParameter(type)) {
     if (parameter->bound) {
-      result.push_back(*parameter->bound);
+      result.push_back(ParentType(*parameter->bound, nullability));
     }
   } else if (type.kind == Type::Kind::Class) {
-    const auto& owner = classes_.at(NonNullable(type).name);
+    const auto& owner = classes_.at(NonNullableTypeName(type));
     if (owner.base_class) {
-      result.push_back(types_.at(*owner.base_class));
+      result.push_back(ParentType(types_.at(*owner.base_class), nullability));
     }
     for (const auto& interface : owner.interfaces) {
-      result.push_back(types_.at(interface));
-    }
-  }
-  for (auto& parent : std::span(result).subspan(start)) {
-    if (type.known_non_null) {
-      parent = NonNullable(parent);
-    } else if (type.nullable) {
-      parent = MakeNullableType(parent);
+      result.push_back(ParentType(types_.at(interface), nullability));
     }
   }
 }

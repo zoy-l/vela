@@ -515,8 +515,7 @@ HostEntryPlan DeclareHostEntries(llvm::Module& module,
         llvm::FunctionType::get(type->getReturnType(), parameters, false),
         llvm::GlobalValue::InternalLinkage, generated.body->getName() + "_host", module);
     generated.host_leaf->addFnAttr(llvm::Attribute::AlwaysInline);
-    const std::array typed_entries{generated.host_leaf};
-    SetTypedArguments(typed_entries, source);
+    SetTypedArguments(*generated.host_leaf, source);
     if (IsHostRoot(source)) {
       generated.host_guard = llvm::Function::Create(
           llvm::FunctionType::get(llvm::Type::getInt1Ty(module.getContext()), parameters, false),

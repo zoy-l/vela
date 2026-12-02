@@ -28,6 +28,7 @@
 #include "base/process_exit.h"
 #include "base/source_location.h"
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/frontend/modules/source_loader.h"
 #include "compiler/testing/pattern.h"
 #include "compiler/testing/settings.h"
 
@@ -313,21 +314,24 @@ std::expected<void, ConfigurationError> ReadTestDefaults(const ConfigurationRead
     }
   }
   for (const auto* const name : {"timeout", "suite_load_timeout"}) {
-    if (const auto* value = GetJsonField(object, name)) {
-      const auto field = "test." + std::string(name);
-      const auto timeout = reader.Timeout(value, field);
-      if (!timeout) {
-        return std::unexpected(timeout.error());
-      }
-      if (name == std::string_view("suite_load_timeout")) {
-        if (timeout->kind == testing::TimeoutKind::Factor) {
-          return std::unexpected(
-              reader.Error(value, field, "requires an absolute duration or none"));
-        }
-        result.suite_load_timeout = *timeout;
-      } else {
-        result.timeout = *timeout;
-      }
+    const auto* value = GetJsonField(object, name);
+    if (value == nullptr) {
+      continue;
+    }
+    const auto field = "test." + std::string(name);
+    const auto timeout = reader.Timeout(value, field);
+    if (!timeout) {
+      return std::unexpected(timeout.error());
+    }
+    if (name == std::string_view("timeout")) {
+      result.timeout = *timeout;
+      continue;
+    }
+    if (timeout->kind == testing::TimeoutKind::Factor) {
+      return std::unexpected(reader.Error(value, field, "requires an absolute duration or none"));
+    }
+    if (timeout->kind == testing::TimeoutKind::Duration) {
+      result.suite_load_timeout = timeout->duration;
     }
   }
   return {};
@@ -508,8 +512,7 @@ std::expected<ProjectConfiguration, ConfigurationError> ParseProjectConfiguratio
     auto iterator = yyjson_obj_iter_with(imports);
     while (auto* key = yyjson_obj_iter_next(&iterator)) {
       const auto name = GetJsonString(key);
-      if (name.empty() || name.starts_with("sdk:") || name.starts_with("builtin:") ||
-          name.contains('\0')) {
+      if (name.empty() || !frontend::IsFileModule(name) || name.contains('\0')) {
         return std::unexpected(reader.Error(key, "imports", "invalid or reserved module name"));
       }
       auto value = reader.String(yyjson_obj_iter_get_val(key), "imports." + std::string(name));

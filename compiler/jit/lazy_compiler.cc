@@ -35,6 +35,7 @@
 #include "compiler/jit/engine.h"
 #include "compiler/jit/function_compiler.h"
 #include "compiler/jit/image_ownership.h"
+#include "compiler/native/compile_progress.h"
 #include "compiler/native/native_image_data.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_image.h"
@@ -67,16 +68,6 @@ struct LazyBatch final {
   LazyBatch& operator=(const LazyBatch&) = delete;
   LazyBatch(LazyBatch&&) = delete;
   LazyBatch& operator=(LazyBatch&&) = delete;
-  std::expected<std::unique_ptr<llvm::MemoryBuffer>, std::string> Compile(std::size_t index) {
-    auto object = compiler->Compile(index);
-    if (!object) {
-      return std::unexpected(std::move(object.error()));
-    }
-    resources.functions.fetch_add(1, std::memory_order_relaxed);
-    resources.counters->functions.fetch_add(1, std::memory_order_relaxed);
-    return std::move(*object);
-  }
-
   // ORC 注册先退休，但其后销毁的跳板与 interned 符号仍借用 ExecutionSession。
   // 编译器可早于代码版本释放；这里保活 linker 直到全部依赖成员销毁。
   std::shared_ptr<CodeLinker> linker;
@@ -90,29 +81,46 @@ struct LazyBatch final {
 
 class FunctionMaterialization final : public llvm::orc::MaterializationUnit {
  public:
-  FunctionMaterialization(std::weak_ptr<LazyBatch> batch, std::size_t function, Interface symbols)
-      : MaterializationUnit(std::move(symbols)), batch_(std::move(batch)), function_(function) {}
+  FunctionMaterialization(std::weak_ptr<LazyBatch> batch,
+                          std::size_t function,
+                          Interface symbols,
+                          std::unique_ptr<llvm::MemoryBuffer> object)
+      : MaterializationUnit(std::move(symbols)),
+        batch_(std::move(batch)),
+        function_(function),
+        object_(std::move(object)) {}
   [[nodiscard]] llvm::StringRef getName() const override { return "Vela function"; }
 
  private:
   void materialize(
       std::unique_ptr<llvm::orc::MaterializationResponsibility> responsibility) override {
     auto batch = batch_.lock();
-    auto compiled = batch ? batch->Compile(function_)
-                          : std::unexpected(std::string("Vela code owner has retired"));
+    if (!batch) {
+      responsibility->getExecutionSession().reportError(
+          CompilationError("Vela code owner has retired"));
+      responsibility->failMaterialization();
+      return;
+    }
+    auto compiled =
+        object_
+            ? std::expected<std::unique_ptr<llvm::MemoryBuffer>, std::string>(std::move(object_))
+            : batch->compiler->Compile(function_);
     if (!compiled) {
       responsibility->getExecutionSession().reportError(CompilationError(compiled.error()));
       responsibility->failMaterialization();
       return;
     }
-    batch->resources.jit->getObjLinkingLayer().emit(std::move(responsibility),
-                                                    std::move(*compiled));
+    auto& resources = batch->resources;
+    resources.functions.fetch_add(1, std::memory_order_relaxed);
+    resources.counters->functions.fetch_add(1, std::memory_order_relaxed);
+    resources.jit->getObjLinkingLayer().emit(std::move(responsibility), std::move(*compiled));
   }
   void discard(const llvm::orc::JITDylib& /*library*/,
                const llvm::orc::SymbolStringPtr& /*symbol*/) override {}
   // MaterializationUnit 由 JITDylib 拥有，反向弱引用避免 compiler -> JD -> unit -> compiler 环。
   std::weak_ptr<LazyBatch> batch_;
   std::size_t function_;
+  std::unique_ptr<llvm::MemoryBuffer> object_;
 };
 
 std::expected<void, std::string> DefineAliases(const std::shared_ptr<LazyBatch>& batch,
@@ -143,9 +151,11 @@ std::expected<void, std::string> DefineAliases(const std::shared_ptr<LazyBatch>&
   return {};
 }
 
-std::expected<void, std::string> DefineFunctions(const std::shared_ptr<LazyBatch>& batch,
-                                                 CodeReusePlan& reuse,
-                                                 Materialization materialization) {
+std::expected<void, std::string> DefineFunctions(
+    const std::shared_ptr<LazyBatch>& batch,
+    CodeReusePlan& reuse,
+    Materialization materialization,
+    std::vector<std::unique_ptr<llvm::MemoryBuffer>> objects) {
   if (materialization == Materialization::OnDemand) {
     auto callbacks = llvm::orc::createLocalLazyCallThroughManager(
         batch->resources.jit->getTargetTriple(), batch->resources.jit->getExecutionSession(),
@@ -161,6 +171,7 @@ std::expected<void, std::string> DefineFunctions(const std::shared_ptr<LazyBatch
   llvm::orc::SymbolAliasMap aliases;
   llvm::orc::SymbolMap retained;
   const auto flags = llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable;
+  std::size_t compiled = 0;
   for (std::size_t index = 0; index < batch->compiler->symbols.size(); ++index) {
     llvm::orc::SymbolFlagsMap implementations;
     const auto first = reuse.functions.size();
@@ -184,7 +195,9 @@ std::expected<void, std::string> DefineFunctions(const std::shared_ptr<LazyBatch
     if (auto error = batch->resources.dylib.define(
             std::make_unique<FunctionMaterialization>(
                 batch, index,
-                llvm::orc::MaterializationUnit::Interface{std::move(implementations), nullptr}),
+                llvm::orc::MaterializationUnit::Interface{std::move(implementations), nullptr},
+                materialization == Materialization::Eager ? std::move(objects[compiled++])
+                                                          : nullptr),
             batch->resources.tracker)) {
       return std::unexpected(llvm::toString(std::move(error)));
     }
@@ -304,13 +317,37 @@ std::expected<CompiledImage, frontend::Diagnostics> LinkFunctions(
     plan.inputs = std::move(inputs);
     plan.reused.resize(count);
   }
+  std::vector<std::unique_ptr<llvm::MemoryBuffer>> objects;
+  CompileTimings timings;
+  timings.generation = std::chrono::steady_clock::now() - started;
+  if (options.materialization == Materialization::Eager) {
+    std::vector<std::size_t> requested;
+    for (std::size_t index = 0; index < count; ++index) {
+      if (plan.reused[index] == 0) {
+        requested.push_back(index);
+      }
+    }
+    const auto compiling = std::chrono::steady_clock::now();
+    auto compiled = functions->CompileBatch(requested, options.jobs, options.progress);
+    if (!compiled) {
+      return failure(std::move(compiled.error()));
+    }
+    objects = std::move(*compiled);
+    timings.compilation = std::chrono::steady_clock::now() - compiling;
+  }
+  const auto linking = std::chrono::steady_clock::now();
+  if (options.progress) {
+    options.progress({.phase = native::NativeCompilePhase::Linking});
+  }
   auto library = jit->createJITDylib("vela_lazy_batch_" + std::to_string(batch_number));
   if (!library) {
     return failure(llvm::toString(library.takeError()));
   }
   library->addToLinkOrder(jit->getMainJITDylib());
   auto batch = std::make_shared<LazyBatch>(jit, *library, counters, std::move(functions));
-  if (const auto defined = DefineFunctions(batch, plan, options.materialization); !defined) {
+  if (const auto defined =
+          DefineFunctions(batch, plan, options.materialization, std::move(objects));
+      !defined) {
     return failure(defined.error());
   }
   if (options.materialization == Materialization::Eager) {
@@ -328,7 +365,12 @@ std::expected<CompiledImage, frontend::Diagnostics> LinkFunctions(
   result.image = std::shared_ptr<const runtime::NativeImage>(std::move(owner), data->image());
   result.function_metrics.resize(count);
   result.compiled_functions = plan.compiled_functions;
-  result.timings.generation = std::chrono::steady_clock::now() - started;
+  timings.linking = std::chrono::steady_clock::now() - linking;
+  result.timings = timings;
+  if (options.progress) {
+    options.progress(
+        {.phase = native::NativeCompilePhase::Linking, .completed = 1, .elapsed = timings.linking});
+  }
   if (options.materialization == Materialization::Eager) {
     // 全部目标文件已链接，不再为运行中的版本保留服务端代码生成计划。
     batch->compiler.reset();

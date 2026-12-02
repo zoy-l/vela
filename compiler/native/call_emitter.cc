@@ -231,6 +231,16 @@ llvm::BasicBlock* FunctionEmitter::EmitIntrinsicCall(const ir::Instruction& inst
   return intrinsic_done;
 }
 
+llvm::Value* FunctionEmitter::BoundCallReceiver(ir::RegisterId callable,
+                                                const ir::Function& callee) {
+  // 目标来自当前函数中单次定义的 callable；第一个字段是已保根的固定 receiver。
+  auto* receiver =
+      LoadMemory(builder_.getPtrTy(), ByteAddress(Reference(callable), sizeof(runtime::HeapObject)),
+                 MemoryRegion::FieldPayloads);
+  return callee.struct_receiver ? BoxedStructPlace(builder_, receiver, callee.value_types.front())
+                                : receiver;
+}
+
 std::vector<llvm::Value*> FunctionEmitter::CallArguments(const ir::Instruction& instruction,
                                                          CallableTarget selected,
                                                          std::optional<std::size_t> borrowed,
@@ -246,13 +256,7 @@ std::vector<llvm::Value*> FunctionEmitter::CallArguments(const ir::Instruction& 
       continue;
     }
     if (bound && index == 0) {
-      // 目标来自当前函数中单次定义的 callable；第一个字段是已保根的固定 receiver。
-      auto* receiver = LoadMemory(
-          builder_.getPtrTy(), ByteAddress(Reference(instruction.rhs), sizeof(runtime::HeapObject)),
-          MemoryRegion::FieldPayloads);
-      arguments.push_back(callee.struct_receiver
-                              ? BoxedStructPlace(builder_, receiver, callee.value_types.front())
-                              : receiver);
+      arguments.push_back(BoundCallReceiver(instruction.rhs, callee));
       continue;
     }
     const auto reg =
@@ -267,16 +271,16 @@ std::vector<llvm::Value*> FunctionEmitter::CallArguments(const ir::Instruction& 
       continue;
     }
     auto* value = Load(reg);
-    llvm::Value* argument = nullptr;
-    if (source_type.value_layout != nullptr && target_type.value_layout == nullptr) {
+    const auto erases_struct =
+        source_type.value_layout != nullptr && target_type.value_layout == nullptr;
+    if (erases_struct) {
       // 后续实参装箱可能收集；擦除后的实参在进入被调帧前由暂存区保根。
       auto* encoded = EncodeChecked(value, source_type);
       Pack(encoded, index);
-      argument = DecodeValue(builder_, encoded, target_type);
+      arguments.push_back(DecodeValue(builder_, encoded, target_type));
     } else {
-      argument = ConvertValue(value, source_type, target_type);
+      arguments.push_back(ConvertValue(value, source_type, target_type));
     }
-    arguments.push_back(argument);
   }
   if (!callee.native_symbol.empty()) {
     arguments.push_back(imports_.at(selected.function));
@@ -485,6 +489,22 @@ void FunctionEmitter::EmitNamedBaselineCall(const ir::Instruction& instruction,
                instruction.dst);
 }
 
+llvm::CallInst* FunctionEmitter::CreateDirectCall(const ir::Instruction& instruction,
+                                                  llvm::Function& target,
+                                                  std::span<llvm::Value* const> arguments) {
+  auto* call = builder_.CreateCall(&target, {arguments.data(), arguments.size()});
+  if (IsClosedLinkedProgram(program_.native_mode, placement_) &&
+      instruction.opcode == Opcode::Call && !direct_calls_.empty()) {
+    if (const auto callback = direct_calls_[instruction_index_]) {
+      call->setMetadata(kClosureUpdateTargetMetadata,
+                        llvm::MDNode::get(module_.getContext(),
+                                          llvm::ValueAsMetadata::get(
+                                              generated_[callback->function].nullary_entry)));
+    }
+  }
+  return call;
+}
+
 void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarget selected) {
   if (kind_ == NativeEntryKind::HostLeaf) {
     EmitHostLeafCall(instruction, selected);
@@ -548,18 +568,8 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   } else if (call_entry == CallEntry::ScalarField) {
     status = EmitScalarFieldCall(selected, arguments);
   } else {
-    auto* call = builder_.CreateCall(
-        call_entry == CallEntry::Borrowed ? target.borrowed : target.body, arguments);
-    if (IsClosedLinkedProgram(program_.native_mode, placement_) &&
-        instruction.opcode == Opcode::Call && !direct_calls_.empty()) {
-      if (const auto callback = direct_calls_[instruction_index_]) {
-        call->setMetadata(kClosureUpdateTargetMetadata,
-                          llvm::MDNode::get(module_.getContext(),
-                                            llvm::ValueAsMetadata::get(
-                                                generated_[callback->function].nullary_entry)));
-      }
-    }
-    status = call;
+    auto* body = call_entry == CallEntry::Borrowed ? target.borrowed : target.body;
+    status = CreateDirectCall(instruction, *body, arguments);
   }
   if (selection.borrowed && !leaf_call) {
     // 被调用方可能在抛错前修改引用字段；错误封套分配前刷新调用者根。

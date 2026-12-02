@@ -377,8 +377,7 @@ std::expected<std::string, std::string> EmitScript(Module& module,
     return std::unexpected(frontend::DiagnosticsText(checked.diagnostics));
   }
   for (const auto& source : loaded.program.sources) {
-    if (source.path == path || source.path.starts_with("builtin:") ||
-        source.path.starts_with("sdk:")) {
+    if (source.path == path || !frontend::IsFileModule(source.path)) {
       continue;
     }
     module.input_fingerprints.emplace(source.path, ContentFingerprint(source.text).Hex());

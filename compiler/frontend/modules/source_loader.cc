@@ -36,13 +36,13 @@ namespace {
 
 enum class SourceOrigin : std::uint8_t { Files, Memory };
 // 单次加载直接转移 AST；跨根或会话缓存保留未绑定模板，每个绑定上下文独立克隆。
-enum class SyntaxRetention : std::uint8_t { Transfer, Cache };
+enum class SyntaxRetention : std::uint8_t { Transfer, Cache, Capture };
 
 const std::array<std::string, 1> kEditorStandardNames{std::string(reflection::kTypeInfoName)};
 
 std::span<const std::string> RetainedStandardNames(SourceLoadMode mode) {
-  return mode == SourceLoadMode::Editor ? std::span(kEditorStandardNames)
-                                        : std::span<const std::string>{};
+  return mode == SourceLoadMode::Compilation ? std::span<const std::string>{}
+                                             : std::span(kEditorStandardNames);
 }
 
 ParsedSource InstantiateParsedSource(const ParsedSource& source, std::uint32_t source_id) {
@@ -113,7 +113,7 @@ std::expected<std::string, std::string> ReadSourceText(const std::filesystem::pa
   if (!source) {
     return std::unexpected(source.error());
   }
-  if (auto result = VerifyNativeBindingSource(path, *source); !result) {
+  if (auto result = VerifyNativeBindingSource(path, *source, BindingSourceRead::Disk); !result) {
     return std::unexpected(result.error());
   }
   return source;
@@ -179,221 +179,84 @@ std::expected<std::shared_ptr<const ParsedSource>, std::string> ReadCachedSource
   return parsed;
 }
 
-class SourceCapture final {
+class SourceLoader final {
  public:
-  SourceCapture(ModuleCache& cache, const ModuleCache* accepted)
-      : cache_(&cache), accepted_(accepted) {}
-  CapturedSources Run(std::span<const std::string> roots, std::span<const SourceInput> overlays);
-  CapturedSources RunPrepared(std::string_view path, std::shared_ptr<const ParsedSource> source);
-
- private:
-  enum class Role : std::uint8_t { Root, Dependency };
-  void Load(const std::filesystem::path& path,
-            SourceLocation location,
-            const std::string& importer,
-            Role role);
-  void LoadImports(std::size_t index);
-  void AddSource(const std::string& key, std::shared_ptr<const ParsedSource> source);
-  CapturedSources Finish();
-  void Error(SourceLocation location,
-             const std::string& path,
-             std::string message,
-             DiagnosticKind kind = DiagnosticKind::Source);
-  ModuleCache* cache_;
-  const ModuleCache* accepted_;
-  absl::flat_hash_map<std::string, std::string_view> overlays_;
-  absl::flat_hash_set<std::string> seen_;
-  absl::flat_hash_map<std::string, std::string> resolutions_;
-  std::vector<std::shared_ptr<const ParsedSource>> parsed_;
-  CapturedSources captured_;
-};
-
-void SourceCapture::Error(SourceLocation location,
-                          const std::string& path,
-                          std::string message,
-                          DiagnosticKind kind) {
-  captured_.diagnostics.push_back(
-      {.location = location, .message = std::move(message), .source_path = path, .kind = kind});
-}
-
-void SourceCapture::Load(const std::filesystem::path& path,
-                         SourceLocation location,
-                         const std::string& importer,
-                         Role role) {
-  auto resolved = ResolveFilePath(path, *cache_);
-  if (!resolved) {
-    Error(location, importer, resolved.error(), DiagnosticKind::Io);
-    return;
-  }
-  const auto key = PathText(resolved->canonical);
-  resolutions_.try_emplace(std::move(resolved->requested_key), key);
-  if (!seen_.insert(key).second) {
-    return;
-  }
-  const auto overlay = overlays_.find(key);
-  const ParsedSource* accepted_source = nullptr;
-  if (role == Role::Dependency && accepted_ != nullptr) {
-    const auto known = accepted_->sources.find(key);
-    if (known != accepted_->sources.end()) {
-      accepted_source = known->second.get();
-    }
-  }
-  if (accepted_source != nullptr && overlay == overlays_.end()) {
-    const auto cached = cache_->sources.find(key);
-    // 已接纳的不可变依赖已在捕获边界验证；重验生成产品会把盘上新状态混入固定快照。
-    if (cached != cache_->sources.end() && cached->second.get() == accepted_source) {
-      return;
-    }
-  }
-  const auto text =
-      overlay == overlays_.end() ? std::nullopt : std::optional<std::string_view>(overlay->second);
-  auto source = ReadCachedSource(resolved->canonical, key, text, *cache_);
-  if (!source) {
-    Error(location, importer, source.error(), DiagnosticKind::Io);
-    return;
-  }
-  if (accepted_source == source->get()) {
-    return;
-  }
-  AddSource(key, std::move(*source));
-}
-
-void SourceCapture::AddSource(const std::string& key, std::shared_ptr<const ParsedSource> source) {
-  const auto& parsed = *source;
-  const auto source_id = static_cast<std::uint32_t>(captured_.sources.size());
-  captured_.sources.push_back({.path = key, .text = parsed.source->text, .syntax = parsed.source});
-  for (auto diagnostic : parsed.diagnostics) {
-    diagnostic.location.source_id = source_id;
-    diagnostic.source_path = key;
-    captured_.diagnostics.push_back(std::move(diagnostic));
-  }
-  parsed_.push_back(std::move(source));
-}
-
-void SourceCapture::LoadImports(std::size_t index) {
-  const auto path = captured_.sources.at(index).path;
-  const auto importer = Utf8Path(path);
-  // 解析模板由 shared_ptr 固定地址；加载依赖扩张向量时不借用其元素。
-  const auto syntax = parsed_.at(index);
-  for (const auto& imported : syntax->program.imports) {
-    auto location = imported.location;
-    location.source_id = static_cast<std::uint32_t>(index);
-    if (imported.path.starts_with(kSdkSourcePrefix)) {
-      if (!SdkModuleSource(imported.path)) {
-        Error(location, path, "unknown SDK module '" + imported.path + "'");
-        return;
-      }
-      continue;
-    }
-    const auto dependency = DiskImportPath(importer, imported.path, cache_->imports);
-    if (!dependency) {
-      Error(location, path, dependency.error());
-      return;
-    }
-    Load(*dependency, location, path, Role::Dependency);
-    if (!captured_.diagnostics.empty()) {
-      return;
-    }
-  }
-}
-
-CapturedSources SourceCapture::Run(std::span<const std::string> roots,
-                                   std::span<const SourceInput> overlays) {
-  captured_.diagnostics = RegisterOverlays(
-      overlays, overlays_, [this](const auto& path) { return ResolveFilePath(path, *cache_); });
-  for (const auto& root : roots) {
-    Load(Utf8Path(root), {}, root, Role::Root);
-  }
-  return Finish();
-}
-
-CapturedSources SourceCapture::RunPrepared(std::string_view path,
-                                           std::shared_ptr<const ParsedSource> source) {
-  auto resolved = ResolveFilePath(Utf8Path(path), *cache_);
-  if (!resolved) {
-    Error({}, std::string(path), resolved.error(), DiagnosticKind::Io);
-    return Finish();
-  }
-  const auto key = PathText(resolved->canonical);
-  resolutions_.try_emplace(std::move(resolved->requested_key), key);
-  cache_->sources.insert_or_assign(key, source);
-  seen_.insert(key);
-  AddSource(key, std::move(source));
-  return Finish();
-}
-
-CapturedSources SourceCapture::Finish() {
-  for (std::size_t index = 0; index < parsed_.size() && captured_.diagnostics.empty(); ++index) {
-    LoadImports(index);
-  }
-  captured_.file_resolutions = FlattenResolutions(std::move(resolutions_));
-  return std::move(captured_);
-}
-
-class ModuleLoader final {
- public:
-  ModuleLoader(SourceOrigin origin,
+  SourceLoader(SourceOrigin origin,
                std::span<const SourceInput> inputs,
                ModuleCache& cache,
                SyntaxRetention retention,
                SourceLoadMode mode = SourceLoadMode::Compilation,
-               std::span<const ReflectionSelection> reflection = {})
+               std::span<const ReflectionSelection> reflection = {},
+               const ModuleCache* accepted = nullptr)
       : origin_(origin),
         mode_(mode),
         retention_(retention),
         cache_(&cache),
+        accepted_(accepted),
         reflection_(reflection) {
-    diagnostics_ =
+    graph_.diagnostics =
         RegisterOverlays(inputs, overlays_, [this](const auto& path) { return Normalize(path); });
   }
 
   ModuleGraph Run(std::string_view entry);
   ModuleGraph Run(std::span<const std::string> roots);
+  CapturedSources Capture(std::span<const std::string> roots);
+  CapturedSources CapturePrepared(std::string_view path,
+                                  std::shared_ptr<const ParsedSource> source);
 
  private:
+  enum class Role : std::uint8_t { Root, Dependency };
+
+  [[nodiscard]] bool IsCapture() const { return retention_ == SyntaxRetention::Capture; }
   [[nodiscard]] std::expected<ResolvedPath, std::string> Normalize(
       const std::filesystem::path& path) const;
-  [[nodiscard]] std::expected<ParsedSource, std::string> Read(const std::filesystem::path& path,
-                                                              const std::string& key,
-                                                              std::uint32_t source_id) const;
+  [[nodiscard]] std::optional<ResolvedPath> Resolve(const std::filesystem::path& path,
+                                                    SourceLocation location,
+                                                    const std::string& importer);
+  void LoadRoots(std::span<const std::string> roots);
   std::optional<std::uint32_t> Load(const std::filesystem::path& file,
                                     SourceLocation location,
-                                    const std::string& importer);
+                                    const std::string& importer,
+                                    Role role = Role::Root);
   std::optional<std::uint32_t> LoadSdk(std::string_view identity,
                                        SourceLocation location,
                                        const std::string& importer);
-  void LoadDependencies(std::size_t index);
-  std::optional<std::uint32_t> ParseModule(const std::string& key, ParsedSource source);
+  [[nodiscard]] const ParsedSource* AcceptedDependency(const std::string& key, Role role) const;
+  void FollowImports();
+  std::vector<std::uint32_t> LoadImports(std::size_t index,
+                                         std::span<const Program::Import> imports);
+  void AddCapturedSource(const std::string& key, std::shared_ptr<const ParsedSource> source);
+  std::optional<std::uint32_t> AddModule(const std::string& key, ParsedSource source);
+  void AddSource(const std::string& key, const ParsedSource& source, std::uint32_t source_id);
   void Error(SourceLocation location,
              const std::string& path,
              std::string message,
              DiagnosticKind kind = DiagnosticKind::Source);
-  ModuleGraph Finish();
+  ModuleGraph FinishGraph();
+  CapturedSources FinishCapture();
 
   SourceOrigin origin_;
   SourceLoadMode mode_;
   SyntaxRetention retention_;
-  absl::flat_hash_map<std::string, std::string_view> overlays_;
-  absl::flat_hash_map<std::string, std::uint32_t> ids_;
-  std::vector<SourceModule> modules_;
-  std::vector<SourceFile> sources_;
-  absl::flat_hash_map<std::string, std::string> resolutions_;
-  Diagnostics diagnostics_;
-  Diagnostics syntax_diagnostics_;
   ModuleCache* cache_;
+  const ModuleCache* accepted_;
   std::span<const ReflectionSelection> reflection_;
-  std::vector<ReflectionSelection> standard_reflection_;
+  Overlays overlays_;
+  absl::flat_hash_map<std::string, std::optional<std::uint32_t>> ids_;
+  std::vector<std::shared_ptr<const ParsedSource>> captured_;
+  Resolutions resolutions_;
+  ModuleGraph graph_;
 };
 
-void ModuleLoader::Error(SourceLocation location,
+void SourceLoader::Error(SourceLocation location,
                          const std::string& path,
                          std::string message,
                          DiagnosticKind kind) {
-  diagnostics_.push_back(
+  graph_.diagnostics.push_back(
       {.location = location, .message = std::move(message), .source_path = path, .kind = kind});
 }
 
-std::expected<ResolvedPath, std::string> ModuleLoader::Normalize(
+std::expected<ResolvedPath, std::string> SourceLoader::Normalize(
     const std::filesystem::path& path) const {
   if (origin_ == SourceOrigin::Memory) {
     return ResolvedPath{.canonical = path.lexically_normal(), .requested_key = {}};
@@ -401,77 +264,121 @@ std::expected<ResolvedPath, std::string> ModuleLoader::Normalize(
   return ResolveFilePath(path, *cache_);
 }
 
-std::expected<ParsedSource, std::string> ModuleLoader::Read(const std::filesystem::path& path,
-                                                            const std::string& key,
-                                                            std::uint32_t source_id) const {
-  const auto overlay = overlays_.find(key);
-  if (origin_ == SourceOrigin::Memory && overlay == overlays_.end()) {
-    return std::unexpected("source module was not supplied: '" + key + "'");
-  }
-  const auto supplied =
-      overlay == overlays_.end() ? std::nullopt : std::optional<std::string_view>(overlay->second);
-  if (retention_ == SyntaxRetention::Cache) {
-    const auto parsed = ReadCachedSource(path, key, supplied, *cache_, origin_);
-    if (!parsed) {
-      return std::unexpected(parsed.error());
-    }
-    return InstantiateParsedSource(**parsed, source_id);
-  }
-  auto text = ReadSourceText(path, supplied, origin_);
-  if (!text) {
-    return std::unexpected(text.error());
-  }
-  return ParseSourceSnapshot(std::move(*text), source_id);
-}
-
-std::optional<std::uint32_t> ModuleLoader::Load(const std::filesystem::path& file,
-                                                SourceLocation location,
-                                                const std::string& importer) {
-  const auto supplied = PathText(file);
-  if (supplied.starts_with(kSdkSourcePrefix)) {
-    return LoadSdk(supplied, location, importer);
-  }
-  auto resolved = Normalize(file);
+std::optional<ResolvedPath> SourceLoader::Resolve(const std::filesystem::path& path,
+                                                  SourceLocation location,
+                                                  const std::string& importer) {
+  auto resolved = Normalize(path);
   if (!resolved) {
     Error(location, importer, resolved.error(), DiagnosticKind::Io);
     return std::nullopt;
   }
-  const auto key = PathText(resolved->canonical);
   if (origin_ == SourceOrigin::Files) {
-    resolutions_.try_emplace(std::move(resolved->requested_key), key);
+    resolutions_.try_emplace(std::move(resolved->requested_key), PathText(resolved->canonical));
   }
+  return std::move(*resolved);
+}
+
+const ParsedSource* SourceLoader::AcceptedDependency(const std::string& key, Role role) const {
+  if (role == Role::Root || accepted_ == nullptr) {
+    return nullptr;
+  }
+  const auto known = accepted_->sources.find(key);
+  return known == accepted_->sources.end() ? nullptr : known->second.get();
+}
+
+std::optional<std::uint32_t> SourceLoader::Load(const std::filesystem::path& file,
+                                                SourceLocation location,
+                                                const std::string& importer,
+                                                Role role) {
+  if (!IsCapture()) {
+    const auto supplied = PathText(file);
+    if (supplied.starts_with(kSdkSourcePrefix)) {
+      return LoadSdk(supplied, location, importer);
+    }
+  }
+  const auto resolved = Resolve(file, location, importer);
+  if (!resolved) {
+    return std::nullopt;
+  }
+  const auto key = PathText(resolved->canonical);
   if (const auto found = ids_.find(key); found != ids_.end()) {
     return found->second;
   }
-  auto source = Read(resolved->canonical, key, static_cast<std::uint32_t>(modules_.size()));
-  if (!source) {
-    Error(location, importer, source.error(),
-          origin_ == SourceOrigin::Files ? DiagnosticKind::Io : DiagnosticKind::Source);
+  const auto overlay = overlays_.find(key);
+  const auto supplied =
+      overlay == overlays_.end() ? std::nullopt : std::optional<std::string_view>(overlay->second);
+  if (origin_ == SourceOrigin::Memory && !supplied) {
+    Error(location, importer, "source module was not supplied: '" + key + "'");
     return std::nullopt;
   }
-  return ParseModule(key, std::move(*source));
-}
-
-std::optional<std::uint32_t> ModuleLoader::ParseModule(const std::string& key,
-                                                       ParsedSource source) {
-  const auto source_id = static_cast<std::uint32_t>(modules_.size());
-  const auto& snapshot = source.source;
-  sources_.push_back({.path = key, .text = snapshot->text, .syntax = snapshot});
-  if (!source.diagnostics.empty()) {
-    auto& diagnostics = mode_ == SourceLoadMode::Editor ? syntax_diagnostics_ : diagnostics_;
-    for (auto diagnostic : source.diagnostics) {
-      diagnostic.location.source_id = source_id;
-      diagnostic.source_path = key;
-      diagnostics.push_back(std::move(diagnostic));
-    }
-    if (mode_ == SourceLoadMode::Compilation) {
+  const auto kind = origin_ == SourceOrigin::Files ? DiagnosticKind::Io : DiagnosticKind::Source;
+  const auto source_id = static_cast<std::uint32_t>(graph_.modules.size());
+  // 补全占位符仅用于本次入口绑定，依赖继续共享真实源码的解析缓存。
+  const auto transient = role == Role::Root && mode_ == SourceLoadMode::Completion && supplied;
+  if (retention_ == SyntaxRetention::Transfer || transient) {
+    auto text = ReadSourceText(resolved->canonical, supplied, origin_);
+    if (!text) {
+      Error(location, importer, text.error(), kind);
       return std::nullopt;
     }
+    return AddModule(key, ParseSourceSnapshot(std::move(*text), source_id));
+  }
+
+  const auto* accepted = AcceptedDependency(key, role);
+  if (IsCapture()) {
+    ids_.try_emplace(key, std::nullopt);
+    if (accepted != nullptr && !supplied) {
+      const auto cached = cache_->sources.find(key);
+      // 已接纳的不可变依赖在捕获边界验证，保留原快照直到收到文件变化。
+      if (cached != cache_->sources.end() && cached->second.get() == accepted) {
+        return std::nullopt;
+      }
+    }
+  }
+  auto source = ReadCachedSource(resolved->canonical, key, supplied, *cache_, origin_);
+  if (!source) {
+    Error(location, importer, source.error(), kind);
+    return std::nullopt;
+  }
+  if (!IsCapture()) {
+    return AddModule(key, InstantiateParsedSource(**source, source_id));
+  }
+  if (source->get() != accepted) {
+    AddCapturedSource(key, std::move(*source));
+  }
+  return std::nullopt;
+}
+
+void SourceLoader::AddSource(const std::string& key,
+                             const ParsedSource& source,
+                             std::uint32_t source_id) {
+  const auto& snapshot = source.source;
+  graph_.sources.push_back({.path = key, .text = snapshot->text, .syntax = snapshot});
+  auto& diagnostics =
+      mode_ == SourceLoadMode::Compilation ? graph_.diagnostics : graph_.syntax_diagnostics;
+  for (auto diagnostic : source.diagnostics) {
+    diagnostic.location.source_id = source_id;
+    diagnostic.source_path = key;
+    diagnostics.push_back(std::move(diagnostic));
+  }
+}
+
+void SourceLoader::AddCapturedSource(const std::string& key,
+                                     std::shared_ptr<const ParsedSource> source) {
+  AddSource(key, *source, static_cast<std::uint32_t>(graph_.sources.size()));
+  captured_.push_back(std::move(source));
+}
+
+std::optional<std::uint32_t> SourceLoader::AddModule(const std::string& key, ParsedSource source) {
+  const auto source_id = static_cast<std::uint32_t>(graph_.modules.size());
+  AddSource(key, source, source_id);
+  if (mode_ == SourceLoadMode::Compilation && !source.diagnostics.empty()) {
+    return std::nullopt;
   }
   ids_.emplace(key, source_id);
-  const auto binding =
-      cache_->binding_ids.try_emplace(key, static_cast<std::uint32_t>(cache_->binding_ids.size()));
-  modules_.push_back({
+  auto& bindings = cache_->binding_ids;
+  const auto binding = bindings.try_emplace(key, static_cast<std::uint32_t>(bindings.size()));
+  graph_.modules.push_back({
       .program = std::move(source.program),
       .dependencies = {},
       .binding_id = binding.first->second,
@@ -479,37 +386,54 @@ std::optional<std::uint32_t> ModuleLoader::ParseModule(const std::string& key,
   return source_id;
 }
 
-void ModuleLoader::LoadDependencies(std::size_t index) {
-  const auto path = sources_.at(index).path;
+std::vector<std::uint32_t> SourceLoader::LoadImports(std::size_t index,
+                                                     std::span<const Program::Import> imports) {
+  const auto path = graph_.sources.at(index).path;
   const auto importer = Utf8Path(path);
-  auto imports = std::move(modules_.at(index).program.imports);
   std::vector<std::uint32_t> dependencies;
   for (const auto& imported : imports) {
+    auto location = imported.location;
+    location.source_id = static_cast<std::uint32_t>(index);
     if (imported.path.starts_with(kSdkSourcePrefix)) {
-      const auto dependency = LoadSdk(imported.path, imported.location, path);
-      if (!dependency) {
+      if (const auto dependency = LoadSdk(imported.path, location, path)) {
+        dependencies.push_back(*dependency);
+      }
+    } else {
+      const auto imported_path = DiskImportPath(importer, imported.path, cache_->imports);
+      if (!imported_path) {
+        Error(location, path, imported_path.error());
         break;
       }
-      dependencies.push_back(*dependency);
-      continue;
+      if (const auto dependency = Load(*imported_path, location, path, Role::Dependency)) {
+        dependencies.push_back(*dependency);
+      }
     }
-    const auto imported_path = DiskImportPath(importer, imported.path, cache_->imports);
-    if (!imported_path) {
-      Error(imported.location, path, imported_path.error());
+    if (!graph_.diagnostics.empty()) {
       break;
     }
-    const auto dependency = Load(*imported_path, imported.location, path);
-    if (!dependency) {
-      break;
-    }
-    dependencies.push_back(*dependency);
   }
-  // 加载会扩张模块向量；导入指令临时移出，避免跨扩容借用 AST 容器。
-  modules_.at(index).program.imports = std::move(imports);
-  modules_.at(index).dependencies = std::move(dependencies);
+  return dependencies;
 }
 
-std::optional<std::uint32_t> ModuleLoader::LoadSdk(std::string_view identity,
+void SourceLoader::FollowImports() {
+  for (std::size_t index = 0; index < graph_.sources.size() && graph_.diagnostics.empty();
+       ++index) {
+    // 加载可能扩张模块和捕获模板向量，遍历期间由局部变量持有导入指令。
+    if (IsCapture()) {
+      const auto source = captured_.at(index);
+      static_cast<void>(LoadImports(index, source->program.imports));
+    } else {
+      auto imports = std::move(graph_.modules.at(index).program.imports);
+      auto dependencies = LoadImports(index, imports);
+      auto& module = graph_.modules.at(index);
+      module.program.imports = std::move(imports);
+      module.dependencies = std::move(dependencies);
+    }
+  }
+  graph_.file_resolutions = FlattenResolutions(std::move(resolutions_));
+}
+
+std::optional<std::uint32_t> SourceLoader::LoadSdk(std::string_view identity,
                                                    SourceLocation location,
                                                    const std::string& importer) {
   const std::string key(identity);
@@ -521,67 +445,83 @@ std::optional<std::uint32_t> ModuleLoader::LoadSdk(std::string_view identity,
     Error(location, importer, "unknown SDK module '" + key + "'");
     return std::nullopt;
   }
-  const auto cached = cache_->sources.find(key);
-  std::shared_ptr<const ParsedSource> source;
-  if (cached == cache_->sources.end()) {
+  if (IsCapture()) {
+    return std::nullopt;
+  }
+  auto& sources = cache_->sources;
+  auto cached = sources.find(key);
+  if (cached == sources.end()) {
     auto parsed = ParseSourceSnapshot(std::string(*text));
     BindSdkDeclarations(parsed.program);
-    source = std::make_shared<const ParsedSource>(std::move(parsed));
-    cache_->sources.emplace(key, source);
-  } else {
-    source = cached->second;
+    cached = sources.emplace(key, std::make_shared<const ParsedSource>(std::move(parsed))).first;
   }
-  const auto source_id = static_cast<std::uint32_t>(modules_.size());
-  return ParseModule(key, InstantiateParsedSource(*source, source_id));
+  const auto source_id = static_cast<std::uint32_t>(graph_.modules.size());
+  return AddModule(key, InstantiateParsedSource(*cached->second, source_id));
 }
 
-ModuleGraph ModuleLoader::Run(std::string_view entry) {
-  if (diagnostics_.empty()) {
+void SourceLoader::LoadRoots(std::span<const std::string> roots) {
+  for (const auto& root : roots) {
+    static_cast<void>(Load(Utf8Path(root), {}, root));
+  }
+}
+
+ModuleGraph SourceLoader::Run(std::string_view entry) {
+  if (graph_.diagnostics.empty()) {
     const auto path = Utf8Path(entry);
     std::error_code error;
     if (origin_ == SourceOrigin::Files && std::filesystem::is_directory(path, error)) {
-      Error(SourceLocation(), std::string(entry), "source path must name a file");
-    }
-    if (diagnostics_.empty()) {
-      static_cast<void>(Load(path, SourceLocation(), std::string(entry)));
+      Error({}, std::string(entry), "source path must name a file");
+    } else {
+      static_cast<void>(Load(path, {}, std::string(entry)));
     }
   }
-  return Finish();
+  return FinishGraph();
 }
 
-ModuleGraph ModuleLoader::Run(std::span<const std::string> roots) {
-  for (const auto& root : roots) {
-    static_cast<void>(Load(Utf8Path(root), SourceLocation(), root));
-  }
-  return Finish();
+ModuleGraph SourceLoader::Run(std::span<const std::string> roots) {
+  LoadRoots(roots);
+  return FinishGraph();
 }
 
-ModuleGraph ModuleLoader::Finish() {
+ModuleGraph SourceLoader::FinishGraph() {
   for (const auto& selection : reflection_) {
     if (selection.module.starts_with(kStandardSourcePrefix)) {
-      standard_reflection_.push_back(selection);
+      graph_.standard_reflection.push_back(selection);
       continue;
     }
-    const auto index =
-        selection.module.starts_with(kSdkSourcePrefix)
-            ? LoadSdk(selection.module, selection.location, selection.source_path)
-            : Load(Utf8Path(selection.module), selection.location, selection.source_path);
+    const auto index = Load(Utf8Path(selection.module), selection.location, selection.source_path);
     if (index) {
       auto bound = selection;
-      bound.module = sources_.at(*index).path;
-      modules_.at(*index).program.reflection.push_back(std::move(bound));
+      bound.module = graph_.sources.at(*index).path;
+      graph_.modules.at(*index).program.reflection.push_back(std::move(bound));
     }
   }
-  for (std::size_t index = 0; index < modules_.size() && diagnostics_.empty(); ++index) {
-    LoadDependencies(index);
+  FollowImports();
+  return std::move(graph_);
+}
+
+CapturedSources SourceLoader::Capture(std::span<const std::string> roots) {
+  LoadRoots(roots);
+  return FinishCapture();
+}
+
+CapturedSources SourceLoader::CapturePrepared(std::string_view path,
+                                              std::shared_ptr<const ParsedSource> source) {
+  if (const auto resolved = Resolve(Utf8Path(path), {}, std::string(path))) {
+    const auto key = PathText(resolved->canonical);
+    cache_->sources.insert_or_assign(key, source);
+    ids_.try_emplace(key, std::nullopt);
+    AddCapturedSource(key, std::move(source));
   }
+  return FinishCapture();
+}
+
+CapturedSources SourceLoader::FinishCapture() {
+  FollowImports();
   return {
-      .modules = std::move(modules_),
-      .sources = std::move(sources_),
-      .file_resolutions = FlattenResolutions(std::move(resolutions_)),
-      .diagnostics = std::move(diagnostics_),
-      .syntax_diagnostics = std::move(syntax_diagnostics_),
-      .standard_reflection = std::move(standard_reflection_),
+      .sources = std::move(graph_.sources),
+      .file_resolutions = std::move(graph_.file_resolutions),
+      .diagnostics = std::move(graph_.diagnostics),
   };
 }
 
@@ -679,20 +619,24 @@ CapturedSources CaptureSourceFiles(std::span<const std::string> roots,
                                    ModuleCache& cache,
                                    std::span<const SourceInput> overlays,
                                    const ModuleCache* accepted) {
-  return SourceCapture(cache, accepted).Run(roots, overlays);
+  return SourceLoader(SourceOrigin::Files, overlays, cache, SyntaxRetention::Capture,
+                      SourceLoadMode::Compilation, {}, accepted)
+      .Capture(roots);
 }
 
 CapturedSources CapturePreparedSourceFiles(std::string_view path,
                                            std::shared_ptr<const ParsedSource> source,
                                            ModuleCache& cache,
                                            const ModuleCache* accepted) {
-  return SourceCapture(cache, accepted).RunPrepared(path, std::move(source));
+  return SourceLoader(SourceOrigin::Files, {}, cache, SyntaxRetention::Capture,
+                      SourceLoadMode::Compilation, {}, accepted)
+      .CapturePrepared(path, std::move(source));
 }
 
 ModuleGraph LoadModuleGraph(std::string_view path, const ModulePaths& imports) {
   ModuleCache cache;
   cache.imports = imports;
-  return ModuleLoader(SourceOrigin::Files, {}, cache, SyntaxRetention::Transfer).Run(path);
+  return SourceLoader(SourceOrigin::Files, {}, cache, SyntaxRetention::Transfer).Run(path);
 }
 
 ParseResult BindModuleGraph(ModuleGraph graph,
@@ -736,7 +680,7 @@ ParseResult LoadProgram(std::string_view path,
                         const SourceProgressCallback& progress) {
   ModuleCache cache;
   cache.imports = imports;
-  return BindModuleGraph(ModuleLoader(SourceOrigin::Files, overlays, cache,
+  return BindModuleGraph(SourceLoader(SourceOrigin::Files, overlays, cache,
                                       SyntaxRetention::Transfer, mode, reflection)
                              .Run(path),
                          RetainedStandardNames(mode), progress);
@@ -748,7 +692,7 @@ ParseResult LoadProgram(std::string_view path,
                         SourceLoadMode mode,
                         const SourceProgressCallback& progress) {
   return BindModuleGraph(
-      ModuleLoader(SourceOrigin::Files, overlays, cache, SyntaxRetention::Cache, mode).Run(path),
+      SourceLoader(SourceOrigin::Files, overlays, cache, SyntaxRetention::Cache, mode).Run(path),
       RetainedStandardNames(mode), progress);
 }
 
@@ -760,7 +704,7 @@ ParseResult LoadSources(std::span<const SourceInput> sources,
   ModuleCache cache;
   cache.imports = imports;
   return BindModuleGraph(
-      ModuleLoader(SourceOrigin::Memory, sources, cache, SyntaxRetention::Transfer,
+      SourceLoader(SourceOrigin::Memory, sources, cache, SyntaxRetention::Transfer,
                    SourceLoadMode::Compilation, reflection)
           .Run(entry),
       {}, progress);
@@ -772,7 +716,7 @@ ParseResult LoadSources(std::span<const SourceInput> sources,
                         std::span<const std::string> retained_standard_names,
                         std::span<const ReflectionSelection> reflection,
                         const SourceProgressCallback& progress) {
-  return BindModuleGraph(ModuleLoader(SourceOrigin::Memory, sources, cache, SyntaxRetention::Cache,
+  return BindModuleGraph(SourceLoader(SourceOrigin::Memory, sources, cache, SyntaxRetention::Cache,
                                       SourceLoadMode::Compilation, reflection)
                              .Run(roots),
                          retained_standard_names, progress);

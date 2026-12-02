@@ -13,6 +13,8 @@
 #include "base/json_decode.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
+#include "compiler/aot/json_borrow_analysis.h"
+#include "compiler/aot/private_storage.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
@@ -106,59 +108,43 @@ class JsonReads final {
   }
 
   [[nodiscard]] std::optional<std::size_t> FindParse() const {
-    const auto& code = function_->instructions;
-    for (std::size_t index = 0; index < code.size(); ++index) {
-      const auto& instruction = code[index];
-      if (!IsJsonWrapperCall(*program_, instruction, Builtin::JsonParse)) {
-        continue;
-      }
-      const auto source = Origin(instruction.lhs);
-      if (!source || !ir::IsBuiltinCall(Code(*source), Builtin::JsonStringifyIntegerRecords)) {
-        continue;
-      }
-      // 同一激活帧只创建一次解析 arena。回到 parse 前的循环可能仍借用上一轮的节点。
-      const auto loop = std::ranges::any_of(
-          std::span(code).subspan(index + 1),
-          [&](const auto& candidate) { return ir::IsBackJump(candidate, index); });
-      if (!loop) {
-        return index;
-      }
-    }
-    return std::nullopt;
+    return FindBorrowableJsonParse<JsonParseSelection::FirstBorrowable>(
+        function_->instructions, [&](const auto& instruction) {
+          if (!IsJsonWrapperCall(*program_, instruction, Builtin::JsonParse)) {
+            return false;
+          }
+          const auto source = Origin(instruction.lhs);
+          return source && ir::IsBuiltinCall(Code(*source), Builtin::JsonStringifyIntegerRecords);
+        });
   }
 
   bool AnalyzeUses(std::size_t index) {
     const auto& instruction = Code(index);
-    std::optional<Reg> node;
-    std::size_t count = 0;
-    ir::ForEachUse(instruction, flow_.accesses[index], [&](Reg reg) {
-      if (NodeOf(reg) != Node::None) {
-        node = reg;
-        ++count;
-      }
-    });
-    if (count == 0) {
-      return true;
-    }
-    if (count != 1) {
-      return false;
-    }
-    const auto kind = NodeOf(*node);
-    switch (instruction.opcode) {
-      case Opcode::Move:
-        return Origin(instruction.dst) == Origin(*node);
-      case Opcode::CheckedCast:
-        return Cast(index, kind);
-      case Opcode::GetIndex:
-        return Index(index, kind, *node, instruction.rhs);
-      case Opcode::EqualString:
-      case Opcode::NotEqualString:
-        return CompareString(index, kind, *node);
-      case Opcode::BuiltinCall:
-        return AnalyzeBuiltin(index, kind, *node);
-      default:
-        return false;
-    }
+    return CheckJsonBorrow(
+        instruction, flow_, index,
+        [&](Reg reg) -> std::optional<Node> {
+          const auto kind = NodeOf(reg);
+          if (kind == Node::None) {
+            return std::nullopt;
+          }
+          return kind;
+        },
+        [&](ir::OriginUse use, Node kind) {
+          const auto source = use.reg;
+          switch (instruction.opcode) {
+            case Opcode::CheckedCast:
+              return Cast(index, kind);
+            case Opcode::GetIndex:
+              return Index(index, kind, source, instruction.rhs);
+            case Opcode::EqualString:
+            case Opcode::NotEqualString:
+              return CompareString(index, kind, source);
+            case Opcode::BuiltinCall:
+              return AnalyzeBuiltin(index, kind, source);
+            default:
+              return false;
+          }
+        });
   }
 
   bool Add(std::size_t index,
@@ -244,16 +230,19 @@ class JsonReads final {
   }
 
   bool CompareScalar(std::size_t index, Node kind, Reg source) {
-    const auto first = Code(index).lhs;
-    const auto selector = IntConstant(first);
-    if (kind != Node::Value || source == first || !selector) {
+    if (kind != Node::Value) {
       return false;
     }
-    const auto equal = *selector == static_cast<std::int64_t>(Opcode::EqualInt);
-    if (!equal && *selector != static_cast<std::int64_t>(Opcode::NotEqualInt)) {
+    const auto comparison = DecodeJsonComparison(*function_, flow_.values, Code(index));
+    if (!comparison || (source != comparison->left && source != comparison->right)) {
       return false;
     }
-    const auto other = source == first + 1 ? first + 2 : first + 1;
+    const auto [opcode, left, right] = *comparison;
+    const auto equal = opcode == Opcode::EqualInt;
+    if (!equal && opcode != Opcode::NotEqualInt) {
+      return false;
+    }
+    const auto other = source == left ? right : left;
     const auto& type = function_->value_types[other];
     return JsonComparableScalar(type.kind, type.nullable) != JsonScalarKind::Unsupported &&
            Add(index, equal ? Read::ScalarEqual : Read::ScalarNotEqual, source, other);
@@ -299,31 +288,18 @@ class JsonReads final {
     if (allocation.opcode != Opcode::NewArray || allocation.immediate != 1) {
       return std::nullopt;
     }
-    const auto& blocks = flow_.graph.instruction_blocks;
-    if (blocks[*origin] != blocks[call]) {
-      return std::nullopt;
-    }
-    removed_[*origin] = true;
     std::optional<Reg> value;
-    for (const auto use : uses_[*origin]) {
-      if (use.instruction == call && use.reg == argument) {
-        continue;
-      }
-      const auto& instruction = Code(use.instruction);
-      if (blocks[use.instruction] != blocks[call] || use.instruction >= call) {
-        return std::nullopt;
-      }
-      removed_[use.instruction] = true;
-      if (instruction.opcode == Opcode::Move && Origin(instruction.dst) == origin) {
-        continue;
-      }
-      if (value || instruction.opcode != Opcode::SetIndex || use.reg != instruction.dst ||
-          IntConstant(instruction.lhs) != 0) {
-        return std::nullopt;
-      }
-      value = instruction.rhs;
-    }
-    return value;
+    const auto accepted = CheckPrivateStorage(
+        *function_, flow_, *origin, uses_[*origin], {.instruction = call, .reg = argument},
+        [&](std::size_t index) { removed_[index] = true; },
+        [&](const ir::Instruction& instruction, ir::OriginUse use) {
+          if (value || PrivateArraySlot(*function_, flow_.values, instruction, use.reg) != 0) {
+            return false;
+          }
+          value = instruction.rhs;
+          return true;
+        });
+    return accepted ? value : std::nullopt;
   }
 
   bool Field(std::size_t call, Reg receiver) {

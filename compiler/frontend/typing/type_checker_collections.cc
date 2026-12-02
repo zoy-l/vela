@@ -93,6 +93,28 @@ TypeChecker::Type TypeChecker::CheckCollectionConstruction(const Expression& exp
   return type;
 }
 
+void TypeChecker::CheckLiteralElement(const Expression& element,
+                                      Type& target,
+                                      LiteralContext context,
+                                      LiteralElementLabels labels) {
+  const auto has_target = IsValid(target);
+  const auto actual = CheckExpression(element, has_target ? &target : nullptr);
+  if (!IsValid(actual)) {
+    return;
+  }
+  if (actual.kind == Type::Kind::Void) {
+    AddDiagnostic(element.location, std::string(labels.void_error));
+  } else if (!has_target ||
+             (context == LiteralContext::Inferred && target.kind == Type::Kind::Never)) {
+    target = actual;
+  } else if (!CanAssign(target, actual)) {
+    AddDiagnostic(element.location, std::string(labels.subject) + " type does not match '" +
+                                        TypeNameFor(target) + "'");
+  } else {
+    RecordConversion(element, target, actual);
+  }
+}
+
 TypeChecker::Type TypeChecker::CheckMapLiteral(const Expression& expression, const Type* expected) {
   Type key_type;
   Type value_type;
@@ -102,30 +124,15 @@ TypeChecker::Type TypeChecker::CheckMapLiteral(const Expression& expression, con
     key_type = arguments.front();
     value_type = arguments.back();
   }
-  const bool has_context = IsValid(key_type);
-  const auto check = [this, has_context](const Expression& item, Type& target,
-                                         std::string_view role) {
-    const auto actual = CheckExpression(item, IsValid(target) ? &target : nullptr);
-    if (!IsValid(actual)) {
-      return;
-    }
-    const auto prefix = "map " + std::string(role);
-    if (actual.kind == Type::Kind::Void) {
-      AddDiagnostic(item.location, prefix + " must be a value");
-    } else if (!IsValid(target) || (!has_context && target.kind == Type::Kind::Never)) {
-      target = actual;
-    } else if (!CanAssign(target, actual)) {
-      AddDiagnostic(item.location, prefix + " type does not match '" + TypeNameFor(target) + "'");
-    } else {
-      RecordConversion(item, target, actual);
-    }
-  };
+  const auto context = IsValid(key_type) ? LiteralContext::Expected : LiteralContext::Inferred;
   for (const auto& entry : expression.entries) {
     if (entry.key) {
-      check(*entry.key, key_type, "key");
+      CheckLiteralElement(*entry.key, key_type, context,
+                          {.subject = "map key", .void_error = "map key must be a value"});
     }
     if (entry.value) {
-      check(*entry.value, value_type, "value");
+      CheckLiteralElement(*entry.value, value_type, context,
+                          {.subject = "map value", .void_error = "map value must be a value"});
     }
     if (!entry.key || !entry.value) {
       AddDiagnostic(expression.location, "map entries require a key and a value");

@@ -12,6 +12,8 @@
 
 namespace vela::frontend {
 
+inline constexpr std::string_view kArrayJoinName = "join";
+
 struct BuiltinParameter final {
   std::string_view name;
   TypeDescriptor type;
@@ -52,7 +54,9 @@ struct CollectionMethod final {
     std::string_view name);
 [[nodiscard]] std::span<const std::pair<std::string_view, Builtin>> ReactiveListMethods() noexcept;
 [[nodiscard]] std::optional<CollectionMethod> ResolveReactiveListBuiltin(
-    const TypeDescriptor& receiver, std::string_view name, const TypeDescriptor& element);
+    const TypeDescriptor& receiver,
+    std::string_view name,
+    const TypeDescriptor& element);
 [[nodiscard]] FunctionDescriptor ArrayCallbackSignature(ArrayAlgorithm algorithm,
                                                         const TypeDescriptor& element,
                                                         const TypeDescriptor& accumulator);

@@ -74,7 +74,7 @@ void Specializer::DescribeClassTemplate(const Class& owner) {
   for (const auto& field : owner.fields) {
     std::string reactive_signature;
     if (field.reactivity != Reactivity::None) {
-      reactive_signature = field.reactivity == Reactivity::Signal ? "signal" : "computed";
+      reactive_signature = field.reactivity == Reactivity::Signal ? kSignalName : kComputedName;
     }
     members.push_back({
         .kind = field.storage == MemberStorage::Static ? DeclarationKind::StaticField

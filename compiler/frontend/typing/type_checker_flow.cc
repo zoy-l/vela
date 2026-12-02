@@ -220,16 +220,14 @@ StatementFlow TypeChecker::CheckSequence(const Statement& statement, const Type&
 StatementFlow TypeChecker::CheckIf(const Statement& statement, const Type& return_type) {
   const auto condition_type = CheckExpression(*statement.condition, nullptr);
   CheckBooleanOperand(*statement.condition, condition_type, "if condition must be bool");
-  const auto then_branch = refinements_.BeginBranch();
-  RefineCondition(*statement.condition, ConditionTruth::AlwaysTrue);
-  const auto then_flow = CheckScopedStatement(*statement.then_branch, return_type);
-  auto then_facts = refinements_.Capture(then_branch);
-  const auto else_branch = refinements_.BeginBranch();
-  RefineCondition(*statement.condition, ConditionTruth::AlwaysFalse);
-  const auto else_flow = statement.else_branch
-                             ? CheckScopedStatement(*statement.else_branch, return_type)
-                             : StatementFlow();
-  const auto else_facts = refinements_.Capture(else_branch);
+  auto [then_flow, then_facts] = CaptureRefinedBranch(
+      *statement.condition, ConditionTruth::AlwaysTrue,
+      [&] { return CheckScopedStatement(*statement.then_branch, return_type); });
+  const auto [else_flow, else_facts] =
+      CaptureRefinedBranch(*statement.condition, ConditionTruth::AlwaysFalse, [&] {
+        return statement.else_branch ? CheckScopedStatement(*statement.else_branch, return_type)
+                                     : StatementFlow();
+      });
   const auto condition = EvaluateCondition(*statement.condition);
   StatementFlow flow;
   if (condition == ConditionTruth::AlwaysTrue) {
@@ -263,8 +261,7 @@ StatementFlow TypeChecker::CheckWhile(const Statement& statement, const Type& re
   const auto condition_type = CheckExpression(*statement.condition, nullptr);
   CheckBooleanOperand(*statement.condition, condition_type, "while condition must be bool");
   ++loop_depth_;
-  const auto before = refinements_.BeginBranch();
-  RefineCondition(*statement.condition, ConditionTruth::AlwaysTrue);
+  const auto before = BeginRefinedBranch(*statement.condition, ConditionTruth::AlwaysTrue);
   const auto body = CheckScopedStatement(*statement.then_branch, return_type);
   --loop_depth_;
   refinements_.Discard(before);

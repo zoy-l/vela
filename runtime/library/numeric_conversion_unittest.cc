@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 
+#include "base/execution_status.h"
 #include "gtest/gtest.h"
 
 #include "base/builtin.h"
@@ -40,9 +41,13 @@ TEST(NumericConversionTest, TruncatesFractionsAndRejectsNonFiniteAndAdjacentOutO
     ASSERT_TRUE(converted) << inputs[index];
     EXPECT_EQ(converted->AsInteger(), expected[index]);
   }
-  const std::array invalid{-0x1.0000000000001p63, 0x1p63, -std::numeric_limits<double>::infinity(),
-                           std::numeric_limits<double>::infinity(),
-                           std::numeric_limits<double>::quiet_NaN()};
+  const std::array invalid{
+      -0x1.0000000000001p63,
+      0x1p63,
+      -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::quiet_NaN(),
+  };
   for (const auto input : invalid) {
     const auto converted =
         ExecuteBuiltin(Builtin::NumericToInt, std::array{Value::Double(input)}, isolate.heap());
