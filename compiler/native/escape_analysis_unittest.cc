@@ -326,6 +326,56 @@ async func suspend(box: Box): Future<int> { await sleep(1); return box.value; }
   }
 }
 
+TEST(EscapeAnalysisTest, PrivateClosureEnvironmentsUseTheirCapturedFieldLocations) {
+  const auto prepared = Prepare(R"(
+export func sum(values: int[], target: int): int {
+  const total = values.reduce((current, value) => current + value, 0);
+  return total + (values.some(value => value == target) ? 1 : 0);
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto compiled = aot::Compile(prepared.program, {.exports = {"sum"}, .preserve_ir = true});
+  ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+  const auto& program = compiled->program;
+  const auto& metrics = compiled->function_metrics[FunctionIndex(program, "sum")];
+  EXPECT_EQ(metrics.eliminated_allocations, 3U);
+  EXPECT_EQ(metrics.stack_records, 2U);
+  EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v10_new_callable"), std::string::npos);
+}
+
+TEST(EscapeAnalysisTest, PublishedClosuresMaterializeTheirEnvironmentAndProgramOwnership) {
+  const auto prepared = Prepare(R"(
+export func create(initial: int): (int) => int {
+  return value => initial + value;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto compiled =
+      aot::Compile(prepared.program, {.exports = {"create"}, .preserve_ir = true});
+  ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+  EXPECT_NE(compiled->llvm_ir.find("@vela_native_v10_new_callable"), std::string::npos);
+  const auto& metrics = compiled->function_metrics[FunctionIndex(compiled->program, "create")];
+  EXPECT_EQ(metrics.eliminated_allocations, 0U);
+}
+
+TEST(EscapeAnalysisTest, PrivateMutableCapturesBorrowTheirPayloadLocations) {
+  const auto prepared = Prepare(R"(
+export func sum(values: int[]): int {
+  let total = 0;
+  values.forEach(value => { total += value; });
+  return total;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto compiled = aot::Compile(prepared.program, {.exports = {"sum"}, .preserve_ir = true});
+  ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+  const auto& metrics = compiled->function_metrics[FunctionIndex(compiled->program, "sum")];
+  EXPECT_EQ(metrics.eliminated_allocations, 2U);
+  EXPECT_EQ(metrics.stack_records, 1U);
+  EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v10_new_object"), std::string::npos);
+  EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v10_new_callable"), std::string::npos);
+}
+
 TEST(EscapeAnalysisTest, OverBudgetRecordsSelectHeapCallsBeforeBodyEmission) {
   std::string source = "class Wide { ";
   constexpr std::size_t kFields = 300;

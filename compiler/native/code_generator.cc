@@ -82,6 +82,7 @@
 #include "compiler/native/repeated_field_optimizer.h"
 #include "compiler/native/root_store_optimizer.h"
 #include "compiler/native/runtime_helper_inliner.h"
+#include "compiler/native/struct_values.h"
 #include "compiler/native/target_version_emitter.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_image.h"
@@ -390,6 +391,26 @@ bool HasResumeEntry(const ir::Function& function) {
          });
 }
 
+bool CanInlineEagerAsyncBody(const ir::Function& function) {
+  if (!function.is_async || !function.native_symbol.empty() || !function.handlers.empty() ||
+      function.parameter_count > kMaximumInlineInstructions ||
+      function.instructions.size() > kMaximumInlineInstructions) {
+    return false;
+  }
+  return std::ranges::all_of(function.instructions, [&](const auto& instruction) {
+    if (instruction.construction || instruction.completes_construction ||
+        IsJumpOpcode(instruction.opcode)) {
+      return false;
+    }
+    if (instruction.opcode == Opcode::Return) {
+      return IsScalar(function.value_types[instruction.dst]);
+    }
+    const auto effects = ir::AnalyzeEffects(function, instruction);
+    return !effects.MayCollectOnSuccess() && !effects.may_suspend && !effects.reads_state &&
+           !effects.writes_state && !effects.changes_control;
+  });
+}
+
 enum class FunctionRole : std::uint8_t {
   Prefix,
   Body,
@@ -488,6 +509,33 @@ bool CanUseScalarCaptureLeaf(const ir::Function& function, NativeDebugging debug
   });
 }
 
+bool CanUseBorrowedValueLeaf(const EscapePlan& plan, NativeDebugging debugging) {
+  const auto& function = plan.function.get();
+  const auto& result = function.return_type;
+  if (debugging != NativeDebugging::Safepoints || result.value_layout == nullptr ||
+      ManagedSlotCount(result) != 0 || !CanInlineSmallFunction(function)) {
+    return false;
+  }
+  return std::ranges::all_of(function.instructions, [&](const auto& instruction) {
+    if (instruction.construction || instruction.completes_construction ||
+        IsJumpOpcode(instruction.opcode)) {
+      return false;
+    }
+    if (instruction.opcode == Opcode::Return) {
+      return true;
+    }
+    // 借用字段是调用者的位置；叶调用期间只允许标量写入，保持调用者的引用根有效。
+    if (instruction.opcode == Opcode::Move &&
+        std::ranges::find(plan.borrowed_fields, instruction.dst) != plan.borrowed_fields.end() &&
+        ManagedSlotCount(function.value_types[instruction.dst]) != 0) {
+      return false;
+    }
+    const auto effects = ir::AnalyzeEffects(function, instruction);
+    return !effects.MayCollectOnSuccess() && !effects.reads_state && !effects.writes_state &&
+           !effects.may_suspend && !effects.changes_control;
+  });
+}
+
 std::optional<std::uint32_t> FindForwardingClosureCall(const ir::Function& function,
                                                        std::span<const ir::Function> functions,
                                                        NativeDebugging debugging) {
@@ -537,6 +585,9 @@ InliningPlan PlanInlining(const ir::Program& program,
           ? FindForwardingClosureCall(function, program.functions, debugging)
           : std::nullopt;
   const auto small = CanInlineSmallFunction(function);
+  const auto eager_async = IsClosedLinkedProgram(mode, placement) &&
+                           debugging == NativeDebugging::Safepoints &&
+                           CanInlineEagerAsyncBody(function);
   auto leaf = LeafKind::None;
   if (mode == NativeProgramMode::Closed || tier == NativeCodeTier::Optimized) {
     leaf = PlanNonrecursiveLeaf(function, debugging);
@@ -554,7 +605,8 @@ InliningPlan PlanInlining(const ir::Program& program,
   }
   // Guarded 入口的完整函数体保留安全点与恢复状态，只强制内联独立的叶入口。
   return {
-      .enabled = small && leaf != LeafKind::Guarded,
+      // 无挂起的短异步体可与 ABI 包装合并，仍保留完整帧和结果 Future 的分配边界。
+      .enabled = (small || eager_async) && leaf != LeafKind::Guarded,
       .leaf = leaf,
       .forwarding_call = forwarding_call,
   };
@@ -965,13 +1017,34 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
       current.scalar_field_body->addFnAttr(llvm::Attribute::AlwaysInline);
     }
     if (const auto& borrow = borrows[index]) {
-      baseline.borrowed = llvm::Function::Create(*body_type, llvm::GlobalValue::InternalLinkage,
+      auto* type = *body_type;
+      std::vector<llvm::Type*> parameters(type->param_begin(), type->param_end());
+      const LeafEntryLayout layout(function.parameter_count);
+      parameters.insert(parameters.begin() + layout.depth,
+                        llvm::Type::getInt64Ty(module.getContext()));
+      auto* borrowed_type = llvm::FunctionType::get(type->getReturnType(), parameters, false);
+      baseline.borrowed = llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
                                                  symbol(FunctionRole::Borrowed), module);
-      borrowable.at(index) = borrow->type;
+      const auto& borrowed_source = borrow->plan.function.get();
+      if (PlanNonrecursiveLeaf(borrowed_source, debugging) == LeafKind::Bounded ||
+          CanUseScalarCaptureLeaf(function, debugging) ||
+          CanUseBorrowedValueLeaf(borrow->plan, debugging)) {
+        baseline.borrowed_leaf =
+            llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
+                                   symbol(FunctionRole::Borrowed) + "_leaf", module);
+        baseline.borrowed_leaf->addFnAttr(llvm::Attribute::AlwaysInline);
+        current.borrowed_leaf = baseline.borrowed_leaf;
+      }
+      borrowable.at(index) = borrow->layout;
       current.borrowed = baseline.borrowed;
     }
     const std::array typed_entries{
-        body, current.body, current.leaf, baseline.borrowed, current.scalar_field_body,
+        body,
+        current.body,
+        current.leaf,
+        baseline.borrowed,
+        baseline.borrowed_leaf,
+        current.scalar_field_body,
     };
     SetTypedArguments(typed_entries, function);
     generated[index] = baseline;
@@ -1049,6 +1122,7 @@ std::vector<std::string> FunctionSymbols(const GeneratedFunction& baseline,
       baseline.recovery,
       baseline.resume_recovery,
       baseline.borrowed,
+      baseline.borrowed_leaf,
       optimized.body,
       optimized.scalar_field_body,
       optimized.resume,

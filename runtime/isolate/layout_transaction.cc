@@ -7,6 +7,7 @@
 #include "base/declaration.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_metadata.h"
 #include "runtime/native/native_program_state.h"
 #include "runtime/value/object.h"
 
@@ -17,6 +18,13 @@ template <class Target, class Storage>
 void RetainNew(Target& target, const Storage& storage, std::size_t first) {
   for (auto index = first; index < storage.size(); ++index) {
     target.insert(storage[index].get());
+  }
+}
+
+template <class Metadata>
+void MakePersistent(Metadata& collectible, const Metadata& reached) {
+  for (const auto* item : reached) {
+    collectible.erase(item);
   }
 }
 
@@ -65,6 +73,24 @@ void LayoutTransaction::CommitImage() {
   RetainNew(metadata.nominals, isolate_->nominal_types_, initial_.nominal_types);
   RetainNew(metadata.code_identities, isolate_->code_identities_, initial_.code_identities);
   committed_ = true;
+}
+
+void LayoutTransaction::CommitStaticImage(HeapObject& owner) {
+  const auto& state = Heap::NativeProgram(owner);
+  NativeMetadataTracer tracer;
+  tracer.Mark(state.layouts);
+  tracer.Mark(state.code_identity);
+  // 未被映像引用的构造中间产物仍可回收，已 intern 的可达布局也统一提升。
+  CommitImage();
+  auto& metadata = isolate_->native_metadata_;
+  const auto& reached = tracer.reached();
+  MakePersistent(metadata.classes, reached.classes);
+  MakePersistent(metadata.nominals, reached.nominals);
+  MakePersistent(metadata.arrays, reached.arrays);
+  MakePersistent(metadata.collections, reached.collections);
+  MakePersistent(metadata.signatures, reached.signatures);
+  MakePersistent(metadata.interfaces, reached.interfaces);
+  MakePersistent(metadata.code_identities, reached.code_identities);
 }
 
 void LayoutTransaction::CommitStructural() {

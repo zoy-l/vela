@@ -235,7 +235,7 @@ TEST(NativeNumericTest, DoubleConversionsTruncateAndRejectNonFiniteOrOutOfRangeV
   const auto instance = NativeInstance::Instantiate(isolate, *image);
   ASSERT_TRUE(instance.has_value());
   NativeExecution execution(**instance);
-  const std::array valid{-0x1p63, -9007199254740992.0, -42.75, -0.75, -0.0, 0.0,
+  const std::array valid{-0x1p63, -9007199254740992.0, -42.75, -0.75, -0x1p-1074, -0.0, 0.0,
                          0x1p-1074, 0.75, 42.75, 0x1.fffffffffffffp62};
   for (const auto value : valid) {
     SCOPED_TRACE(value);

@@ -10,7 +10,11 @@
 namespace vela::runtime {
 
 ValueBuffer::ValueBuffer(std::size_t count) noexcept : count_(count) {
-  if (count == 0 || count > std::numeric_limits<std::size_t>::max() / sizeof(Value)) {
+  if (count <= kInlineCapacity) {
+    data_ = inline_.data();
+    return;
+  }
+  if (count > std::numeric_limits<std::size_t>::max() / sizeof(Value)) {
     return;
   }
   data_ = static_cast<Value*>(::operator new(count * sizeof(Value), std::nothrow));
@@ -20,7 +24,7 @@ ValueBuffer::ValueBuffer(std::size_t count) noexcept : count_(count) {
 }
 
 ValueBuffer::~ValueBuffer() {
-  if (data_ != nullptr) {
+  if (count_ > kInlineCapacity && data_ != nullptr) {
     std::destroy_n(data_, count_);
     ::operator delete(data_);
   }

@@ -14,7 +14,7 @@ struct FunctionDeclarations final {
   std::vector<GeneratedFunction> baseline;
   std::vector<GeneratedFunction> optimized;
   std::vector<GeneratedFunction> specialized;
-  std::vector<std::optional<ir::ClassId>> borrowable;
+  std::vector<std::optional<BorrowedLayout>> borrowable;
 
   [[nodiscard]] bool HasRangeSpecialization(std::size_t index) const {
     return !specialized.empty() && specialized[index].body != optimized[index].body;

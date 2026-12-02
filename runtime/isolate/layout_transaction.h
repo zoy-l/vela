@@ -21,8 +21,10 @@ class LayoutTransaction final {
   LayoutTransaction& operator=(LayoutTransaction&&) = delete;
   void Commit() noexcept { committed_ = true; }
   void CommitNative(HeapObject& owner);
-  // 封闭映像共享缓存及存活值保留布局；不把共享身份转交某一个程序实例。
+  // 有所有者的封闭映像及存活值保留布局，不把共享身份转交某一个实例。
   void CommitImage();
+  // 静态映像的缓存覆盖 Isolate 寿命；只在成功提交后提升其布局闭包。
+  void CommitStaticImage(HeapObject& owner);
   // 宿主 Type 的结构元数据由类型根追踪，不因绑定而升级为 Isolate 永久缓存。
   void CommitStructural();
 

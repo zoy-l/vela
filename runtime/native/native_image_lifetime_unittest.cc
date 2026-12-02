@@ -2,7 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -154,6 +156,70 @@ TEST(NativeImageLifetimeTest, SharedClosedImagePreservesCacheIdentityUntilItsLas
   isolate.heap().Collect();
   EXPECT_TRUE(lifetime.expired());
   EXPECT_EQ(isolate.heap().object_count(), 0U);
+  EXPECT_EQ(isolate.layout_counts(), before);
+}
+
+TEST(NativeImageLifetimeTest, StaticClosedCachePromotesSharedLayoutsAndKeepsTheirIdentity) {
+  AsyncImage static_image;
+  Isolate isolate(1);
+  auto resource = std::make_shared<AsyncImage>();
+  std::shared_ptr<const NativeImage> owned_image(resource, &resource->image);
+  const std::weak_ptr<AsyncImage> owner_lifetime = resource;
+  auto created = NativeInstance::Instantiate(isolate, owned_image);
+  ASSERT_TRUE(created);
+  auto owned = std::move(*created);
+  const auto* signature = owned->layouts().types.front().signature;
+  const CodeIdentity* static_identity = nullptr;
+  {
+    const auto instance = NativeInstance::Instantiate(isolate, static_image.image);
+    ASSERT_TRUE(instance);
+    EXPECT_EQ(signature, (*instance)->layouts().types.front().signature);
+    static_identity = &(*instance)->code_identity();
+    EXPECT_NE(static_identity, &owned->code_identity());
+  }
+  auto expected = isolate.layout_counts();
+  --expected.code_identities;
+  owned.reset();
+  owned_image.reset();
+  resource.reset();
+  isolate.heap().Collect();
+  EXPECT_TRUE(owner_lifetime.expired());
+  EXPECT_EQ(isolate.layout_counts(), expected);
+  EXPECT_EQ(isolate.heap().object_count(), 0U);
+  {
+    const auto instance = NativeInstance::Instantiate(isolate, static_image.image);
+    ASSERT_TRUE(instance);
+    EXPECT_EQ(signature, (*instance)->layouts().types.front().signature);
+    EXPECT_EQ(static_identity, &(*instance)->code_identity());
+  }
+  isolate.heap().Collect();
+  EXPECT_EQ(isolate.layout_counts(), expected);
+}
+
+TEST(NativeImageLifetimeTest, FailedStaticInstantiationDoesNotPromoteCollectibleSharedLayouts) {
+  AsyncImage static_image;
+  Isolate isolate(1);
+  const auto before = isolate.layout_counts();
+  auto resource = std::make_shared<AsyncImage>();
+  std::shared_ptr<const NativeImage> owned_image(resource, &resource->image);
+  auto created = NativeInstance::Instantiate(isolate, owned_image);
+  ASSERT_TRUE(created);
+  auto owned = std::move(*created);
+  auto& heap = isolate.heap();
+  heap.Collect();
+  const auto live = isolate.layout_counts();
+  // 允许 imports 存储，然后在布局已经构造好的锚点发布阶段失败。
+  heap.SetAllocationCountLimit(heap.allocation_statistics().count + 1);
+  const auto failed = NativeInstance::Instantiate(isolate, static_image.image);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error().status, NativeInstantiationStatus::OutOfMemory);
+  EXPECT_EQ(failed.error().message, "out of memory publishing native program state");
+  EXPECT_EQ(isolate.layout_counts(), live);
+  heap.SetAllocationCountLimit(std::numeric_limits<std::uint64_t>::max());
+  owned.reset();
+  owned_image.reset();
+  resource.reset();
+  heap.Collect();
   EXPECT_EQ(isolate.layout_counts(), before);
 }
 

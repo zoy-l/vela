@@ -195,27 +195,31 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
       std::ranges::find(program_.classes, frontend::NonNullableTypeName(type), &ir::Class::name);
   auto* index = builder_.getInt32(static_cast<std::uint32_t>(owner - program_.classes.begin()));
   auto* fields = BorrowStructKey(key_reg);
+  // 字段窗口与其静态打包形状来自同一值布局；保留长度使导入实现可展开固定结构体。
+  auto* count = builder_.getInt32(static_cast<std::uint32_t>(type.value_layout->slots.size()));
   auto* pointer = builder_.getPtrTy();
   if (builtin == Builtin::CollectionHas) {
-    auto has =
-        module_.getOrInsertFunction(runtime::kNativeStructCollectionHasSymbol, builder_.getInt8Ty(),
-                                    pointer, pointer, builder_.getInt32Ty(), pointer);
+    auto has = module_.getOrInsertFunction(runtime::kNativeStructCollectionHasSymbol,
+                                           builder_.getInt8Ty(), pointer, pointer,
+                                           builder_.getInt32Ty(), pointer, builder_.getInt32Ty());
     llvm::cast<llvm::Function>(has.getCallee())->setMemoryEffects(llvm::MemoryEffects::readOnly());
     auto* found = builder_.CreateICmpNE(
-        builder_.CreateCall(has, {ProgramData(), collection, index, fields}), builder_.getInt8(0));
+        builder_.CreateCall(has, {ProgramData(), collection, index, fields, count}),
+        builder_.getInt8(0));
     Store(instruction.dst, found, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
     return;
   }
   auto get = module_.getOrInsertFunction(runtime::kNativeStructMapGetSymbol, builder_.getVoidTy(),
-                                         pointer, pointer, builder_.getInt32Ty(), pointer, pointer);
+                                         pointer, pointer, builder_.getInt32Ty(), pointer,
+                                         builder_.getInt32Ty(), pointer);
   auto& function = *llvm::cast<llvm::Function>(get.getCallee());
   function.setMemoryEffects(llvm::MemoryEffects::readOnly().getWithModRef(
       llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
   function.addParamAttr(0, llvm::Attribute::ReadOnly);
   function.addParamAttr(3, llvm::Attribute::ReadOnly);
-  function.addParamAttr(4, llvm::Attribute::WriteOnly);
-  function.addParamAttr(4, llvm::Attribute::NoAlias);
-  builder_.CreateCall(get, {ProgramData(), collection, index, fields, result_});
+  function.addParamAttr(5, llvm::Attribute::WriteOnly);
+  function.addParamAttr(5, llvm::Attribute::NoAlias);
+  builder_.CreateCall(get, {ProgramData(), collection, index, fields, count, result_});
   Unpack(instruction.dst);
 }
 

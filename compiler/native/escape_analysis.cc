@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "base/callable.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "compiler/ir/analysis.h"
@@ -127,22 +128,53 @@ std::optional<std::size_t> BorrowedReceiver(const EscapePlan& plan,
   if (instruction.opcode != Opcode::Call || plan.borrowable.empty()) {
     return std::nullopt;
   }
-  const auto type = plan.borrowable[instruction.index];
+  const auto& layout = plan.borrowable[instruction.index];
   const auto object = ScalarObject(plan, values.at(instruction.lhs));
-  if (!type || !object || (MayHeap(values) & (std::uint64_t{1} << *object)) != 0) {
+  if (!layout || !object || (MayHeap(values) & (std::uint64_t{1} << *object)) != 0) {
     return std::nullopt;
   }
   const auto& site = plan.allocations.at(*object);
-  if (site.type != *type) {
+  if (site.type != layout->type) {
     return std::nullopt;
   }
+  const auto virtual_objects = ~MustHeap(values);
   for (std::size_t field = 0; field < site.fields.size(); ++field) {
-    const auto& value = values.at(site.state_offset + field);
-    if (!value.initialized || value.objects != 0) {
+    const auto* value = &values.at(site.state_offset + field);
+    if (const auto cell = layout->capture_cells[field]) {
+      const auto child = ScalarObject(plan, *value);
+      if (!value->initialized || !child || (MayHeap(values) & (std::uint64_t{1} << *child)) != 0) {
+        return std::nullopt;
+      }
+      const auto& projected = plan.allocations[*child];
+      if (projected.type != *cell) {
+        return std::nullopt;
+      }
+      value = &values[projected.state_offset];
+    }
+    if (!value->initialized || (value->objects & virtual_objects) != 0) {
       return std::nullopt;
     }
   }
   return object;
+}
+
+void InvalidateBorrowedFields(const EscapePlan& plan,
+                              const ir::Instruction& instruction,
+                              State& values) {
+  const auto receiver = BorrowedReceiver(plan, instruction, values);
+  if (!receiver) {
+    return;
+  }
+  const auto& site = plan.allocations[*receiver];
+  const auto& layout = *plan.borrowable[instruction.index];
+  for (std::size_t field = 0; field < site.fields.size(); ++field) {
+    auto offset = site.state_offset + field;
+    if (layout.capture_cells[field]) {
+      offset = plan.allocations[*Object(values[offset])].state_offset;
+    }
+    // 同步调用可写入真实引用；失效旧来源，不能沿用调用前的对象别名。
+    values[offset] = {.initialized = true};
+  }
 }
 
 bool NeedsHeap(const EscapePlan& plan,
@@ -216,6 +248,7 @@ void Transfer(const ir::Instruction& instruction,
     ir::ForEachUse(instruction, access,
                    [&](ir::RegisterId reg) { Publish(plan, values, values.at(reg).objects); });
   }
+  InvalidateBorrowedFields(plan, instruction, values);
   if (!access.defines_value) {
     return;
   }
@@ -254,6 +287,7 @@ State BeforeFailure(const EscapePlan& plan,
     // 异常合流必须保留这两种表示，不能假定失败意味着尚未物化。
     exceptional.at(exceptional.size() - 2).objects |= Reachable(plan, values, published);
   }
+  InvalidateBorrowedFields(plan, instruction, exceptional);
   return exceptional;
 }
 
@@ -486,7 +520,14 @@ bool CanScalarReplace(const ir::Program& program,
     return false;
   }
   const auto& type = program.classes.at(instruction.index);
-  return type.kind == ir::Class::Kind::Instance && !type.callable;
+  // 封闭闭包的逃逸仍由普通 NewInstance 物化，恢复其程序环境和完整捕获字段。
+  // 可重载检查点尚不携带 callable 的版本绑定，因此不扩大该模式的虚拟对象域。
+  const auto private_cell = program.native_mode == NativeProgramMode::Closed &&
+                            type.kind == ir::Class::Kind::CaptureCell &&
+                            type.name == ir::kCaptureCellName;
+  return (type.kind == ir::Class::Kind::Instance || private_cell) &&
+         (!type.callable || (program.native_mode == NativeProgramMode::Closed &&
+                             type.callable->mode == CallableMode::Closure));
 }
 
 std::size_t IndexAllocations(EscapePlan& plan,
@@ -550,7 +591,7 @@ EscapePlan PlanEscapes(const ir::Program& program,
                        std::size_t function_index,
                        EscapeOptimization optimization,
                        NativeCodeTier tier,
-                       std::span<const std::optional<ir::ClassId>> borrowable) {
+                       std::span<const std::optional<BorrowedLayout>> borrowable) {
   EscapePlan plan(program.functions.at(function_index));
   if (optimization == EscapeOptimization::Enabled &&
       program.native_mode == NativeProgramMode::Closed) {

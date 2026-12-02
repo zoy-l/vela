@@ -59,6 +59,8 @@ struct InstructionEffects final {
 // 只读集合查询同步借用结构体字段，不经过擦除值的装箱边界。
 [[nodiscard]] bool HasBorrowedCollectionKey(const Function& function,
                                             const Instruction& instruction);
+[[nodiscard]] bool HasInlineArraySearchKey(const Function& function,
+                                           const Instruction& instruction);
 
 enum class ClassFunctionKind : std::uint8_t { Constructor, Entry, VirtualEntry, FieldInitializer };
 

@@ -90,6 +90,7 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeCompleteIntegerSymbol, &runtime::vela_native_v1_complete_integer);
   bind(runtime::kNativeResumeIntegerSymbol, &runtime::vela_native_v1_resume_integer);
   bind(runtime::kNativeAsyncReturnSymbol, &runtime::vela_native_v1_async_return);
+  bind(runtime::kNativeIntegerFutureSymbol, &runtime::vela_native_v1_integer_future);
   bind(runtime::kNativeAsyncErrorSymbol, &runtime::vela_native_v1_async_error);
   bind(runtime::kNativeSuspendSymbol, &runtime::vela_native_v1_suspend);
   bind(runtime::kNativeResuspendSymbol, &runtime::vela_native_v1_resuspend);
@@ -141,6 +142,8 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeStringCodePointsSymbol, &runtime::vela_native_v1_string_code_points);
   bind(runtime::kNativeStringByteOffsetSymbol, &runtime::vela_native_v1_string_byte_offset);
   bind(runtime::kNativeStringSliceBytesSymbol, &runtime::vela_native_v1_string_slice_bytes);
+  bind(runtime::kNativeStringSliceSymbol, &runtime::vela_native_v1_string_slice);
+  bind(runtime::kNativeStringIndexOfSymbol, &runtime::vela_native_v1_string_index_of);
   bind(runtime::kNativeStringTrimSymbol, &runtime::vela_native_v1_string_trim);
   bind(runtime::kNativeStringAffixSymbol, &runtime::vela_native_v1_string_affix);
   bind(runtime::kNativeReflectionInvokeSymbol, &runtime::vela_native_v12_reflection_invoke);

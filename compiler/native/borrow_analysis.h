@@ -9,7 +9,7 @@
 namespace vela::compiler::native {
 
 struct BorrowedFunction final {
-  ir::ClassId type = 0;
+  BorrowedLayout layout;
   EscapePlan plan;
 };
 

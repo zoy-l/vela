@@ -1,5 +1,6 @@
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -27,6 +28,27 @@ TEST(NumericConversionTest, PreservesInt64BoundaryAndExplicitRounding) {
   const auto preserved = convert(Builtin::NumericToDouble, Value::Double(-0.0));
   ASSERT_TRUE(preserved.has_value());
   EXPECT_TRUE(std::signbit(preserved->AsDouble()));
+}
+
+TEST(NumericConversionTest, TruncatesFractionsAndRejectsNonFiniteAndAdjacentOutOfRangeInputs) {
+  Isolate isolate;
+  const std::array inputs{-42.75, -0.75, -0x1p-1074, 0.75, 42.75, 0x1.fffffffffffffp62};
+  const std::array<std::int64_t, 6> expected{-42, 0, 0, 0, 42, 9223372036854774784LL};
+  for (std::size_t index = 0; index < inputs.size(); ++index) {
+    const auto converted = ExecuteBuiltin(Builtin::NumericToInt,
+                                          std::array{Value::Double(inputs[index])}, isolate.heap());
+    ASSERT_TRUE(converted) << inputs[index];
+    EXPECT_EQ(converted->AsInteger(), expected[index]);
+  }
+  const std::array invalid{-0x1.0000000000001p63, 0x1p63, -std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()};
+  for (const auto input : invalid) {
+    const auto converted =
+        ExecuteBuiltin(Builtin::NumericToInt, std::array{Value::Double(input)}, isolate.heap());
+    ASSERT_FALSE(converted) << input;
+    EXPECT_EQ(converted.error(), ExecutionStatus::InvalidNumericConversion);
+  }
 }
 
 }  // namespace

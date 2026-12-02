@@ -222,11 +222,20 @@ BoxNativeEnumResult(const NativeInstance& instance, std::uint32_t type, Value va
 
 // 参数已经过调用点绑定与验证；返回 runtime 表示，enum 结果在此完成盒装。
 // 小型适配层在调用点内联，消除中间 expected/Value 返回槽的封装与拷贝。
-[[nodiscard]] inline std::expected<Value, ExecutionStatus> InvokeNativeTarget(
+[[nodiscard, clang::always_inline]] inline std::expected<Value, ExecutionStatus> InvokeNativeTarget(
     NativeExecution& execution,
     const NativeFunctionDescription& target,
     std::span<const NativeValue> arguments) {
   const auto& instance = execution.instance();
+  if (arguments.empty() && target.parameter_count == 0) {
+    if (const auto entry = target.nullary_entry) {
+      // 零参数目标已有相同执行边界的宽结果入口，无需通用参数窗口及独立返回槽。
+      const auto output = entry(&execution, nullptr);
+      return internal::DecodeNativeCallResult(
+          instance, target, DecodeNativeNullaryValue(output),
+          static_cast<ExecutionStatus>(DecodeNativeNullaryStatus(output)));
+    }
+  }
   NativeValue output;
   const auto status = static_cast<ExecutionStatus>(
       target.entry(&execution, arguments.data(), arguments.size(), &output));

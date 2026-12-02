@@ -15,16 +15,19 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Casting.h>
 
 #include "base/async_operation.h"
 #include "base/builtin.h"
 #include "base/execution_status.h"
 #include "base/integer_arithmetic.h"
 #include "base/layout_description.h"
+#include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
@@ -99,6 +102,24 @@ void FunctionEmitter::EmitAsyncReturn(const ir::Instruction& instruction) {
                     Pack(Encode(instruction.dst), 0),
                 });
     CheckStatus(status);
+    Finish(Status(builder_, ExecutionStatus::Returned));
+    return;
+  }
+  const auto& payload_type = source_.value_types[instruction.dst];
+  const auto future_type = source_.signature ? source_.signature->result : std::nullopt;
+  if (IsClosedLinkedProgram(program_.native_mode, placement_) &&
+      source_.return_type.kind == Kind::Future && payload_type.kind == Kind::Int &&
+      !payload_type.nullable && future_type) {
+    // 直接消费签名的规范类型编号，避免再次按函数查类型及 NativeValue 编解码。
+    // 分配仍可 GC；调用前的根、追踪帧、控制轮询和失败位置全部沿用普通返回契约。
+    auto create = module_.getOrInsertFunction(runtime::kNativeIntegerFutureSymbol,
+                                              builder_.getPtrTy(), builder_.getPtrTy(),
+                                              builder_.getInt32Ty(), builder_.getInt64Ty());
+    MarkHeapAllocation(*llvm::cast<llvm::Function>(create.getCallee()));
+    auto* future = builder_.CreateCall(
+        create, {body_->getArg(0), builder_.getInt32(*future_type), Payload(instruction.dst)});
+    Check(builder_.CreateIsNotNull(future), ExecutionStatus::OutOfMemory);
+    builder_.CreateStore(future, Output());
     Finish(Status(builder_, ExecutionStatus::Returned));
     return;
   }

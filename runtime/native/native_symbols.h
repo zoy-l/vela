@@ -46,12 +46,15 @@ inline constexpr std::string_view kNativeAsyncErrorSymbol = "vela_native_v1_asyn
 inline constexpr std::string_view kNativeAsyncReturnSymbol = "vela_native_v1_async_return";
 inline constexpr std::string_view kNativeBuiltinSymbol = "vela_native_v1_builtin";
 inline constexpr std::string_view kNativeNumericParseSymbol = "vela_native_v1_numeric_parse";
+inline constexpr std::string_view kNativeIntegerFutureSymbol = "vela_native_v1_integer_future";
 inline constexpr std::string_view kNativeStringCodePointsSymbol =
     "vela_native_v1_string_code_points";
 inline constexpr std::string_view kNativeStringByteOffsetSymbol =
     "vela_native_v1_string_byte_offset";
 inline constexpr std::string_view kNativeStringSliceBytesSymbol =
     "vela_native_v1_string_slice_bytes";
+inline constexpr std::string_view kNativeStringSliceSymbol = "vela_native_v1_string_slice";
+inline constexpr std::string_view kNativeStringIndexOfSymbol = "vela_native_v1_string_index_of";
 inline constexpr std::string_view kNativeStringTrimSymbol = "vela_native_v1_string_trim";
 inline constexpr std::string_view kNativeStringAffixSymbol = "vela_native_v1_string_affix";
 inline constexpr std::string_view kNativeReflectionInvokeSymbol =

@@ -14,6 +14,7 @@
 #include "base/json_decode.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
+#include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/register_set.h"
 
@@ -953,7 +954,8 @@ bool RequiresValueBox(const Function& function, const Instruction& instruction) 
       return is_struct(instruction.lhs);
     case Opcode::BuiltinCall:
       for (RegisterId argument = 0; argument < CallArgumentCount(instruction); ++argument) {
-        if (argument == 1 && HasBorrowedCollectionKey(function, instruction)) {
+        if (argument == 1 && (HasBorrowedCollectionKey(function, instruction) ||
+                              HasInlineArraySearchKey(function, instruction))) {
           continue;
         }
         if (is_struct(instruction.lhs + argument)) {
@@ -973,6 +975,27 @@ bool HasBorrowedCollectionKey(const Function& function, const Instruction& instr
          (IsBuiltinCall(instruction, Builtin::CollectionHas) ||
           IsBuiltinCall(instruction, Builtin::MapGet)) &&
          function.value_types.at(instruction.lhs + 1).value_layout != nullptr;
+}
+
+bool HasInlineArraySearchKey(const Function& function, const Instruction& instruction) {
+  if (!IsBuiltinCall(instruction, Builtin::ArrayIncludes) || function.value_types.empty()) {
+    return false;
+  }
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto& array = function.value_types[instruction.lhs];
+  const auto& value = function.value_types[instruction.lhs + 1];
+  if (array.kind != Kind::Array ||
+      frontend::NonNullableTypeName(array) != frontend::MakeArrayType(value).name) {
+    return false;
+  }
+  if (value.kind == Kind::Int || value.kind == Kind::Double || value.kind == Kind::Bool) {
+    return true;
+  }
+  return value.value_layout != nullptr &&
+         std::ranges::all_of(value.value_layout->slots, [](const auto& slot) {
+           return slot.kind == Kind::Int || slot.kind == Kind::Double || slot.kind == Kind::Bool ||
+                  slot.kind == Kind::Enum || slot.kind == Kind::Null;
+         });
 }
 
 InstructionEffects AnalyzeEffects(const Function& function, const Instruction& instruction) {

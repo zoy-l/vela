@@ -60,6 +60,7 @@ struct GeneratedFunction final {
   llvm::Function* recovery = nullptr;
   llvm::Function* resume_recovery = nullptr;
   llvm::Function* borrowed = nullptr;
+  llvm::Function* borrowed_leaf = nullptr;
   llvm::Function* leaf = nullptr;
   llvm::Function* leaf_guard = nullptr;
   llvm::Function* host_leaf = nullptr;
@@ -89,6 +90,7 @@ enum class NativeEntryKind : std::uint8_t {
   RecoverInitial,
   RecoverResume,
   Borrowed,
+  BorrowedLeaf,
   Leaf,
   HostLeaf,
 };
@@ -200,7 +202,7 @@ class FunctionEmitter final {
   llvm::Value* ReadArrayStorage(llvm::Value* array, ir::RegisterId reg, ArrayStorageField field);
   void SetPosition();
   void PrepareRuntimeCall();
-  enum class CallEntry : std::uint8_t { Body, Borrowed, Leaf, ScalarField, Slot };
+  enum class CallEntry : std::uint8_t { Body, Borrowed, BorrowedLeaf, Leaf, ScalarField, Slot };
   struct CallSelection final {
     CallSelection(CallEntry selected, std::optional<std::size_t> record)
         : entry(selected), borrowed(record) {}
@@ -253,6 +255,8 @@ class FunctionEmitter final {
   void PollAfterRuntimeCall();
   static llvm::Function* SelectBody(const GeneratedFunction& function, NativeEntryKind kind);
   [[nodiscard]] bool IsRecovering() const noexcept;
+  [[nodiscard]] bool IsBorrowedEntry() const noexcept;
+  [[nodiscard]] bool IsLeafFragment() const noexcept;
   [[nodiscard]] bool IsResuming() const noexcept;
   llvm::Value* ResumeState();
   void InitializeCheckpoint();
@@ -295,7 +299,12 @@ class FunctionEmitter final {
   void EmitComparison(const ir::Instruction& instruction);
   void EmitValueEquality(const ir::Instruction& instruction);
   llvm::Value* ComparePackedValues(llvm::Value* left, llvm::Value* right);
-  llvm::Value* CompareInlineValues(llvm::Value* left, llvm::Value* right, const SourceType& type);
+  enum class ValueEquality : std::uint8_t { Language, SameValueZero };
+  llvm::Value* CompareInlineValues(llvm::Value* left,
+                                   llvm::Value* right,
+                                   const SourceType& type,
+                                   ValueEquality equality = ValueEquality::Language);
+  void EmitArrayIncludes(const ir::Instruction& instruction);
   struct ReceiverLayout final {
     llvm::Value* object;
     llvm::Value* expected;
@@ -643,7 +652,7 @@ struct NativeFunctionAnalysis final {
     NativeCodeTier tier,
     EscapeOptimization optimization,
     std::span<const std::uint8_t> readonly_globals,
-    std::span<const std::optional<ir::ClassId>> borrowable);
+    std::span<const std::optional<BorrowedLayout>> borrowable);
 
 std::expected<NativeFunctionMetrics, std::string> EmitFunction(
     llvm::Module& module,

@@ -224,9 +224,9 @@ void FunctionEmitter::EmitNumericConversion(const ir::Instruction& instruction, 
     return;
   }
   if (kind == Kind::Double) {
-    value = builder_.CreateUnaryIntrinsic(llvm::Intrinsic::trunc, value);
     // 与 ConvertNumber 共用半开范围语义；ordered 比较同时拒绝 NaN 和无穷。
     // 必须先检查再生成 fptosi，越界转换会产生 poison，不能用转换结果反查范围。
+    // binary64 在 int64 边界的相邻值已经是整数；fptosi 本身向零截断，无需先调用 trunc。
     auto* lower = llvm::ConstantFP::get(builder_.getDoubleTy(), -kIntegerMagnitudeLimit);
     auto* upper = llvm::ConstantFP::get(builder_.getDoubleTy(), kIntegerMagnitudeLimit);
     Check(builder_.CreateAnd(builder_.CreateFCmpOGE(value, lower),
@@ -279,7 +279,8 @@ void FunctionEmitter::EmitComparison(const ir::Instruction& instruction) {
 
 llvm::Value* FunctionEmitter::CompareInlineValues(llvm::Value* left,
                                                   llvm::Value* right,
-                                                  const SourceType& type) {
+                                                  const SourceType& type,
+                                                  ValueEquality equality) {
   if (type.nullable && type.kind != Kind::Dynamic) {
     auto* left_present = IsPresent(builder_, left, type);
     auto* right_present = IsPresent(builder_, right, type);
@@ -293,7 +294,7 @@ llvm::Value* FunctionEmitter::CompareInlineValues(llvm::Value* left,
     auto required = type;
     required.nullable = false;
     auto* equal = CompareInlineValues(PayloadOf(builder_, left, type),
-                                      PayloadOf(builder_, right, type), required);
+                                      PayloadOf(builder_, right, type), required, equality);
     auto* compared = builder_.GetInsertBlock();
     builder_.CreateBr(done);
     builder_.SetInsertPoint(done);
@@ -306,9 +307,9 @@ llvm::Value* FunctionEmitter::CompareInlineValues(llvm::Value* left,
     llvm::Value* equal = builder_.getTrue();
     const auto& fields = type.value_layout->fields;
     for (unsigned field = 0; field < fields.size(); ++field) {
-      auto* same =
-          CompareInlineValues(ExtractStructField(builder_, left, type, field),
-                              ExtractStructField(builder_, right, type, field), fields[field]);
+      auto* same = CompareInlineValues(ExtractStructField(builder_, left, type, field),
+                                       ExtractStructField(builder_, right, type, field),
+                                       fields[field], equality);
       equal = builder_.CreateAnd(equal, same);
     }
     return equal;
@@ -317,8 +318,16 @@ llvm::Value* FunctionEmitter::CompareInlineValues(llvm::Value* left,
     if (type.kind == Kind::Null || type.kind == Kind::Void) {
       return builder_.getTrue();
     }
-    return type.kind == Kind::Double ? builder_.CreateFCmpOEQ(left, right)
-                                     : builder_.CreateICmpEQ(left, right);
+    if (type.kind != Kind::Double) {
+      return builder_.CreateICmpEQ(left, right);
+    }
+    auto* equal = builder_.CreateFCmpOEQ(left, right);
+    if (equality == ValueEquality::SameValueZero) {
+      auto* nan = builder_.CreateAnd(builder_.CreateFCmpUNO(left, left),
+                                     builder_.CreateFCmpUNO(right, right));
+      equal = builder_.CreateOr(equal, nan);
+    }
+    return equal;
   }
   auto* first = Pack(EncodeValue(builder_, left, type), 0);
   auto* second = Pack(EncodeValue(builder_, right, type), 1);

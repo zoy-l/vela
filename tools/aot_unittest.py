@@ -24,6 +24,7 @@ from tools.aot_map_literal_fixture import (HOST_TESTS as MAP_LITERAL_TESTS,
 from tools.aot_numeric_fixture import HOST_TESTS as NUMERIC_TESTS, SOURCE as NUMERIC_SOURCE
 from tools.aot_callback_fixture import HOST_TESTS as CALLBACK_TESTS, SOURCE as CALLBACK_SOURCE
 from tools.aot_closure_loop_fixture import HOST_TESTS as CLOSURE_LOOP_TESTS, SOURCE as CLOSURE_LOOP_SOURCE
+from tools.aot_integer_future_fixture import HOST_TESTS as INTEGER_FUTURE_TESTS, SOURCE as INTEGER_FUTURE_SOURCE
 from tools.aot_class_fixture import HOST_TESTS as CLASS_TESTS, SOURCE as CLASS_SOURCE
 from tools.aot_integer_loop_fixture import HOST_TESTS as INTEGER_LOOP_TESTS, SOURCE as INTEGER_LOOP_SOURCE
 from tools.aot_field_loop_fixture import HOST_TESTS as FIELD_LOOP_TESTS, SOURCE as FIELD_LOOP_SOURCE
@@ -897,7 +898,9 @@ class NativeObjectTest(CommandTestCase):
             "async_failure_entry": list(ASYNC_FAILURE_EXPORTS.values()),
             "class_entry": ["createGraph", "createLink", "borrowedRecursion"],
             "callback_entry": ["savedCallbacks"],
-            "closure_loop": ["readCalls"],
+            "closure_loop": ["readCalls", "privateCapture", "privateReferenceCapture",
+                             "replacedBorrowedReference"],
+            "integer_future": ["zero", "divide"],
             "global_leaf_entry": ["repair"],
             "integer_loop_entry": ["assignArray", "callArray", "weightedArray", "writeArray",
                                    "appendArray", "rootedArray"],
@@ -941,7 +944,62 @@ class NativeObjectTest(CommandTestCase):
     def test_forwarded_closures_preserve_remainders_and_failure_prefixes(self) -> None:
         object_file, manifest = self.emit("closure_loop", CLOSURE_LOOP_SOURCE)
         host = CLOSURE_LOOP_TESTS.replace("CLOSURE_LOOP_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host)
+        self.check_object_host(object_file, host, "[  PASSED  ] 2 tests.")
+
+    def test_integer_async_returns_preserve_future_contracts(self) -> None:
+        object_file, manifest = self.emit("integer_future", INTEGER_FUTURE_SOURCE)
+        host = INTEGER_FUTURE_TESTS.replace("INTEGER_FUTURE_IMAGE", manifest["image"])
+        self.check_object_host(object_file, host, "[  PASSED  ] 4 tests.")
+
+    def test_empty_aggregate_evaluation_keeps_escapes_mutation_and_failures(self) -> None:
+        self.check_collected_calculation("empty_aggregates", r"""
+external func collect(): void;
+let calls = 0;
+func emptyMap(): int {
+  const map: Map<int, int> = {};
+  const alias = map;
+  let total = alias.size;
+  for (const value in map.values()) { total += value; }
+  for (const key in alias.keys()) { total += key; }
+  return total;
+}
+func emptySet(): int {
+  const set = Set<int>();
+  let total = set.size;
+  for (const value in set) { total += value; }
+  return total;
+}
+func emptyArray(): int {
+  const values: int[] = [];
+  let total = values.length;
+  for (const value in values) { total += value; }
+  return total;
+}
+func escaped(): Map<int, int> { return {}; }
+func changed(): int {
+  const map: Map<int, int> = {};
+  const alias = map;
+  alias.set(7, 42);
+  return map.get(7) ?? 0;
+}
+func effect(): int { calls++; return emptyMap(); }
+func failure(): int {
+  const map: Map<int, int> = {};
+  return 42 / map.size;
+}
+export func calculate(): int {
+  if (emptyMap() != 0 || emptySet() != 0 || emptyArray() != 0 || changed() != 42 ||
+      effect() != 0 || calls != 1) { return 0; }
+  const first = escaped();
+  const second = escaped();
+  first.set(1, 42);
+  collect();
+  if (first.get(1) != 42 || second.size != 0) { return 0; }
+  try { failure(); }
+  catch (error: Error) { if (error.code == 'DivisionByZero') { return 42; } }
+  return 0;
+}
+""")
 
     def check_object_host(self, object_file: Path, host: str,
                           expected_summary: str = "[  PASSED  ] 1 test.") -> None:
@@ -956,6 +1014,28 @@ class NativeObjectTest(CommandTestCase):
         object_file, manifest = self.emit(name, source)
         host = COLLECTED_CALCULATION_TESTS.replace("CALCULATION_IMAGE", manifest["image"])
         self.check_object_host(object_file, host)
+
+    def test_typed_string_queries_preserve_unicode_bounds_and_gc(self) -> None:
+        self.check_collected_calculation("typed_string_queries", r"""
+external func collect(): void;
+export func calculate(): int {
+  const source = 'A中😀\0B';
+  if (source.indexOf('😀') != 2 || source.indexOf('中😀') != 1 ||
+      source.indexOf('') != 0 || source.indexOf('missing') != -1 ||
+      source.slice(1, 4) != '中😀\0' || source.slice(5, 5) != '') { return 0; }
+  for (const bounds in [[-1, 0], [2, 1], [0, 6], [4294967296, 4294967296]]) {
+    try { source.slice(bounds[0], bounds[1]); return 0; }
+    catch (error: Error) { if (error.code != 'IndexOutOfBounds') { return 0; } }
+  }
+  const needle = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx${42}中';
+  const text = 'before:${needle}:after';
+  collect();
+  const found = text.indexOf(needle);
+  const sliced = text.slice(7, 7 + needle.length);
+  collect();
+  return found == 7 && sliced == needle ? 42 : 0;
+}
+""")
 
     def test_flat_structs_copy_inline_values_and_mutate_locations_under_gc(self) -> None:
         self.check_collected_calculation("flat_structs", """
@@ -1146,6 +1226,7 @@ export func calculate(): int {
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """
 class Item { value: int; }
+struct SearchRecord { first: int; second: double?; }
 func checkOptional(values: int[]?): int {
   const filtered = values?.filter(value => value > 0);
   const found = values?.find(value => value > 0);
@@ -1169,6 +1250,26 @@ export func calculate(): int {
   const present: int[] = nullable.filter(value => value != null);
   if (items.length != 1 || integers[0] != 1 || found == null ||
       !items.includes(found) || !mixed.includes(null) || present[0] != 42) { return 0; }
+  const nan = Math.pow(-1.0, 0.5);
+  const needle: double? = nan;
+  const zero: double? = 0.0;
+  const absent: double? = null;
+  const numbers: double?[] = [nan, -0.0, null];
+  if (!numbers.includes(needle) || !numbers.includes(zero) || !numbers.includes(absent)) {
+    return 0;
+  }
+  const record = SearchRecord(first: 1, second: nan);
+  const same = SearchRecord(first: 1, second: nan);
+  const records = [record, SearchRecord(first: 2, second: null)];
+  if (record == same || !records.includes(same) ||
+      !records.includes(SearchRecord(first: 2, second: null))) { return 0; }
+  const values = [10, 20, 30];
+  const empty: int[] = [];
+  const flags = [true, false];
+  if (!values.includes(20, -2) || values.includes(10, -2) ||
+      !values.includes(10, -9223372036854775807 - 1) ||
+      values.includes(30, 9223372036854775807) || empty.includes(0) ||
+      flags.includes(true, 1) || !flags.includes(false, 1)) { return 0; }
   return checkOptional(null) + checkOptional([found.value]);
 }
 """)

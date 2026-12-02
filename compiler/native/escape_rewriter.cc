@@ -56,7 +56,11 @@ class ScalarRewriter final {
       const auto& type = program_->classes.at(allocation.type);
       const auto& types = type.field_types;
       for (std::size_t field = 0; field < types.size(); ++field) {
-        allocation.fields.at(field) = AddValue(types.at(field));
+        allocation.fields.at(field) =
+            AddValue(type.kind == ir::Class::Kind::CaptureCell
+                         ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Dynamic,
+                                                    .name = frontend::kDynamicTypeName}
+                         : types.at(field));
       }
       allocation.reference = AddValue(frontend::MakeNullableType({
           .kind = frontend::TypeDescriptor::Kind::Class,
@@ -297,10 +301,18 @@ class ScalarRewriter final {
                           const State& values) {
     const auto left = ScalarObject(*plan_, values.at(instruction.lhs));
     if (const auto object = BorrowedReceiver(*plan_, instruction, values)) {
-      plan_->allocations.at(*object).stack_record = true;
+      auto& site = plan_->allocations.at(*object);
+      site.stack_record = true;
+      BorrowedCall record{.fields = {}};
+      const auto& layout = *plan_->borrowable[instruction.index];
+      for (std::size_t field = 0; field < site.fields.size(); ++field) {
+        const auto child =
+            layout.capture_cells[field] ? Object(values[site.state_offset + field]) : std::nullopt;
+        record.fields.push_back(child ? plan_->allocations[*child].fields[0] : site.fields[field]);
+      }
       Emit({.opcode = Opcode::LoadNull, .dst = instruction.lhs, .location = {}});
       const auto call = Emit(instruction);
-      plan_->borrowed_calls.at(call) = object;
+      plan_->borrowed_calls.at(call) = std::move(record);
       return;
     }
     if (instruction.opcode == Opcode::GetField || instruction.opcode == Opcode::SetField) {

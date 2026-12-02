@@ -28,6 +28,7 @@
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
 #include "compiler/native/stack_emitter.h"
+#include "compiler/native/struct_values.h"
 #include "runtime/heap/heap.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_control.h"
@@ -86,14 +87,17 @@ bool FunctionEmitter::CanUseLeafEntry() const {
   if (kind_ == NativeEntryKind::HostLeaf) {
     return CanUseSynchronousStackFrame();
   }
+  const auto unmanaged_result = kind_ == NativeEntryKind::BorrowedLeaf &&
+                                source_.return_type.value_layout != nullptr &&
+                                ManagedSlotCount(source_.return_type) == 0;
   if (!CanUseSynchronousStackFrame() ||
-      (program_.native_mode == NativeProgramMode::Reloadable && kind_ != NativeEntryKind::Leaf) ||
-      !IsScalar(source_.return_type)) {
+      (program_.native_mode == NativeProgramMode::Reloadable && !IsLeafFragment()) ||
+      (!IsScalar(source_.return_type) && !unmanaged_result)) {
     return false;
   }
   // 普通入口的控制 Poll 可调用宿主、收集或请求停止，需要完整逻辑帧和根链。
   // 专门的有界 Leaf 在调用方检查控制请求，不能把普通 Closed 入口也当成该证明。
-  if (kind_ != NativeEntryKind::Leaf &&
+  if (!IsLeafFragment() &&
       std::ranges::any_of(roots_.safepoints, [](std::uint8_t flags) { return flags != 0; })) {
     return false;
   }
@@ -215,7 +219,7 @@ llvm::PHINode* FunctionEmitter::EmitFrameBudget() {
                                        failure.getInt32(1));
     RecordHostFailure(failure, count, entry_position);
   }
-  if (kind_ == NativeEntryKind::Leaf) {
+  if (IsLeafFragment()) {
     auto* position =
         failure.CreateStore(failure.getInt64(entry_position),
                             body_->getArg(static_cast<unsigned>(body_->arg_size() - 1)));
@@ -227,7 +231,7 @@ llvm::PHINode* FunctionEmitter::EmitFrameBudget() {
   llvm::Value* depth = nullptr;
   if (kind_ == NativeEntryKind::HostLeaf) {
     depth = body_->getArg(HostEntryLayout(source_.parameter_count).depth);
-  } else if (kind_ == NativeEntryKind::Leaf) {
+  } else if (IsLeafFragment() || kind_ == NativeEntryKind::Borrowed) {
     depth = body_->getArg(LeafEntryLayout(source_.parameter_count).depth);
   } else {
     depth = LoadMemory(word, ByteAddress(execution, NativeMemoryLayout::kExecutionDepth),
@@ -236,7 +240,7 @@ llvm::PHINode* FunctionEmitter::EmitFrameBudget() {
   entry_depth_ = depth;
   auto* available = llvm::BasicBlock::Create(context, "depth.available", body_);
   llvm::Value* budget = nullptr;
-  if (kind_ == NativeEntryKind::Leaf) {
+  if (IsLeafFragment()) {
     // 调用点为整段叶执行预留物理空间；叶体不再重复读取物理预算。
     budget = generated_[function_index_].budgeted_recursion
                  ? builder_.getTrue()
@@ -245,7 +249,7 @@ llvm::PHINode* FunctionEmitter::EmitFrameBudget() {
     budget =
         HasStackBudget(depth, kind_ == NativeEntryKind::HostLeaf ? 0 : kMaximumNativeStackBytes);
   }
-  if (kind_ == NativeEntryKind::HostLeaf || kind_ == NativeEntryKind::Leaf) {
+  if (kind_ == NativeEntryKind::HostLeaf || IsLeafFragment()) {
     // 专用叶入口不分配栈段；调用点或 HostWrapper 已预留物理空间。
     error->addIncoming(Status(builder_, ExecutionStatus::StackOverflow), builder_.GetInsertBlock());
     builder_.CreateCondBr(budget, available, failed,
@@ -411,7 +415,7 @@ void FunctionEmitter::PrepareErasedArguments(const ir::Instruction& instruction)
 }
 
 bool FunctionEmitter::HasErasedArguments(const ir::Instruction& instruction) const {
-  if (instruction.inline_value) {
+  if (instruction.inline_value || ir::HasInlineArraySearchKey(source_, instruction)) {
     return false;
   }
   const auto is_struct = [&](ir::RegisterId reg) {

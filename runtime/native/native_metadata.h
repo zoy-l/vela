@@ -8,7 +8,7 @@ namespace vela::runtime {
 
 struct ProgramLayouts;
 
-// 程序和宿主类型创建的元数据按可达性回收；运行时内建元数据保持 Isolate 寿命。
+// 动态程序与宿主类型按可达性回收；内建及静态映像缓存的元数据保持 Isolate 寿命。
 struct NativeMetadataSet final {
   absl::flat_hash_set<const ClassLayout*> classes;
   absl::flat_hash_set<const NominalType*> nominals;

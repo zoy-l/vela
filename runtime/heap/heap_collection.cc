@@ -104,22 +104,15 @@ Table View(std::span<std::byte> bytes, const BufferLayout& layout, std::size_t c
   };
 }
 
-std::size_t HashKey(std::int64_t value) noexcept {
-  return absl::HashOf(ValueKind::Integer, value);
-}
-
-std::size_t HashKey(StringObject* value) noexcept {
-  return absl::HashOf(ValueKind::String, value->value());
-}
-
-std::size_t HashKey(Value value) noexcept {
+template <class H>
+H CombineScalarKey(H hash, Value value) noexcept {
   switch (value.kind()) {
     case ValueKind::Null:
-      return absl::HashOf(value.kind());
+      return H::combine(std::move(hash), value.kind());
     case ValueKind::Boolean:
-      return absl::HashOf(value.kind(), value.AsBoolean());
+      return H::combine(std::move(hash), value.kind(), value.AsBoolean());
     case ValueKind::Integer:
-      return HashKey(value.AsInteger());
+      return H::combine(std::move(hash), value.kind(), value.AsInteger());
     case ValueKind::Double: {
       const auto number = value.AsDouble();
       auto canonical = number;
@@ -128,30 +121,43 @@ std::size_t HashKey(Value value) noexcept {
       } else if (std::isnan(number)) {
         canonical = std::numeric_limits<double>::quiet_NaN();
       }
-      return absl::HashOf(value.kind(), std::bit_cast<std::uint64_t>(canonical));
+      return H::combine(std::move(hash), value.kind(), std::bit_cast<std::uint64_t>(canonical));
     }
     case ValueKind::String:
-      return HashKey(value.AsString());
-    case ValueKind::Object: {
-      const auto& object = *value.AsObject();
-      const auto* layout = Heap::ClassOf(object);
-      if (layout != nullptr && layout->HasReflectionIdentity()) {
-        return HashReflectionIdentity(object);
-      }
-      if (layout != nullptr && layout->IsEnum()) {
-        return absl::HashOf(&layout->nominal_type(), EnumOrdinal(object));
-      }
-      if (layout != nullptr && layout->IsStruct()) {
-        auto hash = absl::HashOf(&layout->nominal_type());
-        for (std::uint32_t field = 0; field < layout->field_count(); ++field) {
-          hash = absl::HashOf(hash, HashKey(Heap::LoadField(object, field)));
-        }
-        return hash;
-      }
-      return absl::HashOf(value.kind(), value.AsObject());
-    }
+      return H::combine(std::move(hash), value.kind(), value.AsString()->value());
+    case ValueKind::Object:
+      std::unreachable();
   }
   std::unreachable();
+}
+
+template <class H>
+H CombineObjectKey(H hash, const HeapObject& object) noexcept {
+  const auto* layout = Heap::ClassOf(object);
+  if (layout != nullptr && layout->HasReflectionIdentity()) {
+    return H::combine(std::move(hash), HashReflectionIdentity(object));
+  }
+  if (layout != nullptr && layout->IsEnum()) {
+    return H::combine(std::move(hash), &layout->nominal_type(), EnumOrdinal(object));
+  }
+  if (layout != nullptr && layout->IsStruct()) {
+    hash = H::combine(std::move(hash), &layout->nominal_type());
+    const auto count = layout->field_count();
+    for (std::uint32_t field = 0; field < count; ++field) {
+      const auto value = Heap::LoadField(object, field);
+      hash = value.IsObject() ? CombineObjectKey(std::move(hash), *value.AsObject())
+                              : CombineScalarKey(std::move(hash), value);
+    }
+    return hash;
+  }
+  return H::combine(std::move(hash), ValueKind::Object, &object);
+}
+
+template <class H>
+H CombineKey(H hash, Value value) noexcept {
+  // 递归仅留在对象分支；标量窗口不经过递归 SCC，能随借用查询一起完全内联。
+  return value.IsObject() ? CombineObjectKey(std::move(hash), *value.AsObject())
+                          : CombineScalarKey(std::move(hash), value);
 }
 
 struct Slot final {
@@ -165,12 +171,49 @@ struct BorrowedStructKey final {
   std::span<const Value> fields;
 };
 
-std::size_t HashKey(BorrowedStructKey key) noexcept {
-  auto hash = absl::HashOf(&key.type->nominal_type());
-  for (const auto field : key.fields) {
-    hash = absl::HashOf(hash, HashKey(field));
+struct CollectionHashKey final {
+  Value value;
+  const ClassLayout* type = nullptr;
+  std::span<const Value> fields;
+
+  template <class H>
+  friend H AbslHashValue(H hash, const CollectionHashKey& key) noexcept {
+    if (key.type == nullptr) {
+      return CombineKey(std::move(hash), key.value);
+    }
+    // 借用字段和盒装结构体遵循同一条混合序列，只在整个键结束时完成一次哈希。
+    hash = H::combine(std::move(hash), &key.type->nominal_type());
+    for (const auto field : key.fields) {
+      hash = CombineKey(std::move(hash), field);
+    }
+    return hash;
   }
-  return hash;
+};
+
+std::size_t HashKey(Value value) noexcept {
+  return absl::HashOf(CollectionHashKey{.value = value, .fields = {}});
+}
+
+std::size_t HashKey(std::int64_t value) noexcept {
+  return HashKey(Value::Integer(value));
+}
+
+std::size_t HashKey(StringObject* value) noexcept {
+  return HashKey(Value::String(value));
+}
+
+std::size_t HashKey(BorrowedStructKey key) noexcept {
+  return absl::HashOf(
+      CollectionHashKey{.value = Value::Null(), .type = key.type, .fields = key.fields});
+}
+
+bool IsSameStructFields(const HeapObject& stored, BorrowedStructKey searched) noexcept {
+  for (std::uint32_t field = 0; field < searched.fields.size(); ++field) {
+    if (!IsSameValueZero(Heap::LoadField(stored, field), searched.fields[field])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool IsSameCollectionKey(const HeapObject* stored, BorrowedStructKey searched) noexcept {
@@ -181,12 +224,7 @@ bool IsSameCollectionKey(const HeapObject* stored, BorrowedStructKey searched) n
   if (type == nullptr || &type->nominal_type() != &searched.type->nominal_type()) {
     return false;
   }
-  for (std::uint32_t field = 0; field < type->field_count(); ++field) {
-    if (!IsSameValueZero(Heap::LoadField(*stored, field), searched.fields[field])) {
-      return false;
-    }
-  }
-  return true;
+  return IsSameStructFields(*stored, searched);
 }
 
 bool IsSameCollectionKey(Value stored, BorrowedStructKey searched) noexcept {
@@ -266,6 +304,13 @@ Slot FindSlot(const Table& table,
                     [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
   }
   const auto keys = ElementSlots<HeapObject*>(key_bytes);
+  if (layout.keys.element.nominal == &key.type->nominal_type()) {
+    // 插入边界已验证同一结构体类型；可空槽仍检查 null，动态或接口键保留身份验证。
+    return FindSlot(table, hash, [&](std::uint32_t entry) {
+      const auto* stored = keys[entry];
+      return stored != nullptr && IsSameStructFields(*stored, key);
+    });
+  }
   return FindSlot(table, hash,
                   [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
 }

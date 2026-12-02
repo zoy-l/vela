@@ -62,6 +62,10 @@ extern "C" std::uint8_t vela_native_v1_numeric_parse(std::uint32_t operation,
                                                      StringObject* source,
                                                      const NativeValue* radix,
                                                      NativeValue* result);
+// type 是封闭映像中已证明的 Future 类型，integer 是其静态 int 载荷；分配失败返回 null。
+extern "C" HeapObject* vela_native_v1_integer_future(NativeExecution* execution,
+                                                     std::uint32_t type,
+                                                     std::int64_t integer) noexcept;
 extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execution,
                                                          const StringObject* string,
                                                          NativeArrayLayoutIndex index) noexcept;
@@ -73,6 +77,15 @@ extern "C" std::uint8_t vela_native_v1_string_slice_bytes(NativeExecution* execu
                                                           std::int64_t start,
                                                           std::int64_t end,
                                                           StringObject** result);
+extern "C" std::uint8_t vela_native_v1_string_slice(NativeExecution* execution,
+                                                    StringObject* string,
+                                                    std::int64_t start,
+                                                    std::int64_t end,
+                                                    StringObject** result);
+extern "C" std::uint8_t vela_native_v1_string_index_of(NativeExecution* execution,
+                                                       StringObject* string,
+                                                       StringObject* part,
+                                                       std::int64_t* result);
 extern "C" StringObject* vela_native_v1_string_trim(NativeExecution* execution,
                                                     StringObject* string);
 enum class NativeStringAffix : std::uint8_t { Prefix, Suffix };
@@ -103,6 +116,7 @@ extern "C" void vela_native_v1_struct_map_get(const NativeProgramState* program,
                                               HeapObject* map,
                                               std::uint32_t type,
                                               const Value* fields,
+                                              std::uint32_t field_count,
                                               NativeValue* result) noexcept;
 extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
                                                 HeapObject* map,
@@ -119,7 +133,8 @@ extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* c
 extern "C" std::uint8_t vela_native_v1_struct_collection_has(const NativeProgramState* program,
                                                              const HeapObject* collection,
                                                              std::uint32_t type,
-                                                             const Value* fields) noexcept;
+                                                             const Value* fields,
+                                                             std::uint32_t field_count) noexcept;
 extern "C" std::uint8_t vela_native_v1_string_int_map_get(HeapObject* map,
                                                           StringObject* key,
                                                           std::int64_t* result,

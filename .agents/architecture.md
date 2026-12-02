@@ -353,11 +353,13 @@ the boundary while rooted. Their native storage participates in heap accounting 
 resources obey the existing shutdown protocol. Ordinary handles remain confined to the Isolate
 thread; typed completion endpoints use the scheduler's explicit cross-thread delivery contract.
 
-Closed native images share layout identities while their image owner remains alive. The cache
-holds that owner weakly and traces its layout graph during metadata collection. After the last
-image owner retires, only live objects and type roots retain those layouts; even an empty nominal
-container must keep its element metadata valid. Host type resolution never promotes collectible
-structural metadata into a permanent Isolate cache.
+Closed native images share cached layout identities. Static linked images retain their reachable
+layout graph for the Isolate lifetime; successful instantiation promotes that graph once, while
+failed transactions preserve the previous collection lifetime. For images with a shared owner,
+the cache holds that owner weakly and traces its layout graph during metadata collection. After
+the last image owner retires, only live objects and type roots retain those layouts; even an empty
+nominal container must keep its element metadata valid. Host type resolution never promotes
+collectible structural metadata into a permanent Isolate cache.
 
 Generated `external class` bindings use this same signature and calling convention. Clang tooling
 belongs to the independent binding generator; runtime code consumes immutable class descriptions,

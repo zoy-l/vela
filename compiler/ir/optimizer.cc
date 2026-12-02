@@ -290,6 +290,158 @@ void Materialize(Instruction& instruction, const Constant& value) {
   instruction.index = 0;
 }
 
+enum class EmptyAggregate : std::uint8_t { Collection, Array };
+using EmptyAggregates = absl::flat_hash_map<RegisterId, EmptyAggregate>;
+using EvaluatedValue = std::variant<Constant, EmptyAggregate>;
+
+bool IsEmptyAggregate(const EmptyAggregates& aggregates, RegisterId reg, EmptyAggregate kind) {
+  const auto found = aggregates.find(reg);
+  return found != aggregates.end() && found->second == kind;
+}
+
+std::optional<EvaluatedValue> EvaluateEmptyQuery(const Instruction& instruction,
+                                                 const Constants& constants,
+                                                 const EmptyAggregates& aggregates) {
+  const auto input = instruction.lhs;
+  switch (static_cast<Builtin>(instruction.index)) {
+    case Builtin::CollectionSize:
+      if (IsEmptyAggregate(aggregates, input, EmptyAggregate::Collection)) {
+        return Constant(std::int64_t{0});
+      }
+      break;
+    case Builtin::CollectionKeys:
+    case Builtin::CollectionValues:
+      if (IsEmptyAggregate(aggregates, input, EmptyAggregate::Collection) &&
+          IsEmptyAggregate(aggregates, input + 1, EmptyAggregate::Array)) {
+        return EmptyAggregate::Array;
+      }
+      break;
+    case Builtin::ArrayLength:
+    case Builtin::ArrayCapacity:
+    case Builtin::ArrayMutation:
+      if (IsEmptyAggregate(aggregates, input, EmptyAggregate::Array)) {
+        return Constant(std::int64_t{0});
+      }
+      break;
+    case Builtin::ArrayCheckMutation: {
+      const auto expected = constants.find(input + 1);
+      if (IsEmptyAggregate(aggregates, input, EmptyAggregate::Array) &&
+          expected != constants.end() && expected->second == Constant(std::int64_t{0})) {
+        return Constant();
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return std::nullopt;
+}
+
+std::optional<EvaluatedValue> EvaluateConstantInstruction(const Function& function,
+                                                          const Instruction& instruction,
+                                                          const Constants& constants,
+                                                          const EmptyAggregates& aggregates) {
+  switch (instruction.opcode) {
+    case Opcode::Move: {
+      const auto source = aggregates.find(instruction.lhs);
+      if (source != aggregates.end()) {
+        return source->second;
+      }
+      break;
+    }
+    case Opcode::NewCollection:
+      return EmptyAggregate::Collection;
+    case Opcode::NewArray:
+    case Opcode::NewDynamicArray: {
+      // ReactiveList 的构造可参与观察；只虚拟化普通空数组。
+      if (function.value_types.empty() ||
+          function.value_types.at(instruction.dst).kind != frontend::TypeDescriptor::Kind::Array) {
+        return std::nullopt;
+      }
+      if (instruction.opcode == Opcode::NewArray) {
+        return instruction.immediate == 0 ? std::optional(EvaluatedValue(EmptyAggregate::Array))
+                                          : std::nullopt;
+      }
+      const auto length = constants.find(instruction.lhs);
+      return length != constants.end() && length->second == Constant(std::int64_t{0})
+                 ? std::optional(EvaluatedValue(EmptyAggregate::Array))
+                 : std::nullopt;
+    }
+    case Opcode::BuiltinCall:
+      return EvaluateEmptyQuery(instruction, constants, aggregates);
+    default:
+      break;
+  }
+  const auto value = Evaluate(instruction, constants);
+  return value ? std::optional(EvaluatedValue(*value)) : std::nullopt;
+}
+
+void FoldConstantFunction(Function& function, std::vector<std::size_t>* origins) {
+  if (function.parameter_count != 0 || !CanAnalyzeSynchronousFunction(function)) {
+    return;
+  }
+  Constants constants;
+  EmptyAggregates aggregates;
+  // 只沿已证明的路径求值；有限燃料保证编译不会执行无界的源码循环。
+  constexpr std::size_t kEvaluationFuel = 1024;
+  std::size_t position = 0;
+  for (std::size_t step = 0; step < kEvaluationFuel && position < function.instructions.size();
+       ++step) {
+    const auto& instruction = function.instructions[position];
+    if (instruction.construction || instruction.completes_construction ||
+        instruction.class_index_constant || instruction.no_normal_return) {
+      return;
+    }
+    if (instruction.opcode == Opcode::Return) {
+      const auto value = constants.find(instruction.dst);
+      if (value == constants.end() || std::holds_alternative<std::string_view>(value->second)) {
+        return;
+      }
+      const auto returned = instruction;
+      Instruction load{.dst = instruction.dst, .location = instruction.location};
+      Materialize(load, value->second);
+      if (origins != nullptr) {
+        const auto origin = origins->at(position);
+        *origins = {origin, origin};
+      }
+      function.instructions = {load, returned};
+      return;
+    }
+    if (instruction.opcode == Opcode::Jump) {
+      position = instruction.index;
+      continue;
+    }
+    if (instruction.opcode == Opcode::JumpIfFalse || instruction.opcode == Opcode::JumpIfNull) {
+      const auto condition = constants.find(instruction.lhs);
+      if (condition == constants.end()) {
+        return;
+      }
+      const auto& value = condition->second;
+      if (instruction.opcode == Opcode::JumpIfFalse && !std::holds_alternative<bool>(value)) {
+        return;
+      }
+      const auto taken = instruction.opcode == Opcode::JumpIfNull
+                             ? std::holds_alternative<std::monostate>(value)
+                             : !std::get<bool>(value);
+      position = taken ? instruction.index : position + 1;
+      continue;
+    }
+    const auto value = EvaluateConstantInstruction(function, instruction, constants, aggregates);
+    if (!value) {
+      return;
+    }
+    const auto destination = instruction.dst;
+    constants.erase(destination);
+    aggregates.erase(destination);
+    if (const auto* scalar = std::get_if<Constant>(&*value)) {
+      constants.emplace(destination, *scalar);
+    } else {
+      aggregates.emplace(destination, std::get<EmptyAggregate>(*value));
+    }
+    ++position;
+  }
+}
+
 void FoldBranch(Instruction& instruction, const Constants& constants, std::uint8_t& keep) {
   const auto condition = constants.find(instruction.lhs);
   if (condition == constants.end() || !std::holds_alternative<bool>(condition->second)) {
@@ -492,6 +644,7 @@ void Optimize(Function& function,
   RemoveUnusedValues(function, functions, graph, origins);
   FuseTemporaryStrings(function, functions);
   RemoveUnusedHandlers(function);
+  FoldConstantFunction(function, origins);
 }
 
 }  // namespace vela::ir

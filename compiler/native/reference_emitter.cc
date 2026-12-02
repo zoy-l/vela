@@ -5,7 +5,6 @@
 #include "runtime/native/native_symbols.h"
 
 #include <llvm/ADT/APInt.h>
-#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
@@ -41,15 +40,6 @@
 #include "runtime/value/value.h"
 
 namespace vela::compiler::native {
-namespace {
-
-void MarkHeapAllocation(llvm::Function& function) {
-  function.addRetAttr(llvm::Attribute::NoAlias);
-  function.addRetAttr(llvm::Attribute::getWithDereferenceableOrNullBytes(
-      function.getContext(), sizeof(runtime::HeapObject)));
-}
-
-}  // namespace
 
 void FunctionEmitter::CacheConstants() {
   llvm::Value* storage = nullptr;
@@ -564,12 +554,15 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       builder_.SetInsertPoint(done);
       return {};
     }
+    case Builtin::StringSlice:
     case Builtin::StringSliceBytes: {
       auto* string = Reference(instruction.lhs);
       CheckReference(string);
-      auto slice = module_.getOrInsertFunction(
-          runtime::kNativeStringSliceBytesSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
-          builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getInt64Ty(), builder_.getPtrTy());
+      const auto symbol = builtin == Builtin::StringSlice ? runtime::kNativeStringSliceSymbol
+                                                          : runtime::kNativeStringSliceBytesSymbol;
+      auto slice = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+                                               builder_.getPtrTy(), builder_.getInt64Ty(),
+                                               builder_.getInt64Ty(), builder_.getPtrTy());
       CheckStatus(builder_.CreateCall(slice, {
                                                  body_->getArg(0),
                                                  string,
@@ -579,6 +572,19 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
                                              }));
       Store(instruction.dst, builder_.CreateLoad(builder_.getPtrTy(), result_),
             {.kind = Kind::String, .name = frontend::kStringTypeName});
+      return {};
+    }
+    case Builtin::StringIndexOf: {
+      auto* string = Reference(instruction.lhs);
+      auto* part = Reference(instruction.lhs + 1);
+      CheckReference(string);
+      CheckReference(part);
+      auto find = module_.getOrInsertFunction(
+          runtime::kNativeStringIndexOfSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+          builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
+      CheckStatus(builder_.CreateCall(find, {body_->getArg(0), string, part, result_}));
+      Store(instruction.dst, builder_.CreateLoad(builder_.getInt64Ty(), result_),
+            {.kind = Kind::Int, .name = frontend::kIntTypeName});
       return {};
     }
     case Builtin::StringTrim: {
@@ -662,6 +668,12 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::ArrayPush:
       EmitArrayBuiltin(instruction, builtin);
       return {};
+    case Builtin::ArrayIncludes:
+      if (ir::HasInlineArraySearchKey(source_, instruction)) {
+        EmitArrayIncludes(instruction);
+        return {};
+      }
+      break;
     case Builtin::ArrayPop:
       if (CanInlineArrayPop(instruction)) {
         EmitArrayBuiltin(instruction, builtin);

@@ -566,6 +566,61 @@ TEST(CollectionTest, BorrowedStructKeysPreserveHashEqualityAndReadHintsWithoutAl
   }
 }
 
+TEST(CollectionTest, NestedStructMembershipSharesBoxedAndBorrowedHashState) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  const auto* inner = isolate.CreateClassLayout(
+      1, std::array<std::uint32_t, 0>{},
+      {.callable = {},
+       .interfaces = {},
+       .nominal = isolate.CreateNominalType(
+           {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
+       .field_declarations = {},
+       .value_slots = {InlineSlotKind::Double}});
+  const auto* outer = isolate.CreateClassLayout(
+      2, std::array<std::uint32_t, 1>{0},
+      {.callable = {},
+       .interfaces = {},
+       .nominal = isolate.CreateNominalType(
+           {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
+       .field_declarations = {},
+       .value_slots = {InlineSlotKind::Dynamic, InlineSlotKind::Integer}});
+  std::array<Value, 5> values;
+  const RootRange roots(heap, values.data(), values.size());
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  values[0] = Value::Object(heap.AllocateInstance(*inner));
+  ASSERT_NE(values[0].AsObject(), nullptr);
+  ASSERT_TRUE(heap.SetField(*values[0].AsObject(), 0, Value::Double(nan)));
+  values[1] = Value::Object(heap.AllocateInstance(*inner));
+  ASSERT_NE(values[1].AsObject(), nullptr);
+  ASSERT_TRUE(heap.SetField(*values[1].AsObject(), 0, Value::Double(-nan)));
+  for (std::size_t index = 2; index < 4; ++index) {
+    values[index] = Value::Object(heap.AllocateInstance(*outer));
+    ASSERT_NE(values[index].AsObject(), nullptr);
+    ASSERT_TRUE(heap.SetField(*values[index].AsObject(), 0, values[index - 2]));
+    ASSERT_TRUE(heap.SetField(*values[index].AsObject(), 1, Value::Integer(42)));
+  }
+  const auto* nominal = &outer->nominal_type();
+  for (const auto key_type : std::to_array<TypeConstraint>({
+           {.kind = ValueKind::Object, .nominal = nominal},
+           {.kind = ValueKind::Object, .nominal = nominal, .nullable = true},
+           {.category = TypeConstraint::Category::Dynamic},
+       })) {
+    const auto* layout = isolate.CreateCollectionLayout({.keys = {.element = key_type}});
+    values[4] = Value::Object(heap.AllocateCollection(*layout));
+    ASSERT_NE(values[4].AsObject(), nullptr);
+    auto& collection = *values[4].AsObject();
+    ASSERT_EQ(heap.InsertCollection(collection, values[2]), Insertion::Inserted);
+    heap.Collect();
+    const std::array fields{values[1], Value::Integer(42)};
+    EXPECT_TRUE(Heap::HasTypedCollectionKey(collection, *outer, fields));
+    EXPECT_TRUE(Heap::HasTypedCollectionKey(collection, values[3]));
+    EXPECT_EQ(heap.InsertCollection(collection, values[3]), Insertion::Existing);
+    EXPECT_EQ(Heap::RemoveCollection(collection, values[3]), Removal::Removed);
+    EXPECT_FALSE(Heap::HasTypedCollectionKey(collection, *outer, fields));
+  }
+}
+
 TEST(CollectionTest, TracesLiveEntriesAndReclaimsRemovedCyclesAndBuffers) {
   Isolate isolate(1);
   auto& heap = isolate.heap();

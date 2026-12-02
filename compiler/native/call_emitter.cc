@@ -114,11 +114,14 @@ llvm::Value* FunctionEmitter::StructCallReceiver(const ir::Instruction& instruct
 
 FunctionEmitter::CallSelection FunctionEmitter::SelectCallEntry(CallableTarget target,
                                                                 std::size_t instruction) const {
-  const auto borrowed = escape_.borrowed_calls.empty() ? std::optional<std::size_t>{}
-                                                       : escape_.borrowed_calls.at(instruction);
+  const auto borrowed = !escape_.borrowed_calls.empty() && escape_.borrowed_calls[instruction]
+                            ? std::optional<std::size_t>{instruction}
+                            : std::nullopt;
   if (borrowed) {
     // borrowed 入口接收标量字段地址记录；普通叶入口要求完整对象，二者不能互换。
-    return {CallEntry::Borrowed, borrowed};
+    return {generated_[target.function].borrowed_leaf != nullptr ? CallEntry::BorrowedLeaf
+                                                                 : CallEntry::Borrowed,
+            borrowed};
   }
   const auto callee = target.function;
   if (tier_ == NativeCodeTier::Optimized &&
@@ -278,6 +281,10 @@ std::vector<llvm::Value*> FunctionEmitter::CallArguments(const ir::Instruction& 
   if (!callee.native_symbol.empty()) {
     arguments.push_back(imports_.at(selected.function));
   }
+  if (borrowed) {
+    // 调用者已发布自己的帧；借用入口沿用该深度快照，避免字段写入使深度读取失去循环不变性。
+    arguments.push_back(builder_.CreateAdd(entry_depth_, builder_.getInt64(1)));
+  }
   // 帧计划按所有调用的最大返回形状预留暂存区，包含超过 Value ABI 的结构体。
   arguments.push_back(result_);
   return arguments;
@@ -302,7 +309,16 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
                                    CallableTarget selected,
                                    std::span<llvm::Value*> arguments,
                                    const ir::StructReceiver* array_receiver) {
-  const auto& target = generated_[selected.function];
+  auto target = generated_[selected.function];
+  const auto borrowed =
+      SelectCallEntry(selected, instruction_index_).entry == CallEntry::BorrowedLeaf;
+  if (borrowed) {
+    target.body = target.borrowed;
+    target.leaf = target.borrowed_leaf;
+    target.leaf_guard = nullptr;
+    target.budgeted_recursion = false;
+    target.leaf_forwarding_position.reset();
+  }
   const auto& callee = program_.functions.at(selected.function);
   auto* result = arguments.back();
   auto& context = module_.getContext();
@@ -314,8 +330,10 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
   std::vector<llvm::Value*> leaf_arguments(arguments.begin(), arguments.end());
   const LeafEntryLayout layout(callee.parameter_count);
   // 调用者已经建立自己的逻辑帧；叶入口直接消费其深度，避免在循环中重新读取执行状态。
-  leaf_arguments.insert(leaf_arguments.begin() + layout.depth,
-                        builder_.CreateAdd(entry_depth_, builder_.getInt64(1)));
+  if (!borrowed) {
+    leaf_arguments.insert(leaf_arguments.begin() + layout.depth,
+                          builder_.CreateAdd(entry_depth_, builder_.getInt64(1)));
+  }
   // 调试器及控制请求需要真正的被调用帧；无请求时只执行有界叶片段。
   llvm::Value* ready = builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0));
   if (target.budgeted_recursion) {
@@ -499,7 +517,7 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   }
   const auto selection = SelectCallEntry(selected, instruction_index_);
   const auto call_entry = selection.entry;
-  const auto leaf_call = call_entry == CallEntry::Leaf;
+  const auto leaf_call = call_entry == CallEntry::Leaf || call_entry == CallEntry::BorrowedLeaf;
   const auto* place = instruction.struct_receiver.get();
   const auto* array_receiver =
       leaf_call && target.leaf_guard == nullptr && callee.struct_receiver && place != nullptr &&
@@ -543,8 +561,9 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
     }
     status = call;
   }
-  if (selection.borrowed) {
+  if (selection.borrowed && !leaf_call) {
     // 被调用方可能在抛错前修改引用字段；错误封套分配前刷新调用者根。
+    // 有界借用叶只写标量，调用前保存的引用根在完整片段内仍然有效。
     StoreRoots(instruction_index_);
   }
   if (!leaf_call) {

@@ -479,6 +479,45 @@ TEST_P(StringBarrierTest, BuilderSurvivesIncrementalCollectionAndGrowth) {
 
 class StringConversionTest : public testing::TestWithParam<Value> {};
 
+TEST(StringGcTest, FixedInterpolationShapesPreserveUtf8AndCollection) {
+  Heap heap(1);
+  std::array roots{Value::Null(), Value::Null(), Value::Null()};
+  const RootRange root(heap, roots.data(), roots.size());
+  constexpr std::string_view kPrefix("前\0", 4);
+  constexpr std::string_view kSuffix = "😀后";
+  roots[0] = Value::String(heap.AllocateString(kPrefix));
+  ASSERT_NE(roots[0].AsString(), nullptr);
+  roots[1] = Value::String(heap.AllocateString(kSuffix));
+  ASSERT_NE(roots[1].AsString(), nullptr);
+  const std::array values{Value::Integer(std::numeric_limits<std::int64_t>::min()),
+                          Value::Integer(std::numeric_limits<std::int64_t>::max()),
+                          Value::Boolean(true),
+                          Value::Double(-0.0),
+                          Value::Double(kRoundTripValue),
+                          Value::Double(std::numeric_limits<double>::quiet_NaN())};
+  for (const auto value : values) {
+    std::ostringstream output;
+    WriteValue(output, value);
+    const auto scalar = output.str();
+    const auto joined = heap.JoinValues(std::array{roots[0], value, roots[1]});
+    ASSERT_TRUE(joined);
+    roots[2] = Value::String(*joined);
+    heap.Collect();
+    EXPECT_EQ((*joined)->value(), std::string(kPrefix) + scalar + std::string(kSuffix));
+    EXPECT_EQ((*joined)->length(), scalar.size() + 4);
+  }
+  const auto joined = heap.JoinValues(std::span(roots).first(2));
+  ASSERT_TRUE(joined);
+  roots[2] = Value::String(*joined);
+  heap.Collect();
+  EXPECT_EQ((*joined)->value(), std::string(kPrefix) + std::string(kSuffix));
+  EXPECT_EQ((*joined)->length(), 4U);
+  heap.SetAllocationLimit(heap.allocated_bytes());
+  const auto failed = heap.JoinValues(std::array{roots[0], Value::Integer(42), roots[1]});
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error(), StringJoinError::OutOfMemory);
+}
+
 TEST_P(StringConversionTest, ExplicitConversionMatchesConsoleFormatting) {
   Heap heap;
   const auto value = GetParam();

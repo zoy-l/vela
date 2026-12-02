@@ -43,7 +43,7 @@ using Builder = llvm::IRBuilder<>;
 inline constexpr std::uint64_t kMaximumNativeStackBytes = 4096;
 inline constexpr std::string_view kClosedNullaryDispatchSymbol = "vela.closed.nullary.dispatch";
 
-// 叶入口的参数顺序为 execution、源参数、depth、可选递归 budget、result。
+// 叶入口和借用入口依次接收 execution、源参数、depth、result；递归叶在 depth 后另有 budget。
 struct LeafEntryLayout final {
   explicit constexpr LeafEntryLayout(std::size_t parameter_count)
       : depth(static_cast<unsigned>(parameter_count + 1)), budget(depth + 1) {}
@@ -103,6 +103,8 @@ llvm::Value* MakeOptional(Builder& builder,
                           llvm::Value* payload,
                           const SourceType& type);
 void MarkInvariant(llvm::LoadInst& load);
+// 托管分配返回新对象或空指针，不与调用者仍存活的对象别名。
+void MarkHeapAllocation(llvm::Function& function);
 void SetTypedArguments(std::span<llvm::Function* const> entries, const ir::Function& source);
 struct NativeStackReservation final {
   std::size_t additional_frames = 0;

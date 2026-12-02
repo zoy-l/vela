@@ -402,6 +402,7 @@ source_set("native") {
     "native/array_capacity_analysis.h",
     "native/array_reduction_optimizer.cc",
     "native/array_reduction_optimizer.h",
+    "native/array_search_emitter.cc",
     "native/ascii_string_emitter.cc",
     "native/async_emitter.cc",
     "native/async_schedule_optimizer.cc",

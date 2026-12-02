@@ -51,6 +51,39 @@ export func calculate(mode: int): int {
 }
 
 export func readCalls(): int { return read(); }
+
+external func collect(): void;
+export func privateCapture(mode: int): int {
+  let total = 0;
+  if (mode == 0) {
+    [1, 2, 3].forEach(value => { total += value; });
+    [4, 5].forEach(value => { total += value; });
+    collect();
+    return total;
+  }
+  try { [1, 9223372036854775807].forEach(value => { total += value; }); }
+  catch (error: Error) { collect(); return total; }
+  return -1;
+}
+
+export func privateReferenceCapture(): string {
+  let text = 'start';
+  [1, 2, 3].forEach(value => { text = '${text}${value}'; collect(); });
+  collect();
+  return text;
+}
+
+class Replacement { value: int; }
+class Holder { value: Replacement; }
+let published: Replacement? = null;
+func replaceHolder(holder: Holder): void { holder.value = Replacement(value: 42); }
+export func replacedBorrowedReference(): int {
+  const previous = Replacement(value: 1);
+  published = previous;
+  const holder = Holder(value: previous);
+  replaceHolder(holder);
+  return holder.value == previous ? 0 : holder.value.value;
+}
 """
 
 HOST_TESTS = r'''
@@ -62,18 +95,27 @@ HOST_TESTS = r'''
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_control.h"
+#include "runtime/native/native_context.h"
 #include "runtime/native/native_execution.h"
+#include "runtime/native/native_function.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
+#include "runtime/strings/string.h"
 #include "runtime/value/value.h"
 
 extern "C" const vela::runtime::NativeImage* CLOSURE_LOOP_IMAGE() noexcept;
+
+static void CollectCapture(vela::runtime::NativeContext& context) noexcept {
+  context.isolate().heap().Collect();
+}
 
 TEST(ClosureLoopAotTest, PreservesSignedRemaindersCapturesAndObservation) {
   using vela::ExecutionStatus;
   using vela::runtime::ExecuteNativeFunction;
   using vela::runtime::Value;
   vela::runtime::Isolate isolate(1);
+  ASSERT_TRUE(isolate.RegisterNative(
+      vela::runtime::NativeFunction::Bind<CollectCapture>("collect")));
   const auto instance =
       vela::runtime::NativeInstance::Instantiate(isolate, *CLOSURE_LOOP_IMAGE());
   ASSERT_TRUE(instance) << instance.error().message;
@@ -121,5 +163,35 @@ TEST(ClosureLoopAotTest, PreservesSignedRemaindersCapturesAndObservation) {
   EXPECT_EQ(repeated.value.AsInteger(), total);
   isolate.native_control().RequestStop();
   EXPECT_EQ(run(6).status, ExecutionStatus::ExecutionStopped);
+}
+
+TEST(ClosureLoopAotTest, PrivateCaptureLocationsSurviveCollectionAndFailure) {
+  using vela::runtime::ExecuteNativeFunction;
+  using vela::runtime::Value;
+  vela::runtime::Isolate isolate(1);
+  ASSERT_TRUE(isolate.RegisterNative(
+      vela::runtime::NativeFunction::Bind<CollectCapture>("collect")));
+  const auto instance =
+      vela::runtime::NativeInstance::Instantiate(isolate, *CLOSURE_LOOP_IMAGE());
+  ASSERT_TRUE(instance) << instance.error().message;
+  const auto capture = (*instance)->FindFunction("privateCapture");
+  const auto reference = (*instance)->FindFunction("privateReferenceCapture");
+  const auto replaced = (*instance)->FindFunction("replacedBorrowedReference");
+  ASSERT_TRUE(capture);
+  ASSERT_TRUE(reference);
+  ASSERT_TRUE(replaced);
+  for (const auto mode : {0, 1}) {
+    const std::array arguments{Value::Integer(mode)};
+    const auto result = ExecuteNativeFunction(**instance, *capture, arguments);
+    ASSERT_TRUE(result.Succeeded()) << result.message;
+    EXPECT_EQ(result.value.AsInteger(), mode == 0 ? 15 : 1);
+  }
+  const auto result = ExecuteNativeFunction(**instance, *reference);
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  ASSERT_TRUE(result.value.IsString());
+  EXPECT_EQ(result.value.AsString()->value(), "start123");
+  const auto updated = ExecuteNativeFunction(**instance, *replaced);
+  ASSERT_TRUE(updated.Succeeded()) << updated.message;
+  EXPECT_EQ(updated.value.AsInteger(), 42);
 }
 '''

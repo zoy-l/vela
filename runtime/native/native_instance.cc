@@ -770,7 +770,9 @@ NativeInstance::Instantiate(Isolate& isolate,
                                                         .static_lifetime = !has_owner,
                                                     });
   }
-  if (closed) {
+  if (closed && !has_owner) {
+    transaction.CommitStaticImage(*anchor);
+  } else if (closed) {
     transaction.CommitImage();
   } else {
     transaction.CommitNative(*anchor);

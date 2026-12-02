@@ -331,10 +331,44 @@ std::expected<void, ExecutionStatus> Heap::FillGraphemes(HeapObject& array, std:
 
 std::expected<StringObject*, StringJoinError> Heap::JoinValues(
     std::span<const Value> parts) noexcept {
-  return JoinFormatted(
-      parts.size(), {}, TextContext::Interpolation,
-      [parts](std::size_t index) -> Value { return parts.subspan(index).front(); },
-      [this](StringSize size) -> StringObject* { return AllocateStringStorage(size); });
+  const auto is_scalar = [](Value value) {
+    return value.IsInteger() || value.IsDouble() || value.IsBoolean();
+  };
+  StringObject* string = nullptr;
+  if (parts.size() == 1 && is_scalar(parts.front())) {
+    string = AllocateScalarString(parts.front());
+  } else if (parts.size() == 2 && parts[0].IsString() && parts[1].IsString()) {
+    string = ConcatenateStrings(*parts[0].AsString(), *parts[1].AsString());
+  } else if (parts.size() == 3 && parts[0].IsString() && is_scalar(parts[1]) &&
+             parts[2].IsString()) {
+    // 常见的单标量插值直接写入唯一结果，不需要通用拼接的标量缓存和第二次值分派。
+    const auto& prefix = *parts[0].AsString();
+    const auto& suffix = *parts[2].AsString();
+    const auto first = prefix.value();
+    const auto last = suffix.value();
+    std::array<char, kScalarTextCapacity> buffer{};
+    const auto scalar = FormatScalar(parts[1], buffer);
+    const auto length = first.size() + scalar.size() + last.size();
+    string = AllocateStringStorage({
+        .bytes = length,
+        .code_points = static_cast<std::size_t>(prefix.length()) + scalar.size() + suffix.length(),
+    });
+    if (string != nullptr) {
+      const auto bytes = StringStorage(*string, length);
+      std::ranges::copy(first, bytes.begin());
+      std::ranges::copy(scalar, bytes.subspan(first.size()).begin());
+      std::ranges::copy(last, bytes.subspan(first.size() + scalar.size()).begin());
+    }
+  } else {
+    return JoinFormatted(
+        parts.size(), {}, TextContext::Interpolation,
+        [parts](std::size_t index) -> Value { return parts.subspan(index).front(); },
+        [this](StringSize size) -> StringObject* { return AllocateStringStorage(size); });
+  }
+  if (string == nullptr) {
+    return std::unexpected(StringJoinError::OutOfMemory);
+  }
+  return string;
 }
 
 std::expected<StringObject*, StringJoinError> Heap::JoinArray(const HeapObject& array,

@@ -2,7 +2,6 @@
 #include "runtime/library/numeric_parse.h"
 
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -187,14 +186,15 @@ Result ConvertNumber(Builtin builtin, Value value) {
   if (value.IsInteger()) {
     return value;
   }
-  const auto truncated = std::trunc(value.AsDouble());
+  const auto number = value.AsDouble();
   // int64 上界转为 double 会舍入到 2^63，因此用精确的半开范围检查后再转换。
+  // 边界附近的 binary64 值都是整数；转换本身向零截断，不需要额外的 trunc 调用。
   constexpr double kIntegerLower = -0x1p63;
   constexpr double kIntegerUpper = 0x1p63;
-  if (!std::isfinite(truncated) || truncated < kIntegerLower || truncated >= kIntegerUpper) {
+  if (!(number >= kIntegerLower && number < kIntegerUpper)) {
     return std::unexpected(ExecutionStatus::InvalidNumericConversion);
   }
-  return Value::Integer(static_cast<std::int64_t>(truncated));
+  return Value::Integer(static_cast<std::int64_t>(number));
 }
 
 }  // namespace

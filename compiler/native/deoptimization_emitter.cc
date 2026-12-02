@@ -41,6 +41,8 @@ llvm::Function* FunctionEmitter::SelectBody(const GeneratedFunction& function,
       return function.resume_recovery;
     case NativeEntryKind::Borrowed:
       return function.borrowed;
+    case NativeEntryKind::BorrowedLeaf:
+      return function.borrowed_leaf;
     case NativeEntryKind::Leaf:
       return function.leaf;
     case NativeEntryKind::HostLeaf:
@@ -51,6 +53,14 @@ llvm::Function* FunctionEmitter::SelectBody(const GeneratedFunction& function,
 
 bool FunctionEmitter::IsRecovering() const noexcept {
   return kind_ == NativeEntryKind::RecoverInitial || kind_ == NativeEntryKind::RecoverResume;
+}
+
+bool FunctionEmitter::IsBorrowedEntry() const noexcept {
+  return kind_ == NativeEntryKind::Borrowed || kind_ == NativeEntryKind::BorrowedLeaf;
+}
+
+bool FunctionEmitter::IsLeafFragment() const noexcept {
+  return kind_ == NativeEntryKind::Leaf || kind_ == NativeEntryKind::BorrowedLeaf;
 }
 
 bool FunctionEmitter::IsResuming() const noexcept {

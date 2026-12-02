@@ -58,6 +58,12 @@
 
 namespace vela::compiler::native {
 
+void MarkHeapAllocation(llvm::Function& function) {
+  function.addRetAttr(llvm::Attribute::NoAlias);
+  function.addRetAttr(llvm::Attribute::getWithDereferenceableOrNullBytes(
+      function.getContext(), sizeof(runtime::HeapObject)));
+}
+
 void SetTypedArguments(std::span<llvm::Function* const> entries, const ir::Function& source) {
   for (auto* entry : entries) {
     if (entry == nullptr) {

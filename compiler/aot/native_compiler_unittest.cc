@@ -403,8 +403,10 @@ export func calculate(initial: int): int {
   const auto& module = *generated->module;
   const auto ordinal = std::to_string(method->index);
   const auto* borrowed = module.getFunction("borrowed_leaf_borrowed_" + ordinal);
+  const auto* borrowed_leaf = module.getFunction("borrowed_leaf_borrowed_" + ordinal + "_leaf");
   const auto* leaf = module.getFunction("borrowed_leaf_" + ordinal + "_leaf");
   ASSERT_NE(borrowed, nullptr);
+  ASSERT_NE(borrowed_leaf, nullptr);
   ASSERT_NE(leaf, nullptr);
   const auto* body =
       module.getFunction("borrowed_leaf_body_" + std::to_string(caller - functions.begin()));
@@ -418,9 +420,77 @@ export func calculate(initial: int): int {
     const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
     return call != nullptr && call->getCalledFunction() == leaf;
   }));
-  EXPECT_FALSE(std::ranges::any_of(instructions, [](const auto& instruction) {
+  EXPECT_TRUE(std::ranges::any_of(instructions, [&](const auto& instruction) {
+    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    return call != nullptr && call->getCalledFunction() == borrowed_leaf;
+  }));
+  EXPECT_TRUE(std::ranges::any_of(instructions, [](const auto& instruction) {
     return instruction.getName() == "leaf.result";
   }));
+}
+
+TEST(NativeCompilerTest, DevirtualizesPrivateDynamicCallsWithOrderedArgumentSnapshots) {
+  auto prepared = Prepare(R"(
+class Counter {
+  sum(left: int, right: int): int { return left * 10 + right; }
+}
+let current = 1;
+func advance(): int { current++; return current; }
+export func run(): int {
+  const receiver: dynamic = Counter();
+  return receiver.sum(current, advance()) as int;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  auto& program = prepared.program;
+  DevirtualizeNativeCalls(program);
+  const auto& functions = program.functions;
+  const auto caller = std::ranges::find(functions, "run", &ir::Function::name);
+  ASSERT_NE(caller, functions.end());
+  const auto& code = caller->instructions;
+  EXPECT_FALSE(std::ranges::any_of(code, [](const auto& instruction) {
+    return instruction.opcode == Opcode::NewArray ||
+           ir::IsBuiltinCall(instruction, Builtin::DynamicResolveCall) ||
+           ir::IsBuiltinCall(instruction, Builtin::DynamicMethodCall);
+  }));
+  const auto method = std::ranges::find_if(code, [&](const auto& instruction) {
+    return instruction.opcode == Opcode::Call && functions[instruction.index].parameter_count == 3;
+  });
+  const auto advance = std::ranges::find_if(code, [&](const auto& instruction) {
+    return instruction.opcode == Opcode::Call && functions[instruction.index].name == "advance";
+  });
+  ASSERT_NE(method, code.end());
+  ASSERT_NE(advance, code.end());
+  const auto flow = ir::AnalyzeFunctionFlow(*caller, functions);
+  const auto first = flow.values.OriginDefinition(method->lhs + 1);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(code[*first].opcode, Opcode::GetGlobal);
+  EXPECT_LT(*first, static_cast<std::size_t>(advance - code.begin()));
+  EXPECT_LT(advance, method);
+}
+
+TEST(NativeCompilerTest, RetainsDynamicBindingForUnknownReceiversNamesAndValueContracts) {
+  auto prepared = Prepare(R"(
+class Counter { next(value: int): int { return value; } }
+export func unknown(receiver: dynamic): dynamic { return receiver.next(1); }
+export func named(): dynamic {
+  const receiver: dynamic = Counter(); return receiver.next(value: 1);
+}
+export func wrongType(): dynamic {
+  const receiver: dynamic = Counter(); return receiver.next('wrong');
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  auto& program = prepared.program;
+  DevirtualizeNativeCalls(program);
+  const auto& functions = program.functions;
+  for (const auto name : {"unknown", "named", "wrongType"}) {
+    const auto caller = std::ranges::find(functions, name, &ir::Function::name);
+    ASSERT_NE(caller, functions.end());
+    EXPECT_TRUE(std::ranges::any_of(caller->instructions, [](const auto& instruction) {
+      return ir::IsBuiltinCall(instruction, Builtin::DynamicMethodCall);
+    })) << name;
+  }
 }
 
 TEST(NativeCompilerTest, ReservesDistinctLeafResultsForBoundReflectedCalls) {
@@ -1657,6 +1727,7 @@ export func sum(values: double[]): double {
   EXPECT_EQ(text.find("@llvm.sadd.with.overflow"), std::string::npos);
   EXPECT_NE(text.find("sitofp i64"), std::string::npos);
   EXPECT_NE(text.find("fptosi double"), std::string::npos);
+  EXPECT_EQ(text.find("@llvm.trunc"), std::string::npos);
   EXPECT_NE(text.find("@vela_native_v2_leaf_failure"), std::string::npos);
   llvm::LLVMContext context;
   const auto module = ParseModule(text, context);
@@ -1719,6 +1790,20 @@ export func lengths(): int { const text = 'A中😀\0'; return text.byteLength; 
         store == nullptr ? nullptr : llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
     return value != nullptr && value->getBitWidth() == 64 && value->equalsInt(9);
   }));
+}
+
+TEST(NativeCompilerTest, StringCodePointQueriesUseTypedArgumentsAndResults) {
+  const auto prepared = Prepare(R"(
+export func slice(text: string, start: int, end: int): string { return text.slice(start, end); }
+export func find(text: string, part: string): int { return text.indexOf(part); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program, {.exports = {"slice", "find"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_NE(result->llvm_ir.find(runtime::kNativeStringSliceSymbol), std::string::npos);
+  EXPECT_NE(result->llvm_ir.find(runtime::kNativeStringIndexOfSymbol), std::string::npos);
+  EXPECT_EQ(result->llvm_ir.find(runtime::kNativeBuiltinSymbol), std::string::npos);
 }
 
 TEST(NativeCompilerTest, LiteralAsciiCodePointsCarryTheirRangeAndKeepUnicodeDispatch) {
@@ -1981,6 +2066,7 @@ export func empty(set: Set<Empty>): bool { return set.has(Empty()); }
   const auto result = Compile(prepared.program, {
                                                     .exports = {"has", "get", "optional", "empty"},
                                                     .preserve_ir = true,
+                                                    .placement = NativeCodePlacement::Dynamic,
                                                 });
   ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
   llvm::LLVMContext context;
@@ -1995,8 +2081,8 @@ export func empty(set: Set<Empty>): bool { return set.has(Empty()); }
   EXPECT_FALSE(get->use_empty());
   EXPECT_TRUE(get->getReturnType()->isVoidTy());
   EXPECT_TRUE(get->hasParamAttribute(3, llvm::Attribute::ReadOnly));
-  EXPECT_TRUE(get->hasParamAttribute(4, llvm::Attribute::WriteOnly));
-  EXPECT_TRUE(get->hasParamAttribute(4, llvm::Attribute::NoAlias));
+  EXPECT_TRUE(get->hasParamAttribute(5, llvm::Attribute::WriteOnly));
+  EXPECT_TRUE(get->hasParamAttribute(5, llvm::Attribute::NoAlias));
   for (const auto& entry : result->exports) {
     const auto* body = module->getFunction(entry.symbol);
     ASSERT_NE(body, nullptr);
@@ -2047,10 +2133,61 @@ export func dynamicGet(map: Map<dynamic, int>, key: dynamic): int? { return map.
   EXPECT_FALSE(integers->hasParamAttribute(1, llvm::Attribute::ReadOnly));
 }
 
+TEST(NativeCompilerTest, TypedArraySearchKeepsSameValueZeroSeparateFromLanguageEquality) {
+  const auto prepared = Prepare(R"(
+struct Pair { first: int; second: double?; }
+export func integers(values: int[], key: int, from: int): bool {
+  return values.includes(key, from);
+}
+export func doubles(values: double?[], key: double?, from: int): bool {
+  return values.includes(key, from);
+}
+export func pairs(values: Pair[], key: Pair): bool { return values.includes(key); }
+export func language(left: Pair, right: Pair): bool { return left == right; }
+export func erased(values: dynamic[], key: dynamic): bool { return values.includes(key); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto generated =
+      GenerateForTest(prepared.program, "array_search", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto& functions = prepared.program.functions;
+  for (const auto name : {"integers", "doubles", "pairs", "language", "erased"}) {
+    const auto source = std::ranges::find(functions, name, &ir::Function::name);
+    ASSERT_NE(source, functions.end());
+    const auto ordinal = std::to_string(source - functions.begin());
+    const auto* body = generated->module->getFunction("array_search_body_" + ordinal);
+    ASSERT_NE(body, nullptr);
+    const auto code = llvm::instructions(body);
+    EXPECT_EQ(std::ranges::any_of(code,
+                                  [](const auto& instruction) {
+                                    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+                                    const auto* target =
+                                        call == nullptr ? nullptr : call->getCalledFunction();
+                                    return target != nullptr &&
+                                           target->getName().str() == runtime::kNativeBuiltinSymbol;
+                                  }),
+              std::string_view(name) == "erased")
+        << name;
+    EXPECT_EQ(std::ranges::any_of(code,
+                                  [](const auto& instruction) {
+                                    const auto* comparison =
+                                        llvm::dyn_cast<llvm::FCmpInst>(&instruction);
+                                    return comparison != nullptr &&
+                                           comparison->getPredicate() == llvm::CmpInst::FCMP_UNO;
+                                  }),
+              std::string_view(name) == "doubles" || std::string_view(name) == "pairs")
+        << name;
+  }
+}
+
 TEST(NativeCompilerTest, ImportsRuntimeCollectionHelpersOnlyIntoLinkedReleaseCode) {
   const auto prepared = Prepare(R"(
+export class ObjectKey { value: int; }
+export struct ValueKey { value: int; }
 export func hasInt(set: Set<int>, key: int): bool { return set.has(key); }
 export func hasString(set: Set<string>, key: string): bool { return set.has(key); }
+export func hasObject(set: Set<ObjectKey>, key: ObjectKey): bool { return set.has(key); }
+export func hasStruct(set: Set<ValueKey>, key: ValueKey): bool { return set.has(key); }
 export func getInt(map: Map<int, int>, key: int): int? { return map.get(key); }
 export func getString(map: Map<string, string>, key: string): string? { return map.get(key); }
 export func setInt(map: Map<int, int>, key: int, value: int): void { map.set(key, value); }
@@ -2064,6 +2201,8 @@ export func size(set: Set<int>): int { return set.size; }
                                                           {
                                                               "hasInt",
                                                               "hasString",
+                                                              "hasObject",
+                                                              "hasStruct",
                                                               "getInt",
                                                               "getString",
                                                               "setInt",
@@ -2078,8 +2217,10 @@ export func size(set: Set<int>): int { return set.size; }
     const auto module = ParseModule(result->llvm_ir, context);
     ASSERT_NE(module, nullptr);
     for (const auto name : {
+             runtime::kNativeCollectionHasSymbol,
              runtime::kNativeIntegerCollectionHasSymbol,
              runtime::kNativeStringCollectionHasSymbol,
+             runtime::kNativeStructCollectionHasSymbol,
              runtime::kNativeIntegerMapGetSymbol,
              runtime::kNativeStringMapGetSymbol,
              runtime::kNativeMapSetSymbol,
@@ -2092,6 +2233,119 @@ export func size(set: Set<int>): int { return set.size; }
         ASSERT_NE(helper, nullptr) << name;
         EXPECT_TRUE(helper->isDeclaration()) << name;
         EXPECT_FALSE(helper->use_empty()) << name;
+      }
+    }
+  }
+}
+
+TEST(NativeCompilerTest, OnlyClosedBoundedEagerAsyncBodiesInlineWithTheirFullFrames) {
+  const auto prepared = Prepare(R"(
+let calls = 0;
+export async func complete(value: int): Future<int> { return value + 1; }
+export async func suspended(value: Future<int>): Future<int> { return await value; }
+export async func handled(value: int): Future<int> {
+  try { return 42 / value; } catch (error: Error) { return 0; }
+}
+export async func effect(): Future<int> { calls++; return calls; }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto& program = prepared.program;
+  for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
+    for (const auto debugging :
+         {native::NativeDebugging::Safepoints, native::NativeDebugging::Instructions}) {
+      const auto generated =
+          GenerateForTest(program, "eager_async", placement, NativeCodeTier::Optimized, debugging);
+      ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+      const auto& module = *generated->module;
+      for (const auto name : {"complete", "suspended", "handled", "effect"}) {
+        const auto found = std::ranges::find(program.functions, name, &ir::Function::name);
+        ASSERT_NE(found, program.functions.end());
+        const auto index = std::to_string(found - program.functions.begin());
+        const auto* body = module.getFunction("eager_async_body_" + index);
+        ASSERT_NE(body, nullptr);
+        EXPECT_EQ(body->hasFnAttribute(llvm::Attribute::AlwaysInline),
+                  std::string_view(name) == "complete" &&
+                      placement == NativeCodePlacement::Linked &&
+                      debugging == native::NativeDebugging::Safepoints);
+        EXPECT_EQ(module.getFunction("eager_async_" + index + "_leaf"), nullptr);
+        // 内联只合并 ABI 包装；异步分配及错误仍由完整逻辑帧覆盖。
+        EXPECT_FALSE(body->empty());
+        const auto frame_stores =
+            std::ranges::count_if(llvm::instructions(body), [&](const auto& instruction) {
+              const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+              if (store == nullptr) {
+                return false;
+              }
+              std::int64_t offset = 0;
+              const auto* base = llvm::GetPointerBaseWithConstantOffset(
+                  store->getPointerOperand(), offset, module.getDataLayout());
+              return base == body->getArg(0) &&
+                     offset == runtime::NativeMemoryLayout::kExecutionFrame;
+            });
+        EXPECT_GE(frame_stores, 2);
+      }
+    }
+  }
+}
+
+TEST(NativeCompilerTest, ClosedIntegerAsyncReturnsUseCanonicalResultTypesAndPointerResults) {
+  const auto prepared = Prepare(R"(
+export async func complete(value: int): Future<int> { return value; }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
+    const auto result = Compile(
+        prepared.program, {.exports = {"complete"}, .preserve_ir = true, .placement = placement});
+    ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+    llvm::LLVMContext context;
+    const auto module = ParseModule(result->llvm_ir, context);
+    ASSERT_NE(module, nullptr);
+    const auto* generic = module->getFunction(runtime::kNativeAsyncReturnSymbol);
+    const auto* integer = module->getFunction(runtime::kNativeIntegerFutureSymbol);
+    if (placement == NativeCodePlacement::Linked) {
+      EXPECT_EQ(generic, nullptr);
+      EXPECT_TRUE(integer == nullptr || integer->hasLocalLinkage());
+    } else {
+      EXPECT_EQ(integer, nullptr);
+      ASSERT_NE(generic, nullptr);
+      EXPECT_TRUE(generic->isDeclaration());
+      EXPECT_FALSE(generic->use_empty());
+    }
+  }
+}
+
+TEST(NativeCompilerTest, InlinesFixedInterpolationWindowsOnlyIntoLinkedReleaseCode) {
+  const auto prepared = Prepare(R"(
+export func decorate(value: int): string { return '前${value}后'; }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
+    const auto result = Compile(
+        prepared.program, {.exports = {"decorate"}, .preserve_ir = true, .placement = placement});
+    ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+    llvm::LLVMContext context;
+    const auto module = ParseModule(result->llvm_ir, context);
+    ASSERT_NE(module, nullptr);
+    const auto* helper = module->getFunction(runtime::kNativeInterpolateSymbol);
+    if (placement == NativeCodePlacement::Dynamic) {
+      ASSERT_NE(helper, nullptr);
+      EXPECT_TRUE(helper->isDeclaration());
+      EXPECT_FALSE(helper->use_empty());
+      continue;
+    }
+    EXPECT_TRUE(helper == nullptr || helper->hasLocalLinkage());
+    const auto& functions = result->program.functions;
+    const auto found = std::ranges::find(functions, "decorate", &ir::Function::name);
+    ASSERT_NE(found, functions.end());
+    const auto* body =
+        module->getFunction("vela_aot_body_" + std::to_string(found - functions.begin()));
+    ASSERT_NE(body, nullptr);
+    for (const auto& instruction : llvm::instructions(body)) {
+      const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      const auto* callee = call == nullptr ? nullptr : call->getCalledFunction();
+      if (callee != nullptr) {
+        EXPECT_FALSE(callee->getName().contains("ValueBuffer"));
+        EXPECT_FALSE(callee->hasFnAttribute(llvm::Attribute::AllocSize));
       }
     }
   }

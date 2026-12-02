@@ -588,7 +588,7 @@ void Heap::DrainGray() noexcept {
   }
 }
 
-void Heap::DrainGrayIfSweeping() noexcept {
+[[clang::noinline]] void Heap::DrainGrayIfSweeping() noexcept {
   if (phase() == GcPhase::Sweep) {
     DrainGray();
   }
@@ -912,7 +912,8 @@ bool Heap::CanAllocate(std::size_t bytes) const noexcept {
          allocated_bytes_ <= allocation_limit_ - bytes;
 }
 
-void Heap::AdvanceAllocationCollection() noexcept {
+// 收集推进保持独立调用，避免链接期把完整的标记和扫尾循环复制到每个池化分配点。
+[[clang::noinline]] void Heap::AdvanceAllocationCollection() noexcept {
   if (!IsCollecting()) {
     StartCollection();
   }

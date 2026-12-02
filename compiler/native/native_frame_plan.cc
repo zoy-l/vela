@@ -113,12 +113,14 @@ NativeFrameLayout PlanNativeFrame(llvm::Module& module,
   constexpr std::size_t kAuxiliaryFields = 7;
   fields.reserve(function.register_count + kAuxiliaryFields);
   std::vector<std::uint8_t> addressed(function.register_count);
-  for (const auto& allocation : escape.allocations) {
-    if (allocation.stack_record) {
-      for (const auto reg : allocation.fields) {
+  for (const auto& call : escape.borrowed_calls) {
+    if (call) {
+      for (const auto reg : call->fields) {
         addressed.at(reg) = 1;
       }
     }
+  }
+  for (const auto& allocation : escape.allocations) {
     if (has_checkpoints && allocation.can_scalar_replace) {
       addressed.at(allocation.reference) = 1;
     }
@@ -171,10 +173,10 @@ NativeFrameLayout PlanNativeFrame(llvm::Module& module,
         .auxiliary_field = std::nullopt,
     };
   }
-  for (const auto& site : escape.allocations) {
-    if (site.stack_record) {
+  for (const auto& call : escape.borrowed_calls) {
+    if (call) {
       fields.push_back(
-          llvm::ArrayType::get(llvm::PointerType::getUnqual(context), site.fields.size()));
+          llvm::ArrayType::get(llvm::PointerType::getUnqual(context), call->fields.size()));
     }
   }
   std::optional<unsigned> leaf_result_field;

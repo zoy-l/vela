@@ -289,6 +289,96 @@ TEST(AnalysisTest, CopyRemovalAndConstantBranchesShareStableInstructionPositions
   EXPECT_EQ(function.instructions.back().dst, function.instructions.front().dst);
 }
 
+TEST(AnalysisTest, ConstantEvaluationEliminatesPrivateEmptySnapshotsAndZeroTripLoops) {
+  Function function;
+  function.register_count = 6;
+  function.value_types.resize(function.register_count);
+  function.value_types[0].kind = frontend::TypeDescriptor::Kind::Map;
+  function.value_types[1].kind = frontend::TypeDescriptor::Kind::Array;
+  function.instructions = {
+      {.opcode = Opcode::NewCollection, .dst = 0, .location = {}},
+      {.opcode = Opcode::BuiltinCall,
+       .dst = 2,
+       .lhs = 0,
+       .index = static_cast<std::uint32_t>(Builtin::CollectionSize),
+       .location = {}},
+      {.opcode = Opcode::NewDynamicArray, .dst = 1, .lhs = 2, .location = {}},
+      {.opcode = Opcode::BuiltinCall,
+       .dst = 1,
+       .lhs = 0,
+       .index = static_cast<std::uint32_t>(Builtin::CollectionValues),
+       .location = {}},
+      {.opcode = Opcode::LoadInt, .dst = 3, .location = {}},
+      {.opcode = Opcode::BuiltinCall,
+       .dst = 4,
+       .lhs = 1,
+       .index = static_cast<std::uint32_t>(Builtin::ArrayLength),
+       .location = {}},
+      {.opcode = Opcode::Jump, .index = 7, .location = {}},
+      {.opcode = Opcode::LessInt, .dst = 5, .lhs = 3, .rhs = 4, .location = {}},
+      {.opcode = Opcode::JumpIfFalse, .lhs = 5, .index = 12, .location = {}},
+      {.opcode = Opcode::GetIndex, .dst = 2, .lhs = 1, .rhs = 3, .location = {}},
+      {.opcode = Opcode::AddInt, .dst = 3, .lhs = 3, .rhs = 2, .location = {}},
+      {.opcode = Opcode::Jump, .index = 7, .location = {}},
+      {.opcode = Opcode::LoadInt, .dst = 2, .immediate = 42, .location = {}},
+      {.opcode = Opcode::Return, .dst = 2, .location = {}},
+  };
+  std::vector<std::size_t> origins(function.instructions.size());
+  std::ranges::iota(origins, 100U);
+  Optimize(function, {}, &origins);
+  ASSERT_EQ(function.instructions.size(), 2U);
+  EXPECT_EQ(function.instructions[0].opcode, Opcode::LoadInt);
+  EXPECT_EQ(function.instructions[0].immediate, 42);
+  EXPECT_EQ(function.instructions[1].opcode, Opcode::Return);
+  EXPECT_EQ(origins, (std::vector<std::size_t>{113, 113}));
+}
+
+TEST(AnalysisTest, ConstantEvaluationRetainsEscapesMutationsUnknownCallsAndIntegerFailures) {
+  for (const auto operation : {Opcode::Return, Opcode::SetGlobal, Opcode::BuiltinCall,
+                               Opcode::CallIndirect, Opcode::DivInt}) {
+    SCOPED_TRACE(static_cast<int>(operation));
+    Function function;
+    function.register_count = 5;
+    function.value_types.resize(function.register_count);
+    function.value_types[0].kind = frontend::TypeDescriptor::Kind::Map;
+    function.instructions = {
+        {.opcode = Opcode::NewCollection, .dst = 0, .location = {}},
+        {.opcode = Opcode::LoadInt, .dst = 1, .immediate = 42, .location = {}},
+        {.opcode = Opcode::LoadInt, .dst = 2, .location = {}},
+        {.opcode = operation,
+         .dst = 0,
+         .lhs = 0,
+         .rhs = 1,
+         .index = static_cast<std::uint32_t>(Builtin::MapSet),
+         .location = {}},
+        {.opcode = Opcode::Return, .dst = 1, .location = {}},
+    };
+    if (operation == Opcode::CallIndirect) {
+      function.instructions[3].index = 0;
+    } else if (operation == Opcode::DivInt) {
+      function.instructions[3].dst = 3;
+      function.instructions[3].lhs = 1;
+      function.instructions[3].rhs = 2;
+    }
+    Optimize(function, {});
+    EXPECT_TRUE(std::ranges::any_of(function.instructions, [&](const auto& instruction) {
+      return instruction.opcode == operation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(function.instructions, [](const auto& instruction) {
+      return instruction.opcode == Opcode::NewCollection;
+    }));
+  }
+}
+
+TEST(AnalysisTest, ConstantEvaluationDoesNotExecuteUnboundedLoopsDuringCompilation) {
+  Function function;
+  function.instructions = {{.opcode = Opcode::Jump, .location = {}}};
+  Optimize(function, {});
+  ASSERT_EQ(function.instructions.size(), 1U);
+  EXPECT_EQ(function.instructions.front().opcode, Opcode::Jump);
+  EXPECT_EQ(function.instructions.front().index, 0U);
+}
+
 TEST(AnalysisTest, AwaitHasASeparateResumeBlockWithoutAnExceptionHandler) {
   Function function;
   function.is_async = true;

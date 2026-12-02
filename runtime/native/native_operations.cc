@@ -272,13 +272,14 @@ extern "C" void vela_native_v1_struct_map_get(const NativeProgramState* program,
                                               HeapObject* map,
                                               std::uint32_t type,
                                               const Value* fields,
+                                              std::uint32_t field_count,
                                               NativeValue* result) noexcept {
   if (fields == nullptr) {
     *result = EncodeNativeValue(Heap::LoadMapValue(*map, Value::Null()));
     return;
   }
   const auto& layout = *program->layouts.classes.at(type);
-  *result = EncodeNativeValue(Heap::LoadMapValue(*map, layout, {fields, layout.field_count()}));
+  *result = EncodeNativeValue(Heap::LoadMapValue(*map, layout, {fields, field_count}));
 }
 
 extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
@@ -312,12 +313,13 @@ extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* c
 extern "C" std::uint8_t vela_native_v1_struct_collection_has(const NativeProgramState* program,
                                                              const HeapObject* collection,
                                                              std::uint32_t type,
-                                                             const Value* fields) noexcept {
+                                                             const Value* fields,
+                                                             std::uint32_t field_count) noexcept {
   if (fields == nullptr) {
     return Heap::HasTypedCollectionKey(*collection, Value::Null()) ? 1 : 0;
   }
   const auto& layout = *program->layouts.classes.at(type);
-  return Heap::HasTypedCollectionKey(*collection, layout, {fields, layout.field_count()}) ? 1 : 0;
+  return Heap::HasTypedCollectionKey(*collection, layout, {fields, field_count}) ? 1 : 0;
 }
 
 extern "C" std::uint8_t vela_native_v1_string_int_map_get(HeapObject* map,
@@ -377,6 +379,33 @@ extern "C" StringObject* vela_native_v1_string_trim(NativeExecution* execution,
   return TrimString(execution->isolate().heap(), *string);
 }
 
+extern "C" std::uint8_t vela_native_v1_string_slice(NativeExecution* execution,
+                                                    StringObject* string,
+                                                    std::int64_t start,
+                                                    std::int64_t end,
+                                                    StringObject** result) {
+  const std::array arguments{Value::String(string), Value::Integer(start), Value::Integer(end)};
+  const auto sliced = ExecuteBuiltin(Builtin::StringSlice, arguments, execution->isolate().heap());
+  if (!sliced) {
+    return ToNativeStatus(sliced.error());
+  }
+  *result = sliced->AsString();
+  return ToNativeStatus(ExecutionStatus::Returned);
+}
+
+extern "C" std::uint8_t vela_native_v1_string_index_of(NativeExecution* execution,
+                                                       StringObject* string,
+                                                       StringObject* part,
+                                                       std::int64_t* result) {
+  const std::array arguments{Value::String(string), Value::String(part)};
+  const auto found = ExecuteBuiltin(Builtin::StringIndexOf, arguments, execution->isolate().heap());
+  if (!found) {
+    return ToNativeStatus(found.error());
+  }
+  *result = found->AsInteger();
+  return ToNativeStatus(ExecutionStatus::Returned);
+}
+
 extern "C" std::uint8_t vela_native_v1_string_affix(StringObject* string,
                                                     StringObject* affix,
                                                     NativeStringAffix kind) noexcept {
@@ -396,6 +425,13 @@ extern "C" std::uint8_t vela_native_v1_numeric_parse(std::uint32_t operation,
       radix == nullptr ? Value::Null() : DecodeNativeValue(*radix),
   };
   return StoreNativeResult(result, ExecuteNumericParse(builtin, values));
+}
+
+extern "C" HeapObject* vela_native_v1_integer_future(NativeExecution* execution,
+                                                     std::uint32_t type,
+                                                     std::int64_t integer) noexcept {
+  const auto* signature = execution->instance().layouts().types[type].signature;
+  return execution->isolate().heap().AllocateIntegerFuture(integer, signature);
 }
 
 extern "C" std::uint8_t vela_native_v1_builtin(NativeExecution* execution,

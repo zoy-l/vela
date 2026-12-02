@@ -64,7 +64,11 @@
 namespace vela::compiler::native {
 bool FunctionEmitter::IsLeafCall(std::optional<CallableTarget> target,
                                  std::size_t instruction) const {
-  return target && SelectCallEntry(*target, instruction).entry == CallEntry::Leaf;
+  if (!target) {
+    return false;
+  }
+  const auto entry = SelectCallEntry(*target, instruction).entry;
+  return entry == CallEntry::Leaf || entry == CallEntry::BorrowedLeaf;
 }
 
 bool FunctionEmitter::HasInlineRuntimePath(std::size_t index) const {
@@ -146,7 +150,17 @@ llvm::Value* FunctionEmitter::Load(ir::RegisterId reg) {
     auto* value = builder_.CreateLoad(NativeRecordType(module_.getContext()), slots_.at(reg));
     return DecodeValue(builder_, value, type);
   }
-  return builder_.CreateLoad(ValueType(module_.getContext(), type), slots_.at(reg));
+  auto* value = builder_.CreateLoad(ValueType(module_.getContext(), type), slots_.at(reg));
+  if (IsBorrowedEntry() && source_.value_types.front().kind == Kind::Function &&
+      std::ranges::find(escape_.borrowed_fields, reg) != escape_.borrowed_fields.end()) {
+    // 原捕获槽保持绑定；投影后的 Cell 载荷可变，必须与不可变捕获引用分域。
+    const auto projected = std::ranges::find(escape_.mutable_borrowed_fields, reg) !=
+                           escape_.mutable_borrowed_fields.end();
+    value->setMetadata(
+        llvm::LLVMContext::MD_tbaa,
+        MemoryTag(projected ? MemoryRegion::CaptureCellPayloads : MemoryRegion::CallableCaptures));
+  }
+  return value;
 }
 
 bool FunctionEmitter::HasRangeProof(std::span<const std::uint8_t> proofs) const {
@@ -188,8 +202,12 @@ void FunctionEmitter::Store(ir::RegisterId reg, llvm::Value* value, const Source
     accessing_struct_receiver_ = false;
     return;
   }
-  builder_.CreateStore(IsRecovering() ? EncodeChecked(converted, target) : converted,
-                       slots_.at(reg));
+  auto* stored = builder_.CreateStore(IsRecovering() ? EncodeChecked(converted, target) : converted,
+                                      slots_.at(reg));
+  if (IsBorrowedEntry() && std::ranges::find(escape_.mutable_borrowed_fields, reg) !=
+                               escape_.mutable_borrowed_fields.end()) {
+    stored->setMetadata(llvm::LLVMContext::MD_tbaa, MemoryTag(MemoryRegion::CaptureCellPayloads));
+  }
   StoreFixedArrayStorage(reg, converted);
 }
 
@@ -408,7 +426,7 @@ void FunctionEmitter::Fail(llvm::Value* status) {
   }
   ReleaseBorrowedHostFrame();
   AbortConstructions();
-  if (kind_ == NativeEntryKind::Leaf) {
+  if (IsLeafFragment()) {
     // 内部叶入口的失败结果复用 ABI 暂存槽保存源位置；此处禁止分配和进入运行时。
     StoreMemory(builder_.getInt64(TracePosition()), Output(), MemoryRegion::Values);
     Finish(status);
@@ -682,7 +700,8 @@ const NativeFrameLayout& FunctionEmitter::PlanFrame() {
       include_result(program_.functions.at(member->target).return_type);
     }
     const auto entry = target ? SelectCallEntry(*target, index).entry : CallEntry::Body;
-    if (entry == CallEntry::Leaf || entry == CallEntry::ScalarField ||
+    if (entry == CallEntry::Leaf || entry == CallEntry::BorrowedLeaf ||
+        entry == CallEntry::ScalarField ||
         (member != nullptr && member->kind == reflection::MemberKind::Method &&
          generated_[member->target].leaf != nullptr)) {
       requirements.leaf_calls = true;
@@ -823,7 +842,7 @@ std::expected<void, std::string> FunctionEmitter::EmitInstructionBlock(std::size
   }
   const auto safepoint = IsBoundaryPollRequired(index);
   boundary_ready_ = nullptr;
-  if (safepoint && kind_ != NativeEntryKind::Leaf && kind_ != NativeEntryKind::HostLeaf &&
+  if (safepoint && !IsLeafFragment() && kind_ != NativeEntryKind::HostLeaf &&
       kind_ != NativeEntryKind::ScalarField) {
     boundary_ready_ = Poll();
   }
@@ -873,40 +892,42 @@ void FunctionEmitter::BindArguments() {
         struct_receiver_value_);
   }
   if (kind_ == NativeEntryKind::Initial || kind_ == NativeEntryKind::ScalarField ||
-      kind_ == NativeEntryKind::Borrowed || kind_ == NativeEntryKind::Leaf ||
-      kind_ == NativeEntryKind::HostLeaf) {
+      IsBorrowedEntry() || kind_ == NativeEntryKind::Leaf || kind_ == NativeEntryKind::HostLeaf) {
     for (std::size_t index = 0; index < source_.parameter_count; ++index) {
       if (index == 0 && source_.struct_receiver) {
         continue;
       }
       auto* value =
-          kind_ == NativeEntryKind::Borrowed && index == 0
+          IsBorrowedEntry() && index == 0
               ? llvm::ConstantPointerNull::get(builder_.getPtrTy())
               : static_cast<llvm::Value*>(body_->getArg(static_cast<unsigned>(index + 1)));
       builder_.CreateStore(value, slots_.at(index));
     }
   }
-  if (kind_ == NativeEntryKind::Borrowed) {
+  if (IsBorrowedEntry()) {
     for (std::size_t index = 0; index < escape_.borrowed_fields.size(); ++index) {
       auto* address = builder_.CreateConstGEP1_64(builder_.getPtrTy(), body_->getArg(1), index);
-      slots_.at(escape_.borrowed_fields.at(index)) =
-          builder_.CreateLoad(builder_.getPtrTy(), address);
+      auto* location = builder_.CreateLoad(builder_.getPtrTy(), address);
+      // 记录仅保存调用者局部槽的位置，整个借用期间不变；载荷写入不能改变地址表。
+      MarkInvariant(*location);
+      slots_.at(escape_.borrowed_fields.at(index)) = location;
     }
   }
 }
 
 void FunctionEmitter::InitializeRecords() {
-  records_.resize(escape_.allocations.size());
-  for (std::size_t index = 0; index < escape_.allocations.size(); ++index) {
-    const auto& site = escape_.allocations.at(index);
-    if (!site.stack_record) {
+  records_.resize(escape_.borrowed_calls.size());
+  Builder allocation(&body_->getEntryBlock(), body_->getEntryBlock().begin());
+  for (std::size_t index = 0; index < escape_.borrowed_calls.size(); ++index) {
+    const auto& call = escape_.borrowed_calls[index];
+    if (!call) {
       continue;
     }
     auto* record =
-        builder_.CreateAlloca(llvm::ArrayType::get(builder_.getPtrTy(), site.fields.size()));
+        allocation.CreateAlloca(llvm::ArrayType::get(builder_.getPtrTy(), call->fields.size()));
     records_.at(index) = record;
-    for (std::size_t field = 0; field < site.fields.size(); ++field) {
-      builder_.CreateStore(slots_.at(site.fields.at(field)),
+    for (std::size_t field = 0; field < call->fields.size(); ++field) {
+      builder_.CreateStore(slots_.at(call->fields[field]),
                            builder_.CreateConstGEP1_64(builder_.getPtrTy(), record, field));
     }
   }
@@ -1081,8 +1102,8 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
                           [](const auto& call) { return call.has_value(); })) {
     required.resize(function.instructions.size());
     for (std::size_t index = 0; index < escape.borrowed_calls.size(); ++index) {
-      if (const auto object = escape.borrowed_calls.at(index)) {
-        required.at(index) = escape.allocations.at(*object).fields;
+      if (const auto& call = escape.borrowed_calls.at(index)) {
+        required.at(index) = call->fields;
       }
     }
     requirements.values = required;
@@ -1244,7 +1265,7 @@ NativeFunctionAnalysis PlanFunctionAnalysis(
     NativeCodeTier tier,
     EscapeOptimization optimization,
     std::span<const std::uint8_t> readonly_globals,
-    std::span<const std::optional<ir::ClassId>> borrowable) {
+    std::span<const std::optional<BorrowedLayout>> borrowable) {
   auto escape = PlanEscapes(program, function_index, optimization, tier, borrowable);
   if (program.native_mode == NativeProgramMode::Closed &&
       debugging == NativeDebugging::Safepoints && optimization == EscapeOptimization::Enabled) {
@@ -1381,6 +1402,13 @@ std::expected<NativeFunctionMetrics, std::string> EmitBorrowedFunction(
                            facts, NativeEntryKind::Borrowed, NativeCodeTier::Baseline);
   if (const auto emitted = borrowed.Emit(); !emitted) {
     return std::unexpected(emitted.error());
+  }
+  if (generated[function_index].borrowed_leaf != nullptr) {
+    FunctionEmitter leaf(module, program, calls, image, function_index, plan, generated, roots,
+                         facts, NativeEntryKind::BorrowedLeaf, NativeCodeTier::Baseline);
+    if (const auto emitted = leaf.Emit(); !emitted) {
+      return std::unexpected(emitted.error());
+    }
   }
   NativeFunctionMetrics metrics{.shadow_slots = roots.count, .frame_bytes = borrowed.frame_bytes()};
   AccumulateMetrics(metrics, plan, roots);

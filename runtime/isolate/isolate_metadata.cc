@@ -74,8 +74,10 @@ void Isolate::CollectNativeMetadata() {
   MarkPersistent(interface_types_, native_metadata_.interfaces, tracer);
   MarkPersistent(code_identities_, native_metadata_.code_identities, tracer);
   for (const auto& [image, cache] : native_images_) {
-    tracer.Mark(cache.layouts);
-    tracer.Mark(cache.code_identity);
+    if (!cache.static_lifetime) {
+      tracer.Mark(cache.layouts);
+      tracer.Mark(cache.code_identity);
+    }
   }
   heap_.TraceNativeMetadata(tracer);
   native_dispatch_.TraceMetadata(tracer);
