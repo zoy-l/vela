@@ -185,6 +185,10 @@ ReactiveListSubscription::~ReactiveListSubscription() {
 ReactiveListSubscription::ReactiveListSubscription(ReactiveListSubscription&& other) noexcept
     : isolate_(other.isolate_), consumer_(std::exchange(other.consumer_, nullptr)) {}
 
+bool ReactiveListSubscription::IsObserving(const HeapObject& list) const noexcept {
+  return consumer_ != nullptr && consumer_->retained.front().AsObject() == &list;
+}
+
 std::expected<std::optional<ReactiveListDelivery>, ExecutionStatus>
 ReactiveListSubscription::Next() {
   if (consumer_ == nullptr || isolate_->reactivity().update_depth() != 0) {
@@ -317,13 +321,11 @@ std::expected<ListBatch*, ExecutionStatus> ReactiveListJournal::Current(HeapObje
 std::expected<void, ExecutionStatus> ReactiveListJournal::ReservePayload(Heap& heap,
                                                                          HeapObject& array,
                                                                          std::uint32_t required) {
-  const auto capacity = *Heap::ArrayCapacity(array);
-  if (required <= capacity) {
+  const auto& buffer = internal::ArrayBuffer(array);
+  if (required <= buffer.capacity) {
     return {};
   }
-  constexpr auto kMaximum = std::numeric_limits<std::uint32_t>::max();
-  const auto doubled = std::min<std::uint64_t>(kMaximum, std::uint64_t{capacity} * 2);
-  const auto reserved = heap.ReserveArray(array, std::max<std::uint64_t>(required, doubled));
+  const auto reserved = heap.ReserveArray(array, buffer.GrowthCapacity(required));
   return reserved ? std::expected<void, ExecutionStatus>{}
                   : std::unexpected(ArrayExecutionStatus(reserved.error()));
 }

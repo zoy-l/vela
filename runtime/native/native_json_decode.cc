@@ -686,8 +686,7 @@ std::expected<Value, ExecutionStatus> DecodeSession::MaterializeClass(
     return Value::Boolean(yyjson_get_bool(value));
   }
   if (yyjson_is_num(value)) {
-    return yyjson_is_int(value) ? Value::Integer(yyjson_get_sint(value))
-                                : Value::Double(yyjson_get_real(value));
+    return ParsedJSON::Number(value);
   }
   if (yyjson_is_str(value)) {
     auto* string = materialization_.MaterializeString(value);
@@ -989,32 +988,18 @@ extern "C" std::uint8_t vela_native_v1_json_result_parse(NativeExecution* execut
   return ToNativeStatus(ExecutionStatus::Returned);
 }
 
-extern "C" std::uint8_t vela_native_v1_json_result_read(NativeExecution* execution,
-                                                        NativeJSONResultHeader* storage,
-                                                        std::uint32_t operation,
-                                                        NativeValue* output) {
+extern "C" std::uint8_t vela_native_v1_json_result_wrong_arm(NativeExecution* execution,
+                                                             std::uint32_t operation) {
   const auto read = static_cast<JsonResultRead>(operation);
-  if (read == JsonResultRead::Success) {
-    *output = EncodeNativeValue(Value::Boolean(storage->success));
-    return ToNativeStatus(ExecutionStatus::Returned);
-  }
-  if ((read == JsonResultRead::Value) != storage->success) {
-    auto& isolate = execution->isolate();
-    auto error = CreateError(
-        isolate.heap(), isolate.error_layout(),
-        {
-            .message = read == JsonResultRead::Value ? "JSON result has no success value"
-                                                     : "JSON result has no input error",
-            .code = "TypeError",
-        });
-    return ToNativeStatus(error ? execution->Throw(*error) : error.error());
-  }
-  *output = read == JsonResultRead::Value ? EncodeNativeValue(storage->value)
-                                          : NativeValue{
-                                                .payload = std::bit_cast<std::uintptr_t>(storage),
-                                                .kind = NativeValueKind::Integer,
-                                            };
-  return ToNativeStatus(ExecutionStatus::Returned);
+  auto& isolate = execution->isolate();
+  auto error =
+      CreateError(isolate.heap(), isolate.error_layout(),
+                  {
+                      .message = read == JsonResultRead::Value ? "JSON result has no success value"
+                                                               : "JSON result has no input error",
+                      .code = "TypeError",
+                  });
+  return ToNativeStatus(error ? execution->Throw(*error) : error.error());
 }
 
 extern "C" std::uint8_t vela_native_v1_json_result_compare(NativeJSONResultHeader* storage,

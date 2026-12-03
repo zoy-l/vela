@@ -1,15 +1,17 @@
 #include "runtime/dynamic/dynamic_value.h"
 
 #include <array>
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <span>
+#include <utility>
 
 #include "base/builtin.h"
 #include "base/execution_status.h"
+#include "base/integer_arithmetic.h"
 #include "base/opcode.h"
 #include "runtime/collections/byte_operations.h"
-#include "runtime/dynamic/numeric_operations_internal.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/library/builtins.h"
@@ -25,7 +27,84 @@ namespace {
 
 using Result = std::expected<Value, ExecutionStatus>;
 
-Result Equality(Opcode operation, internal::NumericOperands operands) {
+// 动态数值操作复用静态整数算术的检查与错误类别。
+struct NumericOperands final {
+  Value left;
+  Value right;
+};
+
+std::expected<Value, ExecutionStatus> IntegerArithmetic(Opcode opcode,
+                                                        std::int64_t left,
+                                                        std::int64_t right) noexcept {
+  const auto result = EvaluateIntegerArithmetic(opcode, left, right);
+  if (!result) {
+    return std::unexpected(result.error());
+  }
+  return Value::Integer(*result);
+}
+
+std::expected<Value, ExecutionStatus> IntegerOperation(Opcode opcode,
+                                                       NumericOperands operands) noexcept {
+  const auto& [left_value, right_value] = operands;
+  if (!left_value.IsInteger() || !right_value.IsInteger()) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  const auto left = left_value.AsInteger();
+  const auto right = right_value.AsInteger();
+  bool result = false;
+  switch (opcode) {
+    case Opcode::LessInt:
+      result = left < right;
+      break;
+    case Opcode::LessEqualInt:
+      result = left <= right;
+      break;
+    case Opcode::GreaterInt:
+      result = left > right;
+      break;
+    case Opcode::GreaterEqualInt:
+      result = left >= right;
+      break;
+    default:
+      return IntegerArithmetic(opcode, left, right);
+  }
+  return Value::Boolean(result);
+}
+
+std::expected<Value, ExecutionStatus> DoubleOperation(Opcode opcode,
+                                                      NumericOperands operands) noexcept {
+  const auto& [left_value, right_value] = operands;
+  if (!left_value.IsDouble() || !right_value.IsDouble()) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  const double left = left_value.AsDouble();
+  const double right = right_value.AsDouble();
+  switch (opcode) {
+    case Opcode::AddDouble:
+      return Value::Double(left + right);
+    case Opcode::SubDouble:
+      return Value::Double(left - right);
+    case Opcode::MulDouble:
+      return Value::Double(left * right);
+    case Opcode::DivDouble:
+      if (right == 0.0) {
+        return std::unexpected(ExecutionStatus::DivisionByZero);
+      }
+      return Value::Double(left / right);
+    case Opcode::LessDouble:
+      return Value::Boolean(left < right);
+    case Opcode::LessEqualDouble:
+      return Value::Boolean(left <= right);
+    case Opcode::GreaterDouble:
+      return Value::Boolean(left > right);
+    case Opcode::GreaterEqualDouble:
+      return Value::Boolean(left >= right);
+    default:
+      std::unreachable();
+  }
+}
+
+Result Equality(Opcode operation, NumericOperands operands) {
   const auto& [left, right] = operands;
   if (!left.IsNull() && !right.IsNull()) {
     if (left.kind() != right.kind()) {
@@ -97,10 +176,9 @@ Result Binary(std::span<const Value> arguments, Heap& heap) {
     default:
       return std::unexpected(ExecutionStatus::TypeError);
   }
-  const internal::NumericOperands operands{.left = left, .right = right};
-  return left.IsDouble() && right.IsDouble() && floating
-             ? internal::DoubleOperation(*floating, operands)
-             : internal::IntegerOperation(operation, operands);
+  const NumericOperands operands{.left = left, .right = right};
+  return left.IsDouble() && right.IsDouble() && floating ? DoubleOperation(*floating, operands)
+                                                         : IntegerOperation(operation, operands);
 }
 
 Result ArrayIndex(Builtin builtin, std::span<const Value> arguments, Heap& heap) {
@@ -180,7 +258,7 @@ std::expected<Value, ExecutionStatus> ExecuteDynamicValue(Builtin builtin,
   if (builtin == Builtin::DynamicNegate) {
     const auto operand = arguments.front();
     if (operand.IsInteger()) {
-      return internal::IntegerArithmetic(Opcode::SubInt, 0, operand.AsInteger());
+      return IntegerArithmetic(Opcode::SubInt, 0, operand.AsInteger());
     }
     return operand.IsDouble() ? Result(Value::Double(-operand.AsDouble()))
                               : std::unexpected(ExecutionStatus::TypeError);

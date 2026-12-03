@@ -47,11 +47,7 @@ class ReactiveSources final {
   // 记录地址在 owner 寿命内稳定；字段插入、索引增长及 GC 均不移动仍存活的记录。
   [[nodiscard]] ReactiveSourceRecord* FindSource(const HeapObject& owner,
                                                  DeclarationId declaration) const noexcept;
-  // 未被观察的源不建立记录；成功写入后的版本推进和注销不分配。
-  void Advance(const HeapObject& owner, DeclarationId declaration) const noexcept;
   void Forget(const HeapObject& owner) noexcept;
-  [[nodiscard]] ReactiveEdge* Subscribers(const HeapObject& owner,
-                                          DeclarationId declaration) const noexcept;
   static void Link(ReactiveEdge& edge) noexcept;
   static void Unlink(ReactiveEdge& edge) noexcept;
 

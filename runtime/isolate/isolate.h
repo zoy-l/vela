@@ -83,9 +83,6 @@ class Isolate final {
   [[nodiscard]] const ArrayLayout& dynamic_array_layout() const noexcept {
     return *dynamic_array_layout_;
   }
-  [[nodiscard]] const ArrayLayout& string_array_layout() const noexcept {
-    return *string_array_layout_;
-  }
   [[nodiscard]] const CollectionLayout& dynamic_map_layout() const noexcept {
     return *dynamic_map_layout_;
   }
@@ -161,7 +158,6 @@ class Isolate final {
   };
   absl::flat_hash_map<const NativeImage*, NativeImageCache> native_images_;
   const ArrayLayout* dynamic_array_layout_;
-  const ArrayLayout* string_array_layout_;
   const CollectionLayout* dynamic_map_layout_;
   ClassLayout* error_layout_ = nullptr;
   ClassLayout* date_parts_layout_ = nullptr;

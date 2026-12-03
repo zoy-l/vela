@@ -63,5 +63,8 @@ struct ReflectionHandle;
 [[nodiscard]] std::expected<Value, ExecutionStatus> ReadReflectedEnumMember(
     NativeExecution& execution,
     DeclarationId declaration);
+[[nodiscard]] std::expected<Value, ExecutionStatus> ReadReflectedEnumMember(
+    NativeExecution& execution,
+    const NativeReflectionMember& member);
 
 }  // namespace vela::runtime

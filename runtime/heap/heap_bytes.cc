@@ -38,14 +38,34 @@ std::span<std::uint8_t> Heap::ByteDataBytes(HeapObject& object) noexcept {
   return {static_cast<std::uint8_t*>(object.native_payload()), object.length};
 }
 
-HeapObject* Heap::AllocateByteArray(std::size_t length) noexcept {
+template <class Initialize>
+HeapObject* Heap::AllocateByteArrayStorage(std::size_t length,
+                                           const Initialize& initialize) noexcept {
   if (length > kMaximumByteArrayLength) {
     return nullptr;
   }
   const auto size = sizeof(HeapObject) + length;
-  return AllocateObject(ObjectKind::ByteArray, size, [length](HeapObject& object) {
+  return AllocateObject(ObjectKind::ByteArray, size, [&](HeapObject& object) {
     object.length = static_cast<std::uint32_t>(length);
-    std::ranges::fill(ByteArrayBytes(object), 0);
+    initialize(ByteArrayBytes(object));
+  });
+}
+
+HeapObject* Heap::AllocateByteArray(std::size_t length) noexcept {
+  return AllocateByteArrayStorage(
+      length, [](std::span<std::uint8_t> output) { std::ranges::fill(output, 0); });
+}
+
+HeapObject* Heap::CopyByteArray(std::span<const std::uint8_t> bytes) noexcept {
+  return AllocateByteArrayStorage(bytes.size(), [bytes](std::span<std::uint8_t> output) {
+    std::ranges::copy(bytes, output.begin());
+  });
+}
+
+HeapObject* Heap::CopyByteArray(std::span<const std::int64_t> bytes) noexcept {
+  return AllocateByteArrayStorage(bytes.size(), [bytes](std::span<std::uint8_t> output) {
+    std::ranges::transform(bytes, output.begin(),
+                           [](std::int64_t byte) { return static_cast<std::uint8_t>(byte); });
   });
 }
 

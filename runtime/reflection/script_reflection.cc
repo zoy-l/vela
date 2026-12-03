@@ -598,7 +598,7 @@ ResultValue ScriptReflection::DescribeMember(Operation operation,
     case Operation::Ordinal:
       return Value::Integer(member.target);
     case Operation::EnumValue:
-      return ReadReflectedEnumMember(*execution_, member.declaration);
+      return ReadReflectedEnumMember(*execution_, member);
     case Operation::Parameters:
       return Parameters(member);
     case Operation::TypeArguments: {

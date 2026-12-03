@@ -23,14 +23,9 @@ namespace {
 
 Result<void> PublishFuture(HandleScope& scope,
                            runtime::HeapObject* object,
-                           runtime::TypeConstraint type,
                            runtime::Value& output) {
   if (object == nullptr) {
     return std::unexpected(Error::FromStatus(ExecutionStatus::OutOfMemory));
-  }
-  const auto bound = runtime::Heap::BindRuntimeType(*object, type);
-  if (!bound) {
-    return std::unexpected(Error::FromStatus(bound.error()));
   }
   StoreHostResult(scope.isolate().heap(), output, runtime::Value::Object(object));
   return {};
@@ -52,8 +47,7 @@ Result<void> CompletionResult(std::expected<void, runtime::FutureCompletionError
 Result<void> CreateHostCompleter(HandleScope& scope,
                                  runtime::TypeConstraint type,
                                  runtime::Value& output) {
-  return PublishFuture(scope, scope.isolate().heap().AllocateCompleter(type.signature), type,
-                       output);
+  return PublishFuture(scope, scope.isolate().heap().AllocateCompleter(type.signature), output);
 }
 
 Result<runtime::FutureCompletionEndpoint> CreateHostCompletion(HandleScope& scope,
@@ -121,14 +115,7 @@ Result<void> WaitHostFuture(HandleScope& scope,
 
 Result<void> GetHostFuture(HandleScope& scope, runtime::Value completer, runtime::Value& output) {
   auto& object = *completer.AsObject();
-  const auto* signature = runtime::Heap::TypeOf(completer).signature;
-  return PublishFuture(scope, scope.isolate().heap().AllocateCompleterView(object),
-                       {
-                           .kind = runtime::ValueKind::Object,
-                           .object_kind = runtime::ObjectKind::Future,
-                           .signature = signature,
-                       },
-                       output);
+  return PublishFuture(scope, scope.isolate().heap().AllocateCompleterView(object), output);
 }
 
 Result<void> CompleteHostFuture(runtime::HeapObject& completer, runtime::Value value) {

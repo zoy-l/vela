@@ -302,17 +302,17 @@ TEST(StringGcTest, ReusesBlocksAcrossStringAndInstanceLifetimes) {
 
 TEST(StringGcTest, RootRangeRetainsStringsAndDetaches) {
   Heap heap(1);
-  std::array<StringObject*, 3> constants{};
+  std::array<Value, 3> constants{};
   {
-    RootRange roots(heap, constants);
+    const RootRange roots(heap, constants.data(), constants.size());
     for (auto& constant : constants) {
-      constant = heap.AllocateString("constant");
-      ASSERT_NE(constant, nullptr);
+      constant = Value::String(heap.AllocateString("constant"));
+      ASSERT_NE(constant.AsString(), nullptr);
     }
     heap.Collect();
     EXPECT_EQ(heap.object_count(), constants.size());
-    for (const auto* constant : constants) {
-      EXPECT_EQ(constant->value(), "constant");
+    for (const auto constant : constants) {
+      EXPECT_EQ(constant.AsString()->value(), "constant");
     }
   }
   heap.Collect();
@@ -407,18 +407,18 @@ TEST(StringGcTest, RescansChangedRootBeforeSweep) {
 
 TEST(StringGcTest, RegistersNativeRootsAndAllocatesDuringSweep) {
   Heap heap;
-  std::array<StringObject*, 1> constants = {heap.AllocateString("unswept")};
+  const auto constant = Value::String(heap.AllocateString("unswept"));
   ASSERT_NE(heap.AllocateString("garbage"), nullptr);
   heap.StartCollection();
   heap.Step(1);
   ASSERT_EQ(heap.phase(), GcPhase::Sweep);
-  RootRange roots(heap, constants);
+  const RootRange roots(heap, &constant, 1);
   Value value = Value::String(heap.AllocateString("new string"));
   RootRange new_root(heap, &value, 1);
   heap.FinishCollection();
   heap.Collect();
   EXPECT_EQ(heap.object_count(), 2U);
-  EXPECT_EQ(constants.front()->value(), "unswept");
+  EXPECT_EQ(constant.AsString()->value(), "unswept");
   EXPECT_EQ(value.AsString()->value(), "new string");
 }
 
@@ -524,14 +524,16 @@ TEST_P(StringConversionTest, ExplicitConversionMatchesConsoleFormatting) {
   Heap heap;
   const auto value = GetParam();
   const std::array<Value, 1> arguments = {value};
-  const auto converted = ExecuteBuiltin(Builtin::ScalarToString, arguments, heap);
-  ASSERT_TRUE(converted.has_value());
+  const auto* converted = heap.AllocateScalarString(value);
+  ASSERT_NE(converted, nullptr);
   std::ostringstream output;
   WriteValue(output, value);
-  EXPECT_EQ(converted->AsString()->value(), output.str());
-  const auto length = ExecuteBuiltin(Builtin::ScalarTextLength, arguments, heap);
-  ASSERT_TRUE(length);
-  EXPECT_EQ(length->AsInteger(), output.str().size());
+  EXPECT_EQ(converted->value(), output.str());
+  if (value.IsInteger()) {
+    EXPECT_EQ(ScalarTextLength(value.AsInteger()), converted->value().size());
+  } else if (value.IsDouble()) {
+    EXPECT_EQ(ScalarTextLength(value.AsDouble()), converted->value().size());
+  }
   const auto joined = heap.JoinValues(arguments);
   ASSERT_TRUE(joined.has_value());
   EXPECT_EQ((*joined)->value(), output.str());

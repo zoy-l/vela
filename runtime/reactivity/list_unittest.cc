@@ -82,16 +82,11 @@ TEST_F(ReactiveListTest, IndependentIdentityRejectsArrayAccessAndKeepsVersionsAt
     EXPECT_EQ(ReactiveList::Structure(list), 0U);
     const auto observed = isolate_.reactivity().ObserveSource(list, {});
     ASSERT_TRUE(observed);
-    const auto initial = isolate_.reactivity().SourceVersion(list, {});
-    ASSERT_TRUE(initial);
-    EXPECT_EQ(initial->version, 1U);
+    EXPECT_EQ(ReactiveList::Version(list), 1U);
     ASSERT_TRUE(ReactiveList::Push(isolate_, list, Value::Integer(4)));
-    const auto advanced = isolate_.reactivity().SourceVersion(list, {});
-    ASSERT_TRUE(advanced);
-    EXPECT_EQ(advanced->version, 2U);
+    EXPECT_EQ(ReactiveList::Version(list), 2U);
     EXPECT_EQ(ReactiveList::Structure(list), 1U);
   }
-  EXPECT_EQ(isolate_.reactivity().generation(), 2U);
   ExpectValues({3, 2, 4});
 }
 
@@ -102,7 +97,7 @@ TEST_F(ReactiveListTest, EmptyOperationsRespectReadonlyAndDoNotPublishChanges) {
     ASSERT_TRUE(update);
     ASSERT_TRUE(ReactiveList::Clear(isolate_, list));
   }
-  const auto generation = isolate_.reactivity().generation();
+  const auto version = ReactiveList::Version(list);
   EXPECT_EQ(ReactiveList::Clear(isolate_, list).error(),
             ExecutionStatus::ReactiveWriteOutsideUpdate);
   {
@@ -115,7 +110,7 @@ TEST_F(ReactiveListTest, EmptyOperationsRespectReadonlyAndDoNotPublishChanges) {
     EXPECT_EQ(ReactiveList::Reserve(isolate_, list, 0).error(), ExecutionStatus::ReactiveReadOnly);
     EXPECT_EQ(ReactiveList::Clear(isolate_, list).error(), ExecutionStatus::ReactiveReadOnly);
   }
-  EXPECT_EQ(isolate_.reactivity().generation(), generation);
+  EXPECT_EQ(ReactiveList::Version(list), version);
 }
 
 TEST_F(ReactiveListTest, CloneAndArraySnapshotsNeverExposeTheMutableBacking) {
@@ -368,9 +363,6 @@ TEST_F(ReactiveListTest, UnobservedMutationsAdvanceVersionsWithoutAllocatingHist
   }
   EXPECT_EQ(heap_.allocation_statistics().count, before);
   EXPECT_EQ(ReactiveList::Version(list), 502U);
-  const auto advanced = isolate_.reactivity().SourceVersion(list, {});
-  ASSERT_TRUE(advanced);
-  EXPECT_EQ(advanced->version, 502U);
   EXPECT_EQ(*ReactiveList::Length(isolate_, list), 0U);
 }
 

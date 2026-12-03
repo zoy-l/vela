@@ -70,6 +70,10 @@ class ReactiveList final {
                                                                        HeapObject& list);
 
  private:
+  enum class End : std::uint8_t { Front, Back };
+  [[nodiscard]] static std::expected<Value, ExecutionStatus> RemoveEnd(Isolate& isolate,
+                                                                       HeapObject& list,
+                                                                       End end);
   [[nodiscard]] static std::expected<void, ExecutionStatus> EditValue(Isolate& isolate,
                                                                       HeapObject& list,
                                                                       std::uint32_t index,

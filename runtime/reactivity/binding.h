@@ -17,7 +17,6 @@ class NativeExecution;
 struct HeapObject;
 struct ReactiveBindingState;
 
-enum class ReactiveBindingKind : std::uint8_t { Value, List };
 enum class ReactiveCommit : std::uint8_t { Unchanged, Changed };
 
 struct ReactiveBindingCallbacks final {
@@ -41,11 +40,8 @@ struct ReactiveListBindingCallbacks final {
 // 句柄属于 Isolate 线程，并在 Isolate 销毁前释放；停止会撤销其所有排队工作。
 class ReactiveReadBinding final {
  public:
-  [[nodiscard]] static std::expected<ReactiveReadBinding, ExecutionStatus> Subscribe(
-      Isolate& isolate,
-      Value read,
-      ReactiveBindingCallbacks callbacks,
-      ReactiveBindingKind kind = ReactiveBindingKind::Value);
+  [[nodiscard]] static std::expected<ReactiveReadBinding, ExecutionStatus>
+  Subscribe(Isolate& isolate, Value read, ReactiveBindingCallbacks callbacks);
   [[nodiscard]] static std::expected<ReactiveReadBinding, ExecutionStatus>
   SubscribeList(Isolate& isolate, Value read, ReactiveListBindingCallbacks callbacks);
   ~ReactiveReadBinding();
@@ -62,7 +58,6 @@ class ReactiveReadBinding final {
       Isolate& isolate,
       Value read,
       ReactiveBindingCallbacks callbacks,
-      ReactiveBindingKind kind,
       ReactiveListCommit list_commit);
   explicit ReactiveReadBinding(ReactiveBindingState& state) noexcept : state_(&state) {}
   ReactiveBindingState* state_;

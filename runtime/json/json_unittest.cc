@@ -127,6 +127,27 @@ TEST(JsonRuntimeTest, QuotesAllControlBytesAndUnicodeWithoutLosingContent) {
   EXPECT_EQ(decoded->AsString()->value(), source);
 }
 
+TEST(JsonRuntimeTest, EncodeErrorEscapesKeysInNestedPaths) {
+  Isolate isolate(1);
+  const auto parsed = ParseJson(R"({"outer":[{"a\"\\\u0000":0}]})", isolate);
+  ASSERT_TRUE(parsed);
+  auto& heap = isolate.heap();
+  const RootRange root(heap, &*parsed, 1);
+  const auto outer = Heap::LoadMapValue(*parsed->AsObject(), heap.AllocateString("outer"));
+  const auto inner = heap.GetElement(*outer.AsObject(), 0);
+  ASSERT_TRUE(inner);
+  const auto entry = Heap::IterateCollection(*inner->AsObject())->Next();
+  ASSERT_TRUE(entry);
+  ASSERT_TRUE(*entry);
+  ASSERT_TRUE(heap.StoreMapValue(*inner->AsObject(), (**entry).key,
+                                 Value::Double(std::numeric_limits<double>::infinity())));
+  JsonEncoder encoder(isolate, *parsed);
+  const auto result = encoder.Advance();
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().status, ExecutionStatus::JsonEncodeError);
+  EXPECT_EQ(result.error().message, R"(non-finite JSON number at $.outer[0]["a\"\\\u0000"])");
+}
+
 TEST(JsonRuntimeTest, EncodesIntegerRecordsWithExactBytesAndCodePointLength) {
   constexpr auto kValues = std::to_array({
       std::numeric_limits<std::int64_t>::min(),

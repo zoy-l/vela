@@ -76,6 +76,7 @@ class ReactiveListSubscription final {
   ReactiveListSubscription(const ReactiveListSubscription&) = delete;
   ReactiveListSubscription& operator=(const ReactiveListSubscription&) = delete;
   ReactiveListSubscription& operator=(ReactiveListSubscription&&) = delete;
+  [[nodiscard]] bool IsObserving(const HeapObject& list) const noexcept;
   [[nodiscard]] std::expected<std::optional<ReactiveListDelivery>, ExecutionStatus> Next();
   [[nodiscard]] std::expected<void, ExecutionStatus> Acknowledge(std::uint64_t version) noexcept;
   void Dispose() noexcept;

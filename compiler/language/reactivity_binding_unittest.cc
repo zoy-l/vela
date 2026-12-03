@@ -386,9 +386,9 @@ func readCount(): int { return reads; }
   ASSERT_TRUE(binding);
   EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
   test::ExpectInteger(*program.instance, kAnswer, "untracked");
-  const auto generation = isolate.reactivity().generation();
+  const auto epoch = isolate.reactivity().validation_epoch();
   ASSERT_TRUE(binding->Rebind(scope, *read));
-  EXPECT_EQ(isolate.reactivity().generation(), generation + 1);
+  EXPECT_EQ(isolate.reactivity().validation_epoch(), epoch + 1);
   EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
   const auto alternate = Entry<Read()>::Bind(*program.instance, "alternate");
   ASSERT_TRUE(alternate);

@@ -88,7 +88,6 @@ inline constexpr std::string_view kNativeResumeOutcomeSymbol = "vela_native_v1_r
 inline constexpr std::string_view kNativeResumeReturnSymbol = "vela_native_v1_resume_return";
 inline constexpr std::string_view kNativeResuspendSymbol = "vela_native_v1_resuspend";
 inline constexpr std::string_view kNativeRethrowSymbol = "vela_native_v1_rethrow";
-inline constexpr std::string_view kNativeRootsEnterSymbol = "vela_native_v1_roots_enter";
 inline constexpr std::string_view kNativeRootsAttachSymbol = "vela_native_v1_roots_attach";
 inline constexpr std::string_view kNativeRootsExitSymbol = "vela_native_v1_roots_exit";
 inline constexpr std::string_view kNativeReleaseHostHandlesSymbol =

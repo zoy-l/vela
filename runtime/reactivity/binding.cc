@@ -27,12 +27,10 @@ using reactive_internal::Store;
 ReactiveBindingState::ReactiveBindingState(Isolate& owner,
                                            Value retained,
                                            ReactiveBindingCallbacks actions,
-                                           ReactiveBindingKind binding_kind,
                                            ReactiveListCommit apply_list)
     : isolate(&owner),
       subscription(retained),
       callbacks(std::move(actions)),
-      kind(binding_kind),
       list_commit(std::move(apply_list)) {
   root.Attach(owner.heap(), &subscription, 1);
 }
@@ -61,12 +59,9 @@ const ClassLayout& ReactiveContext::binding_layout() {
   return *binding_layout_;
 }
 
-std::expected<ReactiveReadBinding, ExecutionStatus> ReactiveReadBinding::Subscribe(
-    Isolate& isolate,
-    Value read,
-    ReactiveBindingCallbacks callbacks,
-    ReactiveBindingKind kind) {
-  return Create(isolate, read, std::move(callbacks), kind, {});
+std::expected<ReactiveReadBinding, ExecutionStatus>
+ReactiveReadBinding::Subscribe(Isolate& isolate, Value read, ReactiveBindingCallbacks callbacks) {
+  return Create(isolate, read, std::move(callbacks), {});
 }
 
 std::expected<ReactiveReadBinding, ExecutionStatus> ReactiveReadBinding::SubscribeList(
@@ -80,14 +75,13 @@ std::expected<ReactiveReadBinding, ExecutionStatus> ReactiveReadBinding::Subscri
                     .effect = std::move(callbacks.effect),
                     .cleanup = std::move(callbacks.cleanup),
                 },
-                ReactiveBindingKind::List, std::move(commit));
+                std::move(commit));
 }
 
 std::expected<ReactiveReadBinding, ExecutionStatus> ReactiveReadBinding::Create(
     Isolate& isolate,
     Value read,
     ReactiveBindingCallbacks callbacks,
-    ReactiveBindingKind kind,
     ReactiveListCommit list_commit) {
   const auto* callable = read.AsObjectOrNull();
   const auto* layout = callable == nullptr ? nullptr : Heap::ClassOf(*callable);
@@ -130,7 +124,7 @@ std::expected<ReactiveReadBinding, ExecutionStatus> ReactiveReadBinding::Create(
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
   auto* state = std::construct_at(static_cast<ReactiveBindingState*>(memory), isolate, retained[1],
-                                  std::move(callbacks), kind, std::move(list_commit));
+                                  std::move(callbacks), std::move(list_commit));
   const auto activated = (*graph)->ActivateBinding(*computation, *subscription, *state);
   if (!activated) {
     state->Release();

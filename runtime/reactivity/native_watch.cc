@@ -3,11 +3,10 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
-
-#include <absl/cleanup/cleanup.h>
 
 #include "base/execution_status.h"
 #include "base/reactivity.h"
@@ -28,9 +27,9 @@
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/native_computed.h"
 #include "runtime/reactivity/storage.h"
-#include "runtime/reactivity/value_comparison.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
+#include "runtime/value/value_operations.h"
 
 namespace vela::runtime {
 
@@ -55,6 +54,28 @@ class ReactiveWaveExecution final {
     NativeExecution execution;
   };
   std::optional<Borrow> current_;
+};
+
+class ReactiveGraph::RunOverride final {
+ public:
+  RunOverride(FutureScheduler& scheduler, std::shared_ptr<FutureTaskRun> run) noexcept
+      : scheduler_(&scheduler),
+        run_(std::move(run)),
+        previous_(std::exchange(scheduler.run_, run_)) {}
+  ~RunOverride() {
+    if (scheduler_->run_ == run_ && (previous_ == nullptr || !previous_->closed)) {
+      scheduler_->run_ = std::move(previous_);
+    }
+  }
+  RunOverride(const RunOverride&) = delete;
+  RunOverride& operator=(const RunOverride&) = delete;
+  RunOverride(RunOverride&&) = delete;
+  RunOverride& operator=(RunOverride&&) = delete;
+
+ private:
+  FutureScheduler* scheduler_;
+  std::shared_ptr<FutureTaskRun> run_;
+  std::shared_ptr<FutureTaskRun> previous_;
 };
 
 namespace {
@@ -92,6 +113,15 @@ void ReportFailure(NativeExecution& execution, ExecutionStatus status) {
   CompleteFutureError(isolate, failure, execution.ExceptionPayload(),
                       execution.FailureDiagnostic(status));
   std::ignore = execution.TakeException();
+}
+
+void ReportBlockedFailure(NativeExecution& execution,
+                          ExecutionStatus status,
+                          ExecutionStatus& blocked_status) {
+  if (status == ExecutionStatus::OutOfMemory && blocked_status != status) {
+    blocked_status = status;
+    ReportFailure(execution, status);
+  }
 }
 
 }  // namespace
@@ -166,14 +196,8 @@ void ReactiveGraph::ResumePending() noexcept {
 ExecutionStatus ReactiveGraph::PrepareWatcher(ReactiveObserver& node,
                                               ReactiveWaveExecution& wave_execution) {
   auto& scheduler = isolate_->scheduler();
-  const auto run = node.run.lock();
-  auto previous_run = std::exchange(scheduler.run_, run);
-  const absl::Cleanup restore_run = [&] {
-    if (scheduler.run_ == run && (previous_run == nullptr || !previous_run->closed)) {
-      scheduler.run_ = std::move(previous_run);
-    }
-  };
-  const ExecutionContextScope origin(isolate_->scheduler(), node.context);
+  const RunOverride run(scheduler, node.run.lock());
+  const ExecutionContextScope origin(scheduler, node.context);
   const auto function = Read(*node.computation, CellField::Function);
   auto& execution = wave_execution.Bind(*Heap::NativeEnvironment(*function.AsObject()));
   const auto value = ReadComputed(execution, *node.computation);
@@ -182,31 +206,26 @@ ExecutionStatus ReactiveGraph::PrepareWatcher(ReactiveObserver& node,
   }
   auto& heap = isolate_->heap();
   auto& subscription = *node.subscription;
-  const auto version = isolate_->reactivity().SourceVersion(*node.computation, {});
-  if (!version) {
-    return ExecutionStatus::NativeFailure;
-  }
-  node.prepared_version = version->version;
   if (value) {
     Store(heap, subscription, WatchField::Candidate, *value);
     Store(heap, subscription, WatchField::Failure, Value::Null());
-    node.changed = !IsSameReactiveValue(*value, Read(subscription, WatchField::Baseline)) ||
-                   (node.binding != nullptr &&
-                    (!node.binding->initialized ||
-                     (node.binding->kind == ReactiveBindingKind::List && node.binding->dirty)));
+    node.changed =
+        !IsSameReactiveValue(*value, Read(subscription, WatchField::Baseline)) ||
+        (node.binding != nullptr &&
+         (!node.binding->initialized || (node.binding->list_commit && node.binding->dirty)));
     node.prepared_status = ExecutionStatus::Returned;
     node.blocked_status = ExecutionStatus::Returned;
+    if (node.binding != nullptr && node.changed) {
+      node.prepared_version = reactive_internal::ComputationSource(*node.computation).stamp.version;
+    }
     return ExecutionStatus::Returned;
   }
   const auto status = value.error();
-  if (status == ExecutionStatus::OutOfMemory || status == ExecutionStatus::ExecutionStopped ||
-      status == ExecutionStatus::ExecutionTimedOut) {
-    if (status == ExecutionStatus::OutOfMemory && node.blocked_status != status) {
-      node.blocked_status = status;
-      ReportFailure(execution, status);
-    }
+  if (IsUncacheableReactiveFailure(status)) {
+    ReportBlockedFailure(execution, status, node.blocked_status);
     return status;
   }
+  node.prepared_version = reactive_internal::ComputationSource(*node.computation).stamp.version;
   node.prepared_status = status;
   node.changed = false;
   Store(heap, subscription, WatchField::Failure, execution.TakeException());
@@ -214,19 +233,13 @@ ExecutionStatus ReactiveGraph::PrepareWatcher(ReactiveObserver& node,
 }
 
 void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution& wave_execution) {
-  if (node.prepared_status == ExecutionStatus::Returned && !node.changed &&
-      node.binding == nullptr) {
+  if (node.prepared_status == ExecutionStatus::Returned &&
+      (node.binding == nullptr ? !node.changed : !node.binding->effect_pending)) {
     return;
   }
   auto& scheduler = isolate_->scheduler();
-  const auto run = node.run.lock();
-  auto previous_run = std::exchange(scheduler.run_, run);
-  const absl::Cleanup restore_run = [&] {
-    if (scheduler.run_ == run && (previous_run == nullptr || !previous_run->closed)) {
-      scheduler.run_ = std::move(previous_run);
-    }
-  };
-  const ExecutionContextScope origin(isolate_->scheduler(), node.context);
+  const RunOverride run(scheduler, node.run.lock());
+  const ExecutionContextScope origin(scheduler, node.context);
   auto& subscription = *node.subscription;
   const auto callback = Read(subscription, WatchField::Callback);
   const auto callable =
@@ -312,13 +325,7 @@ ExecutionStatus ReactiveGraph::CommitBinding(ReactiveObserver& node,
     return ExecutionStatus::Returned;
   }
   auto& scheduler = isolate_->scheduler();
-  const auto run = node.run.lock();
-  auto previous_run = std::exchange(scheduler.run_, run);
-  const absl::Cleanup restore_run = [&] {
-    if (scheduler.run_ == run && (previous_run == nullptr || !previous_run->closed)) {
-      scheduler.run_ = std::move(previous_run);
-    }
-  };
+  const RunOverride run(scheduler, node.run.lock());
   const ExecutionContextScope origin(scheduler, node.context);
   const auto value = Read(*node.subscription, WatchField::Candidate);
   const auto function = Read(*node.computation, CellField::Function);
@@ -330,12 +337,8 @@ ExecutionStatus ReactiveGraph::CommitBinding(ReactiveObserver& node,
   }
   if (!committed) {
     const auto status = committed.error();
-    if (status == ExecutionStatus::OutOfMemory || status == ExecutionStatus::ExecutionStopped ||
-        status == ExecutionStatus::ExecutionTimedOut) {
-      if (status == ExecutionStatus::OutOfMemory && state->blocked_status != status) {
-        state->blocked_status = status;
-        ReportFailure(execution, status);
-      }
+    if (IsUncacheableReactiveFailure(status)) {
+      ReportBlockedFailure(execution, status, state->blocked_status);
       return status;
     }
     node.prepared_status = status;
@@ -358,23 +361,19 @@ std::expected<ReactiveCommit, ExecutionStatus> ReactiveGraph::CommitListBinding(
     const auto committed = state.list_commit(execution, std::nullopt);
     if (committed && state.active) {
       state.list_subscription.reset();
-      state.list_owner = nullptr;
     }
     return committed;
   }
   auto& list = *value.AsObject();
-  if (state.list_owner != &list) {
+  auto& binding = state.list_subscription;
+  if (!binding || !binding->IsObserving(list)) {
     auto subscribed = ReactiveListSubscription::Subscribe(*isolate_, list);
     if (!subscribed) {
       return std::unexpected(subscribed.error());
     }
-    state.list_subscription.emplace(std::move(*subscribed));
-    state.list_owner = &list;
+    binding.emplace(std::move(*subscribed));
   }
-  if (!state.list_subscription) {
-    return std::unexpected(ExecutionStatus::NativeFailure);
-  }
-  auto& subscription = *state.list_subscription;
+  auto& subscription = *binding;
   while (state.active) {
     const auto next = subscription.Next();
     if (!next) {
@@ -443,14 +442,10 @@ void ReactiveGraph::DeliverCleanup() {
     }
     state.retired_next = nullptr;
     auto& scheduler = isolate_->scheduler();
-    const auto run = state.run.lock();
-    auto previous_run = std::exchange(scheduler.run_, run);
     {
+      const RunOverride run(scheduler, state.run.lock());
       const ExecutionContextScope origin(scheduler, state.context);
       state.callbacks.cleanup();
-    }
-    if (scheduler.run_ == run && (previous_run == nullptr || !previous_run->closed)) {
-      scheduler.run_ = std::move(previous_run);
     }
     state.Release();
   }

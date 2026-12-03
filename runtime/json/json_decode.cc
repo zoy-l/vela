@@ -57,8 +57,6 @@ void* Reallocate(void* context, void* pointer, std::size_t old_size, std::size_t
   return replacement;
 }
 
-}  // namespace
-
 std::expected<Value, JsonRuntimeError> ReadJSONNumber(std::string_view token) {
   if (token.find_first_of(".eE") == std::string_view::npos) {
     std::int64_t integer = 0;
@@ -85,8 +83,6 @@ std::expected<Value, JsonRuntimeError> ReadJSONNumber(std::string_view token) {
   }
   return Value::Double(number);
 }
-
-namespace {
 
 struct DecodeFrame final {
   DecodeFrame(Heap& heap, DecodeFrame* parent, yyjson_val* node, Value value) {

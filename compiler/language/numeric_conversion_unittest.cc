@@ -1,3 +1,4 @@
+#include <cmath>
 #include <string_view>
 
 #include "base/execution_status.h"
@@ -20,7 +21,11 @@ func main(): bool {
          minimum.toInt().toDouble() == minimum &&
          42.toInt() == 42 && 42.toDouble() == 42.0 &&
          positive.toDouble() == positive && (-0.0).toInt() == 0 &&
-         32767.toDouble() == 32767.0;
+         32767.toDouble() == 32767.0 &&
+         9007199254740993.toDouble() == 9007199254740992.0 &&
+         (-0.75).toInt() == 0 && 0.75.toInt() == 0 &&
+         (-5e-324).toInt() == 0 &&
+         9223372036854774784.0.toInt() == 9223372036854774784;
 }
 )";
   runtime::Isolate isolate(1);
@@ -32,6 +37,18 @@ func main(): bool {
   ASSERT_TRUE(result.value.IsBoolean());
   EXPECT_TRUE(result.value.AsBoolean());
   EXPECT_EQ(isolate.heap().allocated_bytes(), before);
+}
+
+TEST(NumericConversionTest, PreservesNegativeZeroWhenConvertingToDouble) {
+  runtime::Isolate isolate;
+  const auto entry =
+      test::CompileCleanSource("func main(): double { return (-0.0).toDouble(); }", isolate);
+  ASSERT_TRUE(entry) << entry.error();
+  const auto result = test::Execute(**entry);
+  ASSERT_TRUE(result.Succeeded());
+  ASSERT_TRUE(result.value.IsDouble());
+  EXPECT_EQ(result.value.AsDouble(), 0.0);
+  EXPECT_TRUE(std::signbit(result.value.AsDouble()));
 }
 
 class InvalidNumericConversionTest : public testing::TestWithParam<std::string_view> {};

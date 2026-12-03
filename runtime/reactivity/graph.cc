@@ -8,7 +8,6 @@
 #include <optional>
 #include <utility>
 
-#include "base/declaration.h"
 #include "base/execution_status.h"
 #include "base/reactivity.h"
 #include "runtime/heap/intrusive_link_internal.h"
@@ -189,8 +188,7 @@ std::expected<void, ExecutionStatus> ReactiveGraph::ActivateBinding(HeapObject& 
 
 bool ReactiveGraph::ObservesList(const HeapObject& computation) noexcept {
   const auto* node = Observer(computation);
-  return node != nullptr && node->binding != nullptr &&
-         node->binding->kind == ReactiveBindingKind::List;
+  return node != nullptr && node->binding != nullptr && node->binding->list_commit;
 }
 
 std::expected<void, ExecutionStatus> ReactiveGraph::PrepareDependencies(HeapObject& computation,
@@ -233,12 +231,6 @@ void ReactiveGraph::RemoveEdge(ReactiveEdge& edge) noexcept {
   if (upstream != nullptr && (ComputationSource(*upstream->computation).subscribers == nullptr ||
                               upstream->cycle_possible)) {
     ScheduleReconciliation(*upstream);
-  }
-}
-
-void ReactiveGraph::ForgetDependency(HeapObject& record) noexcept {
-  if (auto* edge = Dependency(record).active_edge) {
-    RemoveEdge(*edge);
   }
 }
 
@@ -460,8 +452,8 @@ void ReactiveGraph::Queue(ReactiveObserver& node) noexcept {
   }
 }
 
-void ReactiveGraph::Invalidate(const HeapObject& source, DeclarationId declaration) noexcept {
-  if (observers_ == nullptr) {
+void ReactiveGraph::Invalidate(ReactiveEdge* subscribers) noexcept {
+  if (subscribers == nullptr) {
     return;
   }
   ReactiveObserver* work = nullptr;
@@ -481,8 +473,7 @@ void ReactiveGraph::Invalidate(const HeapObject& source, DeclarationId declarati
       }
     }
   };
-  auto& sources = *isolate_->reactivity().sources_;
-  append(sources.Subscribers(source, declaration), ReactiveInvalidation::Dirty);
+  append(subscribers, ReactiveInvalidation::Dirty);
   while (work != nullptr) {
     auto& current = *work;
     work = current.work_next;
@@ -543,7 +534,6 @@ void ReactiveGraph::Rebind(HeapObject& subscription, Value read) noexcept {
   auto& context = isolate_->reactivity();
   Store(isolate_->heap(), computation, CellField::Function, read);
   Store(isolate_->heap(), computation, CellField::Status, Value::Null());
-  ++context.generation_;
   ++context.validation_epoch_;
   node.binding->dirty = true;
   Queue(node);
@@ -595,7 +585,6 @@ void ReactiveGraph::RetireBinding(ReactiveBindingState& state) noexcept {
   state.subscription = Value::Null();
   // 自动取消只释放托管输入；宿主句柄仍阻止销毁所属 Isolate，直到显式 Dispose/析构。
   state.list_subscription.reset();
-  state.list_owner = nullptr;
   if (shutting_down_ || !state.callbacks.cleanup) {
     state.Release();
     return;

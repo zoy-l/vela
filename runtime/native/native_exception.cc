@@ -117,8 +117,7 @@ ExecutionStatus NativeExecution::RestoreHostError(vela::Error error) {
     AbortWithOutOfMemory();
     return ExecutionStatus::OutOfMemory;
   }
-  auto* exception =
-      isolate().heap().AllocateException(*payload.AsObject(), status, diagnostic->message);
+  auto* exception = isolate().heap().AllocateException(*payload.AsObject(), status);
   if (exception == nullptr) {
     AbortWithOutOfMemory();
     return ExecutionStatus::OutOfMemory;
@@ -137,7 +136,7 @@ ExecutionStatus NativeExecution::CreateException(Value payload,
     exception_allocation_failed_ = true;
     return ExecutionStatus::OutOfMemory;
   }
-  auto* exception = isolate().heap().AllocateException(*payload.AsObject(), status, message);
+  auto* exception = isolate().heap().AllocateException(*payload.AsObject(), status);
   if (exception == nullptr) {
     exception_allocation_failed_ = true;
     return ExecutionStatus::OutOfMemory;

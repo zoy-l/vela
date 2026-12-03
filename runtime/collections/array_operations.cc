@@ -35,12 +35,14 @@ namespace {
 template <class Values, class Projection>
 bool IncludesObjects(const Values& values, const HeapObject& target, Projection project) {
   const auto* layout = Heap::ClassOf(target);
-  if (layout == nullptr || (!layout->HasReflectionIdentity() && !layout->IsEnum())) {
+  if (layout == nullptr ||
+      (!layout->HasReflectionIdentity() && !layout->IsEnum() && !layout->IsStruct())) {
     return std::ranges::find(values, &target, project) != values.end();
   }
   return std::ranges::any_of(values, [&](const auto& element) {
     const auto* value = project(element);
-    return value != nullptr && IsEqualObject(*value, target);
+    return value != nullptr &&
+           internal::IsEqualObject(*value, target, internal::ValueEquality::SameValueZero);
   });
 }
 
@@ -250,9 +252,7 @@ std::expected<Value, ExecutionStatus> SortByDefault(HeapObject& array, Heap& hea
     return std::unexpected(ExecutionStatus::TypeError);
   }
   const auto& type = layout->element;
-  if (type.nominal != nullptr ||
-      (!type.IsDynamic() && type.kind != ValueKind::Integer && type.kind != ValueKind::Double &&
-       type.kind != ValueKind::Boolean && type.kind != ValueKind::String)) {
+  if (!CanFormatArrayElement(type)) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
   const auto count = static_cast<std::size_t>(*Heap::ArrayLength(array));
@@ -271,7 +271,9 @@ std::expected<Value, ExecutionStatus> SortByDefault(HeapObject& array, Heap& hea
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
   const auto entries = storage.values();
-  NativeBuffer<char> characters(heap, count * kScalarTextCapacity);
+  const auto text_capacity =
+      type.kind == ValueKind::String && !type.IsDynamic() ? 0 : count * kScalarTextCapacity;
+  NativeBuffer<char> characters(heap, text_capacity);
   if (!characters.IsAllocated()) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
@@ -287,7 +289,7 @@ std::expected<Value, ExecutionStatus> SortByDefault(HeapObject& array, Heap& hea
     entry.position = index;
     const auto formatted = FormatArrayValue(value, buffer);
     entry.length = static_cast<std::uint32_t>(formatted.size());
-    if (value.IsString()) {
+    if (value.IsString() || value.IsNull()) {
       entry.data = formatted.data();
     } else {
       const auto output = text.subspan(text_bytes, formatted.size());

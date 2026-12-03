@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "runtime/strings/string.h"
+#include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
@@ -84,6 +85,12 @@ std::span<char> WriteArrayNumberDigits(std::span<const char> digits,
 
 }  // namespace
 
+bool CanFormatArrayElement(const TypeConstraint& type) noexcept {
+  return type.nominal == nullptr &&
+         (type.IsDynamic() || type.kind == ValueKind::Integer || type.kind == ValueKind::Double ||
+          type.kind == ValueKind::Boolean || type.kind == ValueKind::String);
+}
+
 std::string_view FormatArrayValue(Value value, std::span<char, kScalarTextCapacity> buffer) {
   if (value.IsString()) {
     return value.AsString()->value();
@@ -142,11 +149,6 @@ std::string_view FormatScalar(Value value, std::span<char, kScalarTextCapacity> 
   }
   return value.IsInteger() ? FormatNumber(value.AsInteger(), buffer)
                            : FormatNumber(value.AsDouble(), buffer);
-}
-
-std::size_t ScalarTextLength(Value value) {
-  std::array<char, kScalarTextCapacity> buffer{};
-  return FormatScalar(value, buffer).size();
 }
 
 std::size_t ScalarTextLength(std::int64_t value) {

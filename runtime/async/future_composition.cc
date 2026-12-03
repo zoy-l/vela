@@ -225,6 +225,17 @@ void CompleteCallback(const FutureContinuation& context, Future& source) {
                            retained);
 }
 
+std::expected<std::chrono::milliseconds, ExecutionStatus> ReadDelay(Value value) {
+  if (!value.IsInteger()) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  const auto delay = std::chrono::milliseconds(value.AsInteger());
+  if (!FutureScheduler::CanSchedule(delay)) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  return delay;
+}
+
 OperationResult ScheduleTimeout(const Continuation& context,
                                 const FutureCall& call,
                                 const FutureCallbacks& callbacks) {
@@ -236,10 +247,9 @@ OperationResult ScheduleTimeout(const Continuation& context,
   const auto& references = context->references;
   auto& heap = isolate->heap();
   auto& scheduler = isolate->scheduler();
-  const auto delay = call.At(1);
-  if (!delay.IsInteger() ||
-      !FutureScheduler::CanSchedule(std::chrono::milliseconds(delay.AsInteger()))) {
-    return std::unexpected(ExecutionStatus::TypeError);
+  const auto delay = ReadDelay(call.At(1));
+  if (!delay) {
+    return std::unexpected(delay.error());
   }
   const auto timeout_type = *runtime_type;
   const auto* timeout_layout = timeout_type.nominal->fixed_layout();
@@ -255,8 +265,7 @@ OperationResult ScheduleTimeout(const Continuation& context,
   auto won = std::make_shared<bool>(false);
   auto roots = std::make_shared<RootedValues>(heap, references);
   auto timer = scheduler.After(
-      std::chrono::milliseconds(delay.AsInteger()),
-      [context, callback = std::move(replacement), won, roots, timeout_layout] {
+      *delay, [context, callback = std::move(replacement), won, roots, timeout_layout] {
         if (std::exchange(*won, true)) {
           return;
         }
@@ -369,17 +378,15 @@ std::expected<Value, ExecutionStatus> ExecuteComputation(Isolate& isolate,
                                                          const FutureCall& call,
                                                          const FutureCallbacks& callbacks) {
   const auto operation = call.operation;
-  const auto argument = [&call](std::size_t index) { return call.At(index); };
   auto& heap = isolate.heap();
   auto& scheduler = isolate.scheduler();
-  const auto first = argument(0);
   const auto delayed = operation == AsyncOperation::Delayed;
 
-  if (delayed && (!first.IsInteger() ||
-                  !FutureScheduler::CanSchedule(std::chrono::milliseconds(first.AsInteger())))) {
-    return std::unexpected(ExecutionStatus::TypeError);
+  const auto delay = delayed ? ReadDelay(call.At(0)) : std::chrono::milliseconds::zero();
+  if (!delay) {
+    return std::unexpected(delay.error());
   }
-  const auto callable = argument(delayed ? 1 : 0);
+  const auto callable = call.At(delayed ? 1 : 0);
   auto callback = ResolveCallback(callbacks, callable, 0, 0);
   if (!callback) {
     return std::unexpected(callback.error());
@@ -401,8 +408,7 @@ std::expected<Value, ExecutionStatus> ExecuteComputation(Isolate& isolate,
   if (operation == AsyncOperation::Microtask) {
     scheduler.PostMicrotask(std::move(action));
   } else {
-    static_cast<void>(
-        scheduler.After(std::chrono::milliseconds(first.AsInteger()), std::move(action)));
+    static_cast<void>(scheduler.After(*delay, std::move(action)));
   }
   return Value::Object(object);
 }
@@ -411,10 +417,9 @@ std::expected<Value, ExecutionStatus> ExecuteAggregation(Isolate& isolate,
                                                          const FutureCall& call,
                                                          const FutureCallbacks& callbacks) {
   const auto operation = call.operation;
-  const auto argument = [&call](std::size_t index) { return call.At(index); };
   auto& heap = isolate.heap();
   auto& scheduler = isolate.scheduler();
-  const auto first = argument(0);
+  const auto first = call.At(0);
 
   const auto length = first.IsObject() ? Heap::ArrayLength(*first.AsObject())
                                        : std::unexpected(ArrayAccessError::NotArray);
@@ -426,17 +431,17 @@ std::expected<Value, ExecutionStatus> ExecuteAggregation(Isolate& isolate,
     if (!value) {
       return std::unexpected(ExecutionStatus::OutOfMemory);
     }
-    if (!value->IsObject() || Heap::GetFuture(*value->AsObject()) == nullptr) {
+    if (AsFuture(*value) == nullptr) {
       return std::unexpected(ExecutionStatus::TypeError);
     }
   }
   const auto* layout = call.wait_layout;
   std::optional<FutureCallback> cleanup_callback;
   if (operation == AsyncOperation::Wait) {
-    if (!argument(1).IsBoolean()) {
+    if (!call.At(1).IsBoolean()) {
       return std::unexpected(ExecutionStatus::TypeError);
     }
-    const auto cleanup = argument(2);
+    const auto cleanup = call.At(2);
     if (!cleanup.IsNull()) {
       const auto arity = layout != nullptr ? 1U : 0U;
       auto resolved = ResolveCallback(callbacks, cleanup, arity, arity);
@@ -473,10 +478,9 @@ std::expected<Value, ExecutionStatus> ExecuteComposition(Isolate& isolate,
                                                          const FutureCallbacks& callbacks) {
   const auto operation = call.operation;
   const auto arguments = call.values;
-  const auto argument = [&call](std::size_t index) { return call.At(index); };
   auto& heap = isolate.heap();
   auto& scheduler = isolate.scheduler();
-  const auto first = argument(0);
+  const auto first = call.At(0);
   auto* source = AsFuture(first);
   if (source == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
@@ -489,7 +493,7 @@ std::expected<Value, ExecutionStatus> ExecuteComposition(Isolate& isolate,
   const auto receiver_type = Heap::TypeOf(first);
   const TypeSignature* result_type = receiver_type.signature;
   if (operation == AsyncOperation::Then) {
-    const auto callback = Heap::TypeOf(argument(1));
+    const auto callback = Heap::TypeOf(call.At(1));
     if (!callback.callable || callback.signature == nullptr) {
       return std::unexpected(ExecutionStatus::TypeError);
     }

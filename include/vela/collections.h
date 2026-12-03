@@ -134,7 +134,7 @@ template <class T>
 std::int64_t Local<T>::Capacity() const noexcept
   requires internal::ArrayType<T>::kIsArray
 {
-  return internal::HostArrayCapacity(internal::HandleAccess::Read(*this));
+  return *runtime::Heap::ArrayCapacity(*internal::HandleAccess::Read(*this).AsObject());
 }
 
 template <class T>

@@ -61,7 +61,6 @@ std::shared_ptr<const NativeFunction> Isolate::FindNative(std::string_view name)
 Isolate::Isolate(std::size_t gc_threshold, GcScheduling scheduling) noexcept
     : dynamic_array_layout_(
           CreateArrayLayout({.element = {.category = TypeConstraint::Category::Dynamic}})),
-      string_array_layout_(CreateArrayLayout({.element = {.kind = ValueKind::String}})),
       dynamic_map_layout_(CreateCollectionLayout({
           .keys = {.element = {.kind = ValueKind::String}},
           .values = *dynamic_array_layout_,
@@ -172,7 +171,6 @@ ClassLayout* Isolate::CreateClassLayout(std::uint32_t field_count,
     // 名义身份由本 Isolate 创建；仅在它的第一个固定布局建立时绑定分配描述。
     nominal->fixed_layout_ = result;
   }
-  result->callable_type_ = options.callable_type;
   class_layouts_.push_back(std::move(layout));
   return result;
 }

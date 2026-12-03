@@ -1,5 +1,4 @@
 #include "runtime/library/builtins.h"
-#include "runtime/library/numeric_parse.h"
 
 #include <array>
 #include <cstddef>
@@ -20,20 +19,12 @@
 #include "runtime/strings/string_byte_operations.h"
 #include "runtime/strings/unicode_operations.h"
 #include "runtime/value/value.h"
-#include "runtime/value/value_io.h"
 #include "runtime/value/value_operations.h"
 
 namespace vela::runtime {
 namespace {
 
 using Result = std::expected<Value, ExecutionStatus>;
-
-Result ScalarToString(Value value, Heap& heap) {
-  if (!value.IsInteger() && !value.IsDouble() && !value.IsBoolean()) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  return AllocatedValue(heap.AllocateScalarString(value));
-}
 
 Result ArrayJoin(std::span<const Value> arguments, Heap& heap) {
   const auto array = arguments[0];
@@ -54,9 +45,7 @@ Result AppendCodePoint(HeapObject& builder, Value value, Heap& heap) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
   const auto point = value.AsInteger();
-  if (point < 0 || std::cmp_greater(point, kUnicodeMaximum) ||
-      (std::cmp_greater_equal(point, kHighSurrogateFirst) &&
-       std::cmp_less_equal(point, kLowSurrogateLast))) {
+  if (point < 0 || !IsUnicodeScalar(static_cast<std::uint64_t>(point))) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
   constexpr std::size_t kMaximumUtf8Width = 4;
@@ -176,27 +165,6 @@ std::expected<std::int64_t, ExecutionStatus> Find(std::string_view text_view,
   return -1;
 }
 
-Result ConvertNumber(Builtin builtin, Value value) {
-  if (!value.IsInteger() && !value.IsDouble()) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  if (builtin == Builtin::NumericToDouble) {
-    return value.IsDouble() ? value : Value::Double(static_cast<double>(value.AsInteger()));
-  }
-  if (value.IsInteger()) {
-    return value;
-  }
-  const auto number = value.AsDouble();
-  // int64 上界转为 double 会舍入到 2^63，因此用精确的半开范围检查后再转换。
-  // 边界附近的 binary64 值都是整数；转换本身向零截断，不需要额外的 trunc 调用。
-  constexpr double kIntegerLower = -0x1p63;
-  constexpr double kIntegerUpper = 0x1p63;
-  if (number >= kIntegerLower && number < kIntegerUpper) {
-    return Value::Integer(static_cast<std::int64_t>(number));
-  }
-  return std::unexpected(ExecutionStatus::InvalidNumericConversion);
-}
-
 }  // namespace
 
 Result ExecuteBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& heap) {
@@ -207,14 +175,6 @@ Result ExecuteBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& h
     case Builtin::StringByteOffsetAt:
     case Builtin::StringTrim:
       return ExecuteStringByteBuiltin(builtin, arguments, heap);
-    case Builtin::NumericToInt:
-    case Builtin::NumericToDouble:
-      return ConvertNumber(builtin, arguments.front());
-    case Builtin::IntParse:
-    case Builtin::IntTryParse:
-    case Builtin::DoubleParse:
-    case Builtin::DoubleTryParse:
-      return ExecuteNumericParse(builtin, arguments);
     case Builtin::StringToLowerCase:
     case Builtin::StringToUpperCase: {
       const auto source = arguments.front();
@@ -262,15 +222,6 @@ Result ExecuteBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& h
     case Builtin::StringGraphemeLength:
     case Builtin::StringGraphemeSlice:
       return ExecuteUnicodeBuiltin(builtin, arguments, heap);
-    case Builtin::ScalarToString:
-      return ScalarToString(arguments.front(), heap);
-    case Builtin::ScalarTextLength: {
-      const auto value = arguments.front();
-      if (!value.IsInteger() && !value.IsDouble() && !value.IsBoolean()) {
-        return std::unexpected(ExecutionStatus::TypeError);
-      }
-      return Value::Integer(static_cast<std::int64_t>(ScalarTextLength(value)));
-    }
     case Builtin::ArrayJoin:
       return ArrayJoin(arguments, heap);
     case Builtin::NewMutableString:
@@ -286,10 +237,6 @@ Result ExecuteBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& h
   }
   const auto& string = *arguments.front().AsString();
   const auto text = string.value();
-  if (builtin == Builtin::StringLength || builtin == Builtin::StringByteLength) {
-    return Value::Integer(static_cast<std::int64_t>(
-        builtin == Builtin::StringLength ? string.length() : text.size()));
-  }
   if (builtin == Builtin::StringIndex || builtin == Builtin::StringSlice ||
       builtin == Builtin::StringCodePointAt) {
     return Slice(builtin, string, arguments, heap);

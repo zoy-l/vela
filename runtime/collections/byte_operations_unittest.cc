@@ -17,6 +17,7 @@
 #include "base/byte_access.h"
 #include "base/execution_status.h"
 #include "runtime/collections/byte_operations.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -104,9 +105,12 @@ TEST_F(ByteOperationsTest, CopiesOnlyValidatedIntArraysAndDoesNotShareStorage) {
   ASSERT_TRUE(heap().SetElement(array, 2, Value::Integer(256)));
   EXPECT_EQ(Call(Builtin::ByteArrayFrom, {roots().at(2)}),
             std::unexpected(ExecutionStatus::InvalidNumericConversion));
+  const auto& range = internal::ArrayBuffer(array).integer_range;
+  EXPECT_EQ(range, internal::IntegerArrayRange::Nonnegative31);
   ASSERT_TRUE(heap().SetElement(array, 2, Value::Integer(0)));
   const auto copy = Call(Builtin::ByteArrayFrom, {roots().at(2)});
   ASSERT_TRUE(copy);
+  EXPECT_EQ(range, internal::IntegerArrayRange::Nonnegative31);
   const auto bytes = Heap::ByteArrayBytes(*copy->AsObject());
   EXPECT_EQ(bytes.front(), 42);
   EXPECT_EQ(bytes.subspan(1).front(), 255);

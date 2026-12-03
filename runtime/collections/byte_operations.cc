@@ -15,6 +15,7 @@
 #include "base/byte_access.h"
 #include "base/execution_status.h"
 #include "runtime/collections/index_range.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -63,9 +64,6 @@ Result NewBytes(Value length, Heap& heap) {
   if (size < 0) {
     return std::unexpected(ExecutionStatus::InvalidNumericConversion);
   }
-  if (std::cmp_greater(size, kMaximumByteArrayLength)) {
-    return std::unexpected(ExecutionStatus::OutOfMemory);
-  }
   return AllocatedValue(heap.AllocateByteArray(static_cast<std::size_t>(size)));
 }
 
@@ -74,8 +72,7 @@ Result FromArray(Value input, Heap& heap) {
   if (input_object == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  auto& array = *input_object;
-  const auto numbers = Heap::IntegerElements(array);
+  const auto numbers = internal::BorrowIntegerElements(std::as_const(*input_object));
   if (!numbers) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
@@ -83,14 +80,7 @@ Result FromArray(Value input, Heap& heap) {
     return std::unexpected(ExecutionStatus::InvalidNumericConversion);
   }
   RootRange root(heap, &input, 1, std::nullopt);
-  const auto result = AllocatedValue(heap.AllocateByteArray(numbers->size()));
-  if (!result) {
-    return result;
-  }
-  const auto bytes = Heap::ByteArrayBytes(*result->AsObject());
-  std::ranges::transform(*numbers, bytes.begin(),
-                         [](std::int64_t number) { return static_cast<std::uint8_t>(number); });
-  return result;
+  return AllocatedValue(heap.CopyByteArray(*numbers));
 }
 
 Result Slice(HeapObject& owner, std::span<const Value> arguments, Heap& heap) {
@@ -103,12 +93,7 @@ Result Slice(HeapObject& owner, std::span<const Value> arguments, Heap& heap) {
   RootRange root(heap, &input, 1, std::nullopt);
   const auto bytes = Heap::ByteArrayBytes(owner);
   const auto [start, end] = ClampIndexRange(first.AsInteger(), last.AsInteger(), bytes.size());
-  const auto result = AllocatedValue(heap.AllocateByteArray(end - start));
-  if (result) {
-    std::ranges::copy(bytes.subspan(start, end - start),
-                      Heap::ByteArrayBytes(*result->AsObject()).begin());
-  }
-  return result;
+  return AllocatedValue(heap.CopyByteArray(bytes.subspan(start, end - start)));
 }
 
 Result View(HeapObject& owner, std::span<const Value> arguments, Heap& heap) {

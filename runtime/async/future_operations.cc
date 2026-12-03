@@ -3,10 +3,10 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
-#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -65,12 +65,7 @@ void CompleteFuture(Isolate& isolate, Future& future, const Future& source) {
     return;
   }
   const auto status = FutureCompletionStatus(adopted.error());
-  const auto message = ExecutionStatusName(status);
-  const auto payload = CreateError(isolate.heap(), isolate.error_layout(),
-                                   {.message = message, .code = ExecutionStatusCode(status)});
-  std::ignore = future.CompleteError(
-      payload.value_or(Value::Null()),
-      {.message = std::string(message), .stack_trace = {}, .status = status, .origin = {}});
+  CompleteFutureError(isolate, future, Value::Null(), FutureDiagnostic::FromStatus(status));
 }
 
 void CompleteFutureError(Isolate& isolate,
@@ -120,39 +115,23 @@ void ObserveCheckedCompletion(Isolate& isolate,
       references);
 }
 
-std::expected<Value, ExecutionStatus> CheckFutureCompletion(Isolate& isolate,
-                                                            Value source,
-                                                            std::optional<TypeConstraint> payload,
-                                                            const FutureDiagnostic& diagnostic,
-                                                            std::span<const Value> retained) {
+std::expected<Value, ExecutionStatus> BindFutureCompletion(Isolate& isolate,
+                                                           Value source,
+                                                           TypeConstraint type,
+                                                           const FutureDiagnostic& diagnostic) {
   RootRange source_root(isolate.heap(), &source, 1, std::nullopt);
+  const RootRange type_root(isolate.heap(), std::span(&type, 1));
   Future result(&isolate.scheduler());
   auto* object = isolate.heap().AllocateFuture(result);
   if (object == nullptr) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
-  auto references = std::make_shared<std::vector<Value>>();
-  references->reserve(retained.size() + 2);
-  references->push_back(source);
-  references->push_back(Value::Object(object));
-  references->insert(references->end(), retained.begin(), retained.end());
+  const auto value = Value::Object(object);
+  auto references = std::make_shared<std::vector<Value>>(std::initializer_list{source, value});
   result.KeepAlive(references);
   ObserveCheckedCompletion(isolate, result.Internal(), *Heap::GetFuture(*source.AsObject()),
-                           payload, diagnostic, references);
-  return Value::Object(object);
-}
-
-std::expected<Value, ExecutionStatus> BindFutureCompletion(Isolate& isolate,
-                                                           Value source,
-                                                           TypeConstraint type,
-                                                           const FutureDiagnostic& diagnostic) {
-  const RootRange type_root(isolate.heap(), std::span(&type, 1));
-  const auto checked =
-      CheckFutureCompletion(isolate, source, type.signature->result, diagnostic, {});
-  if (!checked) {
-    return checked;
-  }
-  return Heap::BindRuntimeType(*checked->AsObject(), type).transform([&] { return *checked; });
+                           type.signature->result, diagnostic, references);
+  return Heap::BindRuntimeType(*object, type).transform([value] { return value; });
 }
 
 }  // namespace vela::runtime

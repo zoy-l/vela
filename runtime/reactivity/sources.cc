@@ -196,18 +196,6 @@ ReactiveSourceRecord* ReactiveSources::FindSource(const HeapObject& owner,
   return found != fields.end() && (*found)->declaration == declaration ? *found : nullptr;
 }
 
-void ReactiveSources::Advance(const HeapObject& owner, DeclarationId declaration) const noexcept {
-  if (auto* field = FindSource(owner, declaration)) {
-    ++field->stamp.version;
-  }
-}
-
-ReactiveEdge* ReactiveSources::Subscribers(const HeapObject& owner,
-                                           DeclarationId declaration) const noexcept {
-  const auto* field = FindSource(owner, declaration);
-  return field == nullptr ? nullptr : field->subscribers;
-}
-
 ReactiveSourceRecord& ReactiveSources::EdgeSource(const ReactiveEdge& edge) noexcept {
   // 前向记录保活源 owner，稳定源记录的借用覆盖反向边的完整寿命。
   return reactive_internal::DependencyStorage::Source(*edge.record);

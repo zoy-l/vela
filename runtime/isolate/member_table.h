@@ -27,7 +27,6 @@ class MemberTable final {
   MemberTable(MemberTable&&) = default;
   MemberTable& operator=(MemberTable&&) = default;
 
-  [[nodiscard]] const std::vector<MemberDefinition>& members() const noexcept { return members_; }
   [[nodiscard]] const MemberDefinition* Find(Value receiver, std::string_view name) const;
   [[nodiscard]] const MemberDefinition* Find(const TypeConstraint& receiver,
                                              std::string_view name) const;

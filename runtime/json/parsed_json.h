@@ -21,7 +21,6 @@ namespace vela::runtime {
     yyjson_read_flag flags = YYJSON_READ_NUMBER_AS_RAW);
 [[nodiscard]] std::expected<JsonDocument, JsonRuntimeError>
 ReadJSONDocument(std::string_view source, const yyjson_alc& allocator, yyjson_read_flag flags);
-[[nodiscard]] std::expected<Value, JsonRuntimeError> ReadJSONNumber(std::string_view token);
 
 // 输入副本与 DOM 共用一次会话 arena；小输入放在栈上，大输入仍由 Heap 完整核算。
 // 不可移动：yyjson allocator 的上下文和节点均借用 storage，必须先销毁解析文档。

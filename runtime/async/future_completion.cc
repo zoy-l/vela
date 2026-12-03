@@ -28,7 +28,7 @@ struct FutureCompletionEndpoint::State final {
     if (completed) {
       return std::unexpected(FutureCompletionError::AlreadyCompleted);
     }
-    if (scheduler == nullptr || !completer) {
+    if (!completer) {
       return std::unexpected(FutureCompletionError::Closed);
     }
     return &*completer;
@@ -139,13 +139,7 @@ std::expected<void, FutureCompletionError> FutureCompletionEndpoint::CompleteTex
           }
           status = ExecutionStatus::OutOfMemory;
         }
-        std::ignore = completer.CompleteError(
-            Value::Null(), {
-                               .message = std::string(ExecutionStatusName(status)),
-                               .stack_trace = {},
-                               .status = status,
-                               .origin = {},
-                           });
+        std::ignore = completer.CompleteError(Value::Null(), FutureDiagnostic::FromStatus(status));
         state->Retire();
       },
       state->run);

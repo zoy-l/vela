@@ -98,7 +98,6 @@ struct ClassLayoutOptions final {
   std::vector<const InterfaceType*> interfaces;
   bool is_metadata = false;
   bool reflection_identity = false;
-  const TypeSignature* callable_type = nullptr;
   NominalType* nominal = nullptr;
   ClassStorage storage = ClassStorage::Inline;
   std::vector<DeclarationId> field_declarations;
@@ -126,9 +125,6 @@ class ClassLayout final {
   [[nodiscard]] std::optional<std::uint32_t> FieldIndex(DeclarationId field) const noexcept;
   [[nodiscard]] std::span<const DeclarationId> field_declarations() const noexcept {
     return field_declarations_;
-  }
-  [[nodiscard]] std::span<const InterfaceType* const> interfaces() const noexcept {
-    return nominal_->interfaces();
   }
   [[nodiscard]] bool IsImplementing(const InterfaceType& interface) const noexcept;
   [[nodiscard]] bool IsEnum() const noexcept { return nominal_->IsEnum(); }

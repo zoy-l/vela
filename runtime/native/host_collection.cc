@@ -79,10 +79,6 @@ Result<void> WriteHostArray(HandleScope& scope,
   return {};
 }
 
-std::int64_t HostArrayCapacity(runtime::Value array) noexcept {
-  return *runtime::Heap::ArrayCapacity(*array.AsObject());
-}
-
 Result<void> CreateHostContainer(HandleScope& scope,
                                  runtime::TypeConstraint type,
                                  runtime::Value& output) {

@@ -527,11 +527,8 @@ std::expected<NativePublicationTimings, NativePublicationError> NativeDispatch::
   timings.materialization = Clock::now() - materializing;
   std::vector<NativeRetainedFunction> retained;
   std::vector<DeclarationId> required;
-  heap.AppendRetainedNative(retained, required);
-  AppendExecutionFunctions(retained);
+  CollectRetainedContracts(retained, required);
   const auto& image = candidate.snapshot_->image();
-  const auto retained_declarations = RetainedNativeDeclarations(retained);
-  required.insert(required.end(), retained_declarations.begin(), retained_declarations.end());
   const auto* previous_image = current_ == nullptr ? nullptr : &current_->image();
   if (const auto checked = CheckRetainedNativeContracts(retained, required, previous_image, image);
       !checked) {
@@ -625,11 +622,16 @@ std::vector<DeclarationId> NativeDispatch::RetainedDeclarations() {
   heap.Collect();
   std::vector<NativeRetainedFunction> functions;
   std::vector<DeclarationId> declarations;
-  heap.AppendRetainedNative(functions, declarations);
+  CollectRetainedContracts(functions, declarations);
+  return declarations;
+}
+
+void NativeDispatch::CollectRetainedContracts(std::vector<NativeRetainedFunction>& functions,
+                                              std::vector<DeclarationId>& declarations) const {
+  isolate_->heap().AppendRetainedNative(functions, declarations);
   AppendExecutionFunctions(functions);
   const auto retained = RetainedNativeDeclarations(functions);
   declarations.insert(declarations.end(), retained.begin(), retained.end());
-  return declarations;
 }
 
 std::expected<NativeNamedEntry, ExecutionStatus> NativeDispatch::FindEntry(

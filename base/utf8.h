@@ -22,6 +22,10 @@ inline constexpr std::uint32_t kContinuationMask = 0xC0;
 inline constexpr std::uint32_t kContinuationPayload = 0x3F;
 inline constexpr unsigned kContinuationBits = 6;
 
+[[nodiscard]] constexpr bool IsUnicodeScalar(std::uint64_t point) noexcept {
+  return point <= kUnicodeMaximum && (point < kHighSurrogateFirst || point > kLowSurrogateLast);
+}
+
 namespace internal {
 inline constexpr std::uint32_t kUtf8ThreeByteLead = 0xe0;
 inline constexpr std::uint32_t kUtf8FourByteLead = 0xf0;

@@ -208,6 +208,10 @@ func main(): int {
     return -3;
   }
   const none: Key[] = [];
+  const boxed: dynamic[] = [keys[1], keys[2]];
+  if (!boxed.includes(Key(number: nan, text: 'KEEP', optional: null)) ||
+      !boxed.includes(Key(number: 0.0, text: 'ZERO', optional: 42)) ||
+      boxed.includes(Key(number: nan, text: 'KEEP', optional: 42))) { return -5; }
   return none.includes(Key(number: nan, text: 'KEEP', optional: null)) ? -4 : 42;
 }
 )",

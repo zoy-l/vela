@@ -44,7 +44,7 @@ bool internal::IsEqualObject(const HeapObject& left,
   if (&left == &right) {
     return true;
   }
-  if (layout != nullptr && layout->HasReflectionIdentity()) {
+  if (equality != ValueEquality::Reactive && layout != nullptr && layout->HasReflectionIdentity()) {
     return IsEqualReflectionIdentity(left, right);
   }
   if (layout != nullptr && layout->IsEnum()) {

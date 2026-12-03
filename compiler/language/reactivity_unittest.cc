@@ -217,7 +217,7 @@ func main(): int {
 )");
 }
 
-TEST(ReactiveSignalTest, SignedZeroChangesAdvanceGenerationWhileRepeatedNaNsDoNot) {
+TEST(ReactiveSignalTest, SignedZeroInvalidatesCachesWhileRepeatedNaNsDoNot) {
   runtime::Isolate isolate;
   const auto instance = test::CompileSource(R"(
 func main(): int {
@@ -237,7 +237,7 @@ func main(): int {
   const auto result = test::ExecuteInteger(*instance.instance);
   ASSERT_TRUE(result) << result.error();
   EXPECT_EQ(*result, 42);
-  EXPECT_EQ(isolate.reactivity().generation(), 1U);
+  EXPECT_EQ(isolate.reactivity().validation_epoch(), 1U);
   EXPECT_EQ(isolate.reactivity().source_owner_count(), 0U);
 }
 
@@ -314,7 +314,7 @@ func main(): int {
 )");
 }
 
-TEST(ReactiveComputedTest, CachePublicationDoesNotCountAsASourceMutation) {
+TEST(ReactiveComputedTest, OneSourceWriteRefreshesBothCachedValues) {
   runtime::Isolate isolate;
   const auto instance = test::CompileSource(R"(
 func main(): int {
@@ -329,7 +329,7 @@ func main(): int {
                                             isolate);
   ASSERT_TRUE(instance.Succeeded());
   test::ExpectAnswer(*instance.instance);
-  EXPECT_EQ(isolate.reactivity().generation(), 1U);
+  EXPECT_EQ(isolate.reactivity().statistics().computed_evaluations, 4U);
 }
 
 TEST(ReactiveComputedTest, DiamondCachesAndExplicitBatchReadsConsumeIndependentVersions) {

@@ -1,6 +1,5 @@
 #include <array>
 #include <cstdint>
-#include <string>
 
 #include "gtest/gtest.h"
 
@@ -16,24 +15,22 @@
 namespace vela::runtime {
 namespace {
 
-TEST(ExceptionHeapTest, RootsPayloadAndOwnsMessageInOneAllocation) {
+TEST(ExceptionHeapTest, RetainsPayloadUntilEnvelopeIsCollected) {
   Isolate isolate;
   auto& heap = isolate.heap();
   constexpr std::array<std::uint32_t, 1> references = {0};
   auto* layout = isolate.CreateClassLayout(1, references);
   const auto text = Value::String(heap.AllocateString("payload"));
   auto* instance = heap.AllocateInstance(*layout, std::span(&text, 1));
-  std::string message = "original message";
-  auto* exception = heap.AllocateException(*instance, ExecutionStatus::Thrown, message);
+  auto* exception = heap.AllocateException(*instance, ExecutionStatus::Thrown);
   ASSERT_NE(exception, nullptr);
-  message.clear();
   {
     const auto root_storage = HostRoot::Create(isolate, Value::Object(exception));
     ASSERT_TRUE(root_storage);
     heap.Collect();
     EXPECT_EQ(heap.object_count(), 3U);
     const auto& data = ExceptionData::From(*exception);
-    EXPECT_EQ(data.message(), "original message");
+    EXPECT_EQ(data.status, ExecutionStatus::Thrown);
     const auto field = Heap::GetField(*data.payload, 0);
     ASSERT_TRUE(field);
     EXPECT_EQ(field->AsString()->value(), "payload");

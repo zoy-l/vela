@@ -178,8 +178,10 @@ std::expected<std::uint64_t, ArrayAccessError> Heap::ArrayMutation(
   return internal::ArrayBuffer(array).mutation;
 }
 
-std::expected<std::span<std::int64_t>, ArrayAccessError> internal::BorrowIntegerElements(
-    HeapObject& array) noexcept {
+namespace {
+
+template <class Element, class Array>
+std::expected<std::span<Element>, ArrayAccessError> PlainIntegerElements(Array& array) noexcept {
   const auto* layout = Heap::ArrayTypeOf(array);
   if (layout == nullptr || layout->element.kind != ValueKind::Integer ||
       layout->HasTaggedElements()) {
@@ -187,6 +189,18 @@ std::expected<std::span<std::int64_t>, ArrayAccessError> internal::BorrowInteger
   }
   return ElementSlots<std::int64_t>(
       internal::ElementBytes(array, *layout, *Heap::ArrayLength(array)));
+}
+
+}  // namespace
+
+std::expected<std::span<std::int64_t>, ArrayAccessError> internal::BorrowIntegerElements(
+    HeapObject& array) noexcept {
+  return PlainIntegerElements<std::int64_t>(array);
+}
+
+std::expected<std::span<const std::int64_t>, ArrayAccessError> internal::BorrowIntegerElements(
+    const HeapObject& array) noexcept {
+  return PlainIntegerElements<const std::int64_t>(array);
 }
 
 std::expected<std::span<std::int64_t>, ArrayAccessError> Heap::IntegerElements(
@@ -297,18 +311,17 @@ std::expected<void, ArrayAccessError> Heap::ReserveArrayStorage(HeapObject& arra
 }
 
 std::expected<void, ArrayAccessError> Heap::GrowArray(HeapObject& array, Value value) noexcept {
-  const auto capacity = internal::ArrayBuffer(array).capacity;
-  if (array.length < capacity) {
+  const auto& buffer = internal::ArrayBuffer(array);
+  if (array.length < buffer.capacity) {
     return {};
   }
   constexpr auto kMaximum = std::numeric_limits<std::uint32_t>::max();
   if (array.length == kMaximum) {
     return std::unexpected(ArrayAccessError::OutOfMemory);
   }
-  const auto next = std::min<std::size_t>(kMaximum, static_cast<std::size_t>(capacity) * 2);
   // receiver 由 ReserveArray 保根；待插入值还没有进入数组，必须单独跨 GC 保存。
   RootRange pending(*this, &value, 1, std::nullopt);
-  return ReserveArrayStorage(array, std::max(next, static_cast<std::size_t>(array.length) + 1));
+  return ReserveArrayStorage(array, buffer.GrowthCapacity(array.length + 1));
 }
 
 std::expected<std::uint32_t, ArrayAccessError> Heap::PushArray(HeapObject& array,
@@ -386,36 +399,45 @@ std::expected<void, ArrayAccessError> Heap::ReplaceArrayRange(HeapObject& array,
   const auto next_length = length - count + inserted;
   const auto values = std::to_array({Value::Object(&array), Value::Object(&items)});
   RootRange roots(*this, values.data(), values.size(), std::nullopt);
-  const auto capacity = internal::ArrayBuffer(array).capacity;
-  if (next_length > capacity) {
-    const auto next_capacity = std::max<std::size_t>(
-        next_length, std::min<std::size_t>(kMaximum, static_cast<std::size_t>(capacity) * 2));
+  auto& buffer = internal::ArrayBuffer(array);
+  if (next_length > buffer.capacity) {
+    const auto next_capacity = buffer.GrowthCapacity(next_length);
     if (auto grown = ReserveArrayStorage(array, next_capacity); !grown) {
       return grown;
     }
   }
-  const auto element_size = layout.element_size();
-  const auto storage = internal::ArrayBytes(array, layout);
-  const auto tail = static_cast<std::size_t>(length - start - count) * element_size;
-  if (tail != 0 && count != inserted) {
-    std::memmove(storage.subspan(static_cast<std::size_t>(start + inserted) * element_size).data(),
-                 storage.subspan(static_cast<std::size_t>(start + count) * element_size).data(),
-                 tail);
+  if (inserted != 0 &&
+      internal::ArrayBuffer(items).integer_range == internal::IntegerArrayRange::Unknown) {
+    buffer.integer_range = internal::IntegerArrayRange::Unknown;
   }
-  if (inserted != 0) {
-    const auto input = internal::ElementBytes(items, layout, inserted);
-    std::memcpy(storage.subspan(static_cast<std::size_t>(start) * element_size).data(),
-                input.data(), input.size());
-    if (internal::ArrayBuffer(items).integer_range == internal::IntegerArrayRange::Unknown) {
-      internal::ArrayBuffer(array).integer_range = internal::IntegerArrayRange::Unknown;
-    }
-  }
-  array.length = next_length;
-  ++internal::ArrayBuffer(array).mutation;
-  WriteBarrier(array, layout,
-               storage.subspan(static_cast<std::size_t>(start) * element_size,
-                               static_cast<std::size_t>(inserted) * element_size));
+  SpliceArrayStorage(array, start, count, internal::ElementBytes(items, layout, inserted));
+  ++buffer.mutation;
   return {};
+}
+
+void Heap::SpliceArrayStorage(HeapObject& array,
+                              std::uint32_t start,
+                              std::uint32_t removed,
+                              std::span<const std::byte> inserted) noexcept {
+  const auto& layout = *array.array_layout();
+  const auto stride = layout.element_size();
+  const auto count = static_cast<std::uint32_t>(inserted.size() / stride);
+  const auto length = array.length;
+  const auto storage = internal::ArrayBytes(array, layout);
+  const auto tail = static_cast<std::size_t>(length - start - removed) * stride;
+  if (tail != 0 && count != removed) {
+    std::memmove(storage.subspan(static_cast<std::size_t>(start + count) * stride).data(),
+                 storage.subspan(static_cast<std::size_t>(start + removed) * stride).data(), tail);
+  }
+  if (!inserted.empty()) {
+    const auto target = storage.subspan(static_cast<std::size_t>(start) * stride, inserted.size());
+    std::memcpy(target.data(), inserted.data(), inserted.size());
+    // 发布新长度后，写屏障才能在 Sweep 中同步遍历整个引用区间。
+    array.length = length - removed + count;
+    WriteBarrier(array, layout, target);
+    return;
+  }
+  array.length = length - removed;
 }
 
 std::expected<Value, ArrayAccessError> Heap::ShiftArray(HeapObject& array) noexcept {
@@ -432,15 +454,7 @@ std::expected<Value, ArrayAccessError> Heap::RemoveArrayStorage(HeapObject& arra
   if (!value) {
     return value;
   }
-  const auto storage = internal::ArrayBytes(array, layout);
-  const auto element_size = layout.element_size();
-  const auto tail = static_cast<std::size_t>(array.length - index - 1) * element_size;
-  if (tail != 0) {
-    std::memmove(storage.subspan(index * element_size).data(),
-                 storage.subspan((static_cast<std::size_t>(index) + 1) * element_size).data(),
-                 tail);
-  }
-  --array.length;
+  SpliceArrayStorage(array, index, 1, {});
   ++internal::ArrayBuffer(array).mutation;
   return value;
 }

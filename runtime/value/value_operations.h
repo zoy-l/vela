@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <expected>
@@ -34,7 +35,7 @@ template <auto Last>
 
 namespace internal {
 
-enum class ValueEquality : std::uint8_t { Language, SameValueZero };
+enum class ValueEquality : std::uint8_t { Language, SameValueZero, Reactive };
 
 // 对象递归留在实现文件；标量分派在调用点展开，避免逐字段经过通用擦除调用。
 [[nodiscard]] bool IsEqualObject(const HeapObject& left,
@@ -56,6 +57,10 @@ enum class ValueEquality : std::uint8_t { Language, SameValueZero };
     case ValueKind::Double: {
       const auto first = left.AsDouble();
       const auto second = right.AsDouble();
+      if (equality == ValueEquality::Reactive) {
+        return std::bit_cast<std::uint64_t>(first) == std::bit_cast<std::uint64_t>(second) ||
+               (std::isnan(first) && std::isnan(second));
+      }
       return first == second ||
              (equality == ValueEquality::SameValueZero && std::isnan(first) && std::isnan(second));
     }
@@ -76,6 +81,10 @@ enum class ValueEquality : std::uint8_t { Language, SameValueZero };
 // 数组 includes 与集合键共用 SameValueZero；普通语言相等仍不匹配 NaN。
 [[nodiscard]] inline bool IsSameValueZero(Value left, Value right) noexcept {
   return internal::IsEqualValue(left, right, internal::ValueEquality::SameValueZero);
+}
+// 变化比较匹配 NaN，保留其他浮点值的位模式与普通对象身份。
+[[nodiscard]] inline bool IsSameReactiveValue(Value left, Value right) noexcept {
+  return internal::IsEqualValue(left, right, internal::ValueEquality::Reactive);
 }
 [[nodiscard]] std::expected<Value, ExecutionStatus> ConcatenateValues(Heap& heap,
                                                                       Value left,

@@ -17,7 +17,6 @@
 #include "runtime/native/native_control.h"
 #include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/native_computed.h"
-#include "runtime/reactivity/value_comparison.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
@@ -107,7 +106,7 @@ TEST(ReactiveSourceTest, FieldsHaveIndependentVersionsAndUnobservedChangesDoNotA
   EXPECT_EQ(current->version, first_stamp.version + 1);
   EXPECT_EQ(context.SourceVersion(*owner.AsObject(), second), second_stamp);
   EXPECT_EQ(heap.allocation_statistics().count, observed_allocations);
-  EXPECT_EQ(context.generation(), 2U);
+  EXPECT_EQ(context.validation_epoch(), 2U);
 }
 
 TEST(ReactiveSourceTest, AllocationFailurePreservesExistingSourceRecordsAndVersions) {

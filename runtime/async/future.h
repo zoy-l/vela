@@ -89,6 +89,8 @@ struct FutureDiagnostic final {
   ExecutionStatus status = ExecutionStatus::Thrown;
   ErrorOrigin origin;
 
+  [[nodiscard]] static FutureDiagnostic FromStatus(ExecutionStatus status, ErrorOrigin origin = {});
+
   [[nodiscard]] std::string_view Message() const noexcept {
     return message.empty() ? ExecutionStatusName(status) : std::string_view(message);
   }
@@ -242,9 +244,10 @@ class Future final {
   Future(Isolate& isolate, FutureScheduler& scheduler, std::optional<std::int64_t> value);
   [[nodiscard]] static std::shared_ptr<SharedState> AllocateState();
   void InitializeShared(FutureScheduler* scheduler);
+  void BindScheduler(FutureScheduler& scheduler);
   void InitializeManagedShared(Isolate& isolate, std::optional<std::int64_t> value);
   void SetSharedInteger(std::int64_t value) const noexcept;
-  void SetFrameOwner(HeapObject* owner) noexcept;
+  void ClearFrameOwner() noexcept;
   [[nodiscard]] bool CanObserveSharedAwait(const FutureScheduler& scheduler) const noexcept;
   void ObserveAdditionalManagedAwait(ManagedFutureAwait& await) const;
   [[nodiscard]] const std::shared_ptr<SharedState>& ShareState() const;

@@ -70,7 +70,7 @@ struct alignas(std::max_align_t) Future::SharedState final {
   std::atomic_size_t retained_count{0};
   std::atomic_bool completion_requested{false};
   FutureResult completion{.value = Value::Null(), .diagnostic = {}};
-  enum class ErrorObservation : std::uint8_t { Unobserved, ReportedUnhandled, Observed };
+  enum class ErrorObservation : std::uint8_t { Unobserved, Observed };
   ErrorObservation error_observation = ErrorObservation::Unobserved;
   ManagedFutureAwait* first_awaiter = nullptr;
   HeapObject* frame_owner = nullptr;
@@ -353,11 +353,8 @@ Future::Future(FutureScheduler* scheduler, Rooting rooting) : rooting_(rooting) 
 
 void Future::InitializeShared(FutureScheduler* scheduler) {
   state_ = AllocateState();
-  state_->scheduler = scheduler;
   if (scheduler != nullptr) {
-    state_->creation_context = scheduler->context();
-    state_->run = scheduler->run_;
-    TrackRun(state_->run);
+    BindScheduler(*scheduler);
   }
   if (rooting_ == Rooting::External) {
     RegisterExternal();
@@ -383,10 +380,10 @@ void Future::SetSharedInteger(std::int64_t value) const noexcept {
   shared.completion_requested.store(true, std::memory_order_relaxed);
 }
 
-void Future::SetFrameOwner(HeapObject* owner) noexcept {
-  has_frame_ = owner != nullptr;
+void Future::ClearFrameOwner() noexcept {
+  has_frame_ = false;
   if (state_ != nullptr) {
-    state_->frame_owner = owner;
+    state_->frame_owner = nullptr;
   }
 }
 
@@ -545,17 +542,21 @@ void Future::Root::Trace(Heap& heap) const noexcept {
   }
 }
 
+FutureDiagnostic FutureDiagnostic::FromStatus(ExecutionStatus status, ErrorOrigin origin) {
+  return {
+      .message = std::string(ExecutionStatusName(status)),
+      .stack_trace = {},
+      .status = status,
+      .origin = origin,
+  };
+}
+
 Future Future::Value(::vela::runtime::Value value, FutureScheduler* scheduler) {
   Future future(scheduler);
   if (const auto completion = future.Complete(value); !completion) {
     const auto status = FutureCompletionStatus(completion.error());
-    std::ignore = future.CompleteError(::vela::runtime::Value::Null(),
-                                       {
-                                           .message = std::string(ExecutionStatusName(status)),
-                                           .stack_trace = {},
-                                           .status = status,
-                                           .origin = {},
-                                       });
+    std::ignore =
+        future.CompleteError(::vela::runtime::Value::Null(), FutureDiagnostic::FromStatus(status));
   }
   return future;
 }
@@ -627,6 +628,13 @@ Heap& Future::heap() const noexcept {
   return *state_->heap;
 }
 
+void Future::BindScheduler(FutureScheduler& scheduler) {
+  state_->scheduler = &scheduler;
+  state_->creation_context = scheduler.context();
+  state_->run = scheduler.run_;
+  TrackRun(state_->run);
+}
+
 std::expected<void, ExecutionStatus> Future::Bind(FutureScheduler& scheduler, Heap& heap) {
   if (local_isolate_ != nullptr) {
     return &scheduler == &local_isolate_->scheduler() && &heap == &local_isolate_->heap()
@@ -638,11 +646,8 @@ std::expected<void, ExecutionStatus> Future::Bind(FutureScheduler& scheduler, He
     return std::unexpected(ExecutionStatus::InvalidIsolate);
   }
   const auto newly_bound = state_->scheduler == nullptr;
-  state_->scheduler = &scheduler;
   if (newly_bound) {
-    state_->creation_context = scheduler.context();
-    state_->run = scheduler.run_;
-    TrackRun(state_->run);
+    BindScheduler(scheduler);
     if (state_->external.references() != 0) {
       RegisterExternal();
     }
@@ -901,13 +906,8 @@ void Future::Publish(FutureResult result) {
         Publish({
             .state = FutureState::Failed,
             .value = ::vela::runtime::Value::Null(),
-            .diagnostic =
-                {
-                    .message = std::string(ExecutionStatusName(status)),
-                    .stack_trace = {},
-                    .status = status,
-                    .origin = {.context = state_->creation_context, .captured = true},
-                },
+            .diagnostic = FutureDiagnostic::FromStatus(
+                status, {.context = state_->creation_context, .captured = true}),
         });
       }
       return;
@@ -998,10 +998,8 @@ void Future::ReportUnhandledError() const {
       state_->error_observation != SharedState::ErrorObservation::Unobserved) {
     return;
   }
-  state_->error_observation = SharedState::ErrorObservation::ReportedUnhandled;
-  if (auto* scheduler = state_->scheduler) {
-    scheduler->NotifyUnhandledError(*this, state_->completion.value);
-  }
+  state_->error_observation = SharedState::ErrorObservation::Observed;
+  state_->scheduler->NotifyUnhandledError(*this, state_->completion.value);
 }
 
 std::expected<void, FutureCompletionError> Completer::Complete(::vela::runtime::Value value) {

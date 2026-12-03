@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "base/inline_layout.h"
+
 namespace vela::runtime::internal {
 
 void* ReserveHeapBlockPage() noexcept {
@@ -18,7 +20,7 @@ void* ReserveHeapBlockPage() noexcept {
     return nullptr;
   }
   const auto address = std::bit_cast<std::uintptr_t>(memory);
-  const auto aligned = (address + bytes - 1U) & ~(bytes - 1U);
+  const auto aligned = AlignInline(address, bytes);
   const auto prefix = aligned - address;
   const auto suffix = reservation_bytes - prefix - bytes;
   if (prefix != 0U) {

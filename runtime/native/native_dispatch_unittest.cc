@@ -36,6 +36,13 @@
 namespace vela::runtime {
 namespace {
 
+constexpr NativeNullaryResult EncodeNativeNullaryResult(NativeValue value,
+                                                        std::uint8_t status) noexcept {
+  const auto metadata = static_cast<std::uint64_t>(value.kind) |
+                        (static_cast<std::uint64_t>(status) << kNativeNullaryKindBits);
+  return value.payload | (static_cast<NativeNullaryResult>(metadata) << kNativeNullaryPayloadBits);
+}
+
 using test::Table;
 using test::Text;
 

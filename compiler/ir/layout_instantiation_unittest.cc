@@ -22,9 +22,11 @@ void ExpectIsolatedNodeLayouts(const runtime::ProgramLayouts& first,
   auto* first_node = first.classes.at(node_index);
   auto* second_node = second.classes.at(node_index);
   EXPECT_NE(first_node, second_node);
-  ASSERT_EQ(first_node->interfaces().size(), 1U);
-  ASSERT_EQ(second_node->interfaces().size(), 1U);
-  EXPECT_NE(first_node->interfaces().front(), second_node->interfaces().front());
+  const auto first_interfaces = first_node->nominal_type().interfaces();
+  const auto second_interfaces = second_node->nominal_type().interfaces();
+  ASSERT_EQ(first_interfaces.size(), 1U);
+  ASSERT_EQ(second_interfaces.size(), 1U);
+  EXPECT_NE(first_interfaces.front(), second_interfaces.front());
   const auto nested = std::ranges::find_if(
       first.arrays, [](const auto* array) { return array->element.array != nullptr; });
   ASSERT_NE(nested, first.arrays.end());

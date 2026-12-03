@@ -145,16 +145,6 @@ extern "C" void vela_native_v1_frame_release(NativeFrame* frame) noexcept {
   std::destroy_at(frame);
 }
 
-extern "C" void vela_native_v1_roots_enter(NativeExecution* execution,
-                                           Value* roots,
-                                           std::uint64_t count,
-                                           RootRange* range) noexcept {
-  const auto size = static_cast<std::size_t>(count);
-  std::uninitialized_value_construct_n(roots, size);
-  std::construct_at(range, std::nullopt);
-  range->Attach(execution->isolate().heap(), roots, size);
-}
-
 extern "C" void vela_native_v1_roots_exit(RootRange* range) noexcept {
   std::destroy_at(range);
 }

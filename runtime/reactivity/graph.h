@@ -7,7 +7,6 @@
 #include <memory>
 #include <optional>
 
-#include "base/declaration.h"
 #include "base/execution_status.h"
 #include "runtime/async/execution_context.h"
 #include "runtime/heap/heap.h"
@@ -90,9 +89,9 @@ class ReactiveGraph final {
   [[nodiscard]] static bool ObservesList(const HeapObject& computation) noexcept;
   [[nodiscard]] std::expected<void, ExecutionStatus> PrepareDependencies(HeapObject& computation,
                                                                          ExecutionStatus status);
-  void ForgetDependency(HeapObject& record) noexcept;
+  void ForgetDependency(ReactiveEdge& edge) noexcept { RemoveEdge(edge); }
   void Reconcile() noexcept;
-  void Invalidate(const HeapObject& source, DeclarationId declaration) noexcept;
+  void Invalidate(ReactiveEdge* subscribers) noexcept;
   void ConfirmChange(const HeapObject& computation) noexcept;
   void BeforeSweep() noexcept;
   void Dispose(HeapObject& subscription) noexcept;
@@ -108,6 +107,7 @@ class ReactiveGraph final {
   void DeliverWave();
 
  private:
+  class RunOverride;
   enum class DependencyPreparation : std::uint8_t { All, New };
   [[nodiscard]] std::expected<ReactiveObserver*, ExecutionStatus> CreateObserver(
       HeapObject& computation,

@@ -392,7 +392,12 @@ std::expected<Value, ExecutionStatus> ReadReflectedEnumMember(NativeExecution& e
   if (!resolved) {
     return std::unexpected(resolved.error());
   }
-  const auto& member = **resolved;
+  return ReadReflectedEnumMember(execution, **resolved);
+}
+
+std::expected<Value, ExecutionStatus> ReadReflectedEnumMember(
+    NativeExecution& execution,
+    const NativeReflectionMember& member) {
   if (member.kind != static_cast<std::uint32_t>(MemberKind::EnumMember)) {
     return std::unexpected(ExecutionStatus::TypeError);
   }

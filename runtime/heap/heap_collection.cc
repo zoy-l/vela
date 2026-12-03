@@ -18,6 +18,7 @@
 #include <absl/hash/hash.h>
 
 #include "base/execution_status.h"
+#include "base/inline_layout.h"
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/strings/string.h"
@@ -34,10 +35,6 @@ constexpr auto kDeleted = kEmpty - 1;
 constexpr std::uint32_t kInitialCapacity = 8;
 constexpr std::uint32_t kMaximumCapacity = 1U << (std::numeric_limits<std::uint32_t>::digits - 2U);
 
-constexpr std::size_t Align(std::size_t offset, std::size_t alignment) noexcept {
-  return (offset + alignment - 1) & ~(alignment - 1);
-}
-
 struct BufferLayout final {
   std::size_t key_bytes = 0;
   std::size_t value_offset = 0;
@@ -52,9 +49,10 @@ struct BufferLayout final {
 BufferLayout LayoutFor(const CollectionLayout& type, std::size_t capacity) noexcept {
   BufferLayout layout;
   layout.key_bytes = capacity * type.keys.element_size();
-  layout.value_offset = Align(layout.key_bytes, alignof(Value));
+  layout.value_offset = AlignInline(layout.key_bytes, alignof(Value));
   layout.value_bytes = type.values ? capacity * type.values->element_size() : 0;
-  layout.hashes_offset = Align(layout.value_offset + layout.value_bytes, alignof(std::size_t));
+  layout.hashes_offset =
+      AlignInline(layout.value_offset + layout.value_bytes, alignof(std::size_t));
   layout.buckets_offset = layout.hashes_offset + (capacity * sizeof(std::size_t));
   layout.previous_offset = layout.buckets_offset + (capacity * 2 * sizeof(std::uint32_t));
   layout.next_offset = layout.previous_offset + (capacity * sizeof(std::uint32_t));
@@ -334,12 +332,6 @@ Slot FindSlot(const Table& table,
                   [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
 }
 
-Slot FindSlot(const Table& table, StringObject* key, std::size_t hash) noexcept {
-  const auto keys = ElementSlots<StringObject*>(table.keys);
-  return FindSlot(table, hash,
-                  [&](std::uint32_t entry) { return IsEqualString(*keys[entry], *key); });
-}
-
 struct CollectionLookup final {
   // 查找本身不分配；仅由本次 Get/Remove 借用，不能跨扩容或 GC 保留。
   const Table* table = nullptr;
@@ -557,7 +549,7 @@ Value Heap::ResolveStringMapValue(HeapObject& object,
   const auto& layout = *object.collection_layout();
   const auto& table = storage.table;
   const auto hash = HashKey(Value::String(key));
-  const auto slot = storage.capacity == 0 ? Slot{} : FindSlot(table, key, hash);
+  const auto slot = storage.capacity == 0 ? Slot{} : FindSlot(table, layout, key, hash);
   const auto& value_layout = layout.values;
   if (!value_layout) {
     std::unreachable();

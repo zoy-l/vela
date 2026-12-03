@@ -21,7 +21,6 @@ struct ReactiveBindingState final {
   ReactiveBindingState(Isolate& owner,
                        Value retained,
                        ReactiveBindingCallbacks actions,
-                       ReactiveBindingKind kind,
                        ReactiveListCommit apply_list);
   void Retain() noexcept;
   void Release() noexcept;
@@ -29,10 +28,8 @@ struct ReactiveBindingState final {
   Value subscription;
   RootRange root;
   ReactiveBindingCallbacks callbacks;
-  ReactiveBindingKind kind;
   ReactiveListCommit list_commit;
   std::optional<ReactiveListSubscription> list_subscription;
-  HeapObject* list_owner = nullptr;
   ReactiveBindingState* retired_next = nullptr;
   std::size_t references = 1;
   std::optional<ExecutionContext> context;

@@ -13,7 +13,6 @@
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_control.h"
 #include "runtime/reactivity/graph.h"
-#include "runtime/reactivity/list.h"
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/sources.h"
 #include "runtime/reactivity/storage.h"
@@ -112,21 +111,21 @@ std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveContext::ObserveCo
 std::optional<ReactiveVersion> ReactiveContext::SourceVersion(
     const HeapObject& owner,
     DeclarationId declaration) const noexcept {
-  auto stamp = sources_ == nullptr ? std::nullopt : sources_->Find(owner, declaration);
-  if (stamp && Heap::KindOf(owner) == ObjectKind::ReactiveList) {
-    stamp->version = ReactiveList::Version(owner);
-  }
-  return stamp;
+  return sources_ == nullptr ? std::nullopt : sources_->Find(owner, declaration);
 }
 
 void ReactiveContext::SourceChanged(const HeapObject& owner, DeclarationId declaration) noexcept {
-  ++generation_;
   ++validation_epoch_;
-  if (sources_ != nullptr && Heap::KindOf(owner) != ObjectKind::ReactiveList) {
-    sources_->Advance(owner, declaration);
+  auto* source = sources_ == nullptr ? nullptr : sources_->FindSource(owner, declaration);
+  if (source == nullptr) {
+    return;
+  }
+  // 列表版本保存在 backing 的日志状态中。
+  if (Heap::KindOf(owner) != ObjectKind::ReactiveList) {
+    ++source->stamp.version;
   }
   if (graph_ != nullptr) {
-    graph_->Invalidate(owner, declaration);
+    graph_->Invalidate(source->subscribers);
   }
 }
 

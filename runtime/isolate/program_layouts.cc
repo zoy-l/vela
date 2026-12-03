@@ -113,8 +113,8 @@ TypeConstraint LayoutInstantiation::Constraint(const layout::Type& type) {
       break;
     case Kind::Array:
     case Kind::ReactiveList:
-      result.object_kind = type.kind == Kind::ReactiveList ? ObjectKind::ReactiveList
-                                                          : ObjectKind::Array;
+      result.object_kind =
+          type.kind == Kind::ReactiveList ? ObjectKind::ReactiveList : ObjectKind::Array;
       result.array = Array(type.index);
       break;
     case Kind::Set:
@@ -251,19 +251,18 @@ ClassLayout* LayoutInstantiation::Class(std::size_t index) {
   if (description.kind == layout::Class::Kind::DateParts) {
     return &isolate_->date_parts_layout();
   }
-  std::vector<const InterfaceType*> interfaces;
-  interfaces.reserve(description.interfaces.size());
-  for (const auto interface : description.interfaces) {
-    interfaces.push_back(interfaces_[interface]);
-  }
   auto options =
       class_options_.empty() ? ClassLayoutOptions{} : class_options_.subspan(index).front();
   options.callable = description.callable;
-  options.interfaces = std::move(interfaces);
   if (options.nominal == nullptr) {
+    std::vector<const InterfaceType*> interfaces;
+    interfaces.reserve(description.interfaces.size());
+    for (const auto interface : description.interfaces) {
+      interfaces.push_back(interfaces_[interface]);
+    }
     options.nominal = isolate_->CreateNominalType({
         .kind = ClassNominalKind(description),
-        .interfaces = std::move(options.interfaces),
+        .interfaces = std::move(interfaces),
         .declaration = {},
     });
   }

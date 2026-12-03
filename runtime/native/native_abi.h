@@ -108,14 +108,6 @@ using NativeNullaryResult = unsigned __int128;
 inline constexpr unsigned kNativeNullaryPayloadBits = std::numeric_limits<std::uint64_t>::digits;
 inline constexpr unsigned kNativeNullaryKindBits = std::numeric_limits<std::uint8_t>::digits;
 
-[[nodiscard]] constexpr NativeNullaryResult EncodeNativeNullaryResult(
-    NativeValue value,
-    std::uint8_t status) noexcept {
-  const auto metadata = static_cast<std::uint64_t>(value.kind) |
-                        (static_cast<std::uint64_t>(status) << kNativeNullaryKindBits);
-  return value.payload | (static_cast<NativeNullaryResult>(metadata) << kNativeNullaryPayloadBits);
-}
-
 [[nodiscard]] constexpr NativeValue DecodeNativeNullaryValue(NativeNullaryResult result) noexcept {
   return {
       .payload = static_cast<std::uint64_t>(result),
@@ -356,10 +348,6 @@ extern "C" std::uint8_t vela_native_v1_frame_storage(NativeExecution* execution,
                                                      NativeFrame* frame,
                                                      NativeFrameAccess* access) noexcept;
 extern "C" void vela_native_v1_frame_release(NativeFrame* frame) noexcept;
-extern "C" void vela_native_v1_roots_enter(NativeExecution* execution,
-                                           Value* roots,
-                                           std::uint64_t count,
-                                           RootRange* range) noexcept;
 extern "C" void vela_native_v1_roots_exit(RootRange* range) noexcept;
 extern "C" void vela_native_v1_roots_attach(NativeExecution* execution,
                                             const void* values,

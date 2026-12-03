@@ -19,7 +19,7 @@ class ValueBuffer final {
   ValueBuffer(ValueBuffer&&) = delete;
   ValueBuffer& operator=(ValueBuffer&&) = delete;
 
-  [[nodiscard]] bool IsAllocated() const noexcept { return data_ != nullptr || count_ == 0; }
+  [[nodiscard]] bool IsAllocated() const noexcept { return data_ != nullptr; }
   [[nodiscard]] std::span<Value> values() noexcept { return {data_, count_}; }
 
  private:

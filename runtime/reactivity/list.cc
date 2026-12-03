@@ -1,6 +1,5 @@
 #include "runtime/reactivity/list.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -22,9 +21,9 @@
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/list_storage.h"
 #include "runtime/reactivity/native_computed.h"
-#include "runtime/reactivity/value_comparison.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
+#include "runtime/value/value_operations.h"
 
 namespace vela::runtime {
 namespace {
@@ -39,12 +38,11 @@ std::expected<void, ExecutionStatus> PrepareCapacity(Heap& heap,
   if (required > kMaximum) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
   }
-  const auto capacity = *Heap::ArrayCapacity(backing);
-  if (required <= capacity) {
+  const auto& buffer = internal::ArrayBuffer(backing);
+  if (required <= buffer.capacity) {
     return {};
   }
-  const auto next =
-      std::max(required, std::min<std::uint64_t>(kMaximum, std::uint64_t{capacity} * 2));
+  const auto next = buffer.GrowthCapacity(static_cast<std::uint32_t>(required));
   const auto reserved = heap.ReserveArray(backing, next);
   return reserved ? std::expected<void, ExecutionStatus>{}
                   : std::unexpected(ArrayExecutionStatus(reserved.error()));
@@ -142,8 +140,6 @@ std::uint64_t ReactiveList::Structure(const HeapObject& list) noexcept {
 std::expected<Value, ExecutionStatus> ReactiveList::Get(Isolate& isolate,
                                                         HeapObject& list,
                                                         std::uint32_t index) {
-  const auto retained = Value::Object(&list);
-  const RootRange root(isolate.heap(), &retained, 1, std::nullopt);
   const auto observed = Observe(isolate, list);
   if (!observed) {
     return std::unexpected(observed.error());
@@ -175,24 +171,9 @@ void ReactiveList::ReplacePrepared(Isolate& isolate,
                                    std::uint32_t index,
                                    std::uint32_t removed,
                                    std::span<const std::byte> inserted) noexcept {
-  auto& storage = List(list);
-  auto& backing = *storage.backing;
-  const auto& layout = *list.array_layout();
-  const auto stride = layout.element_size();
-  const auto count = static_cast<std::uint32_t>(inserted.size() / stride);
-  const auto bytes = internal::ArrayBytes(backing, layout);
-  const auto tail = static_cast<std::size_t>(backing.length - index - removed) * stride;
-  if (tail != 0 && count != removed) {
-    std::memmove(bytes.subspan(static_cast<std::size_t>(index + count) * stride).data(),
-                 bytes.subspan(static_cast<std::size_t>(index + removed) * stride).data(), tail);
-  }
-  const auto target = bytes.subspan(static_cast<std::size_t>(index) * stride, inserted.size());
-  if (!inserted.empty()) {
-    std::memcpy(target.data(), inserted.data(), inserted.size());
-  }
-  backing.length = backing.length - removed + count;
+  auto& backing = *List(list).backing;
   internal::ArrayBuffer(backing).integer_range = internal::IntegerArrayRange::Unknown;
-  isolate.heap().WriteBarrier(backing, layout, target);
+  isolate.heap().SpliceArrayStorage(backing, index, removed, inserted);
   Changed(isolate, list);
 }
 
@@ -242,9 +223,6 @@ std::expected<void, ExecutionStatus> ReactiveList::Set(Isolate& isolate,
   if (!previous) {
     return std::unexpected(ArrayExecutionStatus(previous.error()));
   }
-  if (!Heap::IsValueOfType(value, list.array_layout()->element)) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
   return IsSameReactiveValue(*previous, value) ? std::expected<void, ExecutionStatus>{}
                                                : EditValue(isolate, list, index, 1, value);
 }
@@ -265,52 +243,41 @@ std::expected<std::uint32_t, ExecutionStatus> ReactiveList::Push(Isolate& isolat
 }
 
 std::expected<Value, ExecutionStatus> ReactiveList::Pop(Isolate& isolate, HeapObject& list) {
-  const auto permission = CheckWrite(isolate, list);
-  if (!permission) {
-    return std::unexpected(permission.error());
-  }
-  const auto length = List(list).backing->length;
-  if (length == 0) {
-    return Value::Null();
-  }
-  const auto retained = Value::Object(&list);
-  const RootRange roots(isolate.heap(), &retained, 1, std::nullopt);
-  const auto previous = isolate.heap().GetElement(*List(list).backing, length - 1);
-  if (!previous) {
-    return std::unexpected(ArrayExecutionStatus(previous.error()));
-  }
-  const RootRange value_root(isolate.heap(), &*previous, 1, std::nullopt);
-  const auto prepared = PrepareSplice(isolate, list, length - 1, 1, {}, length - 1);
-  if (!prepared) {
-    return std::unexpected(prepared.error());
-  }
-  ReplacePrepared(isolate, list, length - 1, 1, {});
-  ++List(list).structure;
-  return *previous;
+  return RemoveEnd(isolate, list, End::Back);
 }
 
 std::expected<Value, ExecutionStatus> ReactiveList::Shift(Isolate& isolate, HeapObject& list) {
+  return RemoveEnd(isolate, list, End::Front);
+}
+
+std::expected<Value, ExecutionStatus> ReactiveList::RemoveEnd(Isolate& isolate,
+                                                              HeapObject& list,
+                                                              End end) {
   const auto permission = CheckWrite(isolate, list);
   if (!permission) {
     return std::unexpected(permission.error());
   }
-  const auto length = List(list).backing->length;
+  auto& storage = List(list);
+  auto& backing = *storage.backing;
+  const auto length = backing.length;
   if (length == 0) {
     return Value::Null();
   }
   const auto retained = Value::Object(&list);
-  const RootRange roots(isolate.heap(), &retained, 1, std::nullopt);
-  const auto previous = isolate.heap().GetElement(*List(list).backing, 0);
+  auto& heap = isolate.heap();
+  const RootRange roots(heap, &retained, 1, std::nullopt);
+  const auto index = end == End::Front ? 0U : length - 1;
+  const auto previous = heap.GetElement(backing, index);
   if (!previous) {
     return std::unexpected(ArrayExecutionStatus(previous.error()));
   }
-  const RootRange value_root(isolate.heap(), &*previous, 1, std::nullopt);
-  const auto prepared = PrepareSplice(isolate, list, 0, 1, {}, length - 1);
+  const RootRange value_root(heap, &*previous, 1, std::nullopt);
+  const auto prepared = PrepareSplice(isolate, list, index, 1, {}, length - 1);
   if (!prepared) {
     return std::unexpected(prepared.error());
   }
-  ReplacePrepared(isolate, list, 0, 1, {});
-  ++List(list).structure;
+  ReplacePrepared(isolate, list, index, 1, {});
+  ++storage.structure;
   return *previous;
 }
 

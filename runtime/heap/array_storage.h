@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -18,6 +19,8 @@ namespace internal {
 // 仅供内部重排现有元素；不得写入新值或让借用逸出，否则必须使用 Heap::IntegerElements。
 std::expected<std::span<std::int64_t>, ArrayAccessError> BorrowIntegerElements(
     HeapObject& array) noexcept;
+std::expected<std::span<const std::int64_t>, ArrayAccessError> BorrowIntegerElements(
+    const HeapObject& array) noexcept;
 
 inline constexpr std::uint32_t kInlineArrayCapacity = 4;
 
@@ -31,6 +34,12 @@ struct ArrayStorage final {
   std::uint32_t capacity = 0;
   // 只从已知窄域变为未知；可写宿主视图逸出后，后续写入不能重新建立此事实。
   IntegerArrayRange integer_range = IntegerArrayRange::Unknown;
+
+  [[nodiscard]] std::size_t GrowthCapacity(std::uint32_t required) const noexcept {
+    constexpr auto kMaximum = std::numeric_limits<std::uint32_t>::max();
+    const auto doubled = std::min<std::uint64_t>(kMaximum, std::uint64_t{capacity} * 2);
+    return static_cast<std::size_t>(std::max<std::uint64_t>(required, doubled));
+  }
 };
 
 static_assert(sizeof(ArrayStorage) % alignof(Value) == 0);

@@ -37,7 +37,6 @@ class ReactiveContext final {
   [[nodiscard]] std::expected<void, ExecutionStatus> CheckWrite() const noexcept;
   [[nodiscard]] std::uint64_t update_depth() const noexcept { return update_depth_; }
   [[nodiscard]] ReactivePhase phase() const noexcept { return phase_; }
-  [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
   [[nodiscard]] std::uint64_t validation_epoch() const noexcept { return validation_epoch_; }
   [[nodiscard]] const ReactiveStatistics& statistics() const noexcept { return statistics_; }
   void ResetStatistics() noexcept { statistics_ = {}; }
@@ -78,8 +77,7 @@ class ReactiveContext final {
   Isolate* isolate_;
   std::uint64_t update_depth_ = 0;
   ReactivePhase phase_ = ReactivePhase::Execution;
-  std::uint64_t generation_ = 0;
-  // 结果发布只废弃版本快筛，不伪装成 signal/list 的写入世代。
+  // 写入和计算结果发布均废弃版本快筛。
   std::uint64_t validation_epoch_ = 0;
   ReactiveStatistics statistics_;
   ReactiveSources* sources_ = nullptr;

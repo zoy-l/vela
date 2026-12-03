@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 #include "base/execution_status.h"
+#include "base/inline_layout.h"
 #include "runtime/async/future.h"
 #include "runtime/exceptions/exception.h"
 #include "runtime/heap/block_page_memory.h"
@@ -41,22 +42,10 @@ struct alignas(std::max_align_t) NativeHeader final {
 };
 
 constexpr std::size_t CommittedHeapPageBytes(std::size_t bytes) noexcept {
-  constexpr auto kUnit = internal::kHeapBlockCommitGranularity;
-  return ((bytes + kUnit - 1U) / kUnit) * kUnit;
+  return AlignInline(bytes, internal::kHeapBlockCommitGranularity);
 }
 
 }  // namespace
-
-RootRange::RootRange(Heap& heap,
-                     std::span<StringObject* const> strings,
-                     std::optional<ExternalResourceKind> resource_kind) noexcept
-    : heap_(&heap),
-      data_(static_cast<const void*>(strings.data())),
-      count_(strings.size()),
-      kind_(Kind::Strings),
-      resource_kind_(resource_kind) {
-  heap.RegisterRoot(*this);
-}
 
 RootRange::RootRange(Heap& heap,
                      std::span<const TypeConstraint> types,
@@ -185,7 +174,11 @@ void Heap::ReleaseExternalStorage(void* storage, std::size_t bytes) noexcept {
 }
 
 HeapObject* Heap::AllocateFuture(Future future) noexcept {
-  return AllocateFutureObject(ObjectKind::Future, std::move(future));
+  future.AttachHeap(*this);
+  constexpr auto bytes = sizeof(HeapObject) + sizeof(Future);
+  return AllocateObject(ObjectKind::Future, bytes, [&future](HeapObject& object) {
+    std::construct_at(StorageAfter<Future>(object), std::move(future).Internal());
+  });
 }
 
 HeapObject* Heap::AllocateIntegerFuture(std::optional<std::int64_t> value,
@@ -193,27 +186,10 @@ HeapObject* Heap::AllocateIntegerFuture(std::optional<std::int64_t> value,
                                         std::size_t tail_bytes) noexcept {
   assert(isolate_ != nullptr);
   const auto bytes = sizeof(HeapObject) + sizeof(Future) + tail_bytes;
-  MaybeCollect(bytes);
-  const auto block = SelectBlockClass(bytes);
-  Allocation allocation;
-  [[clang::always_inline]] allocation = AllocateBlock(block);
-  if (allocation.memory == nullptr) [[unlikely]] {
-    return nullptr;
-  }
-  auto* object = std::construct_at(static_cast<HeapObject*>(allocation.memory));
-  object->kind = ObjectKind::Future;
   auto& isolate = *isolate_;
-  ::new (StorageAfter<Future>(*object)) Future(isolate, isolate.scheduler(), value);
-  object->SetTypeMetadata(signature);
-  [[clang::always_inline]] Publish(*object, allocation);
-  return object;
-}
-
-HeapObject* Heap::AllocateFutureObject(ObjectKind kind, Future&& future) noexcept {
-  future.AttachHeap(*this);
-  constexpr auto bytes = sizeof(HeapObject) + sizeof(Future);
-  return AllocateObject(kind, bytes, [&future](HeapObject& object) {
-    std::construct_at(StorageAfter<Future>(object), std::move(future).Internal());
+  return AllocateObject(ObjectKind::Future, bytes, [&](HeapObject& object) {
+    ::new (StorageAfter<Future>(object)) Future(isolate, isolate.scheduler(), value);
+    object.SetTypeMetadata(signature);
   });
 }
 
@@ -221,7 +197,7 @@ void Heap::ReleaseFutureFrame(HeapObject& output) noexcept {
   auto& future = *StorageAfter<Future>(output);
   auto& frame = *StorageAfter<ManagedFutureAwait>(future);
   output.auxiliary_length = static_cast<std::uint32_t>(FutureStorage::Plain);
-  future.SetFrameOwner(nullptr);
+  future.ClearFrameOwner();
   isolate_->scheduler().RemoveSuspendedFrame(ManagedFutureAwait::Bytes(frame.saved.size()));
   std::destroy_at(&frame);
 }
@@ -257,11 +233,16 @@ Timer* Heap::GetTimer(HeapObject& object) noexcept {
 }
 
 HeapObject* Heap::AllocateCancellationToken(CancellationToken token) noexcept {
-  return AllocateNativeObject(ObjectKind::CancellationToken, std::move(token));
+  return AllocateObject(
+      ObjectKind::CancellationToken, sizeof(HeapObject) + sizeof(CancellationToken),
+      [&token](HeapObject& object) {
+        std::construct_at(StorageAfter<CancellationToken>(object), std::move(token));
+      });
 }
 
-CancellationToken* Heap::GetCancellationToken(const HeapObject& object) noexcept {
-  return NativeOf<ObjectKind::CancellationToken, CancellationToken>(object);
+CancellationToken* Heap::GetCancellationToken(HeapObject& object) noexcept {
+  return object.kind == ObjectKind::CancellationToken ? StorageAfter<CancellationToken>(object)
+                                                      : nullptr;
 }
 
 HeapObject* Heap::AllocateInstance(const ClassLayout& layout,
@@ -306,8 +287,7 @@ HeapObject* Heap::AllocateInstance(const ClassLayout& layout,
     object.layout = &layout;
     object.inline_field_offset = static_cast<std::uint8_t>(field_offset);
     object.auxiliary_length = field_count;
-    const auto header = std::as_writable_bytes(std::span(&object, 1));
-    const std::span fields(header.subspan(field_offset).data(), field_bytes);
+    const auto fields = InlineObjectFieldStorage(object);
     static_assert(static_cast<std::uint8_t>(ValueKind::Null) == 0);
     std::uninitialized_fill_n(fields.data(), fields.size(), std::byte{0});
     for (std::uint32_t index = 0; index < initial_fields.size(); ++index) {
@@ -444,10 +424,6 @@ void Heap::MarkRoot(const RootRange& root) noexcept {
       Value value;
       std::memcpy(&value, bytes.subspan(index * root.stride_).data(), sizeof(value));
       MarkValue(value);
-    }
-  } else if (root.kind_ == RootRange::Kind::Strings) {
-    for (auto* string : std::span(static_cast<StringObject* const*>(root.data_), root.count_)) {
-      MarkReference(string);
     }
   } else if (root.kind_ == RootRange::Kind::InstanceFields) {
     const auto& storage = *static_cast<const InstanceStorage*>(root.data_);
@@ -873,8 +849,7 @@ void Heap::ReleaseRaw(HeapObject& object) noexcept {
       break;
     }
     case ObjectKind::CancellationToken: {
-      const std::unique_ptr<CancellationToken> owned(
-          static_cast<CancellationToken*>(object.native_payload()));
+      std::destroy_at(StorageAfter<CancellationToken>(object));
       break;
     }
     case ObjectKind::ValueSlots:

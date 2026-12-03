@@ -653,8 +653,7 @@ void Lexer::ScanUnicodeEscape(std::string& value, SourceLocation escape_location
       }
     }
   }
-  if (!valid || point > kUnicodeMaximum ||
-      (point >= kHighSurrogateFirst && point <= kLowSurrogateLast)) {
+  if (!valid || !IsUnicodeScalar(point)) {
     AddDiagnostic(escape_location, "invalid Unicode escape");
     return;
   }

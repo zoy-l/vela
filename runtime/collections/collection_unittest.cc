@@ -212,6 +212,27 @@ TEST(OrderedStringMapTest, LocatedUpdatesPreserveEqualStringsNullableValuesAndGr
   }
 }
 
+TEST(OrderedStringMapTest, LocatedStringUpdatesUseTaggedKeyLayout) {
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateCollectionLayout({
+      .keys = {.element = {.category = TypeConstraint::Category::Dynamic}},
+      .values = ArrayLayout{.element = {.kind = ValueKind::Integer}},
+  });
+  std::array roots{Value::Object(heap.AllocateCollection(*layout)), Value::Null(), Value::Null()};
+  const RootRange range(heap, roots.data(), roots.size());
+  auto& map = *roots[0].AsObject();
+  roots[1] = Value::String(heap.AllocateString("key"));
+  roots[2] = Value::String(heap.AllocateString("key"));
+  ASSERT_TRUE(heap.StoreMapValue(map, Value::Integer(1), Value::Integer(2)));
+  ASSERT_TRUE(heap.StoreMapValue(map, roots[1], Value::Integer(3)));
+  Heap::MapLookup lookup{};
+  EXPECT_EQ(Heap::ResolveStringMapValue(map, roots[2].AsString(), lookup).AsInteger(), 3);
+  ASSERT_TRUE(heap.StoreMapValue(map, roots[2], Value::Integer(4), lookup));
+  EXPECT_EQ(Heap::LoadMapValue(map, roots[1]).AsInteger(), 4);
+  EXPECT_EQ(Heap::LoadMapValue(map, std::int64_t{1}).AsInteger(), 2);
+}
+
 TEST_F(OrderedCollectionTest, IteratorRejectsGrowthBeforeReadingCachedStorage) {
   ASSERT_NO_FATAL_FAILURE(InsertEntries());
   auto iterator = Heap::IterateCollection(map());

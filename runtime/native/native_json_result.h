@@ -33,7 +33,8 @@ inline constexpr std::size_t kNativeJSONResultStorageSize =
     sizeof(NativeJSONResultHeader) + sizeof(NativeJSONResult);
 
 inline constexpr std::string_view kNativeJSONResultParseSymbol = "vela_native_v1_json_result_parse";
-inline constexpr std::string_view kNativeJSONResultReadSymbol = "vela_native_v1_json_result_read";
+inline constexpr std::string_view kNativeJSONResultWrongArmSymbol =
+    "vela_native_v1_json_result_wrong_arm";
 inline constexpr std::string_view kNativeJSONResultCompareSymbol =
     "vela_native_v1_json_result_compare";
 inline constexpr std::string_view kNativeJSONResultReleaseSymbol =
@@ -45,10 +46,8 @@ extern "C" std::uint8_t vela_native_v1_json_result_parse(NativeExecution* execut
                                                          std::uint32_t plan,
                                                          NativeJSONConstructor scalar_constructor,
                                                          NativeJSONResultHeader* storage);
-extern "C" std::uint8_t vela_native_v1_json_result_read(NativeExecution* execution,
-                                                        NativeJSONResultHeader* storage,
-                                                        std::uint32_t operation,
-                                                        NativeValue* output);
+extern "C" std::uint8_t vela_native_v1_json_result_wrong_arm(NativeExecution* execution,
+                                                             std::uint32_t operation);
 extern "C" std::uint8_t vela_native_v1_json_result_compare(NativeJSONResultHeader* storage,
                                                            std::uint32_t field,
                                                            const NativeValue* other) noexcept;

@@ -142,15 +142,13 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
     auto* wrong = llvm::BasicBlock::Create(module_.getContext(), "json.result.wrong.arm", body_);
     builder_.CreateCondBr(valid, ready, wrong);
     builder_.SetInsertPoint(wrong);
-    const auto read =
-        module_.getOrInsertFunction(runtime::kNativeJSONResultReadSymbol, builder_.getInt8Ty(),
-                                    pointer, pointer, builder_.getInt32Ty(), pointer);
+    const auto fail =
+        module_.getOrInsertFunction(runtime::kNativeJSONResultWrongArmSymbol, builder_.getInt8Ty(),
+                                    pointer, builder_.getInt32Ty());
     CheckStatus(builder_.CreateCall(
-        read, {
+        fail, {
                   body_->getArg(0),
-                  result,
                   builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)),
-                  result_,
               }));
     builder_.CreateBr(ready);
     builder_.SetInsertPoint(ready);

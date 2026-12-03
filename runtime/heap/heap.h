@@ -7,11 +7,9 @@
 #include <expected>
 #include <limits>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <absl/functional/function_ref.h>
@@ -67,10 +65,6 @@ class RootRange final {
       const Value* values,
       std::size_t count,
       std::optional<ExternalResourceKind> resource_kind = ExternalResourceKind::RootRange) noexcept;
-  RootRange(
-      Heap& heap,
-      std::span<StringObject* const> strings,
-      std::optional<ExternalResourceKind> resource_kind = ExternalResourceKind::RootRange) noexcept;
   RootRange(Heap& heap,
             std::span<const TypeConstraint> types,
             std::optional<ExternalResourceKind> resource_kind = std::nullopt) noexcept;
@@ -96,7 +90,7 @@ class RootRange final {
  private:
   friend class Heap;
 
-  enum class Kind : std::uint8_t { Values, Strings, InstanceFields, Types, StridedValues };
+  enum class Kind : std::uint8_t { Values, InstanceFields, Types, StridedValues };
 
   Heap* heap_ = nullptr;
   const void* data_ = nullptr;
@@ -263,7 +257,7 @@ class Heap final {
   [[nodiscard]] HeapObject* AllocateTimer(Timer timer) noexcept;
   [[nodiscard]] static Timer* GetTimer(HeapObject& object) noexcept;
   [[nodiscard]] HeapObject* AllocateCancellationToken(CancellationToken token) noexcept;
-  [[nodiscard]] static CancellationToken* GetCancellationToken(const HeapObject& object) noexcept;
+  [[nodiscard]] static CancellationToken* GetCancellationToken(HeapObject& object) noexcept;
   // 异构全局槽属于 GC 对象，不作为脚本数组或 dynamic 类型暴露。
   [[nodiscard]] HeapObject* AllocateValueSlots(std::size_t count) noexcept;
   [[nodiscard]] NativeStackRoots** native_stack_roots_head() noexcept {
@@ -286,6 +280,9 @@ class Heap final {
   [[nodiscard]] std::expected<void, ArrayAccessError>
   InitializeReactiveListElement(HeapObject& list, std::uint32_t index, Value value) noexcept;
   [[nodiscard]] HeapObject* AllocateByteArray(std::size_t length) noexcept;
+  [[nodiscard]] HeapObject* CopyByteArray(std::span<const std::uint8_t> bytes) noexcept;
+  // 调用方已验证每个元素属于字节范围，输入的所有者须跨分配保持存活。
+  [[nodiscard]] HeapObject* CopyByteArray(std::span<const std::int64_t> bytes) noexcept;
   // 原生块参与堆压力核算；调用者负责配对释放，分配期间须保根所有借用对象。
   [[nodiscard]] void* AllocateNative(std::size_t size) noexcept;
   void FreeNative(void* pointer) noexcept;
@@ -453,9 +450,7 @@ class Heap final {
   [[nodiscard]] static std::expected<void, ArrayAccessError> ReverseArray(
       HeapObject& array) noexcept;
   [[nodiscard]] HeapObject* AllocateMutableString() noexcept;
-  [[nodiscard]] HeapObject* AllocateException(HeapObject& payload,
-                                              ExecutionStatus status,
-                                              std::string_view message) noexcept;
+  [[nodiscard]] HeapObject* AllocateException(HeapObject& payload, ExecutionStatus status) noexcept;
   // builder 来自本 Heap 的 AllocateMutableString；builder 与 text 须保根，text 为合法 UTF-8。
   [[nodiscard]] std::expected<void, ExecutionStatus> AppendString(HeapObject& builder,
                                                                   std::string_view text) noexcept;
@@ -623,19 +618,15 @@ class Heap final {
   [[nodiscard]] HeapObject* AllocateObject(ObjectKind kind,
                                            std::size_t size,
                                            const Initialize& initialize) noexcept;
-  template <class T>
-  [[nodiscard]] HeapObject* AllocateNativeObject(ObjectKind kind, T payload) noexcept;
-  [[nodiscard]] HeapObject* AllocateFutureObject(ObjectKind kind, Future&& future) noexcept;
+  template <class Initialize>
+  [[nodiscard]] HeapObject* AllocateByteArrayStorage(std::size_t length,
+                                                     const Initialize& initialize) noexcept;
   enum class FutureStorage : std::uint8_t { Plain, Frame, CompleterView };
   [[nodiscard]] static bool IsCompleterView(const HeapObject& object) noexcept {
     return object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::CompleterView);
   }
   [[nodiscard]] static HeapObject& CompleterViewOwner(HeapObject& object) noexcept {
     return **StorageAfter<HeapObject*>(object);
-  }
-  template <ObjectKind kind, class T>
-  [[nodiscard]] static T* NativeOf(const HeapObject& object) noexcept {
-    return object.kind == kind ? static_cast<T*>(object.native_payload()) : nullptr;
   }
 
   [[nodiscard]] Allocation AllocateRaw(std::size_t requested_size,
@@ -706,6 +697,10 @@ class Heap final {
   [[nodiscard]] std::expected<Value, ArrayAccessError> RemoveArrayStorage(
       HeapObject& array,
       std::uint32_t index) noexcept;
+  void SpliceArrayStorage(HeapObject& array,
+                          std::uint32_t start,
+                          std::uint32_t removed,
+                          std::span<const std::byte> inserted) noexcept;
   [[nodiscard]] std::expected<Value, ArrayAccessError>
   ReadArrayElement(HeapObject& array, const ArrayLayout& layout, std::uint32_t index) noexcept;
   void MarkCollection(HeapObject& object) noexcept;
@@ -834,16 +829,6 @@ HeapObject* Heap::AllocateManagedFutureFrame(FutureScheduler& scheduler,
                           initialize(output, *StorageAfter<ManagedFutureAwait>(future));
                           scheduler.AddSuspendedFrame(tail_bytes);
                         });
-}
-
-template <class T>
-HeapObject* Heap::AllocateNativeObject(ObjectKind kind, T payload) noexcept {
-  auto owned = std::unique_ptr<T>(new (std::nothrow) T(std::move(payload)));
-  if (owned == nullptr) {
-    return nullptr;
-  }
-  return AllocateObject(kind, sizeof(HeapObject),
-                        [&owned](HeapObject& object) { object.SetNativePayload(owned.release()); });
 }
 
 inline RootRange::RootRange(Heap& heap,

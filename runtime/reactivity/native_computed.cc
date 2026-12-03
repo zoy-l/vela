@@ -28,9 +28,9 @@
 #include "runtime/reactivity/list.h"
 #include "runtime/reactivity/sources.h"
 #include "runtime/reactivity/storage.h"
-#include "runtime/reactivity/value_comparison.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
+#include "runtime/value/value_operations.h"
 
 namespace vela::runtime {
 namespace {
@@ -57,11 +57,6 @@ bool IsEvaluationRequired(const HeapObject& cell) noexcept {
   }
   const auto* observer = DecodePointer<ReactiveObserver>(Read(cell, CellField::Observer));
   return observer != nullptr && observer->invalidation == ReactiveInvalidation::Dirty;
-}
-
-bool IsUncacheableFailure(ExecutionStatus status) noexcept {
-  return status == ExecutionStatus::OutOfMemory || status == ExecutionStatus::ExecutionStopped ||
-         status == ExecutionStatus::ExecutionTimedOut;
 }
 
 constexpr std::size_t kInlineValidationFrames = 16;
@@ -252,7 +247,7 @@ void FinishDependencies(Isolate& isolate, HeapObject& cell, ExecutionStatus stat
                                                    *current)) {
       if (auto* graph = context.graph(); graph != nullptr && dependency.active_edge != nullptr) {
         removed_active_edge = true;
-        graph->ForgetDependency(*current);
+        graph->ForgetDependency(*dependency.active_edge);
       }
       UnlinkDependencyRecord(heap, {.computation = &cell, .record = current});
       dependency.previous = nullptr;
@@ -343,7 +338,7 @@ std::expected<Value, ExecutionStatus> EvaluateComputed(NativeExecution& executio
     return value;
   }();
   auto status = result ? ExecutionStatus::Returned : result.error();
-  if (IsUncacheableFailure(status)) {
+  if (IsUncacheableReactiveFailure(status)) {
     Store(heap, cell, CellField::Status, Value::Null());
     return std::unexpected(status);
   }
@@ -416,7 +411,7 @@ std::expected<ValidationProgress, ExecutionStatus> CompleteValidationFrame(
   if (frame.needs_evaluation) {
     const auto evaluated = EvaluateComputed(execution, *frame.cell);
     if (!evaluated) {
-      if (IsUncacheableFailure(evaluated.error())) {
+      if (IsUncacheableReactiveFailure(evaluated.error())) {
         return std::unexpected(evaluated.error());
       }
       // 校验上游失败不执行外层副作用；计算体真正读取时再传播缓存的原始异常。
@@ -480,7 +475,7 @@ std::expected<Value, ExecutionStatus> EvaluateDirectComputed(NativeExecution& ex
   };
   const auto result = EvaluateComputed(execution, cell);
   if (!result) {
-    if (IsUncacheableFailure(result.error())) {
+    if (IsUncacheableReactiveFailure(result.error())) {
       return result;
     }
     std::ignore = execution.TakeException();
@@ -685,7 +680,7 @@ std::expected<Value, ExecutionStatus> ReadComputed(NativeExecution& execution, H
   const auto owner = Value::Object(&cell);
   const RootRange root(isolate.heap(), &owner, 1, std::nullopt);
   // 已发布缓存必已登记源身份；外部读取不收集依赖，无需重查身份索引。
-  if (context.collector() == nullptr && !Read(cell, CellField::Status).IsNull()) {
+  if (context.collector() == nullptr && !status.IsNull()) {
     return RefreshComputed(execution, cell);
   }
   const auto source = context.ObserveComputationSource(cell);

@@ -20,9 +20,9 @@
 #include "runtime/native/native_instance.h"
 #include "runtime/reactivity/context.h"
 #include "runtime/reactivity/native_computed.h"
-#include "runtime/reactivity/value_comparison.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
+#include "runtime/value/value_operations.h"
 
 namespace vela::runtime {
 namespace {

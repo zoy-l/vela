@@ -11,10 +11,12 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <vector>
 
 #include "base/execution_status.h"
 #include "base/json.h"
@@ -23,6 +25,7 @@
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/json/json_path.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -122,27 +125,26 @@ JsonEncoder::~JsonEncoder() {
 }
 
 JsonRuntimeError JsonEncoder::Error(ExecutionStatus status, std::string_view message) const {
-  std::string path;
-  // 失败时从叶到根反向写入，最后翻转；避免深层错误路径反复前插产生平方复杂度。
-  const auto append_reversed = [&path](std::string_view text) {
-    path.append(text.rbegin(), text.rend());
-  };
+  std::vector<const JsonEncodeFrame*> frames;
   for (auto* frame = frame_; frame != nullptr; frame = frame->parent) {
+    frames.push_back(frame);
+  }
+  std::string path = "$";
+  for (const auto* frame : std::views::reverse(frames)) {
     if (frame->kind == JsonFrameKind::Array && frame->index != 0) {
-      path += ']';
-      append_reversed(std::to_string(frame->index - 1));
       path += '[';
-    } else if (frame->kind == JsonFrameKind::Map && frame->values.at(1).IsString()) {
-      const auto key = frame->values.at(1).AsString()->value();
-      path += "]\"";
-      append_reversed(key);
-      path += "\"[";
+      path += std::to_string(frame->index - 1);
+      path += ']';
+    } else if (frame->kind == JsonFrameKind::Map) {
+      const auto key = frame->values.at(1);
+      if (key.IsString()) {
+        AppendJSONKey(path, key.AsString()->value());
+      }
     }
   }
-  std::ranges::reverse(path);
   return {
       .status = status,
-      .message = std::string(message) + " at $" + path,
+      .message = std::string(message) + " at " + path,
       .expected = {},
       .actual = {},
   };
@@ -187,8 +189,15 @@ std::expected<void, JsonRuntimeError> JsonEncoder::Quote(std::string_view text) 
 std::expected<void, JsonRuntimeError> JsonEncoder::Push(Value value,
                                                         JsonFrameKind kind,
                                                         const ArrayLayout* elements) {
-  auto& active = *values_.at(kActive).AsObject();
-  const auto inserted = heap_->InsertCollection(active, value);
+  auto& active = values_.at(kActive);
+  if (active.IsNull()) {
+    auto* collection = heap_->AllocateCollection(*active_type_);
+    if (collection == nullptr) {
+      return std::unexpected(OomError(Allocation::Traversal));
+    }
+    active = Value::Object(collection);
+  }
+  const auto inserted = heap_->InsertCollection(*active.AsObject(), value);
   if (!inserted) {
     return std::unexpected(OomError(Allocation::Traversal));
   }
@@ -230,11 +239,6 @@ std::expected<void, JsonRuntimeError> JsonEncoder::Initialize() {
     return std::unexpected(OomError(Allocation::Output));
   }
   values_.at(kOutput) = Value::Object(builder);
-  auto* active = heap_->AllocateCollection(*active_type_);
-  if (active == nullptr) {
-    return std::unexpected(OomError(Allocation::Traversal));
-  }
-  values_.at(kActive) = Value::Object(active);
   return {};
 }
 

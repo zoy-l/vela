@@ -72,7 +72,6 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeGrowCallbackStackSymbol, &runtime::vela_native_v1_grow_callback_stack);
   bind(runtime::kNativeFrameStorageSymbol, &runtime::vela_native_v1_frame_storage);
   bind(runtime::kNativeFrameReleaseSymbol, &runtime::vela_native_v1_frame_release);
-  bind(runtime::kNativeRootsEnterSymbol, &runtime::vela_native_v1_roots_enter);
   bind(runtime::kNativeRootsAttachSymbol, &runtime::vela_native_v1_roots_attach);
   bind(runtime::kNativeRootsExitSymbol, &runtime::vela_native_v1_roots_exit);
   bind(runtime::kNativeLeafFailureSymbol, &runtime::vela_native_v2_leaf_failure);

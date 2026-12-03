@@ -25,7 +25,6 @@ namespace vela::internal {
                                           std::int64_t index,
                                           runtime::Value value);
 
-[[nodiscard]] std::int64_t HostArrayCapacity(runtime::Value array) noexcept;
 [[nodiscard]] Result<void> CreateHostContainer(HandleScope& scope,
                                                runtime::TypeConstraint type,
                                                runtime::Value& output);
@@ -34,9 +33,9 @@ namespace vela::internal {
                                             std::span<const runtime::Value> arguments,
                                             runtime::Value& output);
 [[nodiscard]] Result<void> ExecuteHostReactiveList(HandleScope& scope,
-                                                    Builtin builtin,
-                                                    std::span<const runtime::Value> arguments,
-                                                    runtime::Value& output);
+                                                   Builtin builtin,
+                                                   std::span<const runtime::Value> arguments,
+                                                   runtime::Value& output);
 [[nodiscard]] Result<HostPresence> TakeHostArray(HandleScope& scope,
                                                  Builtin builtin,
                                                  runtime::Value array,

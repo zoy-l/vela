@@ -45,8 +45,7 @@ std::expected<Utf8Point, std::size_t> ReadUtf8Prefix(std::string_view text) noex
       0U, 0U, kContinuationTag, kThreeByteMinimum, kSupplementaryFirst,
   };
   const auto minimum = kMinimumByWidth[width];
-  if (point < minimum || point > kUnicodeMaximum ||
-      (point >= kHighSurrogateFirst && point <= kLowSurrogateLast)) {
+  if (point < minimum || !IsUnicodeScalar(point)) {
     return std::unexpected(0U);
   }
   return Utf8Point{.value = point, .width = width};

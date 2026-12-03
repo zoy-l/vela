@@ -223,6 +223,8 @@ class NativeDispatch final {
   void RegisterExecution(NativeExecution& execution) noexcept;
   static void UnregisterExecution(NativeExecution& execution) noexcept;
   void AppendExecutionFunctions(std::vector<NativeRetainedFunction>& functions) const;
+  void CollectRetainedContracts(std::vector<NativeRetainedFunction>& functions,
+                                std::vector<DeclarationId>& declarations) const;
   void DeoptimizeExecutions() noexcept;
   std::expected<std::vector<std::unique_ptr<NativeMaterialization>>, ExecutionStatus>
   PrepareMaterializations();
