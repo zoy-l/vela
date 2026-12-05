@@ -88,26 +88,36 @@ std::optional<Enum> Parser::ParseEnum() {
   return declaration;
 }
 
+const Token* Parser::ParseNativeClassKey(SourceLocation location) {
+  if (Expect(TokenKind::Equal, "expected '=' before native class key") == nullptr) {
+    return nullptr;
+  }
+  const auto* const key = Expect(TokenKind::StringLiteral, "expected native class key string");
+  if (key != nullptr && !IsNativeTypeKey(key->lexeme)) {
+    AddDiagnostic(location, "native class key requires dot-separated non-keyword identifiers");
+    return nullptr;
+  }
+  return key;
+}
+
 std::optional<Class> Parser::ParseClassHeader(ClassKind kind) {
-  const auto* const name = Expect(TokenKind::Identifier, "expected class name");
-  if (name == nullptr) {
+  const auto location = Peek().location;
+  const auto* const token = Expect(TokenKind::Identifier, "expected class name");
+  if (token == nullptr) {
+    return std::nullopt;
+  }
+  auto name = context_ == SyntaxContext::Standard ? ParseQualifiedTypeName(token->lexeme)
+                                                  : std::optional(token->lexeme);
+  if (!name) {
     return std::nullopt;
   }
   Class declaration;
   declaration.kind = kind == ClassKind::Value ? Class::Kind::Value : Class::Kind::Reference;
-  declaration.name = name->lexeme;
-  declaration.location = name->location;
+  declaration.name = std::move(*name);
+  declaration.location = location;
   if (kind == ClassKind::Native) {
-    if (Expect(TokenKind::Equal, "expected '=' before native class key") == nullptr) {
-      return std::nullopt;
-    }
-    const auto* const key = Expect(TokenKind::StringLiteral, "expected native class key string");
+    const auto* const key = ParseNativeClassKey(location);
     if (key == nullptr) {
-      return std::nullopt;
-    }
-    if (!IsNativeTypeKey(key->lexeme)) {
-      AddDiagnostic(name->location,
-                    "native class key requires dot-separated non-keyword identifiers");
       return std::nullopt;
     }
     declaration.native_key = key->lexeme;

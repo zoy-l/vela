@@ -209,6 +209,12 @@ enum class Builtin : std::uint8_t {
   JsonPrivateResultRead,
   JsonPrivateErrorCompare,
   ArrayFindInt,
+  ReactiveScope,
+  ReactiveScopeValue,
+  ReactiveScopeDispose,
+  ReactiveOnDispose,
+  ReactiveScopeOnDispose,
+  ReactiveUntrack,
   Count,
 };
 
@@ -240,6 +246,10 @@ enum class Builtin : std::uint8_t {
     case Builtin::ScalarToString:
     case Builtin::ReactiveUpdate:
     case Builtin::ReactiveDispose:
+    case Builtin::ReactiveScopeValue:
+    case Builtin::ReactiveScopeDispose:
+    case Builtin::ReactiveOnDispose:
+    case Builtin::ReactiveUntrack:
     case Builtin::ScalarTextLength:
     case Builtin::DynamicArrayCallback:
     case Builtin::DynamicArrayOutput:
@@ -362,6 +372,8 @@ enum class Builtin : std::uint8_t {
     case Builtin::ReactiveListReserve:
     case Builtin::ReactiveListCheckMutation:
     case Builtin::ReactiveListCommitReorder:
+    case Builtin::ReactiveScope:
+    case Builtin::ReactiveScopeOnDispose:
       return 2;
     case Builtin::StringSlice:
     case Builtin::ReactiveReadField:

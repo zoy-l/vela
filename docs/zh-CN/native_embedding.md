@@ -248,6 +248,21 @@ Persistent 只能在 Isolate 所属线程操作。端点关闭后报告 Closed�
 嵌入式普通调用返回类型化值，不自动打印、不退出宿主进程，也不清理其它任务。
 宿主自行管理事件循环并选择是否等待返回的 Future。详见[程序入口与生命周期](program_lifecycle.md)。
 
+宿主可以在 Isolate 所属线程调用 `isolate.scheduler().SetWakeupCallback(callback)`，将 Vela
+接入已有的事件循环。微任务、跨线程完成、响应式波次入队和定时器变更会发出通知。安装回调时
+也会通知已排队的工作。回调是 `noexcept`，在发布工作的线程同步调用，多个线程可以并发调用
+同一个回调。回调只需向宿主事件循环投递唤醒事件。Isolate 所属线程在排空微任务期间合并自身
+的通知，排空结束时若仍有微任务工作待处理，或定时器发生了变更，则发出通知。宿主也可以合并
+唤醒事件。
+
+处理唤醒事件时，先清除宿主的唤醒合并标记，再在 Isolate 所属线程重复调用
+`PumpOne(FuturePumpMode::ReadyWork)`，直到返回
+`FuturePumpStep::Idle`。然后用 `NextTimerDeadline()` 更新宿主的一次性定时器，到期后重新
+推进调度器。截止时间使用 `std::chrono::steady_clock`，返回空值时取消宿主定时器。
+调用 `SetWakeupCallback({})` 可以清除回调。清除、替换或关闭调度器时会等待所有在途回调返回，
+因此回调不得重入 Vela 或等待 Isolate 所属线程。
+完整 Reload 替换 Isolate 后，宿主在新 Isolate 上重新注册回调。
+
 脚本可调用值保留其原生程序状态。调用必须属于相同 Isolate，并具有兼容代码身份或相同
 可重载分派域。对可调用值保根即可使其所需代码保持可达。
 除明确提供跨线程完成或安全点端点的 API 外，宿主操作必须在 Isolate 所属线程执行。

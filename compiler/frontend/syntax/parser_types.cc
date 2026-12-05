@@ -143,7 +143,7 @@ std::optional<TypeName> Parser::ParseTypeBody() {
     result.name = kNullTypeName;
     result.kind = TypeName::Kind::Named;
   } else if (Check(TokenKind::Identifier) || Check(TokenKind::Void)) {
-    auto name = ParseQualifiedTypeName();
+    auto name = ParseQualifiedTypeName(Advance().lexeme);
     if (!name) {
       return std::nullopt;
     }
@@ -208,8 +208,7 @@ std::optional<TypeName> Parser::ParseTypeSuffixes(TypeName result, std::size_t d
   return result;
 }
 
-std::optional<std::string> Parser::ParseQualifiedTypeName() {
-  auto name = Advance().lexeme;
+std::optional<std::string> Parser::ParseQualifiedTypeName(std::string name) {
   while (Match(TokenKind::Dot)) {
     const auto* const member =
         Expect(TokenKind::Identifier, "expected qualified type name after '.'");

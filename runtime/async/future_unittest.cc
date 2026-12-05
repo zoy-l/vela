@@ -52,8 +52,103 @@ void ExpectAdoptionFailure(FutureScheduler& scheduler,
   EXPECT_EQ(result.diagnostic.status, posted_status);
 }
 
-TEST(FutureTest, CompletionNotifiesObserversAsMicrotasksInRegistrationOrder) {
+TEST(FutureTest, WakeupReportsQueuedWorkAndCanBeCleared) {
+  int notifications = 0;
+  int calls = 0;
   FutureScheduler scheduler;
+  scheduler.PostMicrotask([&] { ++calls; });
+
+  scheduler.SetWakeupCallback([&] noexcept { ++notifications; });
+  EXPECT_EQ(notifications, 1);
+  EXPECT_EQ(calls, 0);
+  ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+  EXPECT_EQ(calls, 1);
+
+  scheduler.PostMicrotask([&] { ++calls; });
+  EXPECT_EQ(notifications, 2);
+  scheduler.SetWakeupCallback({});
+  scheduler.PostMicrotask([&] { ++calls; });
+  EXPECT_EQ(notifications, 2);
+  ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+  EXPECT_EQ(calls, 3);
+}
+
+TEST(FutureTest, WakeupCoalescesCascadesButSignalsWorkLeftAtPumpBoundary) {
+  int notifications = 0;
+  int calls = 0;
+  FutureScheduler scheduler;
+  scheduler.SetWakeupCallback([&] noexcept { ++notifications; });
+  const auto enqueue = [&] {
+    scheduler.PostUnscopedMicrotask([&] { ++calls; });
+    scheduler.PostUnscopedMicrotask([&] { ++calls; });
+    EXPECT_EQ(notifications, 1);
+    ++calls;
+  };
+
+  scheduler.PostMicrotask(enqueue);
+  ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+  EXPECT_EQ(calls, 3);
+  EXPECT_EQ(notifications, 1);
+
+  calls = 0;
+  notifications = 0;
+  scheduler.PostMicrotask(enqueue);
+  ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork, [&] { return calls == 0; }),
+            FuturePumpStep::Executed);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(notifications, 2);
+  ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+  EXPECT_EQ(calls, 3);
+}
+
+TEST(FutureTest, WakeupSignalsTimerChangesAfterDrainingMicrotasks) {
+  int notifications = 0;
+  FutureScheduler scheduler;
+  auto timer = scheduler.After(std::chrono::hours(1), [] { ADD_FAILURE(); });
+  scheduler.SetWakeupCallback([&] noexcept { ++notifications; });
+  EXPECT_EQ(notifications, 1);
+
+  scheduler.PostMicrotask([&] {
+    timer.Cancel();
+    auto temporary = scheduler.After(std::chrono::hours(1), [] { ADD_FAILURE(); });
+    temporary.Cancel();
+    EXPECT_EQ(notifications, 2);
+  });
+  ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Executed);
+  EXPECT_EQ(notifications, 3);
+  EXPECT_EQ(scheduler.NextTimerDeadline(), std::nullopt);
+}
+
+TEST(FutureTest, WakeupLetsHostRearmForEarlierAndCancelledTimers) {
+  int notifications = 0;
+  FutureScheduler scheduler;
+  scheduler.SetWakeupCallback([&] noexcept { ++notifications; });
+  EXPECT_EQ(notifications, 0);
+  EXPECT_EQ(scheduler.NextTimerDeadline(), std::nullopt);
+
+  auto later = scheduler.After(std::chrono::hours(2), [] { ADD_FAILURE(); });
+  const auto later_deadline = scheduler.NextTimerDeadline();
+  ASSERT_TRUE(later_deadline);
+  EXPECT_EQ(notifications, 1);
+  EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
+
+  auto earlier = scheduler.After(std::chrono::hours(1), [] { ADD_FAILURE(); });
+  const auto earlier_deadline = scheduler.NextTimerDeadline();
+  ASSERT_TRUE(earlier_deadline);
+  EXPECT_LT(*earlier_deadline, *later_deadline);
+  EXPECT_EQ(notifications, 2);
+  earlier.Cancel();
+  EXPECT_EQ(scheduler.NextTimerDeadline(), later_deadline);
+  EXPECT_EQ(notifications, 3);
+  later.Cancel();
+  EXPECT_EQ(scheduler.NextTimerDeadline(), std::nullopt);
+  EXPECT_EQ(notifications, 4);
+}
+
+TEST(FutureTest, CompletionNotifiesObserversAsMicrotasksInRegistrationOrder) {
+  bool woke_host = false;
+  FutureScheduler scheduler;
+  scheduler.SetWakeupCallback([&] noexcept { woke_host = true; });
   auto completer = scheduler.CreateHostCompleter();
   std::vector<int> notifications;
   completer.future().ObserveResult([&, first = std::make_unique<int>(1)](const FutureResult&) {
@@ -63,6 +158,7 @@ TEST(FutureTest, CompletionNotifiesObserversAsMicrotasksInRegistrationOrder) {
   constexpr auto kValue = 7;
   const auto completion = completer.Complete(Value::Integer(kValue));
   ASSERT_TRUE(completion.has_value());
+  EXPECT_TRUE(woke_host);
   EXPECT_TRUE(notifications.empty());
   ASSERT_EQ(scheduler.PumpOne(), FuturePumpStep::Executed);
   EXPECT_EQ(notifications, (std::vector<int>{1, 2}));

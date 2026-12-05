@@ -229,6 +229,8 @@ class ReactiveGraph final {
   void ScheduleReconciliation(ReactiveObserver& node) noexcept;
   void CollectUnobservedRegion(ReactiveObserver& root) noexcept;
   void RollbackActivation() noexcept;
+  template <class Enqueue>
+  void EnqueueWork(Enqueue enqueue) noexcept;
   void Queue(ReactiveObserver& node) noexcept;
   void BindValidationSegment(ReactiveObserver& watch) noexcept;
   static void ReleaseRetained(ReactiveObserver& node) noexcept;

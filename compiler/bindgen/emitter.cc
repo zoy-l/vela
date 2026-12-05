@@ -94,22 +94,6 @@ frontend::TypeName ScriptType(const layout::Program& program,
   }
   using Kind = layout::Type::Kind;
   switch (type->kind) {
-    case Kind::Null:
-    case Kind::Never:
-    case Kind::Dynamic:
-    case Kind::Bool:
-    case Kind::Int:
-    case Kind::Double:
-    case Kind::String:
-    case Kind::MutableString:
-    case Kind::ByteArray:
-    case Kind::ByteData:
-    case Kind::RegExp:
-    case Kind::RegExpMatch:
-    case Kind::Timer:
-    case Kind::CancellationToken:
-      result.name = layout::ScalarTypeName(type->kind);
-      break;
     case Kind::Class:
     case Kind::Enum: {
       const auto& nominal = program.classes.at(type->index);
@@ -160,8 +144,24 @@ frontend::TypeName ScriptType(const layout::Program& program,
       result.arguments.push_back(ScriptType(program, signature.result, names));
       break;
     }
-    case Kind::Invalid:
+    case Kind::Null:
     case Kind::Void:
+    case Kind::Never:
+    case Kind::Dynamic:
+    case Kind::Bool:
+    case Kind::Int:
+    case Kind::Double:
+    case Kind::String:
+    case Kind::MutableString:
+    case Kind::ByteArray:
+    case Kind::ByteData:
+    case Kind::RegExp:
+    case Kind::RegExpMatch:
+    case Kind::Timer:
+    case Kind::CancellationToken:
+      result.name = layout::ScalarTypeName(type->kind);
+      break;
+    case Kind::Invalid:
     case Kind::Parameter:
       std::unreachable();
   }

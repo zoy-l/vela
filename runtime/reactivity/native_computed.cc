@@ -50,8 +50,8 @@ ReactiveComputationScope::ReactiveComputationScope(ReactiveContext& context,
                                                    HeapObject& owner) noexcept
     : context_(&context),
       owner_(&owner),
-      previous_(std::exchange(context.collector_, &owner)),
-      collection_(ReactiveReadScope::Collect(context)) {
+      collection_(ReactiveReadScope::Collect(context)),
+      collector_(context, &owner) {
   const auto state = reactive_internal::ReadComputedState(owner);
   if (state.has_cache() && !state.has_successful_cache()) {
     reactive_internal::SetComputedFlag(context_->isolate_->heap(), owner,
@@ -66,7 +66,6 @@ ReactiveComputationScope::~ReactiveComputationScope() {
     reactive_internal::ClearComputedFlag(context_->isolate_->heap(), *owner_,
                                          ComputedState::Flag::Evaluating);
   }
-  context_->collector_ = previous_;
 }
 
 ReactiveReadScope ReactiveReadScope::Collect(ReactiveContext& context) noexcept {
@@ -235,7 +234,7 @@ std::expected<Value, ExecutionStatus> CachedResult(NativeExecution& execution,
     return Read(cell, CellField::Value);
   }
   const auto error = Read(cell, CellField::Failure);
-  return std::unexpected(error.IsNull() ? status : execution.Rethrow(error));
+  return std::unexpected(execution.RestoreFailure(status, error));
 }
 
 // 显式区分计算所有者与其记录；计算单元拥有内联记录和溢出块。
@@ -1412,26 +1411,6 @@ std::optional<ExecutionStatus> ValidateSingleInput(NativeExecution& execution,
   return refreshed == ExecutionStatus::Returned
              ? CachedResult(execution, cell, ReadComputedState(cell).status())
              : std::unexpected(refreshed);
-}
-
-const CollectionLayout& ReactiveContext::dependency_map_layout() {
-  if (dependency_map_layout_ == nullptr) {
-    dependency_map_layout_ = isolate_->CreateCollectionLayout({
-        .keys = {.element = {.kind = ValueKind::Integer}},
-        .values = ArrayLayout{.element = {.kind = ValueKind::Integer}},
-    });
-  }
-  return *dependency_map_layout_;
-}
-
-const ClassLayout& ReactiveContext::computation_layout() {
-  if (computation_layout_ == nullptr) {
-    ClassLayoutOptions options;
-    options.storage = ClassStorage::ReactiveComputation;
-    computation_layout_ = isolate_->CreateClassLayout(kComputedStorageFieldCount,
-                                                      kComputedReferenceFields, std::move(options));
-  }
-  return *computation_layout_;
 }
 
 namespace {

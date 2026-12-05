@@ -31,9 +31,14 @@ bool IsVirtual(const EscapePlan& plan, std::size_t object);
 std::uint64_t Reachable(const EscapePlan& plan, const State& state, std::uint64_t roots);
 std::optional<std::size_t> Object(const Provenance& value);
 std::optional<std::size_t> ScalarObject(const EscapePlan& plan, const Provenance& value);
-std::optional<std::size_t> VirtualReceiver(const EscapePlan& plan,
-                                           const ir::Instruction& instruction,
-                                           const State& values);
+struct VirtualFieldAccess final {
+  std::size_t allocation;
+  ir::FieldId field;
+};
+std::vector<std::optional<ir::FieldId>> CaptureFields(const ir::Class& type);
+std::optional<VirtualFieldAccess> VirtualField(const EscapePlan& plan,
+                                               const ir::Instruction& instruction,
+                                               const State& values);
 std::optional<bool> TestVirtualType(const ir::Program& program,
                                     const AllocationSite& allocation,
                                     std::uint32_t type_index);

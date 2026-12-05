@@ -35,6 +35,7 @@
 #include "runtime/native/native_program_state.h"
 #include "runtime/reactivity/native_fields.h"
 #include "runtime/reactivity/native_list.h"
+#include "runtime/reactivity/native_scope.h"
 #include "runtime/reactivity/native_watch.h"
 #include "runtime/regexp/regexp.h"
 #include "runtime/strings/string.h"
@@ -111,30 +112,48 @@ std::optional<std::expected<Value, ExecutionStatus>> ExecuteReactiveBuiltin(
   if (IsReactiveListBuiltin(builtin)) {
     return ExecuteReactiveListBuiltin(execution.isolate(), builtin, decoded);
   }
-  if (builtin == Builtin::ReactiveWatch) {
-    return CreateReactiveWatch(execution, decoded[0], decoded[1],
-                               static_cast<std::uint32_t>(decoded[2].AsInteger()));
-  }
-  if (builtin == Builtin::ReactiveDispose) {
-    DisposeReactiveWatch(execution, *decoded[0].AsObject());
-    return Value::Null();
-  }
-  if (builtin == Builtin::ReactiveReadField || builtin == Builtin::ReactiveReadComputed ||
-      builtin == Builtin::ReactiveReadComputedField ||
-      builtin == Builtin::ReactiveReadStorageField || builtin == Builtin::ReactiveWriteField ||
-      builtin == Builtin::ReactiveInitializeField) {
-    return ExecuteReactiveField(execution, builtin, decoded);
-  }
-  if (builtin == Builtin::ReactiveUpdate) {
-    auto& context = execution.isolate().reactivity();
-    const auto entered = ReactiveUpdateScope::Enter(context);
-    if (!entered) {
-      return std::unexpected(entered.error());
+  switch (builtin) {
+    case Builtin::ReactiveWatch:
+      return CreateReactiveWatch(execution, decoded[0], decoded[1],
+                                 static_cast<std::uint32_t>(decoded[2].AsInteger()));
+    case Builtin::ReactiveDispose:
+      DisposeReactiveWatch(execution, *decoded[0].AsObject());
+      return Value::Null();
+    case Builtin::ReactiveReadField:
+    case Builtin::ReactiveReadComputed:
+    case Builtin::ReactiveReadComputedField:
+    case Builtin::ReactiveReadStorageField:
+    case Builtin::ReactiveWriteField:
+    case Builtin::ReactiveInitializeField:
+      return ExecuteReactiveField(execution, builtin, decoded);
+    case Builtin::ReactiveUpdate: {
+      const auto entered = ReactiveUpdateScope::Enter(execution.isolate().reactivity());
+      if (!entered) {
+        return std::unexpected(entered.error());
+      }
+      return InvokeNativeCallable(execution, decoded.front());
     }
-    const auto value = InvokeNativeCallable(execution, decoded.front());
-    return value;
+    case Builtin::ReactiveScope:
+      return CreateReactiveScope(execution, decoded[0],
+                                 static_cast<std::uint32_t>(decoded[1].AsInteger()));
+    case Builtin::ReactiveScopeValue:
+      return ReactiveScopeValue(*decoded[0].AsObject());
+    case Builtin::ReactiveScopeDispose:
+      return DisposeReactiveScope(execution, *decoded[0].AsObject());
+    case Builtin::ReactiveOnDispose: {
+      auto& isolate = execution.isolate();
+      return RegisterReactiveDisposal(isolate, isolate.reactivity().current_scope(),
+                                      decoded.front());
+    }
+    case Builtin::ReactiveScopeOnDispose:
+      return RegisterReactiveDisposal(execution.isolate(), decoded[0].AsObject(), decoded[1]);
+    case Builtin::ReactiveUntrack: {
+      const ReactiveCollectorScope untrack(execution.isolate().reactivity(), nullptr);
+      return InvokeNativeCallable(execution, decoded.front());
+    }
+    default:
+      return std::nullopt;
   }
-  return std::nullopt;
 }
 
 }  // namespace

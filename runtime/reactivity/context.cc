@@ -22,14 +22,21 @@
 
 namespace vela::runtime {
 
+ReactiveScopeFrame::ReactiveScopeFrame(ReactiveContext& context, HeapObject* owner) noexcept
+    : context_(&context), previous_(std::exchange(context.current_scope_, owner)) {}
+
+ReactiveScopeFrame::~ReactiveScopeFrame() {
+  context_->current_scope_ = previous_;
+}
+
 ReactiveTaskScope::ReactiveTaskScope(ReactiveContext& context) noexcept
     : context_(&context),
-      previous_depth_(std::exchange(context.update_depth_, 0)),
-      previous_collector_(std::exchange(context.collector_, nullptr)) {}
+      untrack_(context, nullptr),
+      owner_(context, nullptr),
+      previous_depth_(std::exchange(context.update_depth_, 0)) {}
 
 ReactiveTaskScope::~ReactiveTaskScope() {
   context_->update_depth_ = previous_depth_;
-  context_->collector_ = previous_collector_;
 }
 
 std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveContext::ObserveSource(
@@ -93,14 +100,32 @@ void ReactiveContext::ForgetSources(const HeapObject& owner) noexcept {
 }
 
 HeapObject* ReactiveContext::AllocateSignalCell(Value value) noexcept {
-  if (signal_layout_ == nullptr) {
+  const auto& layout = GetOrCreateLayout(signal_layout_, [&] {
     constexpr std::array<std::uint32_t, 1> references{0};
-    signal_layout_ = isolate_->CreateClassLayout(1, references);
-  }
+    return isolate_->CreateClassLayout(1, references);
+  });
   auto& heap = isolate_->heap();
   const std::array fields{value};
   const RootRange roots(heap, fields.data(), fields.size(), std::nullopt);
-  return heap.AllocateInstance(*signal_layout_, fields);
+  return heap.AllocateInstance(layout, fields);
+}
+
+const ClassLayout& ReactiveContext::computation_layout() {
+  return GetOrCreateLayout(computation_layout_, [&] {
+    ClassLayoutOptions options;
+    options.storage = ClassStorage::ReactiveComputation;
+    return isolate_->CreateClassLayout(kComputedStorageFieldCount, kComputedReferenceFields,
+                                       std::move(options));
+  });
+}
+
+const CollectionLayout& ReactiveContext::dependency_map_layout() {
+  return GetOrCreateLayout(dependency_map_layout_, [&] {
+    return isolate_->CreateCollectionLayout({
+        .keys = {.element = {.kind = ValueKind::Integer}},
+        .values = ArrayLayout{.element = {.kind = ValueKind::Integer}},
+    });
+  });
 }
 
 HeapObject* ReactiveContext::AllocateComputedCell(Value read) {

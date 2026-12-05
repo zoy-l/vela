@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "base/builtin.h"
+#include "base/reactivity.h"
 #include "base/reflection.h"
 #include "base/reflection_operation.h"
 #include "compiler/frontend/diagnostic.h"
@@ -281,16 +282,11 @@ void Lowerer::LowerIntrinsicFunction(Function function,
     });
     ++result;
   }
-  if (builtin == Builtin::ReactiveWatch) {
-    Emit({
-        .opcode = Opcode::LoadInt,
-        .dst = result,
-        .immediate = class_ids_.at(frontend::kWatchSubscriptionTypeName),
-        .location = source.location,
-        .class_index_constant = true,
-    });
+  if (HasReactiveHandleLayoutArgument(builtin)) {
+    EmitReactiveHandleLayout(result, function.return_type, source.location);
     ++result;
   }
+  RecordValueType(result, function.return_type);
   Emit({
       .opcode = Opcode::BuiltinCall,
       .dst = result,
@@ -355,14 +351,9 @@ Lowerer::LoweredValue Lowerer::LowerBuiltin(const frontend::Expression& expressi
   } else {
     LowerArguments(expression, static_cast<RegisterId>(base + receiver_count));
   }
-  if (builtin == Builtin::ReactiveWatch) {
-    Emit({
-        .opcode = Opcode::LoadInt,
-        .dst = base + 2,
-        .immediate = class_ids_.at(frontend::kWatchSubscriptionTypeName),
-        .location = expression.location,
-        .class_index_constant = true,
-    });
+  if (HasReactiveHandleLayoutArgument(builtin)) {
+    EmitReactiveHandleLayout(base + static_cast<RegisterId>(arity) - 1, result_type,
+                             expression.location);
   }
   EmitBuiltinArrayLayoutArgument(builtin, base, result_type, expression.location);
   const auto result = AllocateRegister(expression.location);
@@ -385,6 +376,18 @@ void Lowerer::EmitBuiltinArrayLayoutArgument(Builtin builtin,
       .dst = static_cast<RegisterId>(base + BuiltinArity(builtin) - 1),
       .immediate = RegisterArrayType(type),
       .location = location,
+  });
+}
+
+void Lowerer::EmitReactiveHandleLayout(RegisterId destination,
+                                       const frontend::TypeDescriptor& type,
+                                       frontend::SourceLocation location) {
+  Emit({
+      .opcode = Opcode::LoadInt,
+      .dst = destination,
+      .immediate = class_ids_.at(frontend::NonNullableTypeName(type)),
+      .location = location,
+      .class_index_constant = true,
   });
 }
 

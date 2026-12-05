@@ -75,6 +75,7 @@ FutureScheduler::~FutureScheduler() {
 
 void FutureScheduler::Shutdown() {
   assert(IsOwnerThread());
+  SetWakeupCallback({});
   CloseObservations();
   for (const auto& [identity, state] : completion_endpoints_) {
     FutureCompletionEndpoint::Close(*state, FutureCompletionEndpoint::CloseReason::Shutdown);
@@ -189,15 +190,17 @@ void FutureScheduler::PostMicrotask(absl::AnyInvocable<void()> task) {
 }
 
 void FutureScheduler::PostManagedMicrotask(ManagedFutureAwait& await) {
-  if (HasMicrotasks()) {
-    microtasks_.push_back({.context = {}, .run = {}, .action = {}, .managed = &await});
-  } else {
-    first_managed_microtask_ = &await;
-  }
-  if (heap_->IsCollecting()) {
-    const auto value = Value::Object(await.output);
-    heap_->WriteRootBarrier(std::span(&value, 1));
-  }
+  PublishMicrotask([&] {
+    if (HasMicrotasks()) {
+      microtasks_.push_back({.context = {}, .run = {}, .action = {}, .managed = &await});
+    } else {
+      first_managed_microtask_ = &await;
+    }
+    if (heap_->IsCollecting()) {
+      const auto value = Value::Object(await.output);
+      heap_->WriteRootBarrier(std::span(&value, 1));
+    }
+  });
 }
 
 void FutureScheduler::TraceManagedMicrotasks(Heap& heap) const noexcept {
@@ -236,17 +239,19 @@ void FutureScheduler::EnqueueObservedErrorCheckpoints(std::uint32_t count) {
     }
   }
   checkpoints_.push_back({.task = {.context = {}, .run = run_, .action = {}}, .count = count});
+  NotifyHostOnOwner(WakeupReason::Microtask);
 }
 
 void FutureScheduler::PostErrorCheckpoint(Task task) {
   checkpoints_.push_back({.task = std::move(task)});
+  NotifyHostOnOwner(WakeupReason::Microtask);
 }
 
 void FutureScheduler::PostInRun(absl::AnyInvocable<void()> task,
                                 std::shared_ptr<FutureTaskRun> run) {
   if (IsOwnerThread()) {
     if (run == nullptr || !run->closed) {
-      microtasks_.emplace_back(context_, std::move(run), std::move(task));
+      EnqueueMicrotask(context_, std::move(run), std::move(task));
     }
     return;
   }
@@ -263,10 +268,11 @@ void FutureScheduler::PostInRun(absl::AnyInvocable<void()> task,
   }
   std::ignore = message.release();
   wakeup_->release();
+  NotifyHost();
 }
 
 void FutureScheduler::ReceiveMessages() {
-  if (incoming_.load(std::memory_order_relaxed) == nullptr) {
+  if (!HasIncomingMessages()) {
     return;
   }
   auto* message = incoming_.exchange(nullptr, std::memory_order_acquire);
@@ -293,6 +299,37 @@ void FutureScheduler::ReceiveMessages() {
 FutureScheduler::ErrorCallback FutureScheduler::SetUnhandledErrorHandler(ErrorCallback callback) {
   assert(IsOwnerThread());
   return std::exchange(unhandled_error_handler_, std::move(callback));
+}
+
+void FutureScheduler::SetWakeupCallback(WakeupCallback callback) {
+  assert(IsOwnerThread());
+  {
+    std::unique_lock lock(wakeup_mutex_);
+    // 先停止登记，等待已登记的发布线程归还旧回调的借用。
+    accepting_wakeups_ = false;
+    wakeup_idle_.wait(lock, [this] { return wakeups_in_flight_ == 0; });
+    wakeup_callback_.swap(callback);
+    accepting_wakeups_ = static_cast<bool>(wakeup_callback_);
+  }
+  // 等待期间发布的消息仍在队列中，安装后统一检查。
+  if (wakeup_callback_ && HasPendingWakeup()) {
+    wakeup_callback_();
+  }
+}
+
+void FutureScheduler::NotifyHost() noexcept {
+  {
+    const std::scoped_lock lock(wakeup_mutex_);
+    if (!accepting_wakeups_) {
+      return;
+    }
+    ++wakeups_in_flight_;
+  }
+  wakeup_callback_();
+  const std::scoped_lock lock(wakeup_mutex_);
+  if (--wakeups_in_flight_ == 0 && !accepting_wakeups_) {
+    wakeup_idle_.notify_one();
+  }
 }
 
 void FutureScheduler::NotifyUnhandledError(const Future& future, ::vela::runtime::Value error) {
@@ -359,6 +396,7 @@ void FutureScheduler::EnqueueTimer(std::chrono::milliseconds delay,
   } else {
     PushEvent(std::move(event));
   }
+  NotifyHostOnOwner(WakeupReason::Timer);
 }
 
 FutureScheduler::EventTime FutureScheduler::NextEventTime(std::chrono::milliseconds delay) {
@@ -385,6 +423,7 @@ void FutureScheduler::PostManagedImmediateTimer(HeapObject& anchor,
     const auto root = Value::Object(&anchor);
     heap_->WriteRootBarrier(std::span(&root, 1));
   }
+  NotifyHostOnOwner(WakeupReason::Timer);
 }
 
 FutureScheduler::ManagedTimer FutureScheduler::TakeManagedTimer() {
@@ -494,6 +533,17 @@ FutureScheduler::MicrotaskKind FutureScheduler::NextMicrotask() const noexcept {
   return HasCheckpoint() ? MicrotaskKind::Checkpoint : MicrotaskKind::None;
 }
 
+bool FutureScheduler::HasQueuedMicrotaskWork() const noexcept {
+  const auto* graph = reactivity_ == nullptr ? nullptr : reactivity_->graph();
+  // 更新边界或挂起波次可阻止当前交付，宿主仍需看到已入队的工作。
+  return (graph != nullptr && graph->HasQueuedWork()) || NextMicrotask() != MicrotaskKind::None;
+}
+
+bool FutureScheduler::HasPendingWakeup() const noexcept {
+  return HasQueuedMicrotaskWork() || !host_events_.empty() || HasIncomingMessages() ||
+         NextTimerQueue() != TimerQueue::Empty;
+}
+
 void FutureScheduler::DrainCheckpoint(const std::function<bool()>& pending) {
   auto& checkpoint = checkpoints_.front();
   if (!checkpoint.task.action) {
@@ -514,6 +564,7 @@ void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
 
 void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending, MicrotaskKind next) {
   const auto previous_boundary = std::exchange(has_microtask_boundary_, static_cast<bool>(pending));
+  const auto was_draining = std::exchange(draining_microtasks_, true);
   for (; next != MicrotaskKind::None; next = NextMicrotask()) {
     if (pending) {
       if (!pending()) {
@@ -549,6 +600,14 @@ void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending, Micr
     }
   }
   has_microtask_boundary_ = previous_boundary;
+  draining_microtasks_ = was_draining;
+  if (!was_draining && deferred_wakeup_ != WakeupReason::None) {
+    const auto reason = std::exchange(deferred_wakeup_, WakeupReason::None);
+    // 最后一个定时器也可能已被取消，宿主仍需重新查询截止时间。
+    if (reason == WakeupReason::Timer || HasQueuedMicrotaskWork()) {
+      NotifyHostOnOwner(reason);
+    }
+  }
 }
 
 FuturePumpStep FutureScheduler::PumpOne(FuturePumpMode mode, const std::function<bool()>& pending) {
@@ -714,11 +773,27 @@ FutureScheduler::TimerQueue FutureScheduler::NextTimerQueue() const noexcept {
   return select_managed ? TimerQueue::Managed : TimerQueue::Immediate;
 }
 
+std::optional<FutureScheduler::Clock::time_point> FutureScheduler::NextTimerDeadline()
+    const noexcept {
+  assert(IsOwnerThread());
+  switch (NextTimerQueue()) {
+    case TimerQueue::Empty:
+      return std::nullopt;
+    case TimerQueue::Deadline:
+      return events_.front().time.deadline;
+    case TimerQueue::Immediate:
+    case TimerQueue::Managed:
+      return Clock::now();
+  }
+  std::unreachable();
+}
+
 void FutureScheduler::RemoveTimerEvent(const Timer::State& state) {
   const auto index = state.event_index;
   if (index != Timer::State::kNotQueued) {
     std::ignore =
         state.immediate ? RemoveImmediateEvent(index - first_immediate_index_) : RemoveEvent(index);
+    NotifyHostOnOwner(WakeupReason::Timer);
   }
 }
 

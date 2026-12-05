@@ -69,6 +69,10 @@ class ComputedState final {
   return builtin >= Builtin::ReactiveListLength && builtin <= Builtin::ReactiveListCheckWrite;
 }
 
+[[nodiscard]] constexpr bool HasReactiveHandleLayoutArgument(Builtin builtin) noexcept {
+  return builtin == Builtin::ReactiveWatch || builtin == Builtin::ReactiveScope;
+}
+
 [[nodiscard]] constexpr std::optional<Builtin> ReactiveListBuiltin(Builtin builtin) noexcept {
   switch (builtin) {
     case Builtin::ArrayLength:
@@ -193,7 +197,10 @@ enum class WatchStorageField : std::uint8_t {
   Computation,
   Callback,
   Baseline,
+  ScopeEntry,
   Count,
 };
+
+enum class ReactiveScopeField : std::uint8_t { Value, FirstEntry, ParentEntry, Closed };
 
 }  // namespace vela

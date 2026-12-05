@@ -32,6 +32,15 @@ namespace {
 
 using test::Prepare;
 
+const Instruction* FindBuiltinCall(const Function& function, Builtin builtin) {
+  const auto& instructions = function.instructions;
+  const auto call = std::ranges::find_if(instructions, [builtin](const Instruction& instruction) {
+    return instruction.opcode == Opcode::BuiltinCall &&
+           instruction.index == static_cast<std::uint32_t>(builtin);
+  });
+  return call == instructions.end() ? nullptr : &*call;
+}
+
 template <class Verify>
 void WithPreparedModes(std::string_view source, const Verify& verify) {
   const frontend::SourceInput input{.path = "main.vela", .text = source};
@@ -57,12 +66,12 @@ class Counter {
 export func read(): int { return Counter().twice; }
 )",
                     [](const Program& program, NativeProgramMode) {
-                      const auto cell = std::ranges::find(program.classes, kComputedCellName,
-                                                          &Class::name);
+                      const auto cell =
+                          std::ranges::find(program.classes, kComputedCellName, &Class::name);
                       ASSERT_NE(cell, program.classes.end());
                       const auto index = static_cast<std::size_t>(cell - program.classes.begin());
                       auto expected = std::vector(kComputedReferenceFields.begin(),
-                                                   kComputedReferenceFields.end());
+                                                  kComputedReferenceFields.end());
                       std::ranges::sort(expected);
                       const auto& layout = program.layouts.classes[index];
                       EXPECT_EQ(layout.kind, layout::Class::Kind::ComputedCell);
@@ -87,14 +96,28 @@ export func convert(value: int): double { return value.toDouble(); }
         const auto& functions = program.functions;
         const auto convert = std::ranges::find(functions, "convert", &Function::name);
         ASSERT_NE(convert, functions.end());
-        const auto conversion =
-            std::ranges::find_if(convert->instructions, [](const Instruction& instruction) {
-              return instruction.opcode == Opcode::BuiltinCall &&
-                     instruction.index == static_cast<std::uint32_t>(Builtin::NumericToDouble);
-            });
-        ASSERT_NE(conversion, convert->instructions.end());
+        const auto* conversion = FindBuiltinCall(*convert, Builtin::NumericToDouble);
+        ASSERT_NE(conversion, nullptr);
         EXPECT_EQ(convert->value_types.at(conversion->dst).kind,
                   frontend::TypeDescriptor::Kind::Double);
+      });
+}
+
+TEST(PreparationTest, ReactiveScopeBuiltinRetainsItsSpecializedResultType) {
+  WithPreparedModes(
+      R"(
+export func create(): Reactive.scope<int> { return Reactive.scope(() => 42); }
+)",
+      [](const Program& program, NativeProgramMode) {
+        for (const auto& function : program.functions) {
+          if (const auto* scope = FindBuiltinCall(function, Builtin::ReactiveScope)) {
+            const auto& result = function.value_types.at(scope->dst);
+            EXPECT_EQ(result.kind, frontend::TypeDescriptor::Kind::Class);
+            EXPECT_EQ(result.name, function.return_type.name);
+            return;
+          }
+        }
+        ADD_FAILURE() << "No Reactive.scope builtin call";
       });
 }
 

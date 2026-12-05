@@ -33,6 +33,19 @@ export func calculate(): int {
   return points[0].x + points[0].y;
 }
 export func verify(): int { return delivered; }
+struct ScopePayload { count: int; }
+export func scopeLifecycle(): int {
+  let cleanup = 0;
+  const scope: Reactive.scope<ScopePayload> = Reactive.scope(() => {
+    Reactive.scope<void>(() => {
+      Reactive.onDispose(() => { cleanup++; });
+    });
+    return ScopePayload(count: 40);
+  });
+  scope.onDispose(() => { cleanup++; });
+  scope.dispose();
+  return scope.value.count + cleanup;
+}
 export func makeRead(): Reactive.read<Reactive.list<int>> { return model.items; }
 export func list(): Reactive.list<int> { return model.items; }
 export func argument(values: Reactive.list<int>): int { return values.length; }
@@ -961,6 +974,14 @@ TEST_F(ReactiveAotTest, StreamedReductionRetainsMapperReferencesAndReactiveReads
     EXPECT_EQ(result.value.AsInteger(), 42);
     isolate.heap().Collect();
   }
+}
+
+TEST_F(ReactiveAotTest, ScopeDisposesChildrenAndPreservesItsStructResult) {
+  const auto scope = (*instance)->FindFunction("scopeLifecycle");
+  ASSERT_TRUE(scope);
+  const auto scoped = vela::runtime::ExecuteNativeFunction(**instance, *scope);
+  ASSERT_TRUE(scoped.Succeeded()) << scoped.message;
+  EXPECT_EQ(scoped.value.AsInteger(), 42);
 }
 
 TEST_F(ReactiveAotTest, DynamicStructWritesAndWatchDeliveryRunWithoutCompilerState) {

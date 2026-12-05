@@ -118,6 +118,33 @@ const 绑定限制引用重赋，列表内容仍通过 update 修改。
 
 ## 宿主与生命周期
 
+### 脚本作用域
+
+`Reactive.scope(fn)` 同步执行初始化并返回 `Reactive.scope<T>`。句柄的 `.value` 是初始化结果，
+`.dispose()` 结束该作用域。当前作用域内创建的子作用域、`Reactive.watch` 及宿主读取和列表绑定
+由当前作用域拥有。订阅的副作用回调也在其所属作用域内执行，可以为后来挂载的分支创建子作用域。
+
+```vela
+func main(): void {
+  const view: Reactive.scope<int> = Reactive.scope(() => {
+    Reactive.onDispose(() => print('unmount'));
+    return 42;
+  });
+  print('${view.value}');
+  view.onDispose(() => print('dispose'));
+  view.dispose();
+}
+```
+
+用 `Reactive.onDispose` 向当前作用域登记清理，或用 `scope.onDispose` 指定所有者，例如登记外部事件监听的注销动作。
+脚本通过 `dispose()` 显式结束根作用域。清理顺序、错误传播和调度边界见设计文档。
+[脚本作用域契约](../reactivity.md#81-脚本作用域)
+
+`Reactive.untrack(fn)` 同步执行 `fn` 并返回原结果，期间暂停外层依赖收集。
+[收集作用域契约](../reactivity.md#31-收集作用域)
+
+### C++ 宿主
+
 公共 C++ 入口由 [vela/reactivity.h](../../include/vela/reactivity.h) 导出：
 
 - `ReactiveUpdateScope` 建立与脚本相同的同步更新作用域。

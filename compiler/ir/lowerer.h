@@ -451,6 +451,9 @@ class Lowerer final {
                                       RegisterId base,
                                       frontend::TypeDescriptor type,
                                       frontend::SourceLocation location);
+  void EmitReactiveHandleLayout(RegisterId destination,
+                                const frontend::TypeDescriptor& type,
+                                frontend::SourceLocation location);
   LoweredValue LowerAsyncCall(const frontend::Expression& expression);
   void LowerAsyncArguments(const frontend::Expression& expression,
                            AsyncOperation operation,

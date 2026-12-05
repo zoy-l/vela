@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -454,6 +455,7 @@ enum class FuturePumpResult : std::uint8_t { Idle, Completed };
 class FutureScheduler final {
  public:
   using ErrorCallback = std::function<void(const Future&, ::vela::runtime::Value)>;
+  using WakeupCallback = absl::AnyInvocable<void() const noexcept>;
 
   using Clock = std::chrono::steady_clock;
   FutureScheduler() = default;
@@ -467,18 +469,20 @@ class FutureScheduler final {
   void PostMicrotask(absl::AnyInvocable<void()> task);
   template <class Action>
   void PostUnscopedMicrotask(Action&& action) {
-    if (HasMicrotasks()) {
-      microtasks_.emplace_back(std::nullopt, nullptr, std::forward<Action>(action));
-    } else {
-      first_microtask_ = std::forward<Action>(action);
-    }
+    PublishMicrotask([&] {
+      if (HasMicrotasks()) {
+        microtasks_.emplace_back(std::nullopt, nullptr, std::forward<Action>(action));
+      } else {
+        first_microtask_ = std::forward<Action>(action);
+      }
+    });
   }
   template <class Action>
   void PostMicrotaskOnOwner(Action&& action) {
     if (IsUnscoped()) {
       PostUnscopedMicrotask(std::forward<Action>(action));
     } else if (run_ == nullptr || !run_->closed) {
-      microtasks_.emplace_back(context_, run_, std::forward<Action>(action));
+      EnqueueMicrotask(context_, run_, std::forward<Action>(action));
     }
   }
   // 已被私有观察者消费的错误仍保留一个 pump checkpoint 槽。
@@ -500,6 +504,10 @@ class FutureScheduler final {
     return next_error_identity_.fetch_add(1, std::memory_order_relaxed);
   }
   ErrorCallback SetUnhandledErrorHandler(ErrorCallback callback);
+  // 所属线程安装、替换或传入空回调清除。替换、清除与 Shutdown 等待在途通知返回。
+  // 回调可在多个发布线程同步并发执行，只投递宿主事件，不重入 Vela 或等待所属线程。
+  // 安装时已有排队工作或定时器也会发出通知。
+  void SetWakeupCallback(WakeupCallback callback);
   [[nodiscard]] Completer CreateHostCompleter();
   [[nodiscard]] Timer After(std::chrono::milliseconds delay, absl::AnyInvocable<void()> callback);
   [[nodiscard]] Timer Periodic(std::chrono::milliseconds interval,
@@ -529,6 +537,8 @@ class FutureScheduler final {
   // 默认排空本轮微任务；pending 在每个执行单元之间限定调用者的完成边界。
   [[nodiscard]] FuturePumpStep PumpOne(FuturePumpMode mode = FuturePumpMode::AvailableWork,
                                        const std::function<bool()>& pending = {});
+  // 所属线程在排空就绪工作后查询。零延时定时器的截止时间为当前时刻。
+  [[nodiscard]] std::optional<Clock::time_point> NextTimerDeadline() const noexcept;
   [[nodiscard]] FuturePumpResult PumpUntil(Future& root,
                                            FuturePumpMode mode = FuturePumpMode::AvailableWork);
   [[nodiscard]] bool IsOwnerThread() const noexcept;
@@ -588,13 +598,26 @@ class FutureScheduler final {
   };
   enum class TimerQueue : std::uint8_t { Empty, Deadline, Immediate, Managed };
   enum class MicrotaskKind : std::uint8_t { None, Managed, Inline, Queued, Reactive, Checkpoint };
-
   [[nodiscard]] bool HasReactiveWork() const noexcept;
   [[nodiscard]] MicrotaskKind NextMicrotask() const noexcept;
+  [[nodiscard]] bool HasQueuedMicrotaskWork() const noexcept;
+  [[nodiscard]] bool HasPendingWakeup() const noexcept;
   void DrainMicrotasks(const std::function<bool()>& pending);
   void DrainMicrotasks(const std::function<bool()>& pending, MicrotaskKind next);
   [[nodiscard]] bool HasMicrotasks() const noexcept {
     return first_managed_microtask_ != nullptr || first_microtask_ || !microtasks_.empty();
+  }
+  template <class Action>
+  void EnqueueMicrotask(const std::optional<ExecutionContext>& context,
+                        std::shared_ptr<FutureTaskRun> run,
+                        Action&& action) {
+    PublishMicrotask(
+        [&] { microtasks_.emplace_back(context, std::move(run), std::forward<Action>(action)); });
+  }
+  template <class Enqueue>
+  void PublishMicrotask(Enqueue enqueue) {
+    enqueue();
+    NotifyHostOnOwner(WakeupReason::Microtask);
   }
   void PostManagedMicrotask(ManagedFutureAwait& await);
   void TraceManagedMicrotasks(Heap& heap) const noexcept;
@@ -627,8 +650,23 @@ class FutureScheduler final {
     absl::AnyInvocable<void()> action;
   };
   static_assert(std::atomic<Message*>::is_always_lock_free);
+  [[nodiscard]] bool HasIncomingMessages() const noexcept {
+    return incoming_.load(std::memory_order_acquire) != nullptr;
+  }
   void ReceiveMessages();
   void PostInRun(absl::AnyInvocable<void()> task, std::shared_ptr<FutureTaskRun> run);
+  void NotifyHost() noexcept;
+  enum class WakeupReason : std::uint8_t { None, Microtask, Timer };
+  void NotifyHostOnOwner(WakeupReason reason) noexcept {
+    if (wakeup_callback_) {
+      if (!draining_microtasks_) {
+        // 只有所属线程能替换回调，因此本地通知不需要登记在途调用。
+        wakeup_callback_();
+      } else if (reason > deferred_wakeup_) {
+        deferred_wakeup_ = reason;
+      }
+    }
+  }
   std::atomic<Message*> incoming_{nullptr};
   struct Task final {
     std::optional<ExecutionContext> context;
@@ -656,6 +694,11 @@ class FutureScheduler final {
   std::deque<Task> host_events_;
   std::shared_ptr<std::counting_semaphore<>> wakeup_ =
       std::make_shared<std::counting_semaphore<>>(0);
+  std::mutex wakeup_mutex_;
+  std::condition_variable wakeup_idle_;
+  std::size_t wakeups_in_flight_ = 0;
+  bool accepting_wakeups_ = false;
+  WakeupCallback wakeup_callback_;
   std::atomic_size_t host_sources_{0};
   std::size_t suspended_frames_ = 0;
   std::size_t saved_state_bytes_ = 0;
@@ -664,6 +707,8 @@ class FutureScheduler final {
   absl::AnyInvocable<void()> first_microtask_;
   std::deque<Task> microtasks_;
   bool has_microtask_boundary_ = false;
+  bool draining_microtasks_ = false;
+  WakeupReason deferred_wakeup_ = WakeupReason::None;
   std::deque<Checkpoint> checkpoints_;
   std::deque<Event> immediate_events_;
   std::size_t first_immediate_index_ = 0;

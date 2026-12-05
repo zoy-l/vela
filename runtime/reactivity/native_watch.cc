@@ -29,6 +29,7 @@
 #include "runtime/reactivity/graph.h"
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/native_computed.h"
+#include "runtime/reactivity/native_scope.h"
 #include "runtime/reactivity/sources.h"
 #include "runtime/reactivity/storage.h"
 #include "runtime/value/object.h"
@@ -279,11 +280,20 @@ void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution
     const auto version = delivery.prepared_version;
     if (delivery.reported_failure != version) {
       delivery.reported_failure = version;
-      const auto error = delivery.prepared_value();
-      ReportFailure(execution,
-                    error.IsNull() ? delivery.prepared_status : execution.Rethrow(error));
+      const auto status =
+          execution.RestoreFailure(delivery.prepared_status, delivery.prepared_value());
+      ReportFailure(execution, status);
     }
   }
+  const auto owner = ReactiveSubscriptionScope(subscription);
+  RootRange owner_root(std::nullopt);
+  auto* scope = owner.AsObjectOrNull();
+  // 副作用可销毁作用域并断开订阅的所有者引用。
+  if (scope != nullptr) {
+    owner_root.Attach(heap, &owner, 1);
+  }
+  auto& context = isolate_->reactivity();
+  const ReactiveScopeFrame frame(context, scope);
   if (node.binding != nullptr) {
     auto& state = *node.binding;
     if (state.effect_pending) {
@@ -301,7 +311,7 @@ void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution
     // 基准先提交；用户回调失败也不重放已经发生的副作用。
     Store(heap, subscription, WatchField::Baseline, arguments[0]);
     delivery.changed = false;
-    isolate_->reactivity().RecordWatchCallback();
+    context.RecordWatchCallback();
     const auto invoked = InvokeNativeCallable(execution, callback, arguments);
     if (!invoked) {
       ReportFailure(execution, invoked.error());

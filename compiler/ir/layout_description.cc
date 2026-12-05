@@ -76,7 +76,10 @@ std::string LayoutDescription::Nominal(const std::string& name) {
   };
   if (!declaration.arguments.empty()) {
     for (const auto& argument : model_->generic_arguments.at(name)) {
-      const auto type = Type(argument);
+      // void 可以作为名义类型实参出现，但没有值布局。
+      const auto type = argument.kind == SourceType::Kind::Void
+                            ? layout::Type{.kind = layout::Type::Kind::Void}
+                            : Type(argument);
       Canonicalize(type);
       nominal.arguments.push_back(type);
     }

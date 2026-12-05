@@ -23,6 +23,11 @@ void Lowerer::ResolveCallValueTypes() {
 
 void Lowerer::RecordBuiltinValueType(const Instruction& instruction) {
   using Kind = frontend::TypeDescriptor::Kind;
+  const auto& types = current_function_->value_types;
+  // 具有已检查签名的调用已声明结果类型，指令推导只负责未声明的结果。
+  if (instruction.dst < types.size() && types[instruction.dst].kind != Kind::Invalid) {
+    return;
+  }
   const auto builtin = static_cast<Builtin>(instruction.index);
   if (IsReactiveListBuiltin(builtin)) {
     const auto receiver = current_function_->value_types.at(instruction.lhs);
@@ -79,13 +84,10 @@ void Lowerer::RecordBuiltinValueType(const Instruction& instruction) {
     // 投影填充调用窗口中的目标数组，并返回同一个数组。
     const auto type = current_function_->value_types.at(instruction.lhs + 1);
     RecordValueType(instruction.dst, type);
-
-  } else if (builtin == Builtin::ReactiveWatch) {
-    RecordValueType(instruction.dst,
-                    {.kind = Kind::Class, .name = frontend::kWatchSubscriptionTypeName});
   } else if (builtin != Builtin::ReactiveReadField && builtin != Builtin::ReactiveReadComputed &&
              builtin != Builtin::ReactiveReadComputedField &&
-             builtin != Builtin::ReactiveReadStorageField && builtin >= Builtin::DynamicBinary &&
+             builtin != Builtin::ReactiveReadStorageField &&
+             !HasReactiveHandleLayoutArgument(builtin) && builtin >= Builtin::DynamicBinary &&
              builtin < Builtin::Count) {
     RecordValueType(instruction.dst, {.kind = Kind::Dynamic, .name = frontend::kDynamicTypeName});
   }

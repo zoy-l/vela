@@ -298,6 +298,25 @@ and a completion endpoint that can be retained across threads. Ordinary Local an
 Persistent operations remain confined to the Isolate thread. Closed endpoints
 report Closed and no longer retain the Isolate.
 
+To connect Vela to an existing event loop, call
+`isolate.scheduler().SetWakeupCallback(callback)` on the Isolate thread. The scheduler
+signals queued microtasks, cross-thread completions, reactive waves and timer changes.
+Installing the callback also signals any work already queued. The `noexcept` callback
+runs synchronously on the publishing thread and can run concurrently on multiple threads.
+It should post a wakeup to the host loop. During a microtask drain, the Isolate thread
+coalesces its own notifications and signals at the end if queued microtask work remains
+or a timer changed. The host can also coalesce wakeups.
+
+When handling a wakeup, clear the host's coalescing flag before calling
+`PumpOne(FuturePumpMode::ReadyWork)` on the Isolate thread until it returns
+`FuturePumpStep::Idle`. Use `NextTimerDeadline()` to update a
+one-shot host timer and pump again when it fires. The deadline uses
+`std::chrono::steady_clock`. An empty result disarms the host timer.
+`SetWakeupCallback({})` clears the callback. Clearing, replacing or shutting down
+the scheduler waits for all in-flight callbacks to return, so the callback must
+avoid reentering Vela or waiting for the Isolate thread.
+Register the callback on the replacement Isolate after a full Reload.
+
 A script callable retains its native program state. Invocation must use the same
 Isolate and compatible code identity or reloadable dispatch domain. Keeping the
 callable rooted keeps the needed code reachable. Host operations are confined to

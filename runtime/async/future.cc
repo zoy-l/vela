@@ -218,11 +218,7 @@ struct FutureObservation::State final
   }
 
   void Enqueue() {
-    scheduler->microtasks_.push_back({
-        .context = context,
-        .run = run,
-        .action = [self = shared_from_this()] { self->Invoke(); },
-    });
+    scheduler->EnqueueMicrotask(context, run, [self = shared_from_this()] { self->Invoke(); });
   }
 
   std::optional<Future> future;
@@ -798,12 +794,9 @@ void Future::NotifyObserver(absl::AnyInvocable<void(const FutureResult&)> callba
   }
   auto observer =
       std::make_unique<Observer>(Retained(), std::move(callback), std::move(references));
-  if (state_->scheduler != nullptr) {
-    state_->scheduler->microtasks_.push_back({
-        .context = context,
-        .run = std::move(run),
-        .action = [observer = std::move(observer)] { observer->Invoke(); },
-    });
+  if (auto* scheduler = state_->scheduler) {
+    scheduler->EnqueueMicrotask(context, std::move(run),
+                                [observer = std::move(observer)] { observer->Invoke(); });
   } else {
     observer->Invoke();
   }

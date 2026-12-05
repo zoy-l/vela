@@ -16,6 +16,7 @@
 #include "base/execution_status.h"
 #include "base/reactivity.h"
 #include "runtime/async/execution_context.h"
+#include "runtime/async/future.h"
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/intrusive_link_internal.h"
@@ -28,6 +29,7 @@
 #include "runtime/reactivity/context.h"
 #include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/native_computed.h"
+#include "runtime/reactivity/native_scope.h"
 #include "runtime/reactivity/sources.h"
 #include "runtime/reactivity/storage.h"
 #include "runtime/value/object.h"
@@ -581,6 +583,11 @@ std::expected<void, ExecutionStatus> ReactiveGraph::ActivateWatch(HeapObject& co
   Reconcile();
   if (prepared) {
     BindValidationSegment(**created);
+    const auto owned = AttachReactiveSubscription(*isolate_, subscription);
+    if (!owned) {
+      Dispose(subscription);
+      return owned;
+    }
   }
   return prepared;
 }
@@ -797,22 +804,34 @@ void ReactiveGraph::Reconcile() noexcept {
   }
 }
 
+template <class Enqueue>
+void ReactiveGraph::EnqueueWork(Enqueue enqueue) noexcept {
+  // 同一轮失效可能加入大量候选，只向调度器发布首次入队；调度器统一处理排空期间的通知。
+  const bool needs_wakeup = !HasQueuedWork();
+  enqueue();
+  if (needs_wakeup) {
+    isolate_->scheduler().NotifyHostOnOwner(FutureScheduler::WakeupReason::Microtask);
+  }
+}
+
 void ReactiveGraph::Queue(ReactiveObserver& node) noexcept {
   if (node.subscription == nullptr || node.pending_previous != nullptr) {
     return;
   }
-  node.pending_previous = pending_tail_;
-  *pending_tail_ = &node;
-  pending_tail_ = &node.pending_next;
-  auto& delivery = node.delivery();
-  if (delivery.retained.front().IsNull()) {
-    // dispose 会清空订阅字段；执行中的计算仍须独立保根到回调与安全点完全退出。
-    delivery.retained = {Value::Object(node.subscription), Value::Object(node.computation)};
-    auto& heap = isolate_->heap();
-    if (heap.IsCollecting()) {
-      heap.WriteRootBarrier(delivery.retained);
+  EnqueueWork([&] {
+    node.pending_previous = pending_tail_;
+    *pending_tail_ = &node;
+    pending_tail_ = &node.pending_next;
+    auto& delivery = node.delivery();
+    if (delivery.retained.front().IsNull()) {
+      // dispose 会清空订阅字段；执行中的计算仍须独立保根到回调与安全点完全退出。
+      delivery.retained = {Value::Object(node.subscription), Value::Object(node.computation)};
+      auto& heap = isolate_->heap();
+      if (heap.IsCollecting()) {
+        heap.WriteRootBarrier(delivery.retained);
+      }
     }
-  }
+  });
 }
 
 void ReactiveGraph::BindValidationSegment(ReactiveObserver& watch) noexcept {
@@ -1209,6 +1228,7 @@ void ReactiveGraph::DetachSubscription(ReactiveObserver& node) noexcept {
   }
   RemoveDependencies(node);
   auto& heap = isolate_->heap();
+  UnlinkReactiveSubscription(heap, subscription);
   for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(WatchStorageField::Count);
        ++index) {
     Store(heap, subscription, index, Value::Null());
@@ -1249,8 +1269,10 @@ void ReactiveGraph::RetireBinding(ReactiveBindingState& state) noexcept {
     state.Release();
     return;
   }
-  *retired_tail_ = &state;
-  retired_tail_ = &state.retired_next;
+  EnqueueWork([&] {
+    *retired_tail_ = &state;
+    retired_tail_ = &state.retired_next;
+  });
 }
 
 }  // namespace vela::runtime

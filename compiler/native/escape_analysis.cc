@@ -22,6 +22,7 @@
 #include "base/opcode.h"
 #include "base/reactivity.h"
 #include "compiler/ir/analysis.h"
+#include "compiler/ir/layout_description.h"
 #include "compiler/ir/optimizer.h"
 #include "compiler/ir/register_set.h"
 #include "compiler/native/compile_options.h"
@@ -79,9 +80,24 @@ std::optional<std::size_t> Object(const Provenance& value) {
   return SingleObjectIndex(value);
 }
 
-std::optional<std::size_t> VirtualReceiver(const EscapePlan& plan,
-                                           const ir::Instruction& instruction,
-                                           const State& values) {
+std::vector<std::optional<ir::FieldId>> CaptureFields(const ir::Class& type) {
+  if (!type.callable || std::ranges::none_of(type.field_types, [](const auto& field) {
+        return ir::FieldSlotCount(field) > 1;
+      })) {
+    return {};
+  }
+  std::vector<std::optional<ir::FieldId>> fields;
+  ir::FieldId index = 0;
+  for (const auto& field : type.field_types) {
+    fields.emplace_back(index++);
+    fields.resize(fields.size() + ir::FieldSlotCount(field) - 1);
+  }
+  return fields;
+}
+
+std::optional<VirtualFieldAccess> VirtualField(const EscapePlan& plan,
+                                               const ir::Instruction& instruction,
+                                               const State& values) {
   const auto reg = instruction.opcode == Opcode::SetField ? instruction.dst : instruction.lhs;
   const auto receiver = Object(values.at(reg));
   if (!receiver) {
@@ -91,23 +107,32 @@ std::optional<std::size_t> VirtualReceiver(const EscapePlan& plan,
   if (!allocation.can_scalar_replace) {
     return std::nullopt;
   }
+  auto field = instruction.index;
+  if (!allocation.capture_fields.empty()) {
+    if (field >= allocation.capture_fields.size()) {
+      return std::nullopt;
+    }
+    const auto logical = allocation.capture_fields[field];
+    if (!logical) {
+      return std::nullopt;
+    }
+    field = *logical;
+  }
   // 数据流保守遍历类型测试的两侧；派生类分支的字段不属于精确基类分配的记录。
-  if ((instruction.opcode == Opcode::GetField || instruction.opcode == Opcode::SetField) &&
-      instruction.index >= allocation.fields.size()) {
+  if (field >= allocation.fields.size()) {
     return std::nullopt;
   }
   const auto bit = std::uint64_t{1} << *receiver;
+  const VirtualFieldAccess access{.allocation = *receiver, .field = field};
   if ((MayHeap(values) & bit) == 0) {
-    return receiver;
+    return access;
   }
-  if ((MustHeap(values) & bit) != 0 ||
-      (instruction.opcode != Opcode::GetField && instruction.opcode != Opcode::SetField)) {
+  if ((MustHeap(values) & bit) != 0) {
     return std::nullopt;
   }
-  const auto field = allocation.state_offset + instruction.index;
-  return values.at(field).objects == 0 &&
+  return values.at(allocation.state_offset + field).objects == 0 &&
                  (instruction.opcode == Opcode::GetField || values.at(instruction.lhs).objects == 0)
-             ? receiver
+             ? std::optional(access)
              : std::nullopt;
 }
 
@@ -235,7 +260,7 @@ void InvalidateBorrowedFields(const EscapePlan& plan,
 }
 
 struct EscapeOperands final {
-  std::optional<std::size_t> receiver;
+  std::optional<VirtualFieldAccess> field;
   std::optional<BorrowedObject> borrowed;
   bool needs_heap;
 };
@@ -244,7 +269,7 @@ EscapeOperands ClassifyOperands(const EscapePlan& plan,
                                 const ir::Program& program,
                                 const ir::Instruction& instruction,
                                 const State& values) {
-  EscapeOperands operands{.receiver = {}, .borrowed = {}, .needs_heap = true};
+  EscapeOperands operands{.field = {}, .borrowed = {}, .needs_heap = true};
   switch (instruction.opcode) {
     case Opcode::Move:
     case Opcode::JumpIfNull:
@@ -267,8 +292,8 @@ EscapeOperands ClassifyOperands(const EscapePlan& plan,
       break;
     case Opcode::GetField:
     case Opcode::SetField:
-      operands.receiver = VirtualReceiver(plan, instruction, values);
-      operands.needs_heap = !operands.receiver;
+      operands.field = VirtualField(plan, instruction, values);
+      operands.needs_heap = !operands.field;
       break;
     case Opcode::EqualValue:
     case Opcode::NotEqualValue:
@@ -316,8 +341,9 @@ void Transfer(const ir::Instruction& instruction,
               const EscapePlan& plan,
               const EscapeOperands& operands,
               State& values) {
-  if (instruction.opcode == Opcode::SetField && operands.receiver) {
-    const auto field = plan.allocations.at(*operands.receiver).state_offset + instruction.index;
+  const auto& member = operands.field;
+  if (instruction.opcode == Opcode::SetField && member) {
+    const auto field = plan.allocations.at(member->allocation).state_offset + member->field;
     values.at(field) = values.at(instruction.lhs);
     values.at(field).initialized = true;
     return;
@@ -345,8 +371,8 @@ void Transfer(const ir::Instruction& instruction,
   } else if (instruction.opcode == Opcode::Move ||
              (instruction.opcode == Opcode::CheckedCast && !operands.needs_heap)) {
     value = values.at(instruction.lhs);
-  } else if (instruction.opcode == Opcode::GetField && operands.receiver) {
-    value = values.at(plan.allocations.at(*operands.receiver).state_offset + instruction.index);
+  } else if (instruction.opcode == Opcode::GetField && member) {
+    value = values.at(plan.allocations.at(member->allocation).state_offset + member->field);
   }
   values.at(instruction.dst) = value;
 }
@@ -494,10 +520,10 @@ void InspectRecovery(EscapePlan& plan,
                      const State& values,
                      std::span<const ir::RegisterId> live) {
   if (instruction.opcode == Opcode::GetField) {
-    const auto receiver = VirtualReceiver(plan, instruction, values);
-    if (receiver &&
-        !values.at(plan.allocations.at(*receiver).state_offset + instruction.index).initialized) {
-      Exclude(plan, std::uint64_t{1} << *receiver);
+    const auto member = VirtualField(plan, instruction, values);
+    if (member && !values.at(plan.allocations.at(member->allocation).state_offset + member->field)
+                       .initialized) {
+      Exclude(plan, std::uint64_t{1} << member->allocation);
     }
   }
   for (const auto reg : live) {
@@ -635,7 +661,8 @@ std::size_t IndexAllocations(EscapePlan& plan,
     }
     const auto count = plan.allocations.size();
     allocations.at(index) = count;
-    const auto field_count = program.classes.at(instruction.index).field_types.size();
+    const auto& type = program.classes.at(instruction.index);
+    const auto field_count = type.field_types.size();
     auto can_replace = CanScalarReplace(program, instruction, count, optimization, tier);
     if (can_replace && state_size + field_count + 2 > kMaximumStateCells) {
       can_replace = false;
@@ -645,6 +672,8 @@ std::size_t IndexAllocations(EscapePlan& plan,
         .type = instruction.index,
         .can_scalar_replace = can_replace,
         .fields = std::vector<ir::RegisterId>(field_slots),
+        .capture_fields =
+            can_replace ? CaptureFields(type) : std::vector<std::optional<ir::FieldId>>{},
         .state_offset = state_size,
     });
     state_size += field_slots;

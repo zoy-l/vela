@@ -339,7 +339,7 @@ std::size_t FunctionEmitter::PlanStringViewStorage() {
         continue;
       }
       ++views;
-      if (instruction.opcode != Opcode::Call) {
+      if (instruction.opcode != Opcode::Call || string_constant_registers_.empty()) {
         continue;
       }
       if (const auto constant = string_constant_registers_[instruction.lhs + parameter]) {

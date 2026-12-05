@@ -46,6 +46,7 @@ enum class ExecutionStatus : std::uint8_t {
   ReactiveCycle,
   ReactiveBorrowConflict,
   ReactiveVersionGap,
+  ReactiveScopeInactive,
 };
 
 [[nodiscard]] std::string_view ExecutionStatusName(ExecutionStatus status) noexcept;

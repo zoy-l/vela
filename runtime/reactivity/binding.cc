@@ -48,15 +48,14 @@ void ReactiveBindingState::Release() noexcept {
 }
 
 const ClassLayout& ReactiveContext::binding_layout() {
-  if (binding_layout_ == nullptr) {
+  return GetOrCreateLayout(binding_layout_, [&] {
     constexpr auto kFields = static_cast<std::uint32_t>(WatchStorageField::Count);
     std::array<std::uint32_t, kFields> references{};
     for (std::uint32_t index = 0; index < kFields; ++index) {
       references[index] = index;
     }
-    binding_layout_ = isolate_->CreateClassLayout(kFields, references);
-  }
-  return *binding_layout_;
+    return isolate_->CreateClassLayout(kFields, references);
+  });
 }
 
 std::expected<ReactiveReadBinding, ExecutionStatus>

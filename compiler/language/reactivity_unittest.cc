@@ -4,12 +4,187 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/test_support/execution_expectations.h"
 #include "compiler/test_support/program_test_support.h"
+#include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/reactivity/context.h"
 
 namespace vela::compiler {
 namespace {
+
+TEST(ReactiveScopeTest, CascadesInReverseRegistrationOrderAndCancelsPendingWatches) {
+  runtime::Isolate isolate;
+  const auto program = test::CompileSource(R"(
+signal input = 0;
+let order = '';
+let updates = 0;
+func main(): int {
+  const owner: Reactive.scope<int> = Reactive.scope(() => {
+    Reactive.onDispose(() => { order += 'a'; });
+    const early = Reactive.scope<void>(() => {
+      Reactive.onDispose(() => { order += 'd'; });
+    });
+    early.dispose();
+    const child = Reactive.scope(() => {
+      Reactive.onDispose(() => { order += 'b'; });
+      const retained = Reactive.watch(() => input, (_value, _previous) => { updates++; });
+      return 42;
+    });
+    Reactive.untrack(() => { Reactive.onDispose(() => { order += 'c'; }); });
+    return child.value;
+  });
+  owner.onDispose(() => { order += 'e'; });
+  Reactive.update(() => { input++; });
+  owner.dispose();
+  owner.dispose();
+  try { owner.onDispose(() => {}); }
+  catch (error: Error) {
+    if (error.code == 'ReactiveScopeInactive' && order == 'decba' && updates == 0) {
+      return owner.value;
+    }
+  }
+  return -1;
+}
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectInteger(*program.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
+}
+
+TEST(ReactiveScopeTest, RollsBackFailedInitializationAndDrainsThrowingCleanups) {
+  test::ExpectRunAnswer(R"(
+func main(): int {
+  let order = '';
+  try {
+    Reactive.scope<void>(() => {
+      Reactive.onDispose(() => { order += 'a'; throw Error(message: 'cleanup'); });
+      throw Error(message: 'initializer');
+    });
+  } catch (error: Error) {
+    if (error.message != 'initializer') { return -1; }
+  }
+  const parent = Reactive.scope(() => {
+    Reactive.onDispose(() => { order += 'b'; throw Error(message: 'later cleanup'); });
+    return Reactive.scope<void>(() => {
+      Reactive.onDispose(() => { order += 'c'; throw Error(message: 'dispose'); });
+    });
+  });
+  const child = parent.value;
+  try { parent.dispose(); }
+  catch (error: Error) {
+    if (error.message != 'dispose') { return -2; }
+  }
+  child.dispose();
+  parent.dispose();
+  try { Reactive.onDispose(() => {}); }
+  catch (error: Error) {
+    if (error.code == 'ReactiveScopeInactive' && order == 'acb') { return 42; }
+  }
+  return -3;
+}
+)");
+}
+
+TEST(ReactiveScopeTest, WatchEffectsCanMountChildrenUnderTheirOwner) {
+  runtime::Isolate isolate;
+  const auto program = test::CompileSource(R"(
+signal input = 0;
+let closed = 0;
+let owner: Reactive.scope<void>? = null;
+func main(): int {
+  owner = Reactive.scope<void>(() => {
+    const retained = Reactive.watch(() => input, (value, _previous) => {
+      Reactive.scope<void>(() => {
+        Reactive.onDispose(() => { closed = value; });
+      });
+    });
+  });
+  Reactive.update(() => { input = 42; });
+  return 42;
+}
+func finish(): int {
+  owner?.dispose();
+  return closed;
+}
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectInteger(*program.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  isolate.heap().Collect();
+  test::ExpectInteger(*program.instance, test::kExpectedAnswer, "finish");
+}
+
+TEST(ReactiveScopeTest, WatchRegistrationFailsAfterItsEffectDisposesTheOwner) {
+  runtime::Isolate isolate;
+  const auto program = test::CompileSource(R"(
+signal input = 0;
+let owner: Reactive.scope<void>? = null;
+let result = -1;
+func main(): int {
+  owner = Reactive.scope(() => {
+    Reactive.watch(() => input, (_value, _previous) => {
+      owner?.dispose();
+      try {
+        Reactive.watch(() => input, (_next, _before) => { result = -2; });
+      } catch (error: Error) {
+        if (error.code == 'ReactiveScopeInactive') { result = 42; }
+      }
+    });
+  });
+  Reactive.update(() => { input++; });
+  return 42;
+}
+func verify(): int {
+  Reactive.update(() => { input++; });
+  return result;
+}
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectInteger(*program.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  test::ExpectInteger(*program.instance, test::kExpectedAnswer, "verify");
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
+}
+
+TEST(ReactiveUntrackTest, IgnoresOuterDependenciesAndKeepsReadonlyAndExceptionBoundaries) {
+  runtime::Isolate isolate;
+  const auto program = test::CompileSource(R"(
+signal tracked = 0;
+signal ignored = 0;
+computed nested: int = ignored * 2;
+let subscription: WatchSubscription? = null;
+let delivered = 0;
+func main(): int {
+  subscription = Reactive.watch(() => {
+    try {
+      Reactive.untrack<void>(() => {
+        Reactive.update(() => { ignored++; });
+      });
+    } catch (error: Error) {
+      if (error.code != 'ReactiveReadOnly') { throw error; }
+    }
+    return Reactive.untrack(() => nested) + tracked;
+  }, (value, _before) => { delivered = value; });
+  Reactive.update(() => { ignored = 20; });
+  return delivered == 0 ? 42 : -1;
+}
+func change(): int {
+  Reactive.update(() => { tracked = 2; });
+  return 42;
+}
+func verify(): int { return delivered; }
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectInteger(*program.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
+  test::ExpectInteger(*program.instance, test::kExpectedAnswer, "change");
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  test::ExpectInteger(*program.instance, test::kExpectedAnswer, "verify");
+}
 
 TEST(ReactiveReadTest, ConstructorInputsStayLazyAndForwardTheSameReader) {
   runtime::Isolate isolate;

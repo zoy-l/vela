@@ -106,6 +106,7 @@ class Parser final {
   std::optional<Program::Import> ParseImport();
   enum class ClassKind : std::uint8_t { Script, Native, Value };
   std::optional<Class> ParseClassHeader(ClassKind kind);
+  const Token* ParseNativeClassKey(SourceLocation location);
   std::optional<Class> ParseClass(ClassKind kind = ClassKind::Script);
   std::optional<Interface> ParseInterface();
   std::optional<Function> ParseInterfaceMethod();
@@ -123,7 +124,7 @@ class Parser final {
   std::optional<TypeName> ParseType();
   std::optional<TypeName> ParseTypeBody();
   std::optional<TypeName> ParseTypeSuffixes(TypeName result, std::size_t depth);
-  std::optional<std::string> ParseQualifiedTypeName();
+  std::optional<std::string> ParseQualifiedTypeName(std::string name);
   std::optional<TypeName> ParseParenthesizedType();
   std::optional<Program::TypeAlias> ParseTypeAlias();
   std::optional<std::vector<TypeParameter>> ParseTypeParameters();

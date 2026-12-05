@@ -95,6 +95,7 @@ struct Program final {
   std::map<std::string, Nominal, std::less<>> nominals;
 };
 
+// 标量名称也用于名义类型实参中的 void；结构化类型在各自的描述表中解析。
 [[nodiscard]] std::string_view ScalarTypeName(Type::Kind kind) noexcept;
 [[nodiscard]] std::string NominalKey(const Program& program, const Nominal& nominal);
 

@@ -46,6 +46,9 @@ constexpr auto kDeclarations = std::to_array<StandardDeclaration>({
   #constructor() {}
   static external func update(work: () => void): void;
   static external func watch<T>(read: () => T, onChanged: (T, T) => void): WatchSubscription;
+  static external func scope<T>(fn: () => T): Reactive.scope<T>;
+  static external func onDispose(action: () => void): void;
+  static external func untrack<T>(fn: () => T): T;
 }
 )",
     },
@@ -55,7 +58,22 @@ constexpr auto kDeclarations = std::to_array<StandardDeclaration>({
   #computation: dynamic = null;
   #callback: dynamic = null;
   #baseline: dynamic = null;
+  #scopeEntry: dynamic = null;
   #constructor() {}
+  dispose(): void;
+}
+)",
+    },
+    {
+        .name = kReactiveScopeTypeName,
+        .source = R"(class Reactive.scope<T> {
+  #value: dynamic = null;
+  #firstEntry: dynamic = null;
+  #parentEntry: dynamic = null;
+  #closed: dynamic = null;
+  #constructor() {}
+  get value(): T;
+  onDispose(action: () => void): void;
   dispose(): void;
 }
 )",
@@ -392,7 +410,13 @@ std::optional<Builtin> Intrinsic(std::string_view owner, const Function& declara
       kIntrinsics = {
           {{kReactiveTypeName, "update"}, Builtin::ReactiveUpdate},
           {{kReactiveTypeName, "watch"}, Builtin::ReactiveWatch},
+          {{kReactiveTypeName, "scope"}, Builtin::ReactiveScope},
+          {{kReactiveTypeName, "onDispose"}, Builtin::ReactiveOnDispose},
+          {{kReactiveTypeName, "untrack"}, Builtin::ReactiveUntrack},
           {{kWatchSubscriptionTypeName, "dispose"}, Builtin::ReactiveDispose},
+          {{kReactiveScopeTypeName, "value"}, Builtin::ReactiveScopeValue},
+          {{kReactiveScopeTypeName, "onDispose"}, Builtin::ReactiveScopeOnDispose},
+          {{kReactiveScopeTypeName, "dispose"}, Builtin::ReactiveScopeDispose},
           {{kJsonTypeName, "parse"}, Builtin::JsonParse},
           {{kJsonTypeName, "safeParse"}, Builtin::JsonSafeParse},
           {{kJsonTypeName, "stringify"}, Builtin::JsonStringify},
@@ -529,6 +553,7 @@ Diagnostics AddStandardEnvironment(Program& program) {
   }
   if (used.contains(kReactiveTypeName)) {
     used.insert(std::string(kWatchSubscriptionTypeName));
+    used.insert(std::string(kReactiveScopeTypeName));
   }
   if (used.contains(kJsonTypeName) || used.contains(kJsonParseResultTypeName)) {
     used.insert(std::string(kJsonParseResultTypeName));

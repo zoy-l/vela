@@ -196,6 +196,10 @@ ExecutionStatus NativeExecution::Rethrow(Value exception) noexcept {
   return ExceptionData::From(*exception.AsObject()).status;
 }
 
+ExecutionStatus NativeExecution::RestoreFailure(ExecutionStatus status, Value exception) noexcept {
+  return exception.IsNull() ? status : Rethrow(exception);
+}
+
 Value NativeExecution::TakeException() noexcept {
   const auto exception = pending_exception_;
   exception_root_.Detach();

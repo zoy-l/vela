@@ -271,6 +271,8 @@ source_set("runtime") {
     "reactivity/native_fields.h",
     "reactivity/native_list.cc",
     "reactivity/native_list.h",
+    "reactivity/native_scope.cc",
+    "reactivity/native_scope.h",
     "reactivity/native_update.cc",
     "reactivity/native_update.h",
     "reactivity/native_update_borrowed.cc",

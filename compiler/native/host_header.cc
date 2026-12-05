@@ -606,8 +606,10 @@ std::expected<std::string, std::string> HostLogicalType(const layout::Program& p
       const auto element =
           HostLogicalType(program, program.arrays.at(type.index).element, name_space);
       return element ? std::expected<std::string, std::string>(
-                           std::string(CppTypeName(type.kind == Kind::ReactiveList ? CppType::ReactiveList
-                                                                                  : CppType::Array)) + '<' + *element + '>')
+                           std::string(CppTypeName(type.kind == Kind::ReactiveList
+                                                       ? CppType::ReactiveList
+                                                       : CppType::Array)) +
+                           '<' + *element + '>')
                      : std::unexpected(element.error());
     }
     case Kind::Set:
@@ -617,8 +619,9 @@ std::expected<std::string, std::string> HostLogicalType(const layout::Program& p
     case Kind::Future:
     case Kind::Completer:
       return SignatureLogicalType(program, type, name_space);
-    case Kind::Invalid:
     case Kind::Void:
+      return std::unexpected("void has no host value type");
+    case Kind::Invalid:
     case Kind::Parameter:
       std::unreachable();
   }

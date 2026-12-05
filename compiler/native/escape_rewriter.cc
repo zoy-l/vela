@@ -262,17 +262,18 @@ class ScalarRewriter final {
     }
   }
 
-  void ConditionalField(ir::Instruction instruction, std::size_t receiver) {
-    const auto& allocation = plan_->allocations.at(receiver);
+  void ConditionalField(ir::Instruction instruction, VirtualFieldAccess member) {
+    const auto& allocation = plan_->allocations.at(member.allocation);
     const auto missing =
         Emit({.opcode = Opcode::JumpIfNull, .lhs = allocation.reference, .location = {}});
     auto scalar = instruction;
+    instruction.index = member.field;
     if (instruction.opcode == Opcode::GetField) {
       instruction.lhs = allocation.reference;
-      scalar.lhs = allocation.fields.at(instruction.index);
+      scalar.lhs = allocation.fields.at(member.field);
     } else {
       instruction.dst = allocation.reference;
-      scalar.dst = allocation.fields.at(instruction.index);
+      scalar.dst = allocation.fields.at(member.field);
     }
     Emit(instruction);
     const auto ready = Emit({.opcode = Opcode::Jump, .location = {}});
@@ -282,22 +283,22 @@ class ScalarRewriter final {
     Patch(ready, function_->instructions.size());
   }
 
-  void RewriteField(ir::Instruction instruction, std::size_t receiver, const State& values) {
-    if ((MayHeap(values) & (std::uint64_t{1} << receiver)) != 0) {
-      ConditionalField(instruction, receiver);
+  void RewriteField(ir::Instruction instruction, VirtualFieldAccess member, const State& values) {
+    if ((MayHeap(values) & (std::uint64_t{1} << member.allocation)) != 0) {
+      ConditionalField(instruction, member);
       return;
     }
-    const auto& allocation = plan_->allocations.at(receiver);
+    const auto& allocation = plan_->allocations.at(member.allocation);
     if (instruction.opcode == Opcode::GetField) {
-      if (ScalarObject(*plan_, values.at(allocation.state_offset + instruction.index))) {
+      if (ScalarObject(*plan_, values.at(allocation.state_offset + member.field))) {
         return;
       }
       instruction.opcode = Opcode::Move;
-      instruction.lhs = allocation.fields.at(instruction.index);
+      instruction.lhs = allocation.fields.at(member.field);
     } else {
       instruction.opcode =
           ScalarObject(*plan_, values.at(instruction.lhs)) ? Opcode::LoadNull : Opcode::Move;
-      instruction.dst = allocation.fields.at(instruction.index);
+      instruction.dst = allocation.fields.at(member.field);
     }
     Emit(instruction);
   }
@@ -344,8 +345,8 @@ class ScalarRewriter final {
       return;
     }
     if (instruction.opcode == Opcode::GetField || instruction.opcode == Opcode::SetField) {
-      if (const auto receiver = VirtualReceiver(*plan_, instruction, values)) {
-        RewriteField(instruction, *receiver, values);
+      if (const auto member = VirtualField(*plan_, instruction, values)) {
+        RewriteField(instruction, *member, values);
         return;
       }
     }

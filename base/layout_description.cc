@@ -23,6 +23,7 @@ std::string_view ScalarTypeName(Type::Kind kind) noexcept {
   using Kind = Type::Kind;
   switch (kind) {
     case Kind::Null:
+    case Kind::Void:
     case Kind::Never:
     case Kind::Dynamic:
     case Kind::Bool:
@@ -49,7 +50,6 @@ std::string_view ScalarTypeName(Type::Kind kind) noexcept {
     case Kind::Completer:
       return {};
     case Kind::Invalid:
-    case Kind::Void:
     case Kind::Parameter:
       std::unreachable();
   }

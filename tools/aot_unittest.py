@@ -908,7 +908,8 @@ class NativeObjectTest(CommandTestCase):
             "field_loop_entry": ["floatPrepare", "floatUpdate", "floatRootUpdate",
                                  "guardedPrefix", "guardedStatus"],
             "host_entry": HOST_ENTRY_EXTRA_EXPORTS,
-            "reactivity": ["verify", "makeRead", "change", "replace", "list", "argument",
+            "reactivity": ["verify", "scopeLifecycle", "makeRead", "change", "replace", "list",
+                           "argument",
                            "coreSetup", "coreChange", "coreFail", "coreRetry", "coreRecover", "coreDispose",
                            "borrowedUpdateGc", "borrowedUpdateFailure", "borrowedUpdateNested",
                            "borrowedUpdateReadonly",
@@ -1236,7 +1237,7 @@ export func calculate(): int {
     def test_reactivity_and_host_list_bindings_execute_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("reactivity", REACTIVITY_SOURCE)
         host = REACTIVITY_TESTS.replace("REACTIVITY_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 16 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 17 tests.")
 
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """

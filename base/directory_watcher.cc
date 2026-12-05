@@ -1,7 +1,6 @@
 #include "base/directory_watcher.h"
 
 #include <chrono>
-#include <cstddef>
 #include <expected>
 #include <filesystem>
 #include <functional>

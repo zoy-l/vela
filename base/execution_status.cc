@@ -34,6 +34,8 @@ StatusDescription DescribeStatus(ExecutionStatus status) noexcept {
       return {.code = "ReactiveBorrowConflict", .message = "reactive list is borrowed readonly"};
     case ExecutionStatus::ReactiveVersionGap:
       return {.code = "ReactiveVersionGap", .message = "reactive list consumer version gap"};
+    case ExecutionStatus::ReactiveScopeInactive:
+      return {.code = "ReactiveScopeInactive", .message = "an active Reactive.scope is required"};
     case ExecutionStatus::ExecutionStopped:
       return {.code = "ExecutionStopped", .message = "script execution stopped"};
     case ExecutionStatus::TargetDeleted:

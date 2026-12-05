@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <utility>
 
 #include "base/declaration.h"
 #include "base/execution_status.h"
@@ -61,6 +62,8 @@ class ReactiveContext final {
   void Shutdown() noexcept;
   [[nodiscard]] std::size_t source_owner_count() const noexcept;
   [[nodiscard]] HeapObject* collector() const noexcept { return collector_; }
+  [[nodiscard]] HeapObject* current_scope() const noexcept { return current_scope_; }
+  [[nodiscard]] const ClassLayout& scope_entry_layout();
   [[nodiscard]] const CollectionLayout& dependency_map_layout();
   // 唯一订阅者已消费版本时，发布方只更新版本，无需浅层通知。
   void AdvanceComputedVersion(ReactiveSourceRecord* source) noexcept {
@@ -81,9 +84,18 @@ class ReactiveContext final {
 
  private:
   friend class ReactiveReadScope;
+  friend class ReactiveCollectorScope;
   friend class ReactiveComputationScope;
+  friend class ReactiveScopeFrame;
   friend class ReactiveTaskScope;
   friend class ReactiveGraph;
+  template <class Layout, class Create>
+  static const Layout& GetOrCreateLayout(const Layout*& cached, Create create) {
+    if (cached == nullptr) {
+      cached = create();
+    }
+    return *cached;
+  }
   Isolate* isolate_;
   std::uint64_t update_depth_ = 0;
   ReactivePhase phase_ = ReactivePhase::Execution;
@@ -92,6 +104,8 @@ class ReactiveContext final {
   ReactiveStatistics statistics_;
   ReactiveSources* sources_ = nullptr;
   HeapObject* collector_ = nullptr;
+  HeapObject* current_scope_ = nullptr;
+  const ClassLayout* scope_entry_layout_ = nullptr;
   const CollectionLayout* dependency_map_layout_ = nullptr;
   const ClassLayout* signal_layout_ = nullptr;
   const ClassLayout* computation_layout_ = nullptr;
@@ -115,7 +129,37 @@ class ReactiveUpdateScope final {
   ReactiveContext* context_;
 };
 
-// 调度任务不继承外层同步片段的写权限或收集身份；仍尊重调用栈中尚未退出的只读边界。
+class ReactiveCollectorScope final {
+ public:
+  ReactiveCollectorScope(ReactiveContext& context, HeapObject* collector) noexcept
+      : context_(&context), previous_(std::exchange(context.collector_, collector)) {}
+  ~ReactiveCollectorScope() { context_->collector_ = previous_; }
+  ReactiveCollectorScope(const ReactiveCollectorScope&) = delete;
+  ReactiveCollectorScope& operator=(const ReactiveCollectorScope&) = delete;
+  ReactiveCollectorScope(ReactiveCollectorScope&&) = delete;
+  ReactiveCollectorScope& operator=(ReactiveCollectorScope&&) = delete;
+
+ private:
+  ReactiveContext* context_;
+  HeapObject* previous_;
+};
+
+// 同步调用切换生命周期所有者；调用方负责在此期间保根。
+class ReactiveScopeFrame final {
+ public:
+  ReactiveScopeFrame(ReactiveContext& context, HeapObject* owner) noexcept;
+  ~ReactiveScopeFrame();
+  ReactiveScopeFrame(const ReactiveScopeFrame&) = delete;
+  ReactiveScopeFrame& operator=(const ReactiveScopeFrame&) = delete;
+  ReactiveScopeFrame(ReactiveScopeFrame&&) = delete;
+  ReactiveScopeFrame& operator=(ReactiveScopeFrame&&) = delete;
+
+ private:
+  ReactiveContext* context_;
+  HeapObject* previous_;
+};
+
+// 调度任务不继承外层同步片段的写权限、收集身份或生命周期所有者。
 class ReactiveTaskScope final {
  public:
   explicit ReactiveTaskScope(ReactiveContext& context) noexcept;
@@ -127,8 +171,9 @@ class ReactiveTaskScope final {
 
  private:
   ReactiveContext* context_;
+  ReactiveCollectorScope untrack_;
+  ReactiveScopeFrame owner_;
   std::uint64_t previous_depth_;
-  HeapObject* previous_collector_;
 };
 
 // 收集和只读提交共享禁止修改的契约；嵌套退出恢复原阶段。
@@ -161,8 +206,8 @@ class ReactiveComputationScope final {
   ReactiveContext* context_;
   // 只有失败缓存重新求值才需要区分求值重入与失败读集校验。
   HeapObject* owner_;
-  HeapObject* previous_;
   ReactiveReadScope collection_;
+  ReactiveCollectorScope collector_;
 };
 
 }  // namespace vela::runtime

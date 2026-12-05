@@ -21,8 +21,11 @@
 #include "compiler/test_support/program_test_support.h"
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
+#include "runtime/isolate/host_data.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/handle_access.h"
+#include "runtime/native/native_context.h"
+#include "runtime/native/native_function.h"
 #include "runtime/reactivity/binding.h"
 #include "runtime/reactivity/context.h"
 #include "runtime/reactivity/graph.h"
@@ -35,6 +38,54 @@ namespace {
 using runtime::ReactiveCommit;
 using runtime::ReactiveReadBinding;
 constexpr std::int64_t kAnswer = 42;
+
+struct ScopedBindingState final {
+  std::optional<vela::ReactiveReadBinding<std::int64_t>> binding;
+  std::size_t cleanups = 0;
+};
+
+void MountScopedBinding(runtime::NativeContext& context,
+                        Local<Function<std::int64_t()>> read) noexcept {
+  auto& isolate = context.isolate();
+  auto& state = *runtime::HostData::Find<ScopedBindingState>(isolate);
+  auto binding = vela::ReactiveReadBinding<std::int64_t>::Subscribe(
+      context.handles(), read,
+      {
+          .commit = [](HandleScope&, std::int64_t) -> Result<ReactiveCommit> {
+            ADD_FAILURE() << "disposed binding must not commit";
+            return ReactiveCommit::Changed;
+          },
+          .effect = {},
+          .cleanup = [&state] { ++state.cleanups; },
+      });
+  ASSERT_TRUE(binding);
+  EXPECT_FALSE(binding->IsDisposed());
+  state.binding.emplace(std::move(*binding));
+}
+
+TEST(ReactiveBindingTest, ScriptScopeDisposesBindingsCreatedThroughTheHost) {
+  runtime::Isolate isolate;
+  ScopedBindingState state;
+  const runtime::HostData attached(isolate, state);
+  ASSERT_TRUE(isolate.RegisterNative(
+      runtime::NativeFunction::Bind<MountScopedBinding>("mountScopedBinding")));
+  const auto program = test::CompileSource(R"(
+external func mountScopedBinding(read: () => int): void;
+func main(): int {
+  signal value = 42;
+  const owner = Reactive.scope(() => { mountScopedBinding(() => value); });
+  owner.dispose();
+  return 42;
+}
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectInteger(*program.instance);
+  ASSERT_TRUE(state.binding);
+  EXPECT_TRUE(state.binding->IsDisposed());
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  EXPECT_EQ(state.cleanups, 1U);
+}
 
 Result<ReactiveCommit> ApplyIntegerDelivery(
     HandleScope& scope,

@@ -26,6 +26,8 @@ constexpr std::uint64_t kWatchFaultCases = 96;
 constexpr std::uint64_t kPreparationFaultCases = 32;
 
 TEST(ReactiveWatchTest, RegistrationEstablishesBaselineAndDeliveryWaitsForTheCheckpoint) {
+  bool woke_host = false;
+  bool woke_on_registration = false;
   runtime::Isolate isolate;
   const auto instance = test::CompileSource(R"(
 class Model { signal value: int = 0; }
@@ -45,12 +47,27 @@ func verify(): int { return delivered == 42 && previous == 0 ? 42 : -1; }
 )",
                                             isolate);
   ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
+  auto& scheduler = isolate.scheduler();
+  scheduler.SetWakeupCallback([&] noexcept { woke_host = true; });
+  EXPECT_FALSE(woke_host);
   test::ExpectAnswer(*instance.instance);
-  ASSERT_NE(isolate.reactivity().graph(), nullptr);
-  EXPECT_EQ(isolate.reactivity().graph()->observer_count(), 1U);
-  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  EXPECT_TRUE(woke_host);
+  auto& context = isolate.reactivity();
+  const auto* graph = context.graph();
+  ASSERT_NE(graph, nullptr);
+  EXPECT_EQ(graph->observer_count(), 1U);
+  {
+    const auto update = runtime::ReactiveUpdateScope::Enter(context);
+    ASSERT_TRUE(update);
+    ASSERT_FALSE(graph->HasPending());
+    EXPECT_EQ(scheduler.PumpOne(runtime::FuturePumpMode::ReadyWork), runtime::FuturePumpStep::Idle);
+    scheduler.SetWakeupCallback([&] noexcept { woke_on_registration = true; });
+    EXPECT_TRUE(woke_on_registration);
+  }
+  EXPECT_EQ(scheduler.PumpOne(runtime::FuturePumpMode::ReadyWork),
+            runtime::FuturePumpStep::Executed);
   test::ExpectInteger(*instance.instance, kAnswer, "verify");
-  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
+  EXPECT_EQ(scheduler.PumpOne(runtime::FuturePumpMode::ReadyWork), runtime::FuturePumpStep::Idle);
 }
 
 TEST(ReactiveWatchTest, PreparesEveryCandidateBeforeCallbacksAndKeepsNextWaveInvalidations) {

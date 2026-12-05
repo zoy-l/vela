@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <utility>
@@ -43,6 +44,50 @@ TEST(FutureCompletionEndpointTest, IdlePumpReturnsAndWaitingPumpPublishesOnOwner
   ASSERT_EQ(future.state(), FutureState::Succeeded);
   EXPECT_EQ(future.result().value.AsInteger(), kCompletionValue);
   EXPECT_EQ(notified_on, owner);
+}
+
+TEST(FutureCompletionEndpointTest, WakeupReachesAnExternalLoopBeforeOwnerDelivery) {
+  std::counting_semaphore<> notified(0);
+  FutureScheduler scheduler;
+  auto completer = scheduler.CreateHostCompleter();
+  auto future = completer.future();
+  auto endpoint = std::move(completer).Detach();
+  scheduler.SetWakeupCallback([&] noexcept { notified.release(); });
+
+  std::jthread host([&] { EXPECT_TRUE(endpoint.Complete(Value::Integer(kCompletionValue))); });
+  ASSERT_TRUE(notified.try_acquire_for(std::chrono::seconds(5)));
+  EXPECT_EQ(future.state(), FutureState::Pending);
+  ASSERT_EQ(scheduler.PumpUntil(future, FuturePumpMode::ReadyWork), FuturePumpResult::Completed);
+  EXPECT_EQ(future.result().value.AsInteger(), kCompletionValue);
+}
+
+TEST(FutureCompletionEndpointTest, WakeupsCanOverlapAndClearingWaitsForTheInFlightCallback) {
+  constexpr auto kStartTimeout = std::chrono::seconds(5);
+  std::binary_semaphore first_started(0);
+  std::binary_semaphore second_started(0);
+  std::binary_semaphore release_first(0);
+  std::binary_semaphore cleared(0);
+  std::atomic<int> notifications{0};
+  FutureScheduler scheduler;
+  scheduler.SetWakeupCallback([&] noexcept {
+    if (notifications.fetch_add(1, std::memory_order_relaxed) == 0) {
+      first_started.release();
+      release_first.acquire();
+    } else {
+      second_started.release();
+    }
+  });
+
+  std::jthread first([&] { scheduler.PostMicrotask([] {}); });
+  EXPECT_TRUE(first_started.try_acquire_for(kStartTimeout));
+  std::jthread second([&] { scheduler.PostMicrotask([] {}); });
+  EXPECT_TRUE(second_started.try_acquire_for(kStartTimeout));
+  std::jthread unblock([&] {
+    EXPECT_FALSE(cleared.try_acquire_for(std::chrono::milliseconds(50)));
+    release_first.release();
+  });
+  scheduler.SetWakeupCallback({});
+  cleared.release();
 }
 
 TEST(FutureCompletionEndpointTest, CompletesOnlyOnce) {
@@ -118,6 +163,9 @@ TEST(FutureCompletionEndpointTest, StaleEndpointReleasesCallbacksAndCannotComple
 TEST(FutureCompletionEndpointTest, ShutdownDiscardsQueuedCompletionAndTimers) {
   Isolate isolate;
   auto& scheduler = isolate.scheduler();
+  auto wakeup_marker = std::make_shared<int>(0);
+  std::weak_ptr<int> retained_wakeup = wakeup_marker;
+  scheduler.SetWakeupCallback([marker = std::move(wakeup_marker)] noexcept { ++*marker; });
   bool called = false;
   auto completer = scheduler.CreateHostCompleter();
   completer.future().ObserveResult([&](const FutureResult&) { called = true; });
@@ -130,6 +178,7 @@ TEST(FutureCompletionEndpointTest, ShutdownDiscardsQueuedCompletionAndTimers) {
   host.join();
   ASSERT_TRUE(accepted);
   scheduler.Shutdown();
+  EXPECT_TRUE(retained_wakeup.expired());
   EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::WaitForHost), FuturePumpStep::Idle);
   EXPECT_FALSE(called);
 }

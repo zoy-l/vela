@@ -269,6 +269,7 @@ class NativeExecution final {
   void AbortWithOutOfMemory() noexcept;
   [[nodiscard]] ExecutionStatus Throw(Value payload);
   [[nodiscard]] ExecutionStatus Rethrow(Value exception) noexcept;
+  [[nodiscard]] ExecutionStatus RestoreFailure(ExecutionStatus status, Value exception) noexcept;
   [[nodiscard]] Value TakeException() noexcept;
   // 仅在所有脚本帧退出后开始独立调用；物理栈预算和实例注册仍覆盖本次借用。
   void ResetInvocation() noexcept {

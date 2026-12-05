@@ -34,6 +34,8 @@ struct AllocationSite final {
   ir::ClassId type = 0;
   bool can_scalar_replace = true;
   std::vector<ir::RegisterId> fields;
+  // 闭包 IR 使用物理捕获槽；多槽捕获需要映射到标量记录的逻辑字段。
+  std::vector<std::optional<ir::FieldId>> capture_fields;
   ir::RegisterId reference = 0;
   bool materialized = false;
   bool stack_record = false;
