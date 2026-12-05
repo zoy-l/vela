@@ -373,18 +373,11 @@ BoundedRegion FindBoundedRegion(const llvm::Loop& loop,
     // 只累计无请求路径可执行的块；冷恢复、物化和错误处理不消耗免轮询工作预算。
     region.instructions += block->size();
     region.blocks.push_back(block);
-    for (const auto& instruction : *block) {
-      const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-      if (call == nullptr) {
-        continue;
-      }
-      const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
-      if (intrinsic == nullptr) {
-        return {};
-      }
-      if (intrinsic->getIntrinsicID() == llvm::Intrinsic::sadd_with_overflow) {
-        region.checked_additions.push_back(intrinsic);
-      }
+    if (std::ranges::any_of(*block, [](const auto& instruction) {
+          const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+          return call != nullptr && !llvm::isa<llvm::IntrinsicInst>(call);
+        })) {
+      return {};
     }
     auto* branch = llvm::dyn_cast<llvm::CondBrInst>(block->getTerminator());
     if (branch == nullptr) {
@@ -472,6 +465,11 @@ bool IsDeferredPollLoad(const llvm::LoadInst& load) {
 void CollectGuardWrites(BoundedRegion& region) {
   for (const auto* block : region.blocks) {
     for (const auto& instruction : *block) {
+      if (const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+          intrinsic != nullptr &&
+          intrinsic->getIntrinsicID() == llvm::Intrinsic::sadd_with_overflow) {
+        region.checked_additions.push_back(intrinsic);
+      }
       if (!instruction.mayWriteToMemory()) {
         continue;
       }
@@ -482,7 +480,6 @@ void CollectGuardWrites(BoundedRegion& region) {
       } else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
                  load == nullptr || !IsDeferredPollLoad(*load)) {
         region.has_other_writes = true;
-        return;
       }
     }
   }

@@ -817,7 +817,7 @@ class NativeImageBuilder final {
   explicit NativeImageBuilder(const ir::Program& program)
       : program_(&program),
         data_(std::make_shared<NativeImageData>()),
-        fields_(FindFieldTargets(program)) {
+        fields_{.declarations = {}, .classes = IndexClasses(program.classes)} {
     for (const auto& declaration : program.declarations) {
       declarations_.emplace(declaration.identity, &declaration);
     }

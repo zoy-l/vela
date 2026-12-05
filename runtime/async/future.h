@@ -470,7 +470,7 @@ class FutureScheduler final {
     if (HasMicrotasks()) {
       microtasks_.emplace_back(std::nullopt, nullptr, std::forward<Action>(action));
     } else {
-      first_microtask_.emplace(std::forward<Action>(action));
+      first_microtask_ = std::forward<Action>(action);
     }
   }
   template <class Action>
@@ -661,7 +661,7 @@ class FutureScheduler final {
   std::size_t saved_state_bytes_ = 0;
   // 无运行归属的队首任务内联保存，后续任务依旧按 FIFO 进入队列。
   ManagedFutureAwait* first_managed_microtask_ = nullptr;
-  std::optional<absl::AnyInvocable<void()>> first_microtask_;
+  absl::AnyInvocable<void()> first_microtask_;
   std::deque<Task> microtasks_;
   bool has_microtask_boundary_ = false;
   std::deque<Checkpoint> checkpoints_;

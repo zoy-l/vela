@@ -220,7 +220,7 @@ void FutureScheduler::DiscardMicrotasks() noexcept {
       heap_->ReleaseFutureFrame(*await->output);
     }
   }
-  first_microtask_.reset();
+  first_microtask_ = nullptr;
   microtasks_.clear();
 }
 
@@ -529,8 +529,8 @@ void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending, Micr
         ExecuteManagedMicrotask(*std::exchange(first_managed_microtask_, nullptr));
         break;
       case MicrotaskKind::Inline: {
-        auto action = std::move(*first_microtask_);
-        first_microtask_.reset();
+        auto action = std::move(first_microtask_);
+        first_microtask_ = nullptr;
         ExecuteTask({.context = {}, .run = {}, .action = std::move(action)});
         break;
       }

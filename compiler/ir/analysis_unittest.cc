@@ -24,7 +24,6 @@ TEST(AnalysisTest, NullaryDoubleForwardersTrackMoveSnapshotsAcrossParameterWrite
   using Kind = frontend::TypeDescriptor::Kind;
   Function function;
   function.parameter_count = 2;
-  function.register_count = 5;
   function.return_type = {.kind = Kind::Double, .name = "double"};
   function.signature.emplace().hidden_parameters = 1;
   function.value_types = {
@@ -34,6 +33,7 @@ TEST(AnalysisTest, NullaryDoubleForwardersTrackMoveSnapshotsAcrossParameterWrite
       function.return_type,
       function.return_type,
   };
+  function.register_count = static_cast<RegisterId>(function.value_types.size());
   function.instructions = {
       {.opcode = Opcode::Move, .dst = 2, .lhs = 1, .location = {}},
       {.opcode = Opcode::Move, .dst = 1, .lhs = 0, .location = {}},

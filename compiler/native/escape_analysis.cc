@@ -213,11 +213,7 @@ std::optional<BorrowedObject> BorrowedReceiver(const EscapePlan& plan,
       return std::nullopt;
     }
   }
-  return BorrowedObject{
-      .allocation = *object,
-      .layout = &*layout,
-      .update_callback = update_callback,
-  };
+  return BorrowedObject(*object, *layout, update_callback);
 }
 
 void InvalidateBorrowedFields(const EscapePlan& plan,

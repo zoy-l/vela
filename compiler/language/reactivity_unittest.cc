@@ -30,7 +30,7 @@ func main(): int {
   ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
   ASSERT_EQ(compiled.diagnostics.size(), 1U);
   EXPECT_EQ(compiled.diagnostics.front().code, frontend::DiagnosticCode::ImplicitDynamicConversion);
-  test::ExpectInteger(*compiled.instance, 42);
+  test::ExpectInteger(*compiled.instance);
 }
 
 TEST(ReactiveUpdateTest, NestedCallbacksRestoreUpdateDepthAfterCaughtFailure) {

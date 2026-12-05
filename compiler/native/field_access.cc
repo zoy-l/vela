@@ -142,12 +142,20 @@ FieldStorage FieldTargets::Describe(const ir::Function& function,
   return {.type = &type, .owner = owner};
 }
 
+FieldTargets::Classes IndexClasses(std::span<const ir::Class> classes) {
+  FieldTargets::Classes result;
+  result.reserve(classes.size());
+  for (const auto& type : classes) {
+    result.try_emplace(type.name, &type);
+  }
+  return result;
+}
+
 FieldTargets FindFieldTargets(const ir::Program& program) {
   FieldTargets fields;
-  fields.classes.reserve(program.classes.size());
+  fields.classes = IndexClasses(program.classes);
   for (std::size_t index = 0; index < program.classes.size(); ++index) {
     const auto& type = program.classes.at(index);
-    fields.classes.try_emplace(type.name, &type);
     for (std::size_t slot = 0; slot < type.fields.size(); ++slot) {
       const auto declaration = type.fields.at(slot).declaration;
       if (declaration != DeclarationId{}) {

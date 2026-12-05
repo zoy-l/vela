@@ -656,13 +656,15 @@ std::expected<void, std::string> FunctionEmitter::EmitInstruction(
       Store(instruction.dst, builder_.CreateNot(Payload(instruction.lhs)),
             {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
       break;
-    case Opcode::Jump:
-      if (repeated_reactive_loop_ && repeated_reactive_loop_->backedge == instruction_index_) {
-        EmitReactiveLoopBackedge(*repeated_reactive_loop_);
+    case Opcode::Jump: {
+      const auto& loop = repeated_reactive_loop_;
+      if (loop && loop->backedge == instruction_index_) {
+        EmitReactiveLoopBackedge(*loop);
       } else {
         builder_.CreateBr(blocks_.at(instruction.index));
       }
       break;
+    }
     case Opcode::JumpIfFalse:
     case Opcode::JumpIfNull: {
       if (repeated_reactive_loop_ && repeated_reactive_loop_->exit_test == instruction_index_) {

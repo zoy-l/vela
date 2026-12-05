@@ -30,8 +30,9 @@ struct FieldStorage final {
 
 // 编译计划借用同一份不可变 IR，通过类名和字段声明分别定位布局。
 struct FieldTargets final {
+  using Classes = absl::flat_hash_map<std::string_view, const ir::Class*>;
   absl::flat_hash_map<DeclarationId, FieldTarget> declarations;
-  absl::flat_hash_map<std::string_view, const ir::Class*> classes;
+  Classes classes;
 
   [[nodiscard]] const ir::Class* FindClass(const frontend::TypeDescriptor& type) const {
     const auto owner = classes.find(frontend::NonNullableTypeName(type));
@@ -40,6 +41,8 @@ struct FieldTargets final {
   [[nodiscard]] FieldStorage Describe(const ir::Function& function,
                                       const ir::Instruction& instruction) const;
 };
+
+[[nodiscard]] FieldTargets::Classes IndexClasses(std::span<const ir::Class> classes);
 
 // 字段身份在 dynamic 擦除后仍保留；代码生成和缓存指纹共用同一个布局选择。
 [[nodiscard]] FieldTargets FindFieldTargets(const ir::Program& program);

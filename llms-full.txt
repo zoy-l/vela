@@ -1665,9 +1665,8 @@ scope and cannot capture the local variables of a caller or another initializer'
 lambda. Inference follows global dependencies; cyclic inference requires explicit
 types, and a cycle during actual lazy initialization reports `CyclicInitialization`.
 
-The declaring module and its importers share each module-level `signal` and `computed`
-binding. A `signal` initializes on first access and can be written through `Reactive.update`.
-A `computed` binding is read-only. Reads evaluate and cache its result on demand.
+Module-level `signal` and `computed` sharing, initialization and update rules are described in
+[Reactive state](../zh-CN/reactivity.md).
 
 `CompileModules` and `CheckModules` accept named `SourceInput` entries and an
 entry path. Relative imports resolve only among the supplied inputs. They do

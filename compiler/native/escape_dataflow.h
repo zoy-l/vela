@@ -42,6 +42,10 @@ bool NeedsHeap(const EscapePlan& plan,
                const ir::Instruction& instruction,
                const State& values);
 struct BorrowedObject final {
+  BorrowedObject(std::size_t allocation_index,
+                 const BorrowedLayout& borrowed_layout,
+                 std::optional<std::uint32_t> callback)
+      : allocation(allocation_index), layout(&borrowed_layout), update_callback(callback) {}
   std::size_t allocation;
   const BorrowedLayout* layout;
   std::optional<std::uint32_t> update_callback;
