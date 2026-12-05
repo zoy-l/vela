@@ -67,7 +67,7 @@ func make(): () => int {
   bool saw_signal = false;
   bool saw_computed = false;
   bool saw_constant = false;
-  for (const auto& lambda : checked.model.lambdas) {
+  for (const auto& lambda : checked.model.closures) {
     for (const auto& capture : lambda.captures) {
       if (capture.name == "count") {
         saw_signal = true;
@@ -114,7 +114,7 @@ func pointReader(point: Point): () => int {
   bool saw_stable = false;
   bool saw_reader = false;
   bool saw_point = false;
-  for (const auto& lambda : checked.model.lambdas) {
+  for (const auto& lambda : checked.model.closures) {
     for (const auto& capture : lambda.captures) {
       if (capture.name == "stable") {
         saw_stable = true;

@@ -141,11 +141,13 @@ class Lowerer final {
   [[nodiscard]] Function PrepareFunction(const frontend::Function& source,
                                          const frontend::FunctionDescriptor& function_info,
                                          const frontend::Class* owner,
-                                         const frontend::LambdaDescriptor* lambda);
+                                         std::optional<std::size_t> closure_index);
   void LowerFunction(const frontend::Function& source,
                      const frontend::FunctionDescriptor& function_info,
                      const frontend::Class* owner = nullptr,
-                     const frontend::LambdaDescriptor* lambda = nullptr);
+                     std::optional<std::size_t> closure_index = std::nullopt);
+  void LowerClosure(std::size_t index);
+  [[nodiscard]] static std::string ClosureName(std::uint32_t target);
   [[nodiscard]] static const frontend::ClassDescriptor* ScriptConstructorOwner(
       const frontend::Function& source,
       const frontend::ClassDescriptor* owner);
@@ -170,7 +172,7 @@ class Lowerer final {
   void LowerFunctionParameters(const frontend::Function& source,
                                const frontend::FunctionDescriptor& function_info,
                                const frontend::Class* owner,
-                               const frontend::LambdaDescriptor* lambda);
+                               const frontend::ClosureDescriptor* closure);
   RegisterId LowerDefaultValue(const frontend::Expression& initializer,
                                LoweredValue input,
                                RegisterId supplied,
@@ -219,7 +221,7 @@ class Lowerer final {
       std::span<const ConstructorArgument> parameters,
       frontend::SourceLocation location);
   std::optional<LoweredValue> LowerSuperGetter(const frontend::Expression& expression);
-  void LowerCaptures(const frontend::Function& source, const frontend::LambdaDescriptor& lambda);
+  void LowerCaptures(const frontend::Function& source, const frontend::ClosureDescriptor& closure);
   void LowerStatement(const frontend::Statement& statement);
   void LowerBlock(const frontend::Statement& statement);
   void LowerScopedStatement(const frontend::Statement& statement);
@@ -238,6 +240,7 @@ class Lowerer final {
   LoweredValue LowerMatch(const frontend::Expression& expression);
 
   [[nodiscard]] LoweredValue LowerExpression(const frontend::Expression& expression);
+  [[nodiscard]] LoweredValue LowerCheckedExpression(const frontend::Expression& expression);
   [[nodiscard]] LoweredValue LowerExpressionValue(const frontend::Expression& expression);
   [[nodiscard]] LoweredValue LowerName(const frontend::Expression& expression);
   [[nodiscard]] LoweredValue LowerAwait(const frontend::Expression& expression);
@@ -319,6 +322,10 @@ class Lowerer final {
   [[nodiscard]] FunctionValuePlan ResolveFunctionValue(const frontend::Expression& expression);
   [[nodiscard]] FunctionValuePlan ResolveMethodValue(const frontend::Expression& expression);
   LoweredValue LowerFunctionValue(const frontend::Expression& expression);
+  LoweredValue LowerClosureValue(const frontend::Expression& expression, std::size_t index);
+  LoweredValue EmitFunctionValue(const frontend::Expression& expression,
+                                 const FunctionValuePlan& plan,
+                                 const frontend::TypeDescriptor& type);
   LoweredValue LowerIndirectCall(const frontend::Expression& expression);
   LoweredValue LowerInterfaceCall(const frontend::Expression& expression);
   LoweredValue LowerTypeOperation(const frontend::Expression& expression);
@@ -674,7 +681,7 @@ class Lowerer final {
   absl::flat_hash_map<DeclarationId, std::uint32_t> field_initializers_;
   std::optional<std::uint32_t> current_handler_;
   RegisterId next_register_ = 0;
-  std::vector<std::uint32_t> lambda_ids_;
+  std::vector<std::uint32_t> closure_ids_;
 };
 
 }  // namespace vela::ir

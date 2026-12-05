@@ -115,6 +115,9 @@ std::optional<ConstantValue> TypeChecker::EvaluateBinaryConstant(
 }
 
 std::optional<ConstantValue> TypeChecker::EvaluateConstant(const Expression& expression) const {
+  if (facts_.reactive_reads.contains(&expression)) {
+    return std::nullopt;
+  }
   using Kind = Expression::Kind;
   switch (expression.kind) {
     case Kind::IntegerLiteral: {

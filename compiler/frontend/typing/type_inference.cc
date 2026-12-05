@@ -213,6 +213,11 @@ std::optional<TypeName> TypeInference::Substitute(const TypeName& pattern) const
   return result;
 }
 
+const TypeName* TypeInference::InferredType(const TypeParameterId& parameter) const {
+  const auto variable = variables_.find(parameter);
+  return variable != variables_.end() && variable->second.type ? &*variable->second.type : nullptr;
+}
+
 bool TypeInference::CanResolveFrom(std::span<const TypeName> inputs) const {
   absl::flat_hash_set<TypeParameterId> available;
   std::vector<TypeParameterId> pending;

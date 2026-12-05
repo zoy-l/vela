@@ -50,11 +50,11 @@ void Lowerer::BuildNativeClassContracts() {
     Contract contract{.owner = class_ids_.at(owner.name), .members = {}};
     if (owner.constructor != nullptr) {
       contract.members.push_back(
-          PrepareFunction(*owner.constructor, descriptor.constructor, &owner, nullptr));
+          PrepareFunction(*owner.constructor, descriptor.constructor, &owner, std::nullopt));
     }
     for (const auto& method : owner.methods) {
       contract.members.push_back(
-          PrepareFunction(method, descriptor.methods.at(method.name), &owner, nullptr));
+          PrepareFunction(method, descriptor.methods.at(method.name), &owner, std::nullopt));
     }
     contracts.push_back(std::move(contract));
   }

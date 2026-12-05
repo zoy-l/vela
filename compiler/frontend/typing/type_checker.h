@@ -348,6 +348,11 @@ class TypeChecker final : private InferenceTypeRelations {
                          std::string_view name,
                          std::span<const TypeParameter> parameters);
   [[nodiscard]] bool CanCheckExpression(const Expression& expression, const Type* expected);
+  [[nodiscard]] bool CanInferGenericInvocation(const Expression& expression,
+                                               const Type* expected,
+                                               const InferenceSignature& source);
+  [[nodiscard]] static bool HasReactiveReadPattern(const TypeName& pattern,
+                                                   const TypeInference* inference);
   bool CanInferInvocation(const Expression& expression, const Type* expected);
   const MethodTemplate* InferenceMethod(const Expression& member);
   void PrepareInferenceReceiver(const Expression& expression);
@@ -464,7 +469,28 @@ class TypeChecker final : private InferenceTypeRelations {
                                    ArrayAlgorithm algorithm,
                                    const Type& result);
   Type CheckExpression(const Expression& expression, const Type* expected);
-  Type CheckExpressionType(const Expression& expression, const Type* expected);
+  struct ReactiveReadExpectation final {
+    const Type* type;
+    const Type* payload;
+  };
+  Type CheckExpressionCore(const Expression& expression,
+                           const Type* expected,
+                           ReactiveReadExpectation read = {});
+  Type CheckReactiveRead(const Expression& expression, ReactiveReadExpectation read);
+  Type ReactiveReadType(const Type& payload);
+  [[nodiscard]] const Type& ReactiveReadPayload(const Type& type) const;
+  [[nodiscard]] ReactiveReadExpectation MakeReactiveReadExpectation(const Type& expected) const;
+  [[nodiscard]] static bool IsReactiveReadPattern(const TypeName& pattern);
+  [[nodiscard]] std::optional<Type> ForwardReactiveRead(const Type& actual, const Type* expected);
+  [[nodiscard]] static const Type* ProjectReactiveReadContext(const Expression& expression,
+                                                              ReactiveReadExpectation read,
+                                                              const InferenceSignature* source);
+  void RegisterReactiveRead(const Expression& expression,
+                            const Type& type,
+                            std::vector<Capture> captures);
+  Type CheckExpressionType(const Expression& expression,
+                           const Type* expected,
+                           ReactiveReadExpectation read);
   Type CheckLambda(const Expression& expression, const Type* expected);
   void InferLambdaReturn(const Statement& statement);
   struct PredicateScope final {
@@ -494,7 +520,8 @@ class TypeChecker final : private InferenceTypeRelations {
   enum class MatchPhase : std::uint8_t { Prepare, Complete };
   Type CheckMatch(const Expression& expression,
                   const Type* expected,
-                  MatchPhase phase = MatchPhase::Complete);
+                  MatchPhase phase = MatchPhase::Complete,
+                  ReactiveReadExpectation read = {});
   std::vector<std::size_t> MatchResultOrder(const Expression& expression,
                                             const Type* expected,
                                             MatchPhase phase);
@@ -506,7 +533,10 @@ class TypeChecker final : private InferenceTypeRelations {
   [[nodiscard]] static bool IsMatchComplete(const Type& selector, const MatchCoverage& coverage);
   Type CheckMatchPattern(const MatchArm& arm, const Type& selector, MatchCoverage& coverage);
   void CheckMatchConstant(const MatchArm& arm, const Type& base, MatchCoverage& coverage);
-  void CheckMatchResult(const Expression& expression, const Type* expected, Type& result);
+  void CheckMatchResult(const Expression& expression,
+                        const Type* expected,
+                        ReactiveReadExpectation read,
+                        Type& result);
   struct PreparedMatchArm;
   Type EnterMatchArm(const Expression& selector_expression,
                      const MatchArm& arm,
@@ -523,6 +553,11 @@ class TypeChecker final : private InferenceTypeRelations {
                     const Type& return_type,
                     const std::optional<Type>& narrowed_parameter,
                     const std::optional<Type>& false_narrowed_parameter);
+  Type RegisterFunctionType(Type type,
+                            std::span<const FunctionInfo::Parameter> parameters,
+                            const Type& return_type,
+                            const std::optional<Type>& narrowed_parameter = std::nullopt,
+                            const std::optional<Type>& false_narrowed_parameter = std::nullopt);
   Type FunctionValueType(const FunctionInfo& signature, const Type* expected);
   Type FunctionValueType(const FunctionInfo& signature,
                          const FunctionInfo& context,
@@ -530,6 +565,7 @@ class TypeChecker final : private InferenceTypeRelations {
                          const std::optional<Type>& false_narrowed_parameter);
   static void ApplyIntrinsicDefaults(const Function& function, FunctionInfo& info);
   void CaptureLocal(const Expression& expression, const LocalBinding& binding);
+  void TrackMutableCapture(std::uint32_t binding, const Type& type, Reactivity reactivity);
   Type CheckCall(const Expression& expression, const Type* expected);
   Type CheckNamedCall(const Expression& expression, const Type* expected);
   Type CheckFutureCall(const Expression& expression, const Type* expected);
@@ -769,7 +805,9 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckMapLiteral(const Expression& expression, const Type* expected);
 
   Type CheckUnary(const Expression& expression);
-  Type CheckConditional(const Expression& expression, const Type* expected);
+  Type CheckConditional(const Expression& expression,
+                        const Type* expected,
+                        ReactiveReadExpectation read);
 
   Type CheckBinary(const Expression& expression, const Type* expected);
   Type CheckBinaryTypes(const Expression& expression, const Type& left, const Type& right);
@@ -794,6 +832,7 @@ class TypeChecker final : private InferenceTypeRelations {
                                     const Type& left,
                                     const Type& right);
   Type CheckAwait(const Expression& expression, const Type* expected);
+  void RecordDeferredAwait(SourceLocation location);
 
   Diagnostics diagnostics_;
   ParameterUsage parameter_usage_;
@@ -803,15 +842,20 @@ class TypeChecker final : private InferenceTypeRelations {
   absl::flat_hash_map<std::string, Type> types_;
   absl::flat_hash_map<std::string, Type> array_elements_;
   absl::node_hash_map<std::string, FunctionInfo> function_types_;
+  absl::flat_hash_map<std::string_view, Type> reactive_read_types_;
   absl::flat_hash_map<std::string, const Program::TypeAlias*> aliases_;
   struct LambdaScope final {
-    std::size_t index = 0;
     std::size_t scope = 0;
+    enum class Kind : std::uint8_t { Lambda, ReactiveRead };
+    Kind kind = Kind::Lambda;
     std::optional<Type> inferred_return = std::nullopt;
-    absl::flat_hash_set<std::uint32_t> captures;
+    absl::flat_hash_set<std::uint32_t> captured_bindings;
+    std::vector<Capture> captures;
+    std::optional<SourceLocation> await_location = std::nullopt;
   };
   std::vector<LambdaScope> lambda_scopes_;
   absl::flat_hash_set<std::uint32_t> captured_mutables_;
+  absl::flat_hash_set<std::uint32_t> assigned_bindings_;
   absl::flat_hash_set<std::uint32_t> unstable_captures_;
   absl::flat_hash_set<std::uint32_t> signal_bindings_;
   absl::flat_hash_set<std::uint32_t> computed_bindings_;

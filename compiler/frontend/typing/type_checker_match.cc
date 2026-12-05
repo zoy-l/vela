@@ -68,8 +68,11 @@ TypeChecker::Type TypeChecker::CheckMatchPattern(const MatchArm& arm,
 
 void TypeChecker::CheckMatchResult(const Expression& expression,
                                    const Type* expected,
+                                   ReactiveReadExpectation read,
                                    Type& result) {
-  const auto arm_type = CheckExpression(expression, IsValid(result) ? &result : nullptr);
+  const auto arm_type = read.type != nullptr
+                            ? CheckExpressionCore(expression, nullptr, read)
+                            : CheckExpression(expression, IsValid(result) ? &result : nullptr);
   if (!ExpressionCanComplete(expression)) {
     return;
   }
@@ -80,6 +83,9 @@ void TypeChecker::CheckMatchResult(const Expression& expression,
   } else if (IsValid(arm_type) && !CanAssign(result, arm_type)) {
     if (expected == nullptr && CanAssign(arm_type, result)) {
       result = arm_type;
+    } else if (read.type != nullptr && expected != nullptr && CanAssign(*expected, result) &&
+               CanAssign(*expected, arm_type)) {
+      result = *expected;
     } else {
       AddDiagnostic(expression.location, "match arms must produce the same type");
     }
@@ -138,7 +144,8 @@ std::vector<std::size_t> TypeChecker::MatchResultOrder(const Expression& express
 
 TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
                                           const Type* expected,
-                                          MatchPhase phase) {
+                                          MatchPhase phase,
+                                          ReactiveReadExpectation read) {
   const auto order = MatchResultOrder(expression, expected, phase);
   std::vector<PreparedMatchArm> prepared;
   const auto found = prepared_matches_.find(&expression);
@@ -153,7 +160,7 @@ TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
   std::optional<RefinementDelta> exits;
   bool has_normal_exit = false;
   MatchCoverage coverage;
-  Type result = expected == nullptr ? InvalidType() : *expected;
+  Type result = expected == nullptr || read.type != nullptr ? InvalidType() : *expected;
   for (const auto index : order) {
     const auto& arm = expression.arms.at(index);
     const auto branch = refinements_.BeginBranch();
@@ -164,7 +171,7 @@ TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
       PrepareInferenceReceiver(*arm.value);
       prepared.push_back({.narrowed = narrowed, .scope = scopes_.back()});
     } else {
-      CheckMatchResult(*arm.value, expected, result);
+      CheckMatchResult(*arm.value, expected, read, result);
     }
     EndScope();
     auto changes = refinements_.Capture(branch);

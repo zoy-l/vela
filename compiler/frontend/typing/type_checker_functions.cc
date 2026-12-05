@@ -3,15 +3,18 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/type_inference.h"
+#include "compiler/frontend/typing/type_name.h"
 #include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
@@ -171,11 +174,20 @@ TypeChecker::Type TypeChecker::FunctionType(std::span<const FunctionInfo::Parame
                                             const Type& return_type,
                                             const std::optional<Type>& narrowed_parameter,
                                             const std::optional<Type>& false_narrowed_parameter) {
-  auto result =
-      MakeFunctionType(parameters, return_type, narrowed_parameter, false_narrowed_parameter);
-  const auto [found, inserted] = function_types_.try_emplace(result.name);
+  return RegisterFunctionType(
+      MakeFunctionType(parameters, return_type, narrowed_parameter, false_narrowed_parameter),
+      parameters, return_type, narrowed_parameter, false_narrowed_parameter);
+}
+
+TypeChecker::Type TypeChecker::RegisterFunctionType(
+    Type type,
+    std::span<const FunctionInfo::Parameter> parameters,
+    const Type& return_type,
+    const std::optional<Type>& narrowed_parameter,
+    const std::optional<Type>& false_narrowed_parameter) {
+  const auto [found, inserted] = function_types_.try_emplace(type.name);
   if (!inserted) {
-    return result;
+    return type;
   }
   FunctionInfo positional;
   positional.return_type = return_type;
@@ -187,8 +199,165 @@ TypeChecker::Type TypeChecker::FunctionType(std::span<const FunctionInfo::Parame
     positional.AddParameter(key, parameter);
   }
   found->second = std::move(positional);
-  types_.try_emplace(result.name, result);
-  return result;
+  types_.try_emplace(type.name, type);
+  return type;
+}
+
+TypeChecker::Type TypeChecker::ReactiveReadType(const Type& payload) {
+  const auto [entry, inserted] = reactive_read_types_.try_emplace(payload.name);
+  if (!inserted) {
+    return entry->second;
+  }
+  const auto name =
+      InternTypeName(std::string(kReactiveReadTypeName) + '<' + std::string(payload.name) + '>');
+  entry->second = RegisterFunctionType(
+      {
+          .kind = Type::Kind::Function,
+          .name = name,
+          .is_abstract = payload.is_abstract,
+          .is_reactive_read = true,
+      },
+      {}, payload);
+  return entry->second;
+}
+
+const TypeChecker::Type& TypeChecker::ReactiveReadPayload(const Type& type) const {
+  return function_types_.at(NonNullableTypeName(type)).return_type;
+}
+
+TypeChecker::ReactiveReadExpectation TypeChecker::MakeReactiveReadExpectation(
+    const Type& expected) const {
+  return {.type = &expected, .payload = &ReactiveReadPayload(expected)};
+}
+
+std::optional<TypeChecker::Type> TypeChecker::ForwardReactiveRead(const Type& actual,
+                                                                  const Type* expected) {
+  if (expected == nullptr) {
+    if (actual.is_reactive_read) {
+      return actual;
+    }
+    if (actual.kind == Type::Kind::Function && !actual.nullable) {
+      const auto& signature = function_types_.at(actual.name);
+      if (signature.parameters.empty() && IsValid(signature.return_type) &&
+          signature.return_type.kind != Type::Kind::Void) {
+        return ReactiveReadType(signature.return_type);
+      }
+    }
+    return std::nullopt;
+  }
+  if ((actual.kind != Type::Kind::Function && actual.kind != Type::Kind::Null) ||
+      !IsSubtype(actual, *expected)) {
+    return std::nullopt;
+  }
+  if (actual.kind == Type::Kind::Null) {
+    return actual;
+  }
+  return actual.nullable ? *expected : NonNullable(*expected);
+}
+
+const TypeChecker::Type* TypeChecker::ProjectReactiveReadContext(const Expression& expression,
+                                                                 ReactiveReadExpectation read,
+                                                                 const InferenceSignature* source) {
+  if ((expression.kind == Expression::Kind::Lambda && read.payload->kind != Type::Kind::Function) ||
+      (source != nullptr && IsReactiveReadPattern(source->return_type))) {
+    return read.type;
+  }
+  return read.payload;
+}
+
+TypeChecker::Type TypeChecker::CheckReactiveRead(const Expression& expression,
+                                                 ReactiveReadExpectation read) {
+  if (const auto existing = facts_.reactive_reads.find(&expression);
+      existing != facts_.reactive_reads.end()) {
+    return facts_.closures.at(existing->second).type;
+  }
+  const auto* expected = read.type;
+  if (expression.kind == Expression::Kind::Name) {
+    if (const auto* local = LookupLocal(expression.text)) {
+      const auto* refined = refinements_.Find(local->id);
+      if (const auto forwarded =
+              ForwardReactiveRead(refined == nullptr ? local->type : *refined, expected)) {
+        static_cast<void>(CheckExpressionCore(expression, expected));
+        return *forwarded;
+      }
+    }
+  }
+  // 检查读取表达式只沿用不会随捕获值变化而失效的外层收窄。
+  const auto checkpoint = refinements_.BeginBranch();
+  refinements_.Erase(assigned_bindings_);
+  refinements_.Erase(signal_bindings_);
+  refinements_.Erase(computed_bindings_);
+  lambda_scopes_.push_back({
+      .scope = scopes_.size(),
+      .kind = LambdaScope::Kind::ReactiveRead,
+      .captured_bindings = {},
+      .captures = {},
+  });
+  BeginScope();
+  const auto actual = CheckExpressionCore(expression, nullptr, read);
+  EndScope();
+  auto scope = std::move(lambda_scopes_.back());
+  lambda_scopes_.pop_back();
+  refinements_.Discard(checkpoint);
+  if (const auto forwarded = ForwardReactiveRead(actual, expected)) {
+    if (scope.await_location) {
+      RecordDeferredAwait(*scope.await_location);
+    }
+    InvalidateAssignments(expression);
+    return *forwarded;
+  }
+  if (!IsValid(actual)) {
+    return InvalidType();
+  }
+  const auto result = read.payload == nullptr ? actual : *read.payload;
+  if (result.kind == Type::Kind::Void || !CanAssign(result, actual)) {
+    AddDiagnostic(expression.location, "cannot create a Reactive.read from '" +
+                                           TypeNameFor(actual) + "' with value type '" +
+                                           TypeNameFor(result) + "'");
+    return InvalidType();
+  }
+  if (scope.await_location) {
+    AddDiagnostic(*scope.await_location, "await is not allowed in a Reactive.read expression");
+    return InvalidType();
+  }
+  RecordConversion(expression, result, actual);
+  const auto type = expected == nullptr ? ReactiveReadType(result) : NonNullable(*expected);
+  RegisterReactiveRead(expression, type, std::move(scope.captures));
+  return type;
+}
+
+void TypeChecker::RegisterReactiveRead(const Expression& expression,
+                                       const Type& type,
+                                       std::vector<Capture> captures) {
+  for (const auto& capture : captures) {
+    if (capture.kind == BindingKind::Mutable) {
+      TrackMutableCapture(capture.binding, capture.type, capture.reactivity);
+    }
+  }
+  facts_.reactive_reads.emplace(&expression, facts_.closures.size());
+  facts_.closures.push_back({
+      .body = &expression,
+      .signature = function_types_.at(type.name),
+      .captures = std::move(captures),
+      .type = type,
+  });
+  expression_flows_.insert_or_assign(
+      &expression, ExpressionFlow{.can_complete = true, .condition = ConditionTruth::Unknown});
+  facts_.non_completing_expressions.erase(&expression);
+  facts_.mutable_struct_places.erase(&expression);
+}
+
+void TypeChecker::TrackMutableCapture(std::uint32_t binding,
+                                      const Type& type,
+                                      Reactivity reactivity) {
+  const bool assigned = assigned_bindings_.contains(binding);
+  // 从未重新赋值的普通函数引用可以按值捕获。响应式槽和值类型 receiver 仍须共享存储。
+  if (assigned || type.kind != Type::Kind::Function || reactivity != Reactivity::None) {
+    captured_mutables_.insert(binding);
+  }
+  if (assigned && reactivity == Reactivity::None) {
+    unstable_captures_.insert(binding);
+  }
 }
 
 TypeChecker::Type TypeChecker::FunctionValueType(const FunctionInfo& signature,
@@ -233,16 +402,12 @@ void TypeChecker::CaptureLocal(const Expression& expression, const LocalBinding&
     if (binding.scope >= context.scope) {
       continue;
     }
-    auto& captures = facts_.lambdas.at(context.index).captures;
-    if (context.captures.insert(binding.id).second) {
-      captures.push_back({
+    if (context.captured_bindings.insert(binding.id).second) {
+      context.captures.push_back({
           .name = expression.text,
           .type = binding.type,
           .binding = binding.id,
-          .kind = binding.kind == BindingKind::Mutable && binding.reactivity == Reactivity::None &&
-                          !captured_mutables_.contains(binding.id)
-                      ? BindingKind::Constant
-                      : binding.kind,
+          .kind = binding.kind,
           .reactivity = binding.reactivity,
       });
     }
@@ -252,7 +417,10 @@ void TypeChecker::CaptureLocal(const Expression& expression, const LocalBinding&
 TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const Type* expected) {
   if (const auto found = facts_.lambda_indices.find(&expression);
       found != facts_.lambda_indices.end()) {
-    return FunctionValueType(facts_.lambdas.at(found->second).signature, expected);
+    const auto index = found->second;
+    const auto type = FunctionValueType(facts_.closures.at(index).signature, expected);
+    facts_.closures.at(index).type = type;
+    return type;
   }
   const auto& function = *expression.function;
   const bool previous_async = in_async_function_;
@@ -274,10 +442,11 @@ TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const T
   if (function.is_async && signature.return_type.kind != Type::Kind::Future) {
     AddDiagnostic(function.location, "async lambda return type must be Future<T>");
   }
-  const auto index = facts_.lambdas.size();
+  const auto index = facts_.closures.size();
   facts_.lambda_indices.emplace(&expression, index);
-  facts_.lambdas.push_back({.expression = &expression, .signature = signature, .captures = {}});
-  lambda_scopes_.push_back({.index = index, .scope = scopes_.size(), .captures = {}});
+  facts_.closures.push_back(
+      {.body = &function, .signature = signature, .captures = {}, .type = {}});
+  lambda_scopes_.push_back({.scope = scopes_.size(), .captured_bindings = {}, .captures = {}});
   auto previous_facts = std::move(refinements_);
   const auto previous_predicate = std::exchange(predicate_scope_, std::nullopt);
   refinements_.Clear();
@@ -311,12 +480,17 @@ TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const T
   switch_depth_ = previous_switch;
   refinements_ = std::move(previous_facts);
   predicate_scope_ = previous_predicate;
+  auto captures = std::move(lambda_scopes_.back().captures);
   lambda_scopes_.pop_back();
-  facts_.lambdas.at(index).signature = signature;
   in_async_function_ = previous_async;
-  return context ? FunctionValueType(signature, *context, signature.narrowed_parameter,
-                                     signature.false_narrowed_parameter)
-                 : FunctionType(signature);
+  const auto type = context ? FunctionValueType(signature, *context, signature.narrowed_parameter,
+                                                signature.false_narrowed_parameter)
+                            : FunctionType(signature);
+  auto& closure = facts_.closures.at(index);
+  closure.signature = std::move(signature);
+  closure.captures = std::move(captures);
+  closure.type = type;
+  return type;
 }
 
 void TypeChecker::InferLambdaReturn(const Statement& statement) {

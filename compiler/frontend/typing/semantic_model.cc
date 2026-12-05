@@ -38,6 +38,17 @@ bool IsSameType(const TypeDescriptor& left, const TypeDescriptor& right) noexcep
   return left.kind == right.kind && left.name == right.name && left.nullable == right.nullable;
 }
 
+const ClosureDescriptor* NodeFacts::FindClosure(const Expression& expression) const {
+  if (const auto read = reactive_reads.find(&expression); read != reactive_reads.end()) {
+    return &closures.at(read->second);
+  }
+  if (expression.kind != Expression::Kind::Lambda) {
+    return nullptr;
+  }
+  const auto lambda = lambda_indices.find(&expression);
+  return lambda == lambda_indices.end() ? nullptr : &closures.at(lambda->second);
+}
+
 std::string ClassFieldKey(std::string_view owner, std::string_view name) {
   return IsPrivateName(name) ? std::string(owner) + '.' + std::string(name) : std::string(name);
 }

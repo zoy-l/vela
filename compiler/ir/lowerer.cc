@@ -253,8 +253,8 @@ LoweringResult Lowerer::Lower() && {
     LowerInitializer(InitializerKey(InitializerKind::Global, global.name), initializer, type,
                      global.location);
   }
-  for (const auto& lambda : model_.lambdas) {
-    LowerFunction(*lambda.expression->function, lambda.signature, nullptr, &lambda);
+  for (std::size_t index = 0; index < model_.closures.size(); ++index) {
+    LowerClosure(index);
   }
   for (const auto& generated : model_.generated_functions) {
     LowerFunction(*generated.declaration, generated.signature);
@@ -465,14 +465,14 @@ void Lowerer::BuildFunctionTable() {
   for (const auto& global : source_.globals) {
     AddGlobalId(global.name, InitializerKind::Global);
   }
-  lambda_ids_.clear();
+  closure_ids_.clear();
   for (const auto& generated : model_.generated_functions) {
     static_cast<void>(AddFunctionId(generated.declaration->name));
   }
-  for (std::size_t index = 0; index < model_.lambdas.size(); ++index) {
+  for (std::size_t index = 0; index < model_.closures.size(); ++index) {
     const auto target = static_cast<std::uint32_t>(function_ids_.size());
-    lambda_ids_.push_back(target);
-    function_ids_.emplace("$lambda" + std::to_string(target), target);
+    closure_ids_.push_back(target);
+    function_ids_.emplace(ClosureName(target), target);
   }
   program_.functions.resize(function_ids_.size());
 }
@@ -533,9 +533,9 @@ void Lowerer::StoreFunction(Function function) {
 }
 
 void Lowerer::LowerCaptures(const frontend::Function& source,
-                            const frontend::LambdaDescriptor& lambda) {
+                            const frontend::ClosureDescriptor& closure) {
   std::uint32_t offset = 0;
-  for (const auto& capture : lambda.captures) {
+  for (const auto& capture : closure.captures) {
     const auto reg = AllocateRegister(source.location);
     RecordValueType(reg, capture.UsesCell() ? CaptureCellType(capture.reactivity) : capture.type);
     Emit({
@@ -559,7 +559,7 @@ void Lowerer::LowerCaptures(const frontend::Function& source,
 void Lowerer::LowerFunctionParameters(const frontend::Function& source,
                                       const frontend::FunctionDescriptor& function_info,
                                       const frontend::Class* owner,
-                                      const frontend::LambdaDescriptor* lambda) {
+                                      const frontend::ClosureDescriptor* closure) {
   const auto& described = current_function_->signature;
   if (!described) {
     std::unreachable();
@@ -571,8 +571,8 @@ void Lowerer::LowerFunctionParameters(const frontend::Function& source,
   const auto count = static_cast<std::uint32_t>(signature.parameters.size());
   const auto parameter_base = signature.hidden_parameters;
   static_cast<void>(AllocateRegisterWindow(current_function_->parameter_count, source.location));
-  if (lambda != nullptr) {
-    RecordValueType(0, model_.expression_types.at(lambda->expression));
+  if (closure != nullptr) {
+    RecordValueType(0, closure->type);
   }
   if (has_receiver) {
     DeclareLocal(frontend::kReceiverName, 0, owner_info->type, source.location, source.body.get());
@@ -581,8 +581,8 @@ void Lowerer::LowerFunctionParameters(const frontend::Function& source,
     // 普通初值仍按声明环境绑定；内部接收者只供延迟 computed 捕获，构造形参尚未进入作用域。
     LowerConstructorInitializers(*constructor);
   }
-  if (lambda != nullptr) {
-    LowerCaptures(source, *lambda);
+  if (closure != nullptr) {
+    LowerCaptures(source, *closure);
   }
   // 完整参数窗口建立后，再为可捕获的参数分配共享槽位。
   for (std::size_t index = 0; index < source.parameters.size(); ++index) {
@@ -662,7 +662,7 @@ frontend::TypeDescriptor FunctionReturnType(const frontend::Function& source,
 Function Lowerer::PrepareFunction(const frontend::Function& source,
                                   const frontend::FunctionDescriptor& function_info,
                                   const frontend::Class* owner,
-                                  const frontend::LambdaDescriptor* lambda) {
+                                  std::optional<std::size_t> closure_index) {
   Function function;
   const auto* owner_info = owner != nullptr ? &model_.classes.at(owner->name) : nullptr;
   const auto* constructor = ScriptConstructorOwner(source, owner_info);
@@ -676,12 +676,11 @@ Function Lowerer::PrepareFunction(const frontend::Function& source,
   function.native_symbol = source.native_symbol;
   function.visibility = source.visibility;
   function.is_exported =
-      owner == nullptr && lambda == nullptr &&
+      owner == nullptr && !closure_index &&
       (native_mode_ == NativeProgramMode::Reloadable || source.location.source_id == 0) &&
       source.export_kind == frontend::ExportKind::Exported;
-  if (lambda != nullptr) {
-    function.name =
-        "$lambda" + std::to_string(lambda_ids_.at(model_.lambda_indices.at(lambda->expression)));
+  if (closure_index) {
+    function.name = ClosureName(closure_ids_.at(*closure_index));
   } else {
     function.name = owner == nullptr ? source.name : MethodKey(owner->name, source);
   }
@@ -692,7 +691,8 @@ Function Lowerer::PrepareFunction(const frontend::Function& source,
                              constructor == nullptr && !function.is_async;
   const auto masks = constructor != nullptr ? ConstructorMaskCount(*constructor) : 0;
   auto& signature = function.signature.emplace();
-  signature.hidden_parameters = static_cast<std::uint8_t>(has_receiver || lambda != nullptr);
+  signature.hidden_parameters =
+      static_cast<std::uint8_t>(has_receiver || closure_index.has_value());
   if (function_info.narrowed_parameter) {
     signature.narrowed_parameter = RegisterRuntimeType(*function_info.narrowed_parameter);
   }
@@ -733,8 +733,8 @@ Function Lowerer::PrepareFunction(const frontend::Function& source,
 void Lowerer::LowerFunction(const frontend::Function& source,
                             const frontend::FunctionDescriptor& function_info,
                             const frontend::Class* owner,
-                            const frontend::LambdaDescriptor* lambda) {
-  auto function = PrepareFunction(source, function_info, owner, lambda);
+                            std::optional<std::size_t> closure_index) {
+  auto function = PrepareFunction(source, function_info, owner, closure_index);
   if (source.intrinsic) {
     LowerIntrinsicFunction(std::move(function), source, owner, *source.intrinsic);
     return;
@@ -752,12 +752,17 @@ void Lowerer::LowerFunction(const frontend::Function& source,
   returns_constructed_value_ = returns_constructed_value;
   PushScope();
 
-  LowerFunctionParameters(source, function_info, owner, lambda);
+  const auto* closure = closure_index ? &model_.closures.at(*closure_index) : nullptr;
+  LowerFunctionParameters(source, function_info, owner, closure);
 
   if (source.body != nullptr) {
     for (const auto& child : source.body->statements) {
       LowerStatement(*child);
     }
+  } else if (closure != nullptr) {
+    const auto& expression = *std::get<const frontend::Expression*>(closure->body);
+    const auto value = LowerCheckedExpression(expression);
+    Emit({.opcode = Opcode::Return, .dst = value.reg, .location = expression.location});
   }
   PopScope();
 
@@ -839,6 +844,16 @@ void Lowerer::LowerBlock(const frontend::Statement& statement) {
 }
 
 Lowerer::LoweredValue Lowerer::LowerExpression(const frontend::Expression& expression) {
+  if (const auto read = model_.reactive_reads.find(&expression);
+      read != model_.reactive_reads.end()) {
+    const auto value = LowerClosureValue(expression, read->second);
+    RecordValueType(value.reg, value.type);
+    return value;
+  }
+  return LowerCheckedExpression(expression);
+}
+
+Lowerer::LoweredValue Lowerer::LowerCheckedExpression(const frontend::Expression& expression) {
   const auto first_temporary = next_register_;
   auto value = LowerExpressionValue(expression);
   const auto record_definition = [&] {

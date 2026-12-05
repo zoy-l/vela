@@ -276,9 +276,8 @@ std::optional<bool> Initialization::WalkSpecial(const Expression& expression,
       expression.callee->kind == Expression::Kind::Name && expression.callee->text == kSuperName) {
     return WalkSuper(expression, initialized);
   }
-  if (expression.kind == Expression::Kind::Lambda) {
-    const auto& lambda = facts_.lambdas[facts_.lambda_indices->at(&expression)];
-    if (std::ranges::any_of(lambda.captures, [](const Capture& capture) -> bool {
+  if (const auto* closure = facts_.nodes->FindClosure(expression)) {
+    if (std::ranges::any_of(closure->captures, [](const Capture& capture) -> bool {
           return capture.name == kReceiverName;
         })) {
       RequireComplete(initialized, expression.location);
@@ -395,7 +394,7 @@ bool Initialization::Walk(const Expression* expression, Initialized& initialized
     return true;
   }
   if (const auto special = WalkSpecial(*expression, initialized)) {
-    return *special && !facts_.non_completing_expressions->contains(expression);
+    return *special && !facts_.nodes->non_completing_expressions.contains(expression);
   }
   bool completes = true;
   VisitExpressionChildren(*expression, [&](const Expression* child) {
@@ -403,7 +402,7 @@ bool Initialization::Walk(const Expression* expression, Initialized& initialized
       completes = Walk(child, initialized);
     }
   });
-  return completes && !facts_.non_completing_expressions->contains(expression);
+  return completes && !facts_.nodes->non_completing_expressions.contains(expression);
 }
 
 Path Initialization::Loop(const Statement& statement, Initialized initialized) {
@@ -434,7 +433,8 @@ Path Initialization::Loop(const Statement& statement, Initialized initialized) {
   }
   auto exits = std::move(controls_.at(control).breaks);
   controls_.pop_back();
-  const bool always = facts_.control_flow->at(&statement).condition == ConditionTruth::AlwaysTrue;
+  const bool always =
+      facts_.nodes->control_flow.at(&statement).condition == ConditionTruth::AlwaysTrue;
   return always ? exits : Merge(std::move(exits), initialized);
 }
 
@@ -480,7 +480,7 @@ Path Initialization::Walk(const Statement& statement, Initialized initialized) {
       if (!Walk(statement.condition.get(), initialized)) {
         return std::nullopt;
       }
-      const auto condition = facts_.control_flow->at(&statement).condition;
+      const auto condition = facts_.nodes->control_flow.at(&statement).condition;
       if (condition == ConditionTruth::AlwaysTrue) {
         return Walk(*statement.then_branch, std::move(initialized));
       }
@@ -534,8 +534,9 @@ Path Initialization::Walk(const Statement& statement, Initialized initialized) {
     case Statement::Kind::VariableDeclaration:
     case Statement::Kind::Expression:
       Walk(statement.expression.get(), initialized);
-      return facts_.control_flow->at(&statement).can_fall_through ? Path(std::move(initialized))
-                                                                  : std::nullopt;
+      return facts_.nodes->control_flow.at(&statement).can_fall_through
+                 ? Path(std::move(initialized))
+                 : std::nullopt;
   }
   std::unreachable();
 }

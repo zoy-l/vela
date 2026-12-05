@@ -11,6 +11,153 @@
 namespace vela::compiler {
 namespace {
 
+TEST(ReactiveReadTest, ConstructorInputsStayLazyAndForwardTheSameReader) {
+  runtime::Isolate isolate;
+  const auto compiled = test::CompileSource(R"(
+class Text {
+  value: Reactive.read<string>;
+  render(): string { return this.value(); }
+}
+class Button {
+  label: Reactive.read<string>;
+  render(): Text { return Text(value: this.label); }
+}
+func guarded(button: Button?): Reactive.read<string> {
+  if (button == null) { return 'Hello'; }
+  return button.render().value;
+}
+let reads = 0;
+func describe(value: int): string { reads++; return 'Clicks: ${value}'; }
+signal clicks = 1;
+const button = Button(label: describe(clicks));
+func label(): Reactive.read<string> { return button.label; }
+func forwarded(): Reactive.read<string> { return guarded(button); }
+func main(): int {
+  const text = button.render();
+  if (reads != 0) { return -1; }
+  Reactive.update(() => { clicks = 42; });
+  if (text.render() != 'Clicks: 42' || reads != 1) { return -2; }
+  const constant = Text(value: 'Hello');
+  return constant.render() == 'Hello' ? 42 : -3;
+}
+)",
+                                            isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  const auto original = test::Execute(*compiled.instance, "label");
+  const auto forwarded = test::Execute(*compiled.instance, "forwarded");
+  ASSERT_TRUE(original.Succeeded()) << original.message;
+  ASSERT_TRUE(forwarded.Succeeded()) << forwarded.message;
+  EXPECT_EQ(original.value.AsObject(), forwarded.value.AsObject());
+  test::ExpectInteger(*compiled.instance);
+}
+
+TEST(ReactiveReadTest, SharesCapturedCellsAndUsesExistingWatchAndGenericCalls) {
+  test::ExpectRunAnswer(R"(
+let subscription: WatchSubscription? = null;
+let delivered = 0;
+class Model { signal value: int = 0; }
+const model = Model();
+func infer<T>(input: Reactive.read<T>): Reactive.read<T> { return input; }
+func escape(): Reactive.read<int> {
+  let offset = 1;
+  let base = 0;
+  const add = () => { offset += 2; };
+  const read = infer(model.value + offset + base);
+  add();
+  base++;
+  return read;
+}
+func main(): int {
+  const read = escape();
+  const observed = infer(read);
+  const explicit = infer(() => 42);
+  if (observed() != 4 || explicit() != 42) { return -1; }
+  subscription = Reactive.watch(observed, (value, previous) => { delivered = value + previous; });
+  Reactive.update(() => { model.value = 34; });
+  if (read() != 38) { return -2; }
+  return read() + 4;
+}
+)");
+}
+
+TEST(ReactiveReadTest, ContextualLiteralOptionalPayloadAndExplicitFunctions) {
+  test::ExpectRunAnswer(R"(
+type Read<T> = Reactive.read<T>;
+func take(read: Read<int[]>): int { return read().length; }
+func noValue(): Reactive.read<int>? { return null; }
+func maybeValue(): Reactive.read<int?> { return null; }
+func main(): int {
+  const absent = noValue();
+  const read = maybeValue();
+  const callback = () => 42;
+  const getter: Reactive.read<int> = callback;
+  const nested: Reactive.read<() => int> = callback;
+  if (absent != null || read() != null || take([]) != 0 || getter() != 42) { return -1; }
+  return nested()();
+}
+)");
+}
+
+TEST(ReactiveReadTest, GenericLiteralContextCapturesDeferredReceivers) {
+  test::ExpectRunAnswer(R"(
+class Model {
+  signal value: int = 40;
+  make<T>(value: T): Reactive.read<T> { return value; }
+}
+func first<T>(fallback: T, xs: Reactive.read<T>[]): T {
+  return xs.length == 0 ? fallback : xs[0]();
+}
+func make<T>(value: T): Reactive.read<T> { return value; }
+func select(flag: bool, read: Reactive.read<int>): Reactive.read<int> {
+  return match (flag) { true => read, false => make(42) };
+}
+func main(): int {
+  const model = Model();
+  const read: Reactive.read<int> = model.make(model.value);
+  return first(0, [model.value]) + select(true, read)() - 38;
+}
+)");
+}
+
+TEST(ReactiveReadTest, RejectsIncompatiblePayloadAndSuspendingReader) {
+  test::ExpectRejectedCheck("func wrong(): Reactive.read<int> { return 'text'; }");
+  test::ExpectRejectedCheck(R"(
+async func wrong(): Future<Reactive.read<int>> { return await Future.value(42); }
+)");
+  test::ExpectRejectedCheck(R"(
+func consume(reader: Reactive.read<int>): int { return reader(); }
+async func wrong(future: Future<Reactive.read<int>>): Future<Reactive.read<int>> {
+  return consume(await future);
+}
+)");
+}
+
+TEST(ReactiveReadTest, RestoresOuterNarrowingAndInvalidatesCapturedConditionAliases) {
+  test::ExpectRunAnswer(R"(
+func run(value: int?): int {
+  let current = value;
+  const present = current != null;
+  if (present) {
+    const read: Reactive.read<int> = (current ?? 0) + 1;
+    const original: int = current;
+    current = null;
+    return original + read();
+  }
+  return -1;
+}
+func main(): int { return run(41); }
+)");
+  test::ExpectRejectedCheck(R"(
+func run(value: int?): Reactive.read<int> {
+  let current = value;
+  const present = current != null;
+  const read: Reactive.read<int> = present ? current + 1 : 0;
+  current = null;
+  return read;
+}
+)");
+}
+
 TEST(ReactiveComputedTest, GlobalGettersKeepDynamicReturnChecksAndSignalListInference) {
   runtime::Isolate isolate;
   const auto compiled = test::CompileSource(R"(

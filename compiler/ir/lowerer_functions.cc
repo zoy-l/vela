@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "base/callable.h"
@@ -20,6 +21,21 @@
 #include "compiler/ir/layout_description.h"
 
 namespace vela::ir {
+
+std::string Lowerer::ClosureName(std::uint32_t target) {
+  return "$lambda" + std::to_string(target);
+}
+
+void Lowerer::LowerClosure(std::size_t index) {
+  const auto& closure = model_.closures.at(index);
+  if (const auto* function = std::get_if<const frontend::Function*>(&closure.body)) {
+    LowerFunction(**function, closure.signature, nullptr, index);
+  } else {
+    frontend::Function source;
+    source.location = std::get<const frontend::Expression*>(closure.body)->location;
+    LowerFunction(source, closure.signature, nullptr, index);
+  }
+}
 
 RegisterId Lowerer::LowerDefaultValue(const frontend::Expression& initializer,
                                       LoweredValue input,
@@ -130,13 +146,6 @@ Lowerer::FunctionValuePlan Lowerer::ResolveFunctionValue(const frontend::Express
         function_ids_.at(model_.generated_functions.at(constructor->second).declaration->name);
     return plan;
   }
-  if (expression.kind == frontend::Expression::Kind::Lambda) {
-    const auto index = model_.lambda_indices.at(&expression);
-    plan.target = lambda_ids_.at(index);
-    plan.captures = model_.lambdas.at(index).captures;
-    plan.mode = CallableMode::Closure;
-    return plan;
-  }
   const auto static_member = model_.static_members.find(&expression);
   if (static_member != model_.static_members.end()) {
     const auto& member = static_member->second;
@@ -191,7 +200,26 @@ Lowerer::FunctionValuePlan Lowerer::ResolveMethodValue(const frontend::Expressio
 }
 
 Lowerer::LoweredValue Lowerer::LowerFunctionValue(const frontend::Expression& expression) {
+  if (expression.kind == frontend::Expression::Kind::Lambda) {
+    return LowerClosureValue(expression, model_.lambda_indices.at(&expression));
+  }
   const auto plan = ResolveFunctionValue(expression);
+  return EmitFunctionValue(expression, plan, model_.expression_types.at(&expression));
+}
+
+Lowerer::LoweredValue Lowerer::LowerClosureValue(const frontend::Expression& expression,
+                                                 std::size_t index) {
+  const auto& closure = model_.closures.at(index);
+  FunctionValuePlan plan;
+  plan.target = closure_ids_.at(index);
+  plan.mode = CallableMode::Closure;
+  plan.captures = closure.captures;
+  return EmitFunctionValue(expression, plan, closure.type);
+}
+
+Lowerer::LoweredValue Lowerer::EmitFunctionValue(const frontend::Expression& expression,
+                                                 const FunctionValuePlan& plan,
+                                                 const frontend::TypeDescriptor& type) {
   const auto& receiver = plan.receiver;
   const std::array receiver_captures{
       receiver ? MakeReceiverCapture(receiver->type) : frontend::Capture{},
@@ -199,8 +227,7 @@ Lowerer::LoweredValue Lowerer::LowerFunctionValue(const frontend::Expression& ex
   const auto captures =
       receiver ? std::span<const frontend::Capture>(receiver_captures) : plan.captures;
   const auto mode = plan.mode;
-  const auto& signature = model_.function_types.at(
-      frontend::NonNullableTypeName(model_.expression_types.at(&expression)));
+  const auto& signature = model_.function_types.at(frontend::NonNullableTypeName(type));
   const auto layout = CallableClass(plan.target, mode, captures, &signature);
   const auto object = AllocateRegister(expression.location);
   std::optional<std::size_t> null_jump;
@@ -244,7 +271,7 @@ Lowerer::LoweredValue Lowerer::LowerFunctionValue(const frontend::Expression& ex
     offset += FieldSlotCount(capture_class.field_types[index]);
   }
   FinishNullSafe(null_jump, object, expression.location);
-  return {.reg = object, .type = model_.expression_types.at(&expression)};
+  return {.reg = object, .type = type};
 }
 
 Lowerer::LoweredValue Lowerer::LowerIndirectCall(const frontend::Expression& expression) {

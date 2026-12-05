@@ -72,6 +72,7 @@ class TypeInference final {
                                                           const TypeName& right);
   void Constrain(const TypeName& pattern, const TypeName& actual, Evidence evidence);
   [[nodiscard]] std::optional<TypeName> Substitute(const TypeName& pattern) const;
+  [[nodiscard]] const TypeName* InferredType(const TypeParameterId& parameter) const;
   [[nodiscard]] bool CanResolveFrom(std::span<const TypeName> inputs) const;
   [[nodiscard]] std::expected<Solution, Failure> Solve() const;
 

@@ -61,6 +61,33 @@ watch 的变化回调接收新值和上次基准值；成功值相等时跳过�
 回调中的读取不扩展其依赖，回调产生的新 update 进入下一波。
 失败交给调度拥有者，独立订阅继续交付；`dispose()` 取消尚未执行的通知。
 
+## 只读响应式输入
+
+`Reactive.read<T>` 是返回 `T` 的同步读取值，使用 `read()` 求值。参数、字段或返回值要求
+这个类型时，普通 `T` 表达式延迟到每次读取时求值。已有的兼容读取函数按原身份传递。
+
+```vela
+class Text {
+  value: Reactive.read<string>;
+  render(): string { return this.value(); }
+}
+
+class Button {
+  label: Reactive.read<string>;
+  render(): Text { return Text(value: this.label); }
+}
+
+func makeText(counter: Counter): Text {
+  return Button(label: 'Clicks: ${counter.value}').render();
+}
+```
+
+创建 `Button` 时保留表达式及其捕获，传给 `Text` 时保留同一个读取值。`Text.render()`
+调用读取函数时才读取 `counter.value`。在 computed、watch 或宿主绑定的依赖收集作用域内
+执行该读取时，实际访问的响应式源成为该消费者的依赖。已有读取值也可直接传给 `Reactive.watch`。
+
+`Reactive.read<T?>` 表示读取结果可以为 `null`。`Reactive.read<T>?` 表示读取值本身可以缺省。
+
 ## 独立的 Reactive.list
 
 `Reactive.list<T>` 独立观察集合内容，引用赋值共享列表身份；signal 列表槽另外观察引用替换。

@@ -727,7 +727,7 @@ void SemanticIndex::VisitExpression(const Expression* expression, const Scope& s
     const auto lambda = facts.lambda_indices.find(expression);
     const auto* signature = lambda == facts.lambda_indices.end()
                                 ? nullptr
-                                : &facts.lambdas.at(lambda->second).signature;
+                                : &facts.closures.at(lambda->second).signature;
     VisitFunction(*expression->function, scope, signature);
   }
 }

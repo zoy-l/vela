@@ -19,7 +19,8 @@ let delivered = 0;
 export func calculate(): int {
   signal points = [Point(x: 36, y: 2)];
   const erased: dynamic = points;
-  watcher = Reactive.watch(() => model.doubled, (current, previous) => {
+  const read: Reactive.read<int> = model.doubled;
+  watcher = Reactive.watch(read, (current, previous) => {
     delivered = current + previous;
   });
   Reactive.update(() => {
@@ -32,7 +33,7 @@ export func calculate(): int {
   return points[0].x + points[0].y;
 }
 export func verify(): int { return delivered; }
-export func makeRead(): () => Reactive.list<int> { return () => model.items; }
+export func makeRead(): Reactive.read<Reactive.list<int>> { return model.items; }
 export func list(): Reactive.list<int> { return model.items; }
 export func argument(values: Reactive.list<int>): int { return values.length; }
 export func change(): void {

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -146,7 +147,25 @@ void TypeChecker::Refinements::Clear() {
 }
 
 void TypeChecker::Refinements::Erase(const absl::flat_hash_set<std::uint32_t>& bindings) {
-  for (const auto binding : bindings) {
+  if (bindings.size() <= facts_.size() + conditions_.size() + dependents_.size()) {
+    for (const auto binding : bindings) {
+      Invalidate(binding);
+    }
+    return;
+  }
+  // 编译单元中的赋值集合可能大于当前流事实，只收集实际需要撤销的键。
+  std::vector<std::uint32_t> invalidated;
+  const auto collect = [&](const auto& entries) {
+    for (const auto& [binding, value] : entries) {
+      if (bindings.contains(binding)) {
+        invalidated.push_back(binding);
+      }
+    }
+  };
+  collect(facts_);
+  collect(conditions_);
+  collect(dependents_);
+  for (const auto binding : invalidated) {
     Invalidate(binding);
   }
 }
@@ -206,8 +225,8 @@ void TypeChecker::Refinements::Apply(const RefinementDelta& changes) {
 }
 
 void TypeChecker::Refinements::MergeAlternatives(RefinementDelta& first,
-                                                const RefinementDelta& second,
-                                                AlternativeCompletions completes) {
+                                                 const RefinementDelta& second,
+                                                 AlternativeCompletions completes) {
   if (!completes.first) {
     Apply(second);
     return;

@@ -106,6 +106,12 @@ TypeCheckResult TypeChecker::CheckPrepared(Program& program,
     }
   }
   CheckAttributes(program);
+  for (auto& closure : facts_.closures) {
+    for (auto& capture : closure.captures) {
+      capture.kind = captured_mutables_.contains(capture.binding) ? BindingKind::Mutable
+                                                                  : BindingKind::Constant;
+    }
+  }
   SemanticModel model;
   for (const auto& [identity, parameter] : type_parameters_) {
     if (parameter.bound) {
@@ -325,6 +331,14 @@ bool TypeChecker::CanFallThrough(const Function& function, const Type& return_ty
 }
 
 TypeChecker::Type TypeChecker::CheckExpression(const Expression& expression, const Type* expected) {
+  return expected != nullptr && expected->is_reactive_read
+             ? CheckReactiveRead(expression, MakeReactiveReadExpectation(*expected))
+             : CheckExpressionCore(expression, expected);
+}
+
+TypeChecker::Type TypeChecker::CheckExpressionCore(const Expression& expression,
+                                                   const Type* expected,
+                                                   ReactiveReadExpectation read) {
   if (const auto prepared = prepared_expressions_.find(&expression);
       prepared != prepared_expressions_.end()) {
     auto result = std::move(prepared->second);
@@ -332,7 +346,7 @@ TypeChecker::Type TypeChecker::CheckExpression(const Expression& expression, con
     refinements_.Apply(result.refinements);
     return result.type;
   }
-  auto type = CheckExpressionType(expression, expected);
+  const auto type = CheckExpressionType(expression, expected, read);
   if (expression.kind == Expression::Kind::Call || expression.kind == Expression::Kind::Await) {
     InvalidateCapturedRefinements();
   }
@@ -358,14 +372,27 @@ void TypeChecker::RecordExpressionType(const Expression& expression, const Type&
 }
 
 TypeChecker::Type TypeChecker::CheckExpressionType(const Expression& expression,
-                                                   const Type* expected) {
+                                                   const Type* expected,
+                                                   ReactiveReadExpectation read) {
+  if (read.type != nullptr) {
+    const InferenceSignature* source = nullptr;
+    if (expression.kind == Expression::Kind::Call) {
+      PrepareInferenceReceiver(expression);
+      source = GenericSignature(*expression.callee);
+    }
+    expected = ProjectReactiveReadContext(expression, read, source);
+    if (source != nullptr && expected == read.payload &&
+        CanInferGenericInvocation(expression, nullptr, *source)) {
+      expected = nullptr;
+    }
+  }
   switch (expression.kind) {
     case Expression::Kind::Match:
-      return CheckMatch(expression, expected);
+      return CheckMatch(expression, expected, MatchPhase::Complete, read);
     case Expression::Kind::Await:
       return CheckAwait(expression, expected);
     case Expression::Kind::Conditional:
-      return CheckConditional(expression, expected);
+      return CheckConditional(expression, expected, read);
     case Expression::Kind::TypeTest:
     case Expression::Kind::TypeCast:
       return CheckTypeOperation(expression);
@@ -418,6 +445,7 @@ TypeChecker::Type TypeChecker::CheckAwait(const Expression& expression, const Ty
     AddDiagnostic(expression.location, "await is only valid inside an async function");
     return InvalidType();
   }
+  RecordDeferredAwait(expression.location);
   const auto context = expected != nullptr ? MakeFutureType(expression, *expected) : InvalidType();
   auto operand = CheckExpression(*expression.operand, IsValid(context) ? &context : nullptr);
   operand = ParameterCapability(operand, expression.operand->location);
@@ -426,6 +454,12 @@ TypeChecker::Type TypeChecker::CheckAwait(const Expression& expression, const Ty
   }
   const auto& element = generic_arguments_.at(NonNullableTypeName(operand)).front();
   return operand.nullable && element.kind != Type::Kind::Void ? NullableType(element) : element;
+}
+
+void TypeChecker::RecordDeferredAwait(SourceLocation location) {
+  if (!lambda_scopes_.empty() && lambda_scopes_.back().kind == LambdaScope::Kind::ReactiveRead) {
+    lambda_scopes_.back().await_location = location;
+  }
 }
 
 TypeChecker::Type TypeChecker::CheckCall(const Expression& expression, const Type* expected) {
@@ -874,6 +908,7 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
     return nullptr;
   }
   const auto binding_id = next_binding_id_++;
+  const bool assigned = captured_declarations_.assigned.contains(declaration);
   const auto [binding, inserted] = scope.try_emplace(name, LocalBinding{
                                                                .type = type,
                                                                .kind = kind,
@@ -885,17 +920,11 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
     AddDiagnostic(location, "duplicate local name '" + std::string(name) + "'");
     return nullptr;
   }
+  if (assigned) {
+    assigned_bindings_.insert(binding_id);
+  }
   if (captured_declarations_.mutables.contains(declaration)) {
-    const bool assigned =
-        reactivity == Reactivity::None && captured_declarations_.assigned.contains(declaration);
-    // 函数引用没有可写的值类型 receiver；从未重新赋值的引用不需要共享 cell 身份。
-    // 其他可变类型仍沿用原来的存储契约，尤其是可原地修改的 struct receiver。
-    if (reactivity != Reactivity::None || type.kind != Type::Kind::Function || assigned) {
-      captured_mutables_.insert(binding_id);
-    }
-    if (assigned) {
-      unstable_captures_.insert(binding_id);
-    }
+    TrackMutableCapture(binding_id, type, reactivity);
   }
   if (declaration != nullptr) {
     facts_.bindings.emplace(declaration, binding_id);
@@ -1172,31 +1201,35 @@ TypeChecker::Type TypeChecker::RecordDynamicOperands(const Expression& expressio
 }
 
 TypeChecker::Type TypeChecker::CheckConditional(const Expression& expression,
-                                                const Type* expected) {
+                                                const Type* expected,
+                                                ReactiveReadExpectation read) {
   const auto condition = CheckExpression(*expression.operand, nullptr);
   CheckBooleanOperand(*expression.operand, condition, "conditional condition must be bool");
   const auto check_branch = [&](const Expression& branch, ConditionTruth truth,
                                 const Type* context) {
-    return CaptureRefinedBranch(*expression.operand, truth,
-                                [&] { return CheckExpression(branch, context); });
+    return CaptureRefinedBranch(*expression.operand, truth, [&] {
+      return read.type != nullptr ? CheckExpressionCore(branch, nullptr, read)
+                                  : CheckExpression(branch, context);
+    });
   };
   // 先取得无需上下文的分支证据，再检查空字面量或未定型回调；两条分支的流事实仍独立。
   const bool defer_true = expected == nullptr && !CanCheckExpression(*expression.left, nullptr) &&
                           CanCheckExpression(*expression.right, nullptr);
-  const auto& first = defer_true ? *expression.right : *expression.left;
-  const auto& second = defer_true ? *expression.left : *expression.right;
-  auto first_checked = check_branch(
-      first, defer_true ? ConditionTruth::AlwaysFalse : ConditionTruth::AlwaysTrue, expected);
+  const std::array branches{expression.left.get(), expression.right.get()};
+  constexpr std::array outcomes{ConditionTruth::AlwaysTrue, ConditionTruth::AlwaysFalse};
+  const std::size_t first = defer_true ? 1 : 0;
+  const auto second = 1 - first;
+  std::array<std::pair<Type, RefinementDelta>, 2> checked;
+  auto& first_result = checked[first];
+  first_result = check_branch(*branches[first], outcomes[first], expected);
   const auto* context = expected;
-  if (context == nullptr && IsValid(first_checked.first) && !CanCheckExpression(second, nullptr)) {
-    context = &first_checked.first;
+  if (context == nullptr && IsValid(first_result.first) &&
+      !CanCheckExpression(*branches[second], nullptr)) {
+    context = &first_result.first;
   }
-  auto second_checked = check_branch(
-      second, defer_true ? ConditionTruth::AlwaysTrue : ConditionTruth::AlwaysFalse, context);
-  const auto& when_true = defer_true ? second_checked.first : first_checked.first;
-  const auto& when_false = defer_true ? first_checked.first : second_checked.first;
-  auto& true_facts = defer_true ? second_checked.second : first_checked.second;
-  const auto& false_facts = defer_true ? first_checked.second : second_checked.second;
+  checked[second] = check_branch(*branches[second], outcomes[second], context);
+  auto& [when_true, true_facts] = checked[0];
+  auto& [when_false, false_facts] = checked[1];
   const bool true_completes = ExpressionCanComplete(*expression.left);
   const bool false_completes = ExpressionCanComplete(*expression.right);
   refinements_.MergeAlternatives(true_facts, false_facts,

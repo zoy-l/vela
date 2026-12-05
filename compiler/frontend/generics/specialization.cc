@@ -328,7 +328,8 @@ void Specializer::NormalizeTypeHead(TypeName& type) {
   }
   if (type.kind == TypeName::Kind::Generic) {
     // 内建泛型由类型检查器直接解析；含类型参数的应用留给定义检查建立抽象成员签名。
-    if (IsBuiltinGenericName(type.name) || std::ranges::any_of(type.arguments, HasTypeParameters)) {
+    if (IsBuiltinGenericName(type.name) || type.name == kReactiveReadTypeName ||
+        std::ranges::any_of(type.arguments, HasTypeParameters)) {
       return;
     }
     type.name = Instantiate(type.name, type.arguments, type.location, ApplicationKind::Concrete);

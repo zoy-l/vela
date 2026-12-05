@@ -58,6 +58,15 @@ TypeName TypeChecker::DescribeType(const Type& type) const {
         .parameter = {},
     };
   }
+  if (type.is_reactive_read) {
+    return {
+        .name = std::string(kReactiveReadTypeName),
+        .location = {},
+        .kind = TypeName::Kind::Generic,
+        .arguments = {DescribeType(ReactiveReadPayload(type))},
+        .parameter = {},
+    };
+  }
   if (type.kind == Type::Kind::Function) {
     TypeName result{
         .name = {},
@@ -151,24 +160,30 @@ bool TypeChecker::CanInferInvocation(const Expression& expression, const Type* e
     return expected != nullptr;
   }
   const auto* source = GenericSignature(callee);
-  if (source == nullptr) {
+  return source == nullptr || CanInferGenericInvocation(expression, expected, *source);
+}
+
+bool TypeChecker::CanInferGenericInvocation(const Expression& expression,
+                                            const Type* expected,
+                                            const InferenceSignature& source) {
+  if (!expression.callee->type_arguments.empty()) {
     return true;
   }
-  auto inference = MakeInference(source->type_parameters);
-  ConstrainInferenceContext(inference, source->return_type, expected);
+  auto inference = MakeInference(source.type_parameters);
+  ConstrainInferenceContext(inference, source.return_type, expected);
   std::vector<TypeName> inputs;
   std::size_t positional = 0;
   for (const auto& argument : expression.arguments) {
-    auto parameter = source->parameters.end();
+    auto parameter = source.parameters.end();
     if (argument.name.empty()) {
-      if (positional < source->parameters.size()) {
-        parameter = source->parameters.begin() + static_cast<std::ptrdiff_t>(positional++);
+      if (positional < source.parameters.size()) {
+        parameter = source.parameters.begin() + static_cast<std::ptrdiff_t>(positional++);
       }
     } else {
-      parameter = std::ranges::find(source->parameters, argument.name,
-                                    &InferenceSignature::Parameter::name);
+      parameter =
+          std::ranges::find(source.parameters, argument.name, &InferenceSignature::Parameter::name);
     }
-    if (parameter != source->parameters.end() && CanCheckExpression(*argument.value, nullptr)) {
+    if (parameter != source.parameters.end() && CanCheckExpression(*argument.value, nullptr)) {
       inputs.push_back(parameter->type);
     }
   }
@@ -176,6 +191,17 @@ bool TypeChecker::CanInferInvocation(const Expression& expression, const Type* e
 }
 
 bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* expected) {
+  if (expected != nullptr && expected->is_reactive_read &&
+      expression.kind != Expression::Kind::Conditional &&
+      expression.kind != Expression::Kind::Match) {
+    const auto read = MakeReactiveReadExpectation(*expected);
+    const auto* source =
+        expression.kind == Expression::Kind::Call ? GenericSignature(*expression.callee) : nullptr;
+    expected = ProjectReactiveReadContext(expression, read, source);
+    if (source != nullptr) {
+      return CanInferGenericInvocation(expression, expected, *source);
+    }
+  }
   switch (expression.kind) {
     case Expression::Kind::Conditional:
       return CanCheckExpression(*expression.left, expected) ||
@@ -387,12 +413,17 @@ TypeChecker::Type TypeChecker::CheckInferenceArgument(const Expression& expressi
                                                       const Type& context,
                                                       TypeInference& inference,
                                                       CallbackArity arity) {
-  auto actual =
-      context.kind == Type::Kind::Function
-          ? CheckCallback(
-                expression, function_types_.at(NonNullable(context).name), arity,
-                context.nullable ? CallbackPresence::Optional : CallbackPresence::Required)
-          : CheckExpression(expression, IsValid(context) ? &context : nullptr);
+  const auto* expected = IsValid(context) ? &context : nullptr;
+  Type actual;
+  if (expected == nullptr && IsReactiveReadPattern(pattern)) {
+    actual = CheckReactiveRead(expression, {});
+  } else if (context.kind == Type::Kind::Function && !context.is_reactive_read) {
+    actual =
+        CheckCallback(expression, function_types_.at(NonNullable(context).name), arity,
+                      context.nullable ? CallbackPresence::Optional : CallbackPresence::Required);
+  } else {
+    actual = CheckExpression(expression, expected);
+  }
   if (!IsValid(actual)) {
     return actual;
   }
@@ -412,6 +443,30 @@ TypeChecker::Type TypeChecker::CheckInferenceArgument(const Expression& expressi
   return actual;
 }
 
+bool TypeChecker::IsReactiveReadPattern(const TypeName& pattern) {
+  const auto& value =
+      pattern.kind == TypeName::Kind::Nullable ? pattern.arguments.front() : pattern;
+  return value.name == kReactiveReadTypeName;
+}
+
+bool TypeChecker::HasReactiveReadPattern(const TypeName& pattern, const TypeInference* inference) {
+  if (IsReactiveReadPattern(pattern)) {
+    return true;
+  }
+  if (pattern.kind == TypeName::Kind::Parameter) {
+    const auto* inferred =
+        inference != nullptr ? inference->InferredType(pattern.parameter) : nullptr;
+    return inferred != nullptr && HasReactiveReadPattern(*inferred, nullptr);
+  }
+  if (pattern.kind == TypeName::Kind::Nullable || pattern.kind == TypeName::Kind::Array ||
+      pattern.kind == TypeName::Kind::ReactiveList || pattern.name == kMapTypeName) {
+    return std::ranges::any_of(pattern.arguments, [&](const auto& argument) {
+      return HasReactiveReadPattern(argument, inference);
+    });
+  }
+  return false;
+}
+
 std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArguments(
     std::span<const Expression* const> expressions,
     std::span<const TypeName> patterns,
@@ -423,7 +478,10 @@ std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArgumen
     const auto& expression = *expressions[index];
     const auto& pattern = patterns[index];
     const auto preparation = refinements_.BeginBranch();
-    PrepareInferenceReceiver(expression);
+    // 预先检查 receiver 会让稍后生成的读取闭包丢失该 receiver 的词法捕获。
+    if (!HasReactiveReadPattern(pattern, &inference)) {
+      PrepareInferenceReceiver(expression);
+    }
     const bool ready = CanCheckExpression(expression, nullptr);
     const auto effects = refinements_.Capture(preparation);
     if (!ready) {

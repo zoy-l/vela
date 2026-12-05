@@ -34,6 +34,14 @@ TypeChecker::Type TypeChecker::ResolveType(const TypeName& type_name, VoidTypePo
   if (type_name.kind == TypeName::Kind::Parameter) {
     return type_parameters_.at(type_name.parameter).type;
   }
+  if (type_name.name == kReactiveReadTypeName) {
+    if (type_name.arguments.size() != 1) {
+      AddDiagnostic(type_name.location, "Reactive.read requires exactly one value type");
+      return InvalidType();
+    }
+    const auto payload = ResolveType(type_name.arguments.front(), VoidTypePolicy::Forbidden);
+    return IsValid(payload) ? ReactiveReadType(payload) : InvalidType();
+  }
   if (type_name.kind == TypeName::Kind::Array || type_name.kind == TypeName::Kind::Nullable ||
       type_name.kind == TypeName::Kind::ReactiveList) {
     return ResolveWrappedValueType(type_name);
