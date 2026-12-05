@@ -69,6 +69,12 @@ for execution and validation.
 
 ### Reactive observations
 
+Module-level signals and computed values use the ordinary global binding and lazy initializer.
+The initializer produces a signal's payload or a computed getter. Global storage publishes a
+rooted reactive cell and accesses use the existing cell operations. The getter signature carries
+the computed result type. Compatible publication retains the cells and their subscriptions.
+Changes to reactivity or payload type require Reload.
+
 The reactive kernel adapts alien-signals 3.2.1's ordered links, Pending/Dirty propagation, pull
 validation, shallow change confirmation and last-subscriber unwatching. Attribution and the MIT
 license are retained in [ALIEN_SIGNALS_LICENSE](../runtime/reactivity/ALIEN_SIGNALS_LICENSE).
@@ -84,23 +90,29 @@ results shallowly upgrade Pending consumers to Dirty. Prepared, pending and exec
 memberships prevent duplicate scheduling while retaining later effect waves. An explicit read in
 an update permits the next write to invalidate the refreshed region again. Notification versions
 remain independent of cache validation.
+Active nodes use graph state for cache validity. Releasing an observer transfers that validity to
+the dormant cache's validation epoch. An active member of a shared segment uses the same storage
+slot to refer to the segment head.
 
-Each computation's managed identity map owns all forward records. A collection cursor reuses the
-ordered prefix; out-of-order reads relocate existing records, duplicate reads reuse their identity,
-and successful collection trims only the unused suffix. Links borrow nonmoving record addresses.
-Only the map owns managed record references; the head, cursor and links borrow their stable
-addresses without publishing duplicate GC edges. Each record traces its source owner.
-Forward records use private managed storage rather than user-object Value slots. Their payload
-keeps the source owner, consumed version and borrowed links; GC traces the owner through that
-payload. Unused per-kind object-header slots hold the borrowed source record, full 64-bit read
-epoch, dependency kind and successful-read membership. They retain all epoch bits and do not
-grow the object header or ordinary field offsets. The measured x64 record uses a 96-byte pool
-slot instead of 192 bytes. Source identity remains in the stable source record; ordered reads
-compare that record's address, while unordered lookup and removal keep its 64-bit identity key.
-Reverse edges remain separate compact allocations and borrow the owner and
-declaration from the forward record instead of duplicating them.
-They maintain source subscriber links only; consumer disposal, activation rollback and cycle
-traversal reuse the managed forward chain and its active-edge links.
+A stable source can reuse the invalidation order of a bounded active graph region. The graph
+prepares storage during subscription activation. Replay marks direct consumers Dirty and deeper
+descendants Pending only when the entire region was Clean. Small regions combine the check and
+mark and restore the visited prefix if the check fails. Replay queues watches after marking, in
+the ordinary traversal order. Subscription and validation-segment changes expire the plan.
+
+A private computation coallocates its first forward record. Additional records occupy managed
+blocks with stable addresses. Each block scans its live source-owner references and traces the next
+block. The computation traces its inline source owner and the first block. Trimming unlinks
+subscribers before recycling records, and empty blocks leave the computation's chain. The read-set
+head, cursor, identity index and subscriber slots borrow record addresses. Records keep full
+64-bit read epochs and source versions.
+An unordered lookup scans up to three records or uses the identity map. The fourth insertion
+publishes the map after populating it with all four entries. A failed insertion releases its
+reserved record. Ordered reads reuse the collection cursor and match the stable source record.
+Reading the cursor or its predecessor consumes the version without moving the cursor. Other
+out-of-order reads relocate existing records, and successful collection trims the unused suffix.
+Consumer disposal, activation rollback and cycle traversal reuse the same forward chain and its
+active subscriber slots.
 New reverse edges are prepared from the newly read records rather than rescanning the prefix.
 When every read already has an active edge, preparation does not enter an empty activation pass.
 Successful-read membership is permanent for a surviving record: each new successful evaluation
@@ -110,15 +122,19 @@ success-epoch copies on warm reads. Failed caches settle retained upstream versi
 Clean, preserving the original exception and allowing the next source change to propagate through
 those inputs.
 
-Every observed source has a stable record for its owner's lifetime. The first field shares its
-weak owner allocation; additional fields have separate records, and the sorted index only moves
+Every observed source has a stable record for its owner's lifetime. The first field occupies a
+slot in a weak owner page. Additional fields have separate records, and the sorted index only moves
 pointers. GC retires these records before reclaiming the owner. Forward dependencies borrow their
 record while tracing that owner; ordered signal reads, version checks and reverse-edge removal
 use the borrowed record directly. Lists continue to read versions from their private list storage.
+An externally read computed cache does not allocate its own source record until another computation
+collects it or a subscription observes it. First collection consumes the current cache version;
+watch and binding activation establish the source before publishing their graph nodes.
 Non-callable instances and reactive lists store one-based 32-bit owner handles in an otherwise
-unused object metadata word. A dense directory keeps these handles stable during growth and
-reuses retired slots after clearing the old owner's handle. The separate 64-bit source identity
-is never reused. Registration reports allocation failure before publishing an incomplete owner,
+unused object metadata word. Handles identify a page and slot. A directory tracks available page
+indices, and retiring the last owner frees its page. GC clears each handle before reusing its
+slot. The separate 64-bit source identity increases on every registration. Registration reports
+allocation failure before publishing an incomplete owner,
 including exhaustion of the handle space. Callable target indices and array/string lengths retain
 their own metadata roles; object headers and ordinary field offsets do not grow.
 Each private computation caches its source record after registration. Computed subscriber
@@ -130,6 +146,25 @@ to select inline or reloadable storage at their normal boundary. These borrowed 
 counters are not GC references. Runtime reference stores skip the marking slow path when an
 object target is already marked, as generated stores do; Sweep still drains every newly marked
 reference before returning to script.
+
+Private computed layouts share their reference slots between compiler-generated and runtime
+allocation. Counter and borrowed-address slots use raw payload access; the successful-epoch slot
+retains its nullable tag to distinguish an absent successful read set. Dependency validation
+constructs only the active prefix of its inline stack and grows through heap-accounted native
+storage. Its private completion boundaries return `ExecutionStatus` directly; cached values and
+failures retain the ordinary public result contract.
+
+Closed native code can store the receiver and program of a getter that only forwards to an
+immutable callable field and returns a double. Its borrowed entry executes the original getter
+with its original frame and failure positions. The computation owns both references and receives
+the entry's typed double payload through the same evaluation and cache publication paths.
+
+Closed linked AOT can directly evaluate a fresh computed field when its generated constructor,
+forwarding getter and borrowed callback have a single local use. Execution outside a reactive
+read scope uses the original constructor and getter frames with captured values rooted in the
+caller. The getter runs under the reactive read-only scope and reports failures at the original
+instructions. Inside a reactive read scope the ordinary computed read collects its own identity
+and versions for the enclosing computation.
 
 A successful, current cache can return without temporary roots when no computation is active or
 its dependency already matches the collection cursor. This path only updates existing dependency
@@ -148,6 +183,9 @@ Zero-argument callable entries return their payload, kind and status together th
 type; other targets use an integer. Closed dispatch, JIT entry binding and captured-instance calls
 share this representation. Failures retain the original status without writing a caller's output
 slot; enum and struct results keep their existing boxing boundaries.
+Synchronous updates import both ordinary and borrowed callback transaction entries from canonical
+runtime bitcode. The generated wrapper and callback retain their logical frames while native
+inlining can combine their write checks and balanced update scopes.
 
 A reactive delivery wave reuses an idle native execution while consecutive reads, binding commits
 or callbacks share the same captured program state. Each independent invocation starts without
@@ -156,12 +194,75 @@ Changing captured state destroys the old execution before releasing its instance
 the next instance. Scheduler context and run ownership remain scoped to each observer. The wave
 releases the execution before leaving its publication barrier.
 
-Reverse-edge unlinking is local. Losing the final subscriber cascades unwatching iteratively.
-Computed-to-computed edges identify possible cycle regions; structural cuts lazily recheck them.
-Only those regions require consumer-reachability collection: failed or caught computations can
-retain cycles even without a newly thrown cycle error. A real subscription or executing observer
-retains such a region; reference counts alone do not establish liveness. The graph is weak and GC
-removes unmarked observers before sweeping their borrowed managed records.
+Closed native images describe bounded reactive reads whose closure bodies have a fixed receiver and
+perform a single reactive read. Observed computations can refresh a successful cache directly for a
+nonnullable double signal or for adding a double literal or by-value capture to a nonnullable double
+signal or ready computed value. A forwarding getter can use the plan when its constant field holds
+the matching closure in the same program state. Binding resolves the operand. Refresh consumes the
+existing dependency record's source version and publishes a change to the graph when the result
+changes. Both Dirty evaluation and Pending validation can use this path.
+Closed AOT can also resolve a forwarded reader's computed slot from its function number after
+checking the callable's owning instance. Each array element is loaded at its original position
+and consumes its own dependency version.
+An ordinary watch that discards one fixed computed read and returns a scalar literal may consume
+the source version and keep its result when that source already has a clean successful cache.
+The compiler proves the operation and capture shape. Activation checks the actual closure and
+source identity. The runtime checks for control requests, stack headroom and a valid cache before
+reusing a result. When every pending watch meets those conditions and has no undelivered change,
+the runtime confirms their versions directly in queue order. Cold reads and failure recovery
+use the existing evaluator. A wave containing only ordinary watches can omit the binding commit
+traversal after checking for a stop request.
+
+An active single-input chain can share validation when a fixed signal read feeds a computed getter
+that reads the source and returns a fixed double. The graph binds the segment from successful caches
+with one subscriber per link. Signal changes invalidate the head and queue the segment's watch. A
+read of the head refreshes that node. A downstream read confirms the head and the fixed result, then
+reuses the downstream caches in one step. Before changing a link or executing a head or cutoff with
+the general evaluator, the runtime restores each member's pending state and releases the borrowed
+segment links. Each computation keeps its own result version.
+A fixed chain of ordered additions can share the same invalidation traversal. The head also
+accepts additions through a captured fixed reader whose binding matches the observed dependency.
+Each intermediate read advances the shared validation position only as far as the requested
+member. The segment publishes each changed value and its version in source order. A later write
+restarts validation at the head. The watch consumes the final version through its ordinary
+evaluation or a bounded preparation path. A watch that reads the fixed endpoint, increments an
+ordinary integer field and returns a constant can consume the version and perform the checked
+increment during preparation. The watch reads the current object from the global slot each time.
+Integer overflow and control requests retain the original getter and its failure position.
+
+A bounded, counted double sum over one signal on a captured receiver can reuse that source's
+existing dependency. Refresh reads the payload once, then executes the original sequence of
+floating-point additions or multiplies an integer whose partial sums are all exactly representable.
+A closed native loop whose term depends on stable signal reads and at most one computed read on
+each path executes its first iteration normally. With a clear observation boundary and unchanged
+control epoch, it reuses that term for the remaining ordered additions.
+
+A counted sum of two fixed readers can reuse the ordered dependencies when both inputs are ready.
+The getter's immutable fields retain its array and counter. The graph borrows the reader identities
+until collection and the dependency records until unlinking. Refresh checks the current array
+elements, performs the checked integer increment and adds the inputs in source order. Changed
+readers, stale inputs and overflow enter the original getter before any fast-path effects.
+
+Fusion of a forwarding map and scalar sum can bind a small array from a constant global slot
+to the computed getter's existing ordered dependency records. Refresh verifies the array's
+current reader identities and the input caches before publishing any result. It then publishes
+fixed signal reads and consumes the resulting versions in source order. Collection clears weak
+reader identities before reuse and unlinking the inputs cancels the binding. An unsupported
+input uses the original fused loop, including its mutation checks and failure positions.
+An ordinary counted watch can consume a bound signal or reduction result in the readonly wave
+before a script execution context is needed. The counter increment retains its overflow check.
+
+An unbounded ReadyWork pump can deliver the first ready reactive wave directly when the
+higher-priority microtask queues are empty. Tasks queued during the wave enter the normal
+microtask selection order before later reactive work. Only watch observers allocate delivery state.
+GC scans pending and prepared watches and the watch executing its effects. Queueing a new watch
+and publishing a candidate value retain the incremental root barriers.
+
+Each computed node records a reverse edge on its path to an observer. Losing that edge queues
+reconciliation. If no subscribers remain, unwatching cascades iteratively. Otherwise, traversal
+repairs the path to a reachable subscription or executing observer, or releases the region.
+This handles cycles retained by failed or caught computations. The graph is weak and GC removes
+unmarked observers before sweeping their borrowed managed records.
 If collection removes a root while reverse edges are being prepared, unwatching waits for the
 outermost preparation to finish and is drained on both success and rollback before returning.
 

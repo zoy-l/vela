@@ -1,6 +1,7 @@
 #include "runtime/reactivity/native_watch.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -20,12 +21,15 @@
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_instance.h"
+#include "runtime/native/native_stack.h"
 #include "runtime/reactivity/binding.h"
 #include "runtime/reactivity/binding_storage.h"
 #include "runtime/reactivity/context.h"
+#include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/graph.h"
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/native_computed.h"
+#include "runtime/reactivity/sources.h"
 #include "runtime/reactivity/storage.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -155,9 +159,11 @@ std::expected<Value, ExecutionStatus> CreateReactiveWatch(NativeExecution& execu
   }
   Store(heap, *subscription, WatchField::Computation, Value::Object(computation));
   Store(heap, *subscription, WatchField::Callback, callback);
-  Store(heap, *subscription, WatchField::Candidate, Value::Null());
-  Store(heap, *subscription, WatchField::Failure, Value::Null());
   Store(heap, *computation, CellField::Function, read);
+  const auto observed = context.ObserveComputationSource(*computation);
+  if (!observed) {
+    return std::unexpected(observed.error());
+  }
   const auto initial = ReadComputed(execution, *computation);
   if (!initial) {
     return std::unexpected(initial.error());
@@ -178,8 +184,8 @@ void DisposeReactiveWatch(NativeExecution& execution, HeapObject& subscription) 
 
 bool ReactiveGraph::HasPending() const noexcept {
   const auto& context = isolate_->reactivity();
-  return (pending_ != nullptr || retired_ != nullptr) && !delivering_ && !suspended_ &&
-         context.update_depth() == 0 && context.phase() == ReactivePhase::Execution &&
+  return HasQueuedWork() && !delivering_ && !suspended_ && context.update_depth() == 0 &&
+         context.phase() == ReactivePhase::Execution &&
          isolate_->native_control().state().host_execution == nullptr;
 }
 
@@ -187,71 +193,95 @@ bool ReactiveGraph::IsDeliveringEffects() const noexcept {
   return delivering_ && isolate_->reactivity().phase() == ReactivePhase::Execution;
 }
 
-void ReactiveGraph::ResumePending() noexcept {
-  if (!delivering_) {
-    suspended_ = false;
-  }
-}
-
 ExecutionStatus ReactiveGraph::PrepareWatcher(ReactiveObserver& node,
                                               ReactiveWaveExecution& wave_execution) {
+  auto& delivery = node.delivery();
+  auto& computation = *node.computation;
+  // 共享校验段可能保留挂起波次尚未交付的结果，仍须和订阅基线比较。
+  const auto shared_validation = reactive_internal::ValidationSegmentHead(computation) != nullptr;
+  if (node.binding == nullptr &&
+      (shared_validation || node.reads_ready_computed || node.watch_counter != nullptr) &&
+      TryRefreshWatchResult(*isolate_, node)) {
+    if (node.reconsider_validation_segment) {
+      BindValidationSegment(node);
+    }
+    if (shared_validation && delivery.changed) {
+      PrepareWatchValue(node, Read(computation, CellField::Value));
+    } else {
+      delivery.changed = false;
+      delivery.prepared_status = ExecutionStatus::Returned;
+      delivery.blocked_status = ExecutionStatus::Returned;
+    }
+    return ExecutionStatus::Returned;
+  }
   auto& scheduler = isolate_->scheduler();
-  const RunOverride run(scheduler, node.run.lock());
-  const ExecutionContextScope origin(scheduler, node.context);
-  const auto function = Read(*node.computation, CellField::Function);
+  const RunOverride run(scheduler, delivery.run.lock());
+  const ExecutionContextScope origin(scheduler, delivery.context);
+  const auto function = Read(computation, CellField::Function);
   auto& execution = wave_execution.Bind(*Heap::NativeEnvironment(*function.AsObject()));
-  const auto value = ReadComputed(execution, *node.computation);
+  // 候选队列已保根，波次不收集外层依赖；保留刷新中的失效、循环及失败边界。
+  const auto value = RefreshComputed(execution, computation);
   if (node.subscription == nullptr) {
     return ExecutionStatus::Returned;
   }
-  auto& heap = isolate_->heap();
-  auto& subscription = *node.subscription;
+  if (value && node.reconsider_validation_segment) {
+    BindValidationSegment(node);
+  }
   if (value) {
-    Store(heap, subscription, WatchField::Candidate, *value);
-    Store(heap, subscription, WatchField::Failure, Value::Null());
-    node.changed =
-        !IsSameReactiveValue(*value, Read(subscription, WatchField::Baseline)) ||
-        (node.binding != nullptr &&
-         (!node.binding->initialized || (node.binding->list_commit && node.binding->dirty)));
-    node.prepared_status = ExecutionStatus::Returned;
-    node.blocked_status = ExecutionStatus::Returned;
-    if (node.binding != nullptr && node.changed) {
-      node.prepared_version = reactive_internal::ComputationSource(*node.computation).stamp.version;
-    }
+    PrepareWatchValue(node, *value);
     return ExecutionStatus::Returned;
   }
   const auto status = value.error();
   if (IsUncacheableReactiveFailure(status)) {
-    ReportBlockedFailure(execution, status, node.blocked_status);
+    ReportBlockedFailure(execution, status, delivery.blocked_status);
     return status;
   }
-  node.prepared_version = reactive_internal::ComputationSource(*node.computation).stamp.version;
-  node.prepared_status = status;
-  node.changed = false;
-  Store(heap, subscription, WatchField::Failure, execution.TakeException());
+  delivery.prepared_version = reactive_internal::ComputationSource(*node.computation).stamp.version;
+  delivery.prepared_status = status;
+  delivery.changed = false;
+  delivery.StorePreparedValue(isolate_->heap(), execution.TakeException());
   return ExecutionStatus::Returned;
 }
 
+void ReactiveGraph::PrepareWatchValue(ReactiveObserver& node, Value value) noexcept {
+  auto& delivery = node.delivery();
+  const auto* binding = node.binding;
+  delivery.changed =
+      !IsSameReactiveValue(value, Read(*node.subscription, WatchField::Baseline)) ||
+      (binding != nullptr && (!binding->initialized || (binding->list_commit && binding->dirty)));
+  delivery.prepared_status = ExecutionStatus::Returned;
+  delivery.blocked_status = ExecutionStatus::Returned;
+  if (delivery.changed) {
+    delivery.StorePreparedValue(isolate_->heap(), value);
+    if (binding != nullptr) {
+      delivery.prepared_version =
+          reactive_internal::ComputationSource(*node.computation).stamp.version;
+    }
+  }
+}
+
 void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution& wave_execution) {
-  if (node.prepared_status == ExecutionStatus::Returned &&
-      (node.binding == nullptr ? !node.changed : !node.binding->effect_pending)) {
+  auto& delivery = node.delivery();
+  if (delivery.prepared_status == ExecutionStatus::Returned &&
+      (node.binding == nullptr ? !delivery.changed : !node.binding->effect_pending)) {
     return;
   }
   auto& scheduler = isolate_->scheduler();
-  const RunOverride run(scheduler, node.run.lock());
-  const ExecutionContextScope origin(scheduler, node.context);
+  const RunOverride run(scheduler, delivery.run.lock());
+  const ExecutionContextScope origin(scheduler, delivery.context);
   auto& subscription = *node.subscription;
   const auto callback = Read(subscription, WatchField::Callback);
   const auto callable =
       node.binding == nullptr ? callback : Read(*node.computation, CellField::Function);
   auto& execution = wave_execution.Bind(*Heap::NativeEnvironment(*callable.AsObject()));
   auto& heap = isolate_->heap();
-  if (node.prepared_status != ExecutionStatus::Returned) {
-    const auto version = node.prepared_version;
-    if (node.reported_failure != version) {
-      node.reported_failure = version;
-      const auto error = Read(subscription, WatchField::Failure);
-      ReportFailure(execution, error.IsNull() ? node.prepared_status : execution.Rethrow(error));
+  if (delivery.prepared_status != ExecutionStatus::Returned) {
+    const auto version = delivery.prepared_version;
+    if (delivery.reported_failure != version) {
+      delivery.reported_failure = version;
+      const auto error = delivery.prepared_value();
+      ReportFailure(execution,
+                    error.IsNull() ? delivery.prepared_status : execution.Rethrow(error));
     }
   }
   if (node.binding != nullptr) {
@@ -262,14 +292,15 @@ void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution
         state.callbacks.effect();
       }
     }
-  } else if (node.prepared_status == ExecutionStatus::Returned && node.changed) {
+  } else if (delivery.prepared_status == ExecutionStatus::Returned && delivery.changed) {
     const std::array arguments{
-        Read(subscription, WatchField::Candidate),
+        delivery.prepared_value(),
         Read(subscription, WatchField::Baseline),
     };
     const RootRange roots(heap, arguments.data(), arguments.size(), std::nullopt);
     // 基准先提交；用户回调失败也不重放已经发生的副作用。
     Store(heap, subscription, WatchField::Baseline, arguments[0]);
+    delivery.changed = false;
     isolate_->reactivity().RecordWatchCallback();
     const auto invoked = InvokeNativeCallable(execution, callback, arguments);
     if (!invoked) {
@@ -278,21 +309,29 @@ void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution
   }
 }
 
-ExecutionStatus ReactiveGraph::PreparePending(ReactiveWaveExecution& wave_execution) {
+void ReactiveGraph::AppendPendingToPrepared() noexcept {
+  auto* const first = pending_;
+  *prepared_tail_ = first;
+  for (auto* node = first; node != nullptr;) {
+    auto* const next = node->pending_next;
+    node->pending_next = nullptr;
+    node->pending_previous = nullptr;
+    node->prepared_previous = prepared_tail_;
+    node->prepared_next = next;
+    prepared_tail_ = &node->prepared_next;
+    node = next;
+  }
+  pending_ = nullptr;
+  pending_tail_ = &pending_;
+}
+
+std::expected<ReactiveGraph::PreparedBindings, ExecutionStatus> ReactiveGraph::PreparePending(
+    ReactiveWaveExecution& wave_execution) {
+  auto bindings = PreparedBindings::None;
   while (pending_ != nullptr) {
     auto* node = pending_;
     // 只固定本次只读阶段已有的队列；用户副作用产生的新失效属于下一波。
-    while (pending_ != nullptr) {
-      auto& current = *pending_;
-      if (current.pending_next == nullptr) {
-        pending_tail_ = &pending_;
-      }
-      internal::UnlinkIntrusive(current, &ReactiveObserver::pending_next,
-                                &ReactiveObserver::pending_previous);
-      current.prepared_previous = prepared_tail_;
-      *prepared_tail_ = &current;
-      prepared_tail_ = &current.prepared_next;
-    }
+    AppendPendingToPrepared();
     while (node != nullptr) {
       auto status = isolate_->native_control().Poll();
       if (status == ExecutionStatus::Returned) {
@@ -303,31 +342,34 @@ ExecutionStatus ReactiveGraph::PreparePending(ReactiveWaveExecution& wave_execut
       auto* next = node->prepared_next;
       if (node->subscription == nullptr) {
         ReleaseObserver(*node);
+      } else if (node->binding != nullptr) {
+        bindings = PreparedBindings::Present;
       }
       if (status != ExecutionStatus::Returned) {
-        return status;
+        return std::unexpected(status);
       }
       node = next;
     }
   }
-  return ExecutionStatus::Returned;
+  return bindings;
 }
 
 ExecutionStatus ReactiveGraph::CommitBinding(ReactiveObserver& node,
                                              ReactiveWaveExecution& wave_execution) {
+  auto& delivery = node.delivery();
   auto* state = node.binding;
   if (state == nullptr || !state->active || !state->dirty ||
-      node.prepared_status != ExecutionStatus::Returned) {
+      delivery.prepared_status != ExecutionStatus::Returned) {
     return ExecutionStatus::Returned;
   }
-  if (!node.changed) {
+  if (!delivery.changed) {
     state->dirty = false;
     return ExecutionStatus::Returned;
   }
   auto& scheduler = isolate_->scheduler();
-  const RunOverride run(scheduler, node.run.lock());
-  const ExecutionContextScope origin(scheduler, node.context);
-  const auto value = Read(*node.subscription, WatchField::Candidate);
+  const RunOverride run(scheduler, delivery.run.lock());
+  const ExecutionContextScope origin(scheduler, delivery.context);
+  const auto value = delivery.prepared_value();
   const auto function = Read(*node.computation, CellField::Function);
   auto& execution = wave_execution.Bind(*Heap::NativeEnvironment(*function.AsObject()));
   const auto committed = state->list_commit ? CommitListBinding(execution, *state, value)
@@ -341,8 +383,8 @@ ExecutionStatus ReactiveGraph::CommitBinding(ReactiveObserver& node,
       ReportBlockedFailure(execution, status, state->blocked_status);
       return status;
     }
-    node.prepared_status = status;
-    Store(isolate_->heap(), *node.subscription, WatchField::Failure, execution.TakeException());
+    delivery.prepared_status = status;
+    delivery.StorePreparedValue(isolate_->heap(), execution.TakeException());
     return ExecutionStatus::Returned;
   }
   state->dirty = false;
@@ -397,8 +439,7 @@ std::expected<ReactiveCommit, ExecutionStatus> ReactiveGraph::CommitListBinding(
 }
 
 ExecutionStatus ReactiveGraph::CommitPrepared(ReactiveWaveExecution& wave_execution) {
-  auto* node = prepared_;
-  while (node != nullptr) {
+  for (auto* node = prepared_; node != nullptr;) {
     node->executing = true;
     auto status = isolate_->native_control().Poll();
     if (status == ExecutionStatus::Returned) {
@@ -406,7 +447,8 @@ ExecutionStatus ReactiveGraph::CommitPrepared(ReactiveWaveExecution& wave_execut
     }
     if (status == ExecutionStatus::Returned && pending_ != nullptr) {
       // 提交中新建的挂载先完成只读求值，再开始任何用户副作用。
-      status = PreparePending(wave_execution);
+      const auto prepared = PreparePending(wave_execution);
+      status = prepared ? ExecutionStatus::Returned : prepared.error();
     }
     auto* next = node->prepared_next;
     node->executing = false;
@@ -451,16 +493,106 @@ void ReactiveGraph::DeliverCleanup() {
   }
 }
 
+ReactiveGraph::ReadyWave ReactiveGraph::ConfirmReadyWave() noexcept {
+  auto* first = pending_;
+  if (first == nullptr || !first->reads_ready_computed || prepared_ != nullptr ||
+      retired_ != nullptr) {
+    return ReadyWave::NeedsPreparation;
+  }
+  auto& control = isolate_->native_control();
+  const auto& state = control.state();
+  const auto limit = CachedNativeStackLimit(state);
+  if (state.requests->Load(std::memory_order_relaxed) != 0 ||
+      limit == NativeControlState::kUnknownStackLimit ||
+      !HasNativeStackBudget(limit + kNativeStackReserveBytes)) {
+    return ReadyWave::NeedsPreparation;
+  }
+  auto& heap = isolate_->heap();
+  for (auto* node = first; node != nullptr; node = node->pending_next) {
+    if (control.Poll() != ExecutionStatus::Returned) {
+      suspended_ = true;
+      return ReadyWave::Confirmed;
+    }
+    if (!node->reads_ready_computed || node->binding != nullptr ||
+        node->reconsider_validation_segment || node->delivery().changed) {
+      return ReadyWave::NeedsPreparation;
+    }
+    auto& cell = *node->computation;
+    auto watch = reactive_internal::ReadComputedState(cell);
+    if (!watch.has_successful_cache() || watch.HasFlag(ComputedState::Flag::Computing) ||
+        watch.HasFlag(ComputedState::Flag::ValidationSegment)) {
+      return ReadyWave::NeedsPreparation;
+    }
+    auto& record = *reactive_internal::DependencyHead(cell);
+    const auto& source = *record.source;
+    const auto upstream = reactive_internal::ReadComputedState(*source.owner);
+    if (!upstream.has_successful_cache() || upstream.HasFlag(ComputedState::Flag::Computing) ||
+        upstream.invalidation() != ReactiveInvalidation::Clean ||
+        upstream.HasFlag(ComputedState::Flag::ValidationSegment)) {
+      return ReadyWave::NeedsPreparation;
+    }
+    // 已绑定的 getter 读取这一条 computed 后返回常量。它不分配，也不调用用户代码。
+    record.version = source.stamp.version;
+    watch.SetInvalidation(ReactiveInvalidation::Clean);
+    reactive_internal::StoreComputedState(heap, cell, watch);
+  }
+  if (control.Poll() != ExecutionStatus::Returned) {
+    suspended_ = true;
+    return ReadyWave::Confirmed;
+  }
+  pending_ = nullptr;
+  pending_tail_ = &pending_;
+  for (auto* node = first; node != nullptr;) {
+    auto* next = std::exchange(node->pending_next, nullptr);
+    node->pending_previous = nullptr;
+    auto& candidate = node->delivery();
+    candidate.prepared_status = ExecutionStatus::Returned;
+    candidate.blocked_status = ExecutionStatus::Returned;
+    ReleaseRetained(*node);
+    node = next;
+  }
+  return ReadyWave::Confirmed;
+}
+
 void ReactiveGraph::DeliverWave() {
-  if (!HasPending()) {
+  if (ConfirmReadyWave() == ReadyWave::Confirmed) {
     return;
   }
-  const DeliveryScope delivery(delivering_, isolate_->native_control().state());
+  auto& control = isolate_->native_control();
+  const DeliveryScope delivery(delivering_, control.state());
+  auto& context = isolate_->reactivity();
+  if (auto* node = pending_;
+      node != nullptr && node->pending_next == nullptr && prepared_ == nullptr &&
+      retired_ == nullptr && node->binding == nullptr && !node->reconsider_validation_segment &&
+      !node->delivery().changed &&
+      (node->reads_ready_computed || node->watch_counter != nullptr ||
+       reactive_internal::ValidationSegmentHead(*node->computation) != nullptr)) {
+    const auto commit = ReactiveReadScope::Commit(context);
+    if (control.Poll() == ExecutionStatus::Returned && TryRefreshWatchResult(*isolate_, *node)) {
+      if (control.Poll() != ExecutionStatus::Returned) {
+        suspended_ = true;
+        return;
+      }
+      // 已交付基准仍匹配当前缓存。没有追加候选时直接消费本次排队的根。
+      if (node->pending_next == nullptr) {
+        auto& candidate = node->delivery();
+        candidate.prepared_status = ExecutionStatus::Returned;
+        candidate.blocked_status = ExecutionStatus::Returned;
+        pending_ = nullptr;
+        pending_tail_ = &pending_;
+        node->pending_previous = nullptr;
+        ReleaseRetained(*node);
+        return;
+      }
+    }
+  }
   ReactiveWaveExecution wave_execution;
   {
-    const auto commit = ReactiveReadScope::Commit(isolate_->reactivity());
-    if (PreparePending(wave_execution) != ExecutionStatus::Returned ||
-        CommitPrepared(wave_execution) != ExecutionStatus::Returned) {
+    const auto commit = ReactiveReadScope::Commit(context);
+    const auto prepared = PreparePending(wave_execution);
+    if (!prepared ||
+        (*prepared == PreparedBindings::Present ? CommitPrepared(wave_execution)
+                                                : control.Poll()) != ExecutionStatus::Returned) {
       SuspendPrepared();
       return;
     }
@@ -472,16 +604,21 @@ void ReactiveGraph::DeliverWave() {
     }
     internal::UnlinkIntrusive(node, &ReactiveObserver::prepared_next,
                               &ReactiveObserver::prepared_previous);
+    const auto& candidate = node.delivery();
+    // 已比较为相等的普通 watch 没有副作用，直接结束本波的保根。
+    if (node.binding == nullptr && !candidate.changed &&
+        candidate.prepared_status == ExecutionStatus::Returned) {
+      ReleaseRetained(node);
+      continue;
+    }
     node.executing = true;
+    delivering_watch_ = &node;
     DeliverWatcher(node, wave_execution);
+    delivering_watch_ = nullptr;
     node.executing = false;
     if (node.subscription == nullptr) {
       ReleaseObserver(node);
     } else {
-      auto& subscription = *node.subscription;
-      auto& heap = isolate_->heap();
-      Store(heap, subscription, WatchField::Candidate, Value::Null());
-      Store(heap, subscription, WatchField::Failure, Value::Null());
       ReleaseRetained(node);
     }
   }

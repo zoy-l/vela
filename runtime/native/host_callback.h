@@ -38,7 +38,7 @@ struct BoundScalarCallback final {
   const runtime::NativeControlState* control = nullptr;
   // 借用不可变的映像字段，或闭包保活且不会迁移的内联字段。
   const std::byte* operand = nullptr;
-  const std::atomic<std::uint8_t>* requests = nullptr;
+  const runtime::NativeSafepointRequests* requests = nullptr;
   std::uintptr_t stack_limit = 0;
 
   [[nodiscard]] static BoundScalarCallback Bind(runtime::Isolate& isolate,
@@ -48,7 +48,7 @@ struct BoundScalarCallback final {
     if (operand != nullptr) [[likely]] {
       std::byte stack_slot{};
       const auto position = std::bit_cast<std::uintptr_t>(&stack_slot);
-      const auto pending = requests->load(std::memory_order_relaxed);
+      const auto pending = requests->Load(std::memory_order_relaxed);
       const auto active = std::bit_cast<std::uintptr_t>(control->host_execution);
       if ((active | static_cast<std::uintptr_t>(pending)) != 0 || position <= stack_limit) {
         return std::nullopt;

@@ -49,6 +49,74 @@ export func read(): int { return current; }
   EXPECT_EQ(*result, 42);
 }
 
+TEST(GlobalTest, ModuleReactiveBindingsShareLazyStateAndDependenciesAcrossImports) {
+  const auto sources = std::to_array<frontend::SourceInput>({
+      {
+          .path = "main.vela",
+          .text = R"(
+import 'state.vela' as state;
+import 'reader.vela' as reader;
+computed result = reader.result;
+func main(): int {
+  if (state.initializations() != 0 || reader.evaluationCount() != 0) { return -1; }
+  if (result != 40 || reader.result != 40 || reader.evaluationCount() != 1) { return -2; }
+  try { state.current = 40; return -3; }
+  catch (error: Error) {
+    if (error.code != 'ReactiveWriteOutsideUpdate') { return -4; }
+  }
+  Reactive.update(() => { state.current++; state.current += 1; });
+  if (reader.evaluationCount() != 1 || result != 42 || reader.evaluationCount() != 2 ||
+      state.initializations() != 1) { return -5; }
+  return result;
+}
+)",
+      },
+      {
+          .path = "state.vela",
+          .text = R"(
+let reads = 0;
+export signal current: int = seed();
+func seed(): int { reads++; return 39; }
+export func initializations(): int { return reads; }
+)",
+      },
+      {
+          .path = "reader.vela",
+          .text = R"(
+import 'state.vela';
+let evaluations = 0;
+export computed result: int { evaluations++; return current + 1; }
+export func evaluationCount(): int { return evaluations; }
+)",
+      },
+  });
+  runtime::Isolate isolate(1);
+  const auto compiled = test::CompileCleanModules(sources, "main.vela", isolate);
+  ASSERT_TRUE(compiled) << compiled.error();
+  test::ExpectAnswer(**compiled);
+}
+
+TEST(GlobalTest, ModuleSignalStructWritesUseTheReactiveRootAndInferLists) {
+  test::ExpectRunAnswer(R"(
+struct Point {
+  x: int;
+  advance(): void { this.x++; }
+}
+signal position = Point(x: 39);
+signal values = [1];
+func main(): int {
+  computed total: int = position.x + values.length;
+  if (total != 40) { return -1; }
+  try { position.advance(); return -2; }
+  catch (error: Error) {
+    if (error.code != 'ReactiveWriteOutsideUpdate') { return -3; }
+  }
+  Reactive.update(() => { position.advance(); values.push(1); });
+  return total;
+}
+)");
+}
+
 TEST(GlobalTest, GlobalClosuresAndTheirCellsStayRootedAcrossExecutionsAndCollection) {
   runtime::Isolate isolate(1);
   const auto compiled = test::CompileSource(R"(
@@ -78,6 +146,19 @@ func main(): int { return first; }
   ASSERT_TRUE(entry) << entry.error();
   const auto result = test::Execute(**entry);
   EXPECT_EQ(result.status, ExecutionStatus::CyclicInitialization);
+}
+
+TEST(GlobalTest, ModuleComputedReportsReactiveCyclesAfterLazyInitialization) {
+  runtime::Isolate isolate;
+  const auto entry = test::CompileCleanSource(R"(
+computed first: int = second;
+computed second: int = first;
+func main(): int { return first; }
+)",
+                                              isolate);
+  ASSERT_TRUE(entry) << entry.error();
+  const auto result = test::Execute(**entry);
+  EXPECT_EQ(result.status, ExecutionStatus::ReactiveCycle);
 }
 
 TEST(GlobalTest, InferredInitializersFollowDependenciesAndLocalsShadowGlobals) {
@@ -124,8 +205,10 @@ INSTANTIATE_TEST_SUITE_P(
     StrictGlobals,
     GlobalErrorTest,
     testing::Values("const value = 1; func main(): void { value = 2; }",
+                    "computed value = 1; func main(): void { value = 2; }",
                     "const value: double = 1; func main(): void {}",
                     "const first = second; const second = first; func main(): void {}",
+                    "computed first = second; computed second = first; func main(): void {}",
                     "const operation: (int) => int = (x: int): int => later; const later = x;",
                     "func main(): void {} const value = main();",
                     "const f = (x: int): int => x; func main(): int { return f(x: 1); }",

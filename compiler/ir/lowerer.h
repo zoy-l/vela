@@ -40,13 +40,20 @@ struct LoweringResult final {
   [[nodiscard]] bool Succeeded() const noexcept { return !frontend::HasErrors(diagnostics); }
 };
 
+enum class ArrayReductionOptimization : std::uint8_t { Disabled, Enabled };
+
 class Lowerer final {
  public:
   Lowerer(const frontend::Program& source,
           const frontend::SemanticModel& model,
           const DeclarationBindings& declarations,
-          NativeProgramMode native_mode) noexcept
-      : source_(source), model_(model), declarations_(&declarations), native_mode_(native_mode) {}
+          NativeProgramMode native_mode,
+          ArrayReductionOptimization array_reductions) noexcept
+      : source_(source),
+        model_(model),
+        declarations_(&declarations),
+        native_mode_(native_mode),
+        array_reductions_(array_reductions) {}
 
   // lowering 状态借用固定的 AST 和语义模型；执行上下文不允许复制或迁移。
   ~Lowerer() = default;
@@ -458,6 +465,7 @@ class Lowerer final {
                                std::int64_t delete_count,
                                frontend::SourceLocation location);
   LoweredValue LowerArrayAlgorithm(const frontend::Expression& expression);
+  std::optional<LoweredValue> LowerArrayMapReduction(const frontend::Expression& expression);
   LoweredValue LowerArrayAlgorithmBody(const frontend::Expression& expression,
                                        const LoweredValue& receiver);
   RegisterId EmitArrayCallback(RegisterId callback,
@@ -553,6 +561,9 @@ class Lowerer final {
     std::unique_ptr<MutationTarget> parent;
   };
   enum class MutationAccess : std::uint8_t { Read, Write };
+  [[nodiscard]] MutationTarget LowerGlobalMutationTarget(const frontend::GlobalDescriptor& global,
+                                                         frontend::SourceLocation location,
+                                                         MutationAccess access);
   [[nodiscard]] MutationTarget LowerMutationTarget(const frontend::Expression& target);
   [[nodiscard]] MutationTarget LowerMemberMutationTarget(const frontend::Expression& target,
                                                          MutationAccess access);
@@ -625,6 +636,7 @@ class Lowerer final {
   const frontend::SemanticModel& model_;
   const DeclarationBindings* declarations_;
   NativeProgramMode native_mode_;
+  ArrayReductionOptimization array_reductions_;
   Program program_;
   frontend::Diagnostics diagnostics_;
   ClassMap class_ids_;

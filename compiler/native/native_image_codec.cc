@@ -110,12 +110,18 @@ auto Fields(Record& value) {
 }
 
 template <class Record>
+  requires std::is_same_v<std::remove_cv_t<Record>, NativeReactiveRead>
+auto Fields(Record& value) {
+  return std::tie(value.kind, value.operand_kind, value.slot, value.declaration, value.operand);
+}
+
+template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, NativeFunctionDescription>
 auto Fields(Record& value) {
   return std::tie(value.name, value.native_symbol, value.parameters, value.locations,
                   value.scalar_operand, value.parameter_count, value.result_type,
                   value.hidden_parameters, value.receiver_type, value.flags, value.scalar_capture,
-                  value.identity, value.dependencies);
+                  value.identity, value.dependencies, value.reactive_read);
 }
 
 template <class Record>
@@ -188,6 +194,14 @@ auto Fields(Record& value) {
 }
 
 struct ImageRecords final {
+  static constexpr bool IsValidEnum(NativeReactiveRead::Kind value) {
+    return std::to_underlying(value) <=
+           std::to_underlying(NativeReactiveRead::Kind::GlobalSignalSum);
+  }
+  static constexpr bool IsValidEnum(NativeReactiveRead::OperandKind value) {
+    return std::to_underlying(value) <=
+           std::to_underlying(NativeReactiveRead::OperandKind::Capture);
+  }
   static constexpr bool IsValidEnum(JSONDecodeKind value) {
     return std::to_underlying(value) <= std::to_underlying(JSONDecodeKind::Class);
   }

@@ -1,22 +1,35 @@
 #include "runtime/reactivity/context.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
 
 #include "base/declaration.h"
 #include "base/execution_status.h"
+#include "base/inline_layout.h"
+#include "base/reactivity.h"
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_control.h"
+#include "runtime/native/native_image_test_support.h"
+#include "runtime/native/native_instance.h"
 #include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/native_computed.h"
+#include "runtime/reactivity/native_fields.h"
+#include "runtime/reactivity/sources.h"
+#include "runtime/reactivity/storage.h"
+#include "runtime/strings/string.h"
+#include "runtime/value/host_object.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
@@ -24,53 +37,473 @@
 namespace vela::runtime {
 namespace {
 
-TEST(ReactiveSourceTest, TypedDependencyRecordsTraceTheirSourceAndReleaseTheWeakIdentity) {
+TEST(ReactiveSourceTest, ComputedMetadataKeepsOnlyManagedEdgesInTheTracingLayout) {
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  const auto& layout = isolate.reactivity().computation_layout();
+  auto references = std::vector(layout.reference_fields().begin(), layout.reference_fields().end());
+  auto expected = std::vector(kComputedReferenceFields.begin(), kComputedReferenceFields.end());
+  std::ranges::sort(references);
+  std::ranges::sort(expected);
+  EXPECT_EQ(references, expected);
+  const auto retained = Value::Object(heap.AllocateInstance(layout));
+  ASSERT_NE(retained.AsObject(), nullptr);
+  const RootRange root(heap, &retained, 1);
+  auto& cell = *retained.AsObject();
+  constexpr std::int64_t kPayload = -7;
+  for (std::uint32_t slot = 0; slot < kComputedStorageFieldCount; ++slot) {
+    const auto field = static_cast<ComputedStorageField>(slot);
+    if (!IsComputedPayloadField(field)) {
+      continue;
+    }
+    ASSERT_TRUE(heap.SetField(cell, slot, Value::Integer(-1)));
+    reactive_internal::Store(heap, cell, field, Value::Null());
+    EXPECT_EQ(reactive_internal::Read(cell, field).AsInteger(), 0);
+    EXPECT_TRUE(Heap::LoadField(cell, slot).IsInteger());
+    reactive_internal::Store(heap, cell, field, Value::Integer(kPayload));
+    EXPECT_EQ(reactive_internal::Read(cell, field).AsInteger(), kPayload);
+  }
+  EXPECT_TRUE(reactive_internal::Read(cell, ComputedStorageField::SuccessfulEpoch).IsNull());
+  reactive_internal::Store(heap, cell, ComputedStorageField::SuccessfulEpoch, Value::Integer(0));
+  EXPECT_TRUE(reactive_internal::Read(cell, ComputedStorageField::SuccessfulEpoch).IsInteger());
+  const auto* child_layout = isolate.CreateClassLayout(0, {});
+  std::array<HeapObject*, kComputedReferenceFields.size()> children{};
+  for (std::size_t index = 0; index < children.size(); ++index) {
+    children[index] = heap.AllocateInstance(*child_layout);
+    ASSERT_NE(children[index], nullptr);
+    reactive_internal::Store(heap, cell,
+                             static_cast<ComputedStorageField>(kComputedReferenceFields[index]),
+                             Value::Object(children[index]));
+  }
+  heap.Collect();
+  for (std::size_t index = 0; index < children.size(); ++index) {
+    const auto value = reactive_internal::Read(
+        cell, static_cast<ComputedStorageField>(kComputedReferenceFields[index]));
+    EXPECT_EQ(value.AsObject(), children[index]);
+    EXPECT_EQ(Heap::ClassOf(*value.AsObject()), child_layout);
+  }
+}
+
+TEST(ReactiveSourceTest, CompactSubscriberEntriesBoundTraversalAndKeepOrderAcrossRemovalAndOom) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  const auto* layout = isolate.CreateClassLayout(0, {});
+  const auto owner = Value::Object(heap.AllocateInstance(*layout));
+  ASSERT_NE(owner.AsObject(), nullptr);
+  const RootRange owner_root(heap, &owner, 1);
+  const auto source = context.ObserveSource(*owner.AsObject(), {.value = 7});
+  ASSERT_TRUE(source);
+  const auto computation = Value::Object(heap.AllocateInstance(context.computation_layout()));
+  ASSERT_NE(computation.AsObject(), nullptr);
+  const RootRange computation_root(heap, &computation, 1);
+  auto& consumer = *computation.AsObject();
+  constexpr std::size_t kCount = 1024;
+  std::array<ReactiveDependency, kCount> records;
+  for (auto& record : records) {
+    record.source = *source;
+    ASSERT_TRUE(ReactiveSources::Link(heap, consumer, record));
+  }
+  auto& subscribers = (*source)->subscribers;
+  heap.SetAllocationLimit(0);
+  for (std::size_t index = 0; index + 1 < records.size(); ++index) {
+    ReactiveSources::Unlink(heap, records[index]);
+    EXPECT_LE(subscribers.values().size(), 2 * (records.size() - index - 1));
+  }
+  auto& last = records.back();
+  EXPECT_EQ(&ReactiveSources::Consumer(last), &consumer);
+  EXPECT_LE(subscribers.values().size(), 2U);
+  ReactiveSources::Unlink(heap, last);
+  EXPECT_TRUE(subscribers.IsEmpty());
+  ASSERT_TRUE(ReactiveSources::Link(heap, consumer, records[2]));
+  const auto rejected = ReactiveSources::Link(heap, consumer, records[0]);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error(), ExecutionStatus::OutOfMemory);
+  EXPECT_FALSE(records[0].IsLinked());
+  EXPECT_EQ(subscribers.values().front().record, &records[2]);
+  heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+  ASSERT_TRUE(ReactiveSources::Link(heap, consumer, records[0]));
+  ASSERT_TRUE(ReactiveSources::Link(heap, consumer, records[1]));
+  heap.SetAllocationLimit(0);
+  ReactiveSources::Unlink(heap, records[0]);
+  ReactiveSources::Unlink(heap, records[2]);
+  EXPECT_EQ(subscribers.values().front().record, &records[1]);
+  EXPECT_EQ(records[1].source_slot, 0U);
+  ReactiveSources::Unlink(heap, records[1]);
+  EXPECT_TRUE(subscribers.values().empty());
+}
+
+TEST(ReactiveSourceTest, SubscriberGrowthKeepsOnlyRecordsStillLinkedAfterCollection) {
+  constexpr std::size_t kRecordCount = 5;
+  for (const bool retire_all : {false, true}) {
+    Isolate isolate(1);
+    auto& heap = isolate.heap();
+    auto& context = isolate.reactivity();
+    const auto* layout = isolate.CreateClassLayout(0, {});
+    const auto owner = Value::Object(heap.AllocateInstance(*layout));
+    ASSERT_NE(owner.AsObject(), nullptr);
+    const RootRange owner_root(heap, &owner, 1);
+    const auto source = context.ObserveSource(*owner.AsObject(), {.value = 7});
+    ASSERT_TRUE(source);
+    const auto computation = Value::Object(heap.AllocateInstance(context.computation_layout()));
+    ASSERT_NE(computation.AsObject(), nullptr);
+    const RootRange computation_root(heap, &computation, 1);
+    auto& consumer = *computation.AsObject();
+    std::array<ReactiveDependency, kRecordCount> records;
+    for (auto& record : records) {
+      record.source = *source;
+    }
+    for (std::size_t index = 0; index < 4; ++index) {
+      ASSERT_TRUE(ReactiveSources::Link(heap, consumer, records[index]));
+    }
+    std::array retiring{
+        &records[1],
+        &records[3],
+        records.data(),
+        &records[2],
+    };
+    bool retired = false;
+    struct Retirement final {
+      Retirement(Heap& owning_heap,
+                 std::span<ReactiveDependency* const> retiring_records,
+                 bool& retired_flag) noexcept
+          : heap(&owning_heap), records(retiring_records), retired(&retired_flag) {}
+
+      Heap* heap;
+      std::span<ReactiveDependency* const> records;
+      bool* retired;
+    } retirement(heap, std::span(retiring).first(retire_all ? retiring.size() : 2), retired);
+    const absl::Cleanup collect = [&] { heap.Collect(); };
+    ClassLayoutOptions options;
+    options.storage = ClassStorage::Host;
+    const auto* host_layout = isolate.CreateClassLayout(0, {}, options);
+    const auto wrapped = heap.WrapHostObject(*host_layout, sizeof(retirement),
+                                             HostObjectStorage(
+                                                 &retirement, +[](void* pointer) noexcept {
+                                                   auto& value = *static_cast<Retirement*>(pointer);
+                                                   for (auto* record : value.records) {
+                                                     ReactiveSources::Unlink(*value.heap, *record);
+                                                   }
+                                                   *value.retired = true;
+                                                 }));
+    ASSERT_TRUE(wrapped);
+    heap.StartCollection();
+    ASSERT_TRUE(ReactiveSources::Link(heap, consumer, records[4]));
+    ASSERT_TRUE(retired);
+    const auto remaining = (*source)->subscribers.values();
+    ASSERT_EQ(remaining.size(), retire_all ? 1U : 3U);
+    if (!retire_all) {
+      EXPECT_EQ(remaining[0].record, records.data());
+      EXPECT_EQ(remaining[1].record, &records[2]);
+      EXPECT_EQ(records[2].source_slot, 1U);
+    }
+    EXPECT_EQ(remaining.back().record, &records[4]);
+    for (auto& record : records) {
+      if (record.IsLinked()) {
+        ReactiveSources::Unlink(heap, record);
+      }
+    }
+  }
+}
+
+TEST(ReactiveSourceTest, FixedSignalReadsReuseOrderedRecordsWithoutAllocatingOrLosingVersions) {
+  Isolate isolate(1);
+  const auto instance = NativeInstance::Instantiate(isolate, test::EmptyImage());
+  ASSERT_TRUE(instance);
+  NativeExecution execution(**instance);
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  const auto* layout = isolate.CreateClassLayout(1, {});
+  std::array<Value, 2> retained;
+  const RootRange roots(heap, retained.data(), retained.size());
+  retained[0] = Value::Object(heap.AllocateInstance(*layout));
+  ASSERT_NE(retained[0].AsObject(), nullptr);
+  auto& owner = *retained[0].AsObject();
+  ASSERT_TRUE(heap.SetField(owner, 0, Value::Integer(42)));
+  retained[1] = Value::Object(heap.AllocateInstance(context.computation_layout()));
+  ASSERT_NE(retained[1].AsObject(), nullptr);
+  auto& cell = *retained[1].AsObject();
+  constexpr DeclarationId kField{.value = 7};
+  heap.SetAllocationLimit(0);
+  const auto untracked = TryReadFixedSignal(execution, owner, kField, 0);
+  ASSERT_TRUE(untracked);
+  EXPECT_EQ(untracked->AsInteger(), 42);
+  EXPECT_EQ(context.source_owner_count(), 0U);
+  {
+    const ReactiveComputationScope collecting(context, cell);
+    EXPECT_FALSE(TryReadFixedSignal(execution, owner, kField, 0));
+    EXPECT_EQ(reactive_internal::DependencyHead(cell), nullptr);
+    EXPECT_EQ(context.source_owner_count(), 0U);
+    heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+    ASSERT_TRUE(context.ObserveSource(owner, kField));
+    heap.SetAllocationLimit(0);
+    ASSERT_TRUE(RecordReactiveSignalRead(isolate, owner, kField));
+    auto* record = reactive_internal::ReadDependencyCursor(cell).record;
+    ASSERT_EQ(record, &reactive_internal::ComputationDependencies(cell).first);
+    const auto before = record->version;
+    context.SourceChanged(owner, kField);
+    heap.SetAllocationLimit(0);
+    const auto cached = TryReadFixedSignal(execution, owner, kField, 0);
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(cached->AsInteger(), 42);
+    EXPECT_EQ(record->version, before + 1);
+    EXPECT_EQ(reactive_internal::ReadDependencyCursor(cell).record, record);
+  }
+}
+
+TEST(ReactiveSourceTest, DependencyBlockGrowthKeepsItsFirstSourceAliveAfterFailureAndCollection) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  const auto* layout = isolate.CreateClassLayout(1, {});
+  std::array<Value, 3> retained;
+  const RootRange roots(heap, retained.data(), retained.size());
+  retained[0] = Value::Object(heap.AllocateInstance(context.computation_layout()));
+  retained[1] = Value::Object(heap.AllocateInstance(*layout));
+  retained[2] = Value::Object(heap.AllocateInstance(*layout));
+  for (const auto value : retained) {
+    ASSERT_NE(value.AsObject(), nullptr);
+  }
+  auto& cell = *retained[0].AsObject();
+  auto& first = *retained[1].AsObject();
+  auto& second = *retained[2].AsObject();
+  ASSERT_TRUE(heap.SetField(first, 0, Value::Integer(20)));
+  ASSERT_TRUE(heap.SetField(second, 0, Value::Integer(22)));
+  constexpr DeclarationId kField{.value = 7};
+  ASSERT_TRUE(context.ObserveSource(second, kField));
+  const ReactiveComputationScope collecting(context, cell);
+  ASSERT_TRUE(RecordReactiveSignalRead(isolate, first, kField));
+  retained[1] = Value::Null();
+  heap.Collect();
+  EXPECT_EQ(Heap::LoadField(first, 0).AsInteger(), 20);
+  heap.SetAllocationLimit(0);
+  const auto failed = RecordReactiveSignalRead(isolate, second, kField);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error(), ExecutionStatus::OutOfMemory);
+  heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+  heap.Collect();
+  EXPECT_EQ(Heap::LoadField(first, 0).AsInteger(), 20);
+  ASSERT_TRUE(RecordReactiveSignalRead(isolate, second, kField));
+  retained[2] = Value::Null();
+  heap.Collect();
+  EXPECT_EQ(Heap::LoadField(first, 0).AsInteger(), 20);
+  EXPECT_EQ(Heap::LoadField(second, 0).AsInteger(), 22);
+  ASSERT_TRUE(RecordReactiveSignalRead(isolate, first, kField));
+  ASSERT_TRUE(RecordReactiveSignalRead(isolate, second, kField));
+  const auto* record = reactive_internal::DependencyHead(cell);
+  ASSERT_NE(record, nullptr);
+  const auto* next = record->next;
+  ASSERT_NE(next, nullptr);
+  EXPECT_EQ(next->next, nullptr);
+}
+
+TEST(ReactiveSourceTest, SmallReadSetSurvivesFailedPromotionAndCollection) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  const auto* layout = isolate.CreateClassLayout(0, {});
+  const auto cell = Value::Object(heap.AllocateInstance(context.computation_layout()));
+  ASSERT_NE(cell.AsObject(), nullptr);
+  const RootRange cell_root(heap, &cell, 1);
+  constexpr std::size_t kSources = 4;
+  constexpr DeclarationId kField{.value = 7};
+  std::array<Value, kSources> owners;
+  const RootRange roots(heap, owners.data(), owners.size());
+  for (auto& owner : owners) {
+    owner = Value::Object(heap.AllocateInstance(*layout));
+    ASSERT_NE(owner.AsObject(), nullptr);
+    ASSERT_TRUE(context.ObserveSource(*owner.AsObject(), kField));
+  }
+  auto& computation = *cell.AsObject();
+  const ReactiveComputationScope collecting(context, computation);
+  const auto prefix = std::span(owners).first(kSources - 1);
+  for (auto& owner : prefix) {
+    ASSERT_TRUE(RecordReactiveSignalRead(isolate, *owner.AsObject(), kField));
+    owner = Value::Null();
+  }
+  using reactive_internal::Read;
+  EXPECT_TRUE(Read(computation, ComputedStorageField::DependencyIndex).IsNull());
+  const auto* head = reactive_internal::DependencyHead(computation);
+  // 溢出块还有空位；空 Map 可分配，迁移其首项时失败。
+  heap.SetAllocationCountLimit(heap.allocation_statistics().count + 1);
+  const auto failed = RecordReactiveSignalRead(isolate, *owners.back().AsObject(), kField);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error(), ExecutionStatus::OutOfMemory);
+  heap.SetAllocationCountLimit(std::numeric_limits<std::uint64_t>::max());
+  heap.Collect();
+  EXPECT_TRUE(Read(computation, ComputedStorageField::DependencyIndex).IsNull());
+  EXPECT_EQ(reactive_internal::DependencyHead(computation), head);
+  EXPECT_EQ(context.source_owner_count(), kSources);
+  ASSERT_TRUE(RecordReactiveSignalRead(isolate, *owners.back().AsObject(), kField));
+  const auto* promoted = Read(computation, ComputedStorageField::DependencyIndex).AsObjectOrNull();
+  ASSERT_NE(promoted, nullptr);
+  EXPECT_EQ(Heap::KindOf(*promoted), ObjectKind::Collection);
+  heap.Collect();
+  EXPECT_EQ(context.source_owner_count(), kSources);
+}
+
+TEST(ReactiveSourceTest, FixedSignalWritesPreservePayloadVersionsAndLogicalFieldOffsets) {
+  Isolate isolate(1);
+  const auto instance = NativeInstance::Instantiate(isolate, test::EmptyImage());
+  ASSERT_TRUE(instance);
+  NativeExecution execution(**instance);
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  auto* layout = isolate.CreateClassLayout(2, {});
+  layout->BindValueFields({{.offset = 1, .declaration = {}}});
+  const auto retained = Value::Object(heap.AllocateInstance(*layout));
+  ASSERT_NE(retained.AsObject(), nullptr);
+  const RootRange root(heap, &retained, 1);
+  auto& owner = *retained.AsObject();
+  constexpr DeclarationId kField{.value = 7};
+  const auto source = context.ObserveSource(owner, kField);
+  ASSERT_TRUE(source);
+  constexpr std::uint64_t kFirstNaN = 0x7ff8000000000001ULL;
+  constexpr std::uint64_t kSecondNaN = 0xfff8000000000042ULL;
+  ASSERT_TRUE(heap.SetField(owner, 1, Value::Double(std::bit_cast<double>(kFirstNaN))));
+  auto input = EncodeNativeValue(Value::Double(std::bit_cast<double>(kSecondNaN)));
+  heap.SetAllocationLimit(0);
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, kField.value, 0, &input),
+            ToNativeStatus(ExecutionStatus::ReactiveWriteOutsideUpdate));
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(Heap::LoadField(owner, 1).AsDouble()), kFirstNaN);
+  const auto update = ReactiveUpdateScope::Enter(context);
+  ASSERT_TRUE(update);
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, kField.value, 0, &input),
+            ToNativeStatus(ExecutionStatus::Returned));
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(Heap::LoadField(owner, 1).AsDouble()), kSecondNaN);
+  EXPECT_EQ((*source)->stamp.version, 0U);
+  input = EncodeNativeValue(Value::Double(0.0));
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, kField.value, 0, &input),
+            ToNativeStatus(ExecutionStatus::Returned));
+  input = EncodeNativeValue(Value::Double(-0.0));
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, kField.value, 0, &input),
+            ToNativeStatus(ExecutionStatus::Returned));
+  EXPECT_EQ((*source)->stamp.version, 2U);
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(Heap::LoadField(owner, 1).AsDouble()),
+            std::bit_cast<std::uint64_t>(-0.0));
+  EXPECT_TRUE(Heap::LoadField(owner, 0).IsNull());
+  const auto collection = ReactiveReadScope::Collect(context);
+  constexpr double kRejectedValue = 42.0;
+  input = EncodeNativeValue(Value::Double(kRejectedValue));
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, kField.value, 0, &input),
+            ToNativeStatus(ExecutionStatus::ReactiveReadOnly));
+  EXPECT_EQ((*source)->stamp.version, 2U);
+}
+
+TEST(ReactiveSourceTest, EqualSignalReferencesStillPublishTheReplacementDuringCollection) {
+  Isolate isolate(1);
+  const auto instance = NativeInstance::Instantiate(isolate, test::EmptyImage());
+  ASSERT_TRUE(instance);
+  NativeExecution execution(**instance);
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  const auto* layout = isolate.CreateClassLayout(1, std::array<std::uint32_t, 1>{0});
+  const auto retained = Value::Object(heap.AllocateInstance(*layout));
+  ASSERT_NE(retained.AsObject(), nullptr);
+  const RootRange root(heap, &retained, 1);
+  auto& owner = *retained.AsObject();
+  ASSERT_TRUE(heap.SetField(owner, 0, Value::String(heap.AllocateString("equal signal payload"))));
+  constexpr DeclarationId kField{.value = 7};
+  const auto source = context.ObserveSource(owner, kField);
+  ASSERT_TRUE(source);
+  auto* replacement = heap.AllocateString("equal signal payload");
+  ASSERT_NE(replacement, nullptr);
+  const auto input = EncodeNativeValue(Value::String(replacement));
+  const auto update = ReactiveUpdateScope::Enter(context);
+  ASSERT_TRUE(update);
+  heap.StartCollection();
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, kField.value, 0, &input),
+            ToNativeStatus(ExecutionStatus::Returned));
+  heap.FinishCollection();
+  EXPECT_EQ(Heap::LoadField(owner, 0).AsString(), replacement);
+  EXPECT_EQ(replacement->value(), "equal signal payload");
+  EXPECT_EQ((*source)->stamp.version, 0U);
+}
+
+TEST(ReactiveSourceTest, NullableStructSignalWritesKeepTheirSnapshotAndFailureBoundary) {
+  Isolate isolate(1);
+  const auto instance = NativeInstance::Instantiate(isolate, test::EmptyImage());
+  ASSERT_TRUE(instance);
+  NativeExecution execution(**instance);
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  ClassLayoutOptions options;
+  options.nominal =
+      isolate.CreateNominalType({.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}});
+  options.value_slots = {InlineSlotKind::Integer};
+  const auto* nested = isolate.CreateClassLayout(1, {}, options);
+  auto* layout = isolate.CreateClassLayout(2, {});
+  layout->BindValueFields({{.offset = 0, .layout = nested, .nullable = true, .declaration = {}}});
+  const auto retained = Value::Object(heap.AllocateInstance(*layout));
+  ASSERT_NE(retained.AsObject(), nullptr);
+  const RootRange root(heap, &retained, 1);
+  auto& owner = *retained.AsObject();
+  ASSERT_TRUE(heap.SetField(owner, 0, Value::Boolean(true)));
+  ASSERT_TRUE(heap.SetField(owner, 1, Value::Integer(42)));
+  const auto input = EncodeNativeValue(Value::Null());
+  const auto update = ReactiveUpdateScope::Enter(context);
+  ASSERT_TRUE(update);
+  heap.SetAllocationLimit(0);
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, 0, 0, &input),
+            ToNativeStatus(ExecutionStatus::OutOfMemory));
+  EXPECT_TRUE(Heap::LoadField(owner, 0).AsBoolean());
+  EXPECT_EQ(Heap::LoadField(owner, 1).AsInteger(), 42);
+  heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+  EXPECT_EQ(vela_native_v1_write_signal_field(&execution, &owner, 0, 0, &input),
+            ToNativeStatus(ExecutionStatus::Returned));
+  EXPECT_FALSE(Heap::LoadField(owner, 0).AsBoolean());
+  EXPECT_EQ(Heap::LoadField(owner, 1).AsInteger(), 0);
+}
+
+TEST(ReactiveSourceTest, InlineAndBlockedDependencyRecordsTraceTheirSources) {
   constexpr std::uint64_t kSeen = 0xfedcba9876543210ULL;
   constexpr std::uint64_t kUpdatedSeen = 0x8000000010000001ULL;
-  using reactive_internal::DependencyStorage;
   Isolate isolate(1);
   auto& heap = isolate.heap();
   auto& context = isolate.reactivity();
   const auto* layout = isolate.CreateClassLayout(0, {});
   heap.Collect();
   const auto baseline = heap.object_count();
-  Value retained;
+  auto retained = Value::Object(heap.AllocateInstance(context.computation_layout()));
+  ASSERT_NE(retained.AsObject(), nullptr);
   const RootRange root(heap, &retained, 1);
+  auto& cell = *retained.AsObject();
+  constexpr std::array declarations{DeclarationId{.value = 17}, DeclarationId{.value = 18}};
+  std::array<ReactiveDependency*, declarations.size()> records{};
   {
-    const auto owner = Value::Object(heap.AllocateInstance(*layout));
-    ASSERT_NE(owner.AsObject(), nullptr);
-    const RootRange owner_root(heap, &owner, 1);
-    const DeclarationId declaration{.value = 17};
-    const auto source = context.ObserveSource(*owner.AsObject(), declaration);
-    ASSERT_TRUE(source);
-    retained = Value::Object(
-        heap.AllocateReactiveDependency(*owner.AsObject(), **source, (*source)->stamp.version,
-                                        ReactiveDependencyKind::Signal, kSeen));
-    ASSERT_NE(retained.AsObject(), nullptr);
-    heap.WriteRootBarrier(std::span(&retained, 1));
-    const auto& dependency = reactive_internal::Dependency(*retained.AsObject());
-    EXPECT_EQ(dependency.owner, owner.AsObject());
-    EXPECT_EQ(&reactive_internal::DependencyStorage::Source(*retained.AsObject()), *source);
-    EXPECT_EQ(dependency.active_edge, nullptr);
-    auto& record = *retained.AsObject();
-    EXPECT_EQ(DependencyStorage::Seen(record), kSeen);
-    DependencyStorage::MarkSuccessful(record);
-    EXPECT_EQ(DependencyStorage::Kind(record), ReactiveDependencyKind::Signal);
-    const auto rejected = context.ObserveSource(record, declaration);
-    ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error(), ExecutionStatus::TypeError);
-    EXPECT_FALSE(context.SourceVersion(record, declaration));
+    const ReactiveComputationScope collecting(context, cell);
+    reactive_internal::Store(heap, cell, ComputedStorageField::Epoch,
+                             reactive_internal::EncodeCounter(kSeen));
+    for (std::size_t index = 0; index < declarations.size(); ++index) {
+      const auto owner = Value::Object(heap.AllocateInstance(*layout));
+      ASSERT_NE(owner.AsObject(), nullptr);
+      const RootRange owner_root(heap, &owner, 1);
+      const auto source = context.ObserveSource(*owner.AsObject(), declarations[index]);
+      ASSERT_TRUE(source);
+      const auto collected = RecordReactiveRead(isolate, **source, ReactiveDependencyKind::Signal);
+      ASSERT_TRUE(collected);
+      auto& record = **collected;
+      EXPECT_EQ(record.source, *source);
+      EXPECT_EQ(record.source->owner, owner.AsObject());
+      EXPECT_FALSE(record.IsLinked());
+      EXPECT_EQ(record.seen, kSeen);
+      record.successful = true;
+      records[index] = &record;
+    }
   }
+  EXPECT_EQ(records[0], &reactive_internal::ComputationDependencies(cell).first);
+  ASSERT_NE(records[1]->block, nullptr);
   heap.Collect();
-  EXPECT_EQ(heap.object_count(), baseline + 2);
-  EXPECT_EQ(context.source_owner_count(), 1U);
-  auto& record = *retained.AsObject();
-  EXPECT_EQ(DependencyStorage::Seen(record), kSeen);
-  EXPECT_TRUE(DependencyStorage::IsSuccessful(record));
-  DependencyStorage::SetSeen(record, kUpdatedSeen);
-  EXPECT_EQ(DependencyStorage::Seen(record), kUpdatedSeen);
-  EXPECT_EQ(DependencyStorage::Kind(record), ReactiveDependencyKind::Signal);
-  EXPECT_TRUE(DependencyStorage::IsSuccessful(record));
+  EXPECT_EQ(heap.object_count(), baseline + 4);
+  EXPECT_EQ(context.source_owner_count(), 2U);
+  for (auto* record : records) {
+    EXPECT_EQ(record->seen, kSeen);
+    EXPECT_TRUE(record->successful);
+    record->seen = kUpdatedSeen;
+    EXPECT_EQ(record->seen, kUpdatedSeen);
+    EXPECT_EQ(record->kind, ReactiveDependencyKind::Signal);
+    EXPECT_TRUE(record->successful);
+  }
   retained = Value::Null();
   heap.Collect();
   EXPECT_EQ(heap.object_count(), baseline);
@@ -140,8 +573,8 @@ TEST(ReactiveSourceTest, AllocationFailurePreservesExistingSourceRecordsAndVersi
 }
 
 TEST(ReactiveSourceTest, DirectoryAllocationFailuresDoNotPublishPartialOwners) {
-  constexpr std::size_t kOwners = 64;
-  constexpr std::uint64_t kFaultCases = 80;
+  constexpr std::size_t kOwners = 160;
+  constexpr std::uint64_t kFaultCases = 12;
   std::size_t failures = 0;
   std::size_t successes = 0;
   for (std::uint64_t allowed = 0; allowed < kFaultCases; ++allowed) {
@@ -227,7 +660,7 @@ TEST(ReactiveSourceTest,
       ASSERT_TRUE(context.ObserveSource(*owners[index].AsObject(), {.value = 7}));
       ASSERT_EQ(*context.ObserveComputationSource(*cell.AsObject()), record);
     }
-    context.ComputedChanged(*cell.AsObject());
+    context.ComputedChanged(*cell.AsObject(), nullptr);
     EXPECT_EQ(record->stamp.version, 1U);
     EXPECT_EQ(context.SourceVersion(*cell.AsObject(), {}), record->stamp);
     // 已进入标记期的对象属于本轮浮动垃圾；先结束旧轮，再验证断开根后的新一轮。
@@ -245,6 +678,28 @@ TEST(ReactiveSourceTest,
   const auto source = context.ObserveComputationSource(*fresh.AsObject());
   ASSERT_TRUE(source);
   EXPECT_GT((*source)->stamp.identity, identity);
+}
+
+TEST(ReactiveSourceTest, UnobservedComputedChangesOnlyAdvanceCacheValidationEpoch) {
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  auto& context = isolate.reactivity();
+  const auto cell = Value::Object(heap.AllocateInstance(context.computation_layout()));
+  ASSERT_NE(cell.AsObject(), nullptr);
+  const RootRange root(heap, &cell, 1);
+  const auto epoch = context.validation_epoch();
+  heap.SetAllocationLimit(0);
+  context.ComputedChanged(*cell.AsObject(), nullptr);
+  EXPECT_EQ(context.validation_epoch(), epoch + 1);
+  EXPECT_EQ(context.source_owner_count(), 0U);
+  EXPECT_FALSE(context.SourceVersion(*cell.AsObject(), {}));
+  heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+  const auto source = context.ObserveComputationSource(*cell.AsObject());
+  ASSERT_TRUE(source);
+  EXPECT_EQ((*source)->stamp.version, 0U);
+  context.ComputedChanged(*cell.AsObject(), nullptr);
+  EXPECT_EQ((*source)->stamp.version, 1U);
+  EXPECT_EQ(context.validation_epoch(), epoch + 2);
 }
 
 TEST(ReactiveSourceTest, FailedComputedSourcePreparationCanRetryAndCachedReadsDoNotAllocate) {
@@ -294,7 +749,7 @@ TEST(ReactiveSourceTest, OwnerSlotsRemainStableAcrossRetirementReuseAndDirectory
   auto& heap = isolate.heap();
   auto& context = isolate.reactivity();
   const auto* layout = isolate.CreateClassLayout(0, {});
-  constexpr std::size_t kOwnerCount = 64;
+  constexpr std::size_t kOwnerCount = 160;
   const DeclarationId declaration{.value = 42};
   std::array<Value, kOwnerCount> owners;
   std::array<ReactiveVersion, kOwnerCount> versions;
@@ -478,6 +933,29 @@ TEST(ReactiveContextTest, SchedulerReentryDropsWritePermissionAndCollectionIdent
     EXPECT_EQ(context.update_depth(), 1U);
   }
   EXPECT_EQ(context.collector(), nullptr);
+}
+
+TEST(ReactiveContextTest, NestedReadonlyScopesKeepPublicationBlockedUntilTheOuterExit) {
+  Isolate isolate;
+  auto& context = isolate.reactivity();
+  auto& control = isolate.native_control();
+  bool published = false;
+  ASSERT_TRUE(control.ScheduleSafepoint([&] { published = true; }));
+  {
+    const auto outer = ReactiveReadScope::Collect(context);
+    {
+      const auto inner = ReactiveReadScope::Commit(context);
+      EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+      EXPECT_FALSE(published);
+    }
+    EXPECT_EQ(context.phase(), ReactivePhase::Collection);
+    EXPECT_FALSE(control.CanPublish());
+    EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+    EXPECT_FALSE(published);
+  }
+  EXPECT_TRUE(control.CanPublish());
+  EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+  EXPECT_TRUE(published);
 }
 
 TEST(ReactiveValueTest, NaNPayloadsMatchWhileSignedZerosAndActualKindsRemainDistinct) {

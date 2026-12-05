@@ -90,6 +90,52 @@ func make(): () => int {
   EXPECT_TRUE(saw_constant);
 }
 
+TEST(DeclarationTest, CapturesCopyUnassignedCallbacksAndKeepReassignedFunctionsAndStructsShared) {
+  auto parsed = ParseTestSource(R"(
+struct Point { x: int; }
+func copy(reader: () => int): () => int {
+  let stable = reader;
+  return () => stable();
+}
+func share(reader: () => int): () => int {
+  const read = () => reader();
+  reader = () => 42;
+  return read;
+}
+func pointReader(point: Point): () => int {
+  const read = () => point.x;
+  point.x = 42;
+  return read;
+}
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty());
+  const auto checked = TypeChecker().Check(parsed.program);
+  ASSERT_TRUE(checked.Succeeded()) << DiagnosticsText(checked.diagnostics);
+  bool saw_stable = false;
+  bool saw_reader = false;
+  bool saw_point = false;
+  for (const auto& lambda : checked.model.lambdas) {
+    for (const auto& capture : lambda.captures) {
+      if (capture.name == "stable") {
+        saw_stable = true;
+        EXPECT_FALSE(capture.UsesCell());
+        EXPECT_FALSE(checked.model.captured_mutables.contains(capture.binding));
+      } else if (capture.name == "reader") {
+        saw_reader = true;
+        EXPECT_TRUE(capture.UsesCell());
+        EXPECT_TRUE(checked.model.captured_mutables.contains(capture.binding));
+      } else if (capture.name == "point") {
+        saw_point = true;
+        EXPECT_TRUE(capture.UsesCell());
+        EXPECT_TRUE(checked.model.captured_mutables.contains(capture.binding));
+      }
+    }
+  }
+  EXPECT_TRUE(saw_stable);
+  EXPECT_TRUE(saw_reader);
+  EXPECT_TRUE(saw_point);
+}
+
 TEST(DeclarationTest, SignalInitializationFactsDistinguishFirstWritesFromLaterMutation) {
   auto parsed = ParseTestSource(R"(
 class Counter {

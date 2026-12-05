@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
@@ -286,6 +287,8 @@ struct Parameter final {
 
 using ::vela::Reactivity;
 
+[[nodiscard]] std::string_view ReactivityKeyword(Reactivity reactivity);
+
 struct Field final {
   TypeName type;
   std::string name;
@@ -509,6 +512,7 @@ struct Global final {
   std::unique_ptr<Expression> initializer;
   SourceLocation location;
   BindingKind binding = BindingKind::Mutable;
+  Reactivity reactivity = Reactivity::None;
   ExportKind export_kind = ExportKind::Local;
 };
 

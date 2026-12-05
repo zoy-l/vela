@@ -1,5 +1,8 @@
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <ratio>
 #include <sstream>
 #include <string>
@@ -204,6 +207,166 @@ TEST(StandardLibraryTest, MapAllocatesOnlyOneResultArray) {
   ASSERT_TRUE(result.Succeeded());
   // 原始数组、回调闭包和最终结果数组；循环不创建中间数组。
   EXPECT_EQ(heap.object_count(), before + 3);
+}
+
+TEST(StandardLibraryTest, StreamedDoubleReductionsMatchMaterializedFloatingPointResults) {
+  struct Reduction final {
+    std::string_view operation;
+    std::string_view initial;
+  };
+  constexpr std::array reductions{
+      Reduction{.operation = "+", .initial = "-0.0"},
+      Reduction{.operation = "+", .initial = "0.0"},
+      Reduction{.operation = "-", .initial = "10.0"},
+      Reduction{.operation = "-", .initial = "-0.0"},
+      Reduction{.operation = "*", .initial = "-1.0"},
+      Reduction{.operation = "*", .initial = "0.0"},
+      Reduction{.operation = "*", .initial = "1.0"},
+  };
+  for (const auto& reduction : reductions) {
+    for (const auto* values : {
+             "[]",
+             "[-0.0]",
+             "[0.0]",
+             "[-0.0, 0.0]",
+             "[1.0, -1.0, 0.0]",
+             "[1.0e16, 1.0, -1.0e16]",
+             "[1.0e308, 1.0e308, -1.0e308]",
+             "[double.parse('NaN'), 1.0]",
+             "[-double.parse('NaN'), 1.0]",
+             "[double.parse('Infinity'), double.parse('-Infinity')]",
+             "[4.9406564584124654e-324, -4.9406564584124654e-324]",
+         }) {
+      runtime::Isolate isolate(1);
+      std::ostringstream source;
+      source << "const values: double[] = " << values << ";\n"
+             << "export func streamed(): double { return values.map(v => v)"
+             << ".reduce((a, b) => a " << reduction.operation << " b, " << reduction.initial
+             << "); }\n"
+             << "export func materialized(): double { const mapped = values.map(v => v);"
+             << " return mapped.reduce((a, b) => a " << reduction.operation << " b, "
+             << reduction.initial << "); }\nfunc main(): int { return 42; }";
+      SCOPED_TRACE(source.str());
+      const auto compiled = test::CompileSource(source.str(), isolate);
+      ASSERT_TRUE(compiled.Succeeded());
+      const auto streamed = test::Execute(*compiled.instance, "streamed");
+      const auto materialized = test::Execute(*compiled.instance, "materialized");
+      ASSERT_TRUE(streamed.Succeeded() && streamed.value.IsDouble());
+      ASSERT_TRUE(materialized.Succeeded() && materialized.value.IsDouble());
+      const auto actual = streamed.value.AsDouble();
+      const auto expected = materialized.value.AsDouble();
+      if (std::isnan(expected)) {
+        // 普通 LLVM 浮点运算允许选择 NaN 符号及载荷；其他结果保留逐位约束。
+        EXPECT_TRUE(std::isnan(actual));
+      } else {
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(actual), std::bit_cast<std::uint64_t>(expected));
+      }
+    }
+  }
+}
+
+TEST(StandardLibraryTest, StreamedDoubleReductionsKeepMapperOrderAndEmptyInputs) {
+  test::ExpectRunAnswer(R"(
+func main(): int {
+  let order = 0;
+  const source = [1, 2, 3];
+  const sum = source.map((value, index, original) => {
+    if (original[index] != value) { throw Error(message: 'mapper arguments'); }
+    order = order * 10 + value;
+    return value.toDouble();
+  }).reduce((total, value) => total + value, 0.0);
+  if (sum != 6.0 || order != 123) { return -1; }
+  const empty: double[] = [];
+  if (empty.map(value => value).reduce((a, b) => a - b, 4.0) != 4.0) { return -2; }
+  const difference = [1.0, 2.0, 3.0].map(value => value).reduce((a, b) => a - b, 10.0);
+  if (difference != 4.0) { return -3; }
+  const product = [2.0, 3.0, 4.0].map(value => value).reduce((a, b) => a * b, 2.0);
+  return product == 48.0 ? 42 : -4;
+}
+)");
+}
+
+TEST(StandardLibraryTest, StreamedDoubleReductionsKeepMapperFailureAndMutationPrefixes) {
+  test::ExpectRunAnswer(R"(
+func main(): int {
+  let order = 0;
+  let result = 0.0;
+  let failed = false;
+  try {
+    result = [1, 2, 3].map(value => {
+      order = order * 10 + value;
+      if (value == 2) { throw Error(message: 'map failure'); }
+      return value.toDouble();
+    }).reduce((a, b) => a + b, 0.0);
+  } catch (error: Error) { failed = true; }
+  if (!failed || order != 12 || result != 0.0) { return -1; }
+  order = 0;
+  failed = false;
+  const values = [1, 2, 3];
+  try {
+    result = values.map(value => {
+      order = order * 10 + value;
+      if (value == 2) { values.push(4); }
+      return value.toDouble();
+    }).reduce((a, b) => a + b, 0.0);
+  } catch (error: Error) { failed = true; }
+  return failed && order == 12 && result == 0.0 ? 42 : -2;
+}
+)");
+}
+
+TEST(StandardLibraryTest, StreamedDoubleReductionsKeepObservableAndFailingReductionsEager) {
+  test::ExpectRunAnswer(R"(
+let order = 0;
+func initial(): double { order = order * 10 + 9; return 0.0; }
+func main(): int {
+  const first = [1, 2, 3].map(value => {
+    order = order * 10 + value;
+    return value.toDouble();
+  }).reduce((a, b) => a + b, initial());
+  if (first != 6.0 || order != 1239) { return -1; }
+  order = 0;
+  const second = [1, 2, 3].map(value => {
+    order = order * 10 + value;
+    return value.toDouble();
+  }).reduce((a, b) => { order = order * 10 + 9; return a + b; }, 0.0);
+  if (second != 6.0 || order != 123999) { return -2; }
+  order = 0;
+  let failed = false;
+  let quotient = 0.0;
+  try {
+    quotient = [1.0, 0.0, 2.0].map(value => { order++; return value; })
+        .reduce((a, b) => a / b, 1.0);
+  } catch (error: Error) { failed = true; }
+  return failed && order == 3 && quotient == 0.0 ? 42 : -3;
+}
+)");
+}
+
+void CollectMappedReferences(runtime::NativeContext& context) noexcept {
+  context.isolate().heap().Collect();
+}
+
+TEST(StandardLibraryTest, StreamedDoubleReductionsRootMapperReferencesAcrossCollection) {
+  runtime::Isolate isolate(1);
+  ASSERT_TRUE(isolate.RegisterNative(
+      runtime::NativeFunction::Bind<CollectMappedReferences>("collectMapped")));
+  test::ExpectRunAnswer(R"(
+external func collectMapped(): void;
+class Item { value: double; }
+func main(): int {
+  const values = [Item(value: 10.0), Item(value: 20.0), Item(value: 12.0)];
+  let calls = 0;
+  const sum = values.map((value, index, original) => {
+    collectMapped();
+    if (original[index] != value) { throw Error(message: 'mapper identity'); }
+    calls++;
+    return value.value;
+  }).reduce((a, b) => a + b, 0.0);
+  return sum == 42.0 && calls == 3 ? 42 : -1;
+}
+)",
+                        isolate);
 }
 
 TEST(StandardLibraryTest, RejectsImplicitConversionsAndRemovedModuleScheme) {

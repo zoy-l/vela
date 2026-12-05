@@ -28,6 +28,7 @@
 #include "runtime/isolate/external_resources.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/reactivity/dependency_storage.h"
+#include "runtime/reactivity/graph.h"
 #include "runtime/reactivity/list_storage.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
@@ -279,7 +280,9 @@ HeapObject* Heap::AllocateInstance(const ClassLayout& layout,
       layout.callable() != nullptr ? sizeof(HeapObject) : offsetof(HeapObject, type_metadata);
   const auto field_count = layout.field_count();
   const auto field_bytes = FieldStorage::Size(field_count);
-  const auto requested_size = std::max(sizeof(HeapObject), field_offset + field_bytes);
+  const auto computed = layout.storage() == ClassStorage::ReactiveComputation;
+  const auto requested_size = computed ? reactive_internal::ComputationStorageSize()
+                                       : std::max(sizeof(HeapObject), field_offset + field_bytes);
   if (requested_size > std::numeric_limits<std::uint32_t>::max()) {
     return nullptr;
   }
@@ -292,6 +295,9 @@ HeapObject* Heap::AllocateInstance(const ClassLayout& layout,
     std::uninitialized_fill_n(fields.data(), fields.size(), std::byte{0});
     for (std::uint32_t index = 0; index < initial_fields.size(); ++index) {
       FieldStorage::Store(fields, field_count, index, initial_fields.subspan(index).front());
+    }
+    if (computed) {
+      std::construct_at(&reactive_internal::ComputationDependencies(object));
     }
   });
 }
@@ -399,6 +405,9 @@ void Heap::MarkRoots() noexcept {
     const auto& scheduler = isolate_->scheduler();
     scheduler.TraceManagedTimers(*this);
     scheduler.TraceManagedMicrotasks(*this);
+    if (const auto* graph = isolate_->reactivity().graph()) {
+      graph->TraceQueuedRoots(*this);
+    }
   }
   for (auto* frame = native_stack_roots_; frame != nullptr; frame = frame->previous) {
     for (const Value value : std::span(frame->values, frame->count)) {
@@ -487,6 +496,9 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
   }
   switch (object.kind) {
     case ObjectKind::Instance:
+      if (object.layout->storage() == ClassStorage::ReactiveComputation) {
+        TraceReactiveComputation(object);
+      }
       break;
     case ObjectKind::RegExp:
     case ObjectKind::RegExpMatch:
@@ -539,8 +551,8 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
     case ObjectKind::ReactiveList:
       MarkObject(*reactive_internal::List(object).backing);
       return;
-    case ObjectKind::ReactiveDependency:
-      MarkObject(*reactive_internal::Dependency(object).owner);
+    case ObjectKind::ReactiveDependencyBlock:
+      TraceReactiveDependencyBlock(object);
       return;
     default:
       return;

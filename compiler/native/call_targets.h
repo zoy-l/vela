@@ -53,6 +53,7 @@ enum class LeafKind : std::uint8_t { None, Bounded, Guarded, Recursive };
                                          NativeProgramMode mode,
                                          NativeDebugging debugging);
 [[nodiscard]] bool IsNamedBaselineCall(const ir::Function& callee, NativeProgramMode mode);
+[[nodiscard]] bool IsReactiveUpdateWrapper(const ir::Function& function);
 [[nodiscard]] LeafKind PlanNonrecursiveLeaf(const ir::Function& function,
                                             NativeDebugging debugging);
 

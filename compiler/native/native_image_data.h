@@ -17,6 +17,7 @@ namespace vela::compiler::native {
 
 class NativeImageBuilder;
 class NativeImageDecoder;
+struct FieldTargets;
 
 // AOT 和 JIT 共用描述生产者。描述表不依赖 LLVM 常量或机器码批次，所有借用字节
 // 由本对象拥有；JIT 只在发布前填写链接完成的入口，AOT 将同一描述序列化到目标文件。
@@ -44,6 +45,9 @@ class NativeImageData final {
 };
 
 [[nodiscard]] std::shared_ptr<NativeImageData> DescribeNativeImage(const ir::Program& program);
+[[nodiscard]] bool IsForwardedComputedGetter(const ir::Program& program,
+                                             const FieldTargets& fields,
+                                             std::size_t function);
 [[nodiscard]] std::vector<std::byte> EncodeNativeImage(const runtime::NativeImage& image);
 [[nodiscard]] std::expected<std::shared_ptr<NativeImageData>, std::string> DecodeNativeImage(
     std::span<const std::byte> bytes);

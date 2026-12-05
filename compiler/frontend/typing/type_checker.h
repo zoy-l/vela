@@ -715,6 +715,9 @@ class TypeChecker final : private InferenceTypeRelations {
   // 诊断中的类型文本；类型参数显示源码名字，不暴露规范身份。
   [[nodiscard]] std::string TypeNameFor(const Type& type) const;
 
+  Type CheckBindingInitializer(const Expression& expression,
+                               Reactivity reactivity,
+                               const Type* expected);
   void CheckVariableDeclaration(const Statement& statement);
 
   void CheckReturn(const Statement& statement, const Type& return_type);

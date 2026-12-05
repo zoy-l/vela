@@ -71,10 +71,8 @@ TypeChecker::Type TypeChecker::CheckGlobalInitializer(const Global& declaration,
   scopes_.clear();
   lambda_scopes_.clear();
   refinements_.Clear();
-  const auto actual = CheckExpression(*declaration.initializer, expected);
-  if (expected != nullptr) {
-    RecordConversion(*declaration.initializer, *expected, actual);
-  }
+  const auto actual =
+      CheckBindingInitializer(*declaration.initializer, declaration.reactivity, expected);
   scopes_ = std::move(saved_scopes);
   lambda_scopes_ = std::move(saved_lambdas);
   refinements_ = std::move(saved_facts);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <utility>
 
 #include <bit>
 
@@ -25,11 +27,34 @@ enum class NativeSafepointError : std::uint8_t { AlreadyPending, Stopped };
 
 inline constexpr std::uint8_t kNativeStopRequested = 1U << 0U;
 
+// 外部线程只发布 external；本地发布与调试器标志由 Isolate 线程独占。
+// Load 也只在所属线程调用，跨线程动作仍通过原子字和队列锁同步。
+struct NativeSafepointRequests final {
+  std::atomic<std::uint8_t> external{0};
+  // 独立原子读取防止跨轮合并丢失轮询事实；单线程写入只需 load/store，不需要 RMW。
+  std::atomic<std::uint8_t> owner{0};
+
+  void SetOwnerBits(std::uint8_t bits) noexcept {
+    owner.store(static_cast<std::uint8_t>(owner.load(std::memory_order_relaxed) | bits),
+                std::memory_order_relaxed);
+  }
+  void ClearOwnerBits(std::uint8_t bits) noexcept {
+    const auto mask = ~static_cast<std::uint32_t>(bits);
+    owner.store(static_cast<std::uint8_t>(owner.load(std::memory_order_relaxed) & mask),
+                std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint8_t Load(
+      std::memory_order order = std::memory_order_seq_cst) const noexcept {
+    return static_cast<std::uint8_t>(external.load(order) | owner.load(std::memory_order_relaxed));
+  }
+};
+
 // 请求地址随队列固定；借用深度只由 Isolate 线程读写，生成代码与运行时共用这一状态。
 struct NativeControlState final {
   static constexpr auto kUnknownStackLimit = std::numeric_limits<std::uintptr_t>::max();
 
-  const std::atomic<std::uint8_t>* requests = nullptr;
+  const NativeSafepointRequests* requests = nullptr;
   std::uint64_t host_borrows = 0;
   NativeExecution* host_execution = nullptr;
   std::uint64_t initializations = 0;
@@ -44,8 +69,7 @@ inline constexpr std::size_t kNativeControlCacheLineBytes = 64;
 
 // 请求字和热控制字段共处同一缓存行，避免依赖宿主栈帧的物理布局。
 struct alignas(kNativeControlCacheLineBytes) NativeSafepointQueue final {
-  // 各请求来源独占一个位；慢路径用 acquire 消费已发布的数据。
-  std::atomic<std::uint8_t> requests{0};
+  NativeSafepointRequests requests;
   NativeControlState control;
   std::mutex mutex;
   std::deque<absl::AnyInvocable<void()>> actions;
@@ -110,7 +134,7 @@ class NativeControl final {
   }
   [[nodiscard]] bool HasHostBorrow() const noexcept { return queue_->control.host_borrows != 0; }
   [[nodiscard]] bool IsStopRequested() const noexcept {
-    return (queue_->requests.load(std::memory_order_acquire) & kNativeStopRequested) != 0;
+    return (queue_->requests.external.load(std::memory_order_acquire) & kNativeStopRequested) != 0;
   }
   [[nodiscard]] bool HasReadySafepoint() const noexcept;
   [[nodiscard]] bool CanPublish() const noexcept;
@@ -118,14 +142,28 @@ class NativeControl final {
   [[nodiscard]] bool IsProcessingSafepoint() const noexcept { return processing_; }
   // 所属线程提交的一次性动作；宿主重入与初始化结束后在精确保根的安全点执行。
   [[nodiscard]] std::expected<void, NativeSafepointError> ScheduleSafepoint(
-      absl::AnyInvocable<void()> action);
+      absl::AnyInvocable<void()> action) {
+    if (IsStopRequested()) {
+      return std::unexpected(NativeSafepointError::Stopped);
+    }
+    auto& pending = publications_[pending_slot_];
+    if (pending) {
+      return std::unexpected(NativeSafepointError::AlreadyPending);
+    }
+    pending = std::move(action);
+    queue_->requests.SetOwnerBits(kPendingPublication);
+    return {};
+  }
   void CancelSafepoint() noexcept;
   [[nodiscard]] ExecutionStatus ProcessSafepoint(NativeExecution* execution = nullptr);
 
  private:
+  static constexpr std::uint8_t kPendingPublication = 1U << 2U;
   [[nodiscard]] bool CanProcessSafepoint() const noexcept;
   std::shared_ptr<NativeSafepointQueue> queue_;
-  absl::AnyInvocable<void()> pending_;
+  // 正在执行的动作保留在原槽；重入提交只能填入另一槽，下一次安全点才会取走。
+  std::array<absl::AnyInvocable<void()>, 2> publications_;
+  std::uint8_t pending_slot_ = 0;
   bool processing_ = false;
   NativeDebugger* debugger_ = nullptr;
   bool debugging_ = false;

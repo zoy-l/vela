@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 import math
 from pathlib import Path
-import re
 from statistics import mean, median, stdev
 import subprocess
 
@@ -41,6 +39,16 @@ REQUIRED_GROUPS = {
 }
 REQUIRED_GROUPS = {name: tuple(prefixes) for name, prefixes in REQUIRED_GROUPS.items()}
 
+REACTIVITY_COUNTERS = (
+    'allocations_per_batch', 'allocated_bytes_per_batch', 'heap_peak_bytes',
+    'node_evaluations_per_batch', 'user_computed_evaluations_per_batch',
+    'dependency_checks', 'watch_callbacks', 'native_stack_segments', 'active_nodes',
+    'reverse_edges', 'retained_delta_bytes', 'records', 'payload_bytes', 'versions',
+    'live_before_ack_delta', 'allocations', 'allocation_bytes', 'seal_copy_bytes',
+    'logical_insertions', 'logical_removals', 'live_after_ack_delta', 'model_bytes',
+    'commits', 'effects', 'copy_bytes',
+)
+
 
 def list_cases(executable: Path, pattern: str) -> list[str]:
     names = subprocess.run([str(executable), '--benchmark_list_tests=true', '--benchmark_filter=' + pattern],
@@ -69,19 +77,24 @@ def production_coverage(records: list[dict], registered: list[str]) -> list[dict
 
 def existing_catalog(output: Path) -> dict:
     native = output / executable_name('vela_aot_benchmarks')
-    reflection = output / executable_name('vela_benchmarks')
+    runtime = output / executable_name('vela_benchmarks')
     definitions = [
         ('aot', native, r'^aot/(cpp|native)/'),
         ('native_free', native, r'^native/(cpp|aot)/'),
         ('native_class', native, r'^native_class/(aot|cpp_pointer|cpp_adapter)/'),
-        ('reflection', reflection, r'^reflection/(cpp|aot)/'),
+        ('reflection', runtime, r'^reflection/(cpp|aot)/'),
         ('callbacks', native, r'^interop/(cpp|aot)/saved_callback/'),
+        ('reactivity', runtime, r'^reactivity/'),
     ]
     groups = {}
     for label, executable, pattern in definitions:
         names = list_cases(executable, pattern)
+        if label == 'reactivity':
+            groups[label] = dict(executable=str(executable), pattern=pattern, cases=names, pairs={},
+                unpaired_controls=names, timing_unit='ns per benchmark iteration',
+                scope='reactive JIT and shared-runtime controls; no independent C++ reference')
+            continue
         pairs = {}
-        unpaired = []
         for name in names:
             parts = name.split('/')
             mode = parts[1]
@@ -113,7 +126,7 @@ def inventory(output: Path) -> dict:
     existing = existing_catalog(output)
     return dict(production_pairs=len(records), production=production_coverage(records, registered),
                 existing={label: {key: value for key, value in group.items() if key != 'executable'} for label, group in existing.items()},
-                note='Paired workloads, ABI references, qualified references and unpaired controls retain distinct contracts; JIT cases are excluded')
+                note='Paired workloads, ABI references, qualified references and reactive JIT/shared-runtime controls retain distinct contracts')
 
 
 def render_inventory(catalog: dict) -> str:
@@ -125,6 +138,57 @@ def render_inventory(catalog: dict) -> str:
         lines.append(f"| {label} | {len(group['pairs'])} | {len(group['unpaired_controls'])} | {group['scope']} |")
     lines += ['', catalog['note']]
     return '\n'.join(lines) + '\n'
+
+
+def aggregate_existing_group(document: dict, label: str, group: dict, repetitions: int) -> dict:
+    names = group['cases']
+    unit = group['timing_unit']
+    rows = iteration_rows(document, names, repetitions)
+    if label == 'aot':
+        aot_comparison_report(document, names, repetitions)
+    elif label == 'native_class':
+        aggregate_native_class_results(document, names, repetitions)
+    elif label == 'reflection':
+        aggregate_reflection_results(document, names, repetitions)
+    cases = {}
+    for name, entries in rows.items():
+        values = []
+        for row in entries:
+            if 'result' in row:
+                checked_result(name, row)
+            divisor = row['calls_per_iteration'] if label in ('native_free', 'native_class') else row['operations'] if label == 'reflection' else 1
+            if not math.isfinite(divisor) or divisor <= 0:
+                raise ValueError(f'{name}: invalid batch count')
+            values.append(row['real_time'] * MICROSECONDS[row['time_unit']] * 1000 / divisor)
+        record = dict(suite=label, unit=unit, median_ns=median(values),
+            min_ns=min(values), max_ns=max(values), wall_cv=stdev(values) / mean(values) if len(values) > 1 else 0,
+            samples=repetitions, correctness='in-benchmark checks; exported checksum also checked when present')
+        if label == 'reactivity':
+            fields = [field for field in REACTIVITY_COUNTERS if field in entries[0]]
+            for row in entries:
+                for field in fields:
+                    if not math.isfinite(row[field]):
+                        raise ValueError(f'{name}: invalid {field}')
+            record['counters'] = {field: median(row[field] for row in entries) for field in fields}
+        cases[name] = record
+    pair_records = []
+    for workload, pair in sorted(group['pairs'].items()):
+        backends = {backend: dict(case=name, median_ns=cases[name]['median_ns'],
+            wall_cv=cases[name]['wall_cv']) for backend, name in pair.items()}
+        cpp, aot = pair['cpp'], pair['aot']
+        for left, right in zip(rows[cpp], rows[aot]):
+            if 'result' in left and 'result' in right and checked_result(cpp, left) != checked_result(aot, right):
+                raise ValueError(f'{workload}: existing paired checksums differ')
+        scope = 'shared-runtime control' if label == 'aot' and workload.startswith('asyncWork/') else group['scope']
+        pair_records.append(dict(workload=label + '/' + workload, backends=backends,
+            unit=unit, scope=scope, ratios_to_cpp=dict(aot=backends['aot']['median_ns'] / backends['cpp']['median_ns'])))
+        if label == 'aot' and workload.startswith('representative/'):
+            notes = NATIVE_BASELINES.get(workload.split('/')[1])
+            if notes:
+                pair_records[-1]['contract_notes'] = notes
+    unpaired = group['unpaired_controls']
+    measured = dict(pairs=pair_records, unpaired_controls=unpaired, all_expected_cases_passed=True)
+    return dict(cases=cases, group=measured)
 
 
 def collect_existing(output: Path, directory: Path, repetitions: int, minimum_time: str) -> dict:
@@ -139,48 +203,17 @@ def collect_existing(output: Path, directory: Path, repetitions: int, minimum_ti
         if process.returncode:
             raise RuntimeError(f'{label}: {process.stderr}')
         document = json.loads(target.read_text(encoding='utf-8'))
-        rows = iteration_rows(document, group['cases'], repetitions)
-        if label == 'aot':
-            aot_comparison_report(document, group['cases'], repetitions)
-        elif label == 'native_class':
-            aggregate_native_class_results(document, group['cases'], repetitions)
-        elif label == 'reflection':
-            aggregate_reflection_results(document, group['cases'], repetitions)
-        for name, entries in rows.items():
-            values = []
-            for row in entries:
-                if 'result' in row:
-                    checked_result(name, row)
-                divisor = row['calls_per_iteration'] if label in ('native_free', 'native_class') else row['operations'] if label == 'reflection' else 1
-                if not math.isfinite(divisor) or divisor <= 0:
-                    raise ValueError(f'{name}: invalid batch count')
-                values.append(row['real_time'] * MICROSECONDS[row['time_unit']] * 1000 / divisor)
-            summary['cases'][name] = dict(suite=label, unit=group['timing_unit'], median_ns=median(values),
-                min_ns=min(values), max_ns=max(values), wall_cv=stdev(values) / mean(values) if len(values) > 1 else 0,
-                samples=repetitions, correctness='in-benchmark checks; exported checksum also checked when present')
-        pair_records = []
-        for workload, pair in sorted(group['pairs'].items()):
-            backends = {backend: dict(case=name, median_ns=summary['cases'][name]['median_ns'],
-                wall_cv=summary['cases'][name]['wall_cv']) for backend, name in pair.items()}
-            cpp, aot = pair['cpp'], pair['aot']
-            for left, right in zip(rows[cpp], rows[aot]):
-                if 'result' in left and 'result' in right and checked_result(cpp, left) != checked_result(aot, right):
-                    raise ValueError(f'{workload}: existing paired checksums differ')
-            scope = 'shared-runtime control' if label == 'aot' and workload.startswith('asyncWork/') else group['scope']
-            pair_records.append(dict(workload=label + '/' + workload, backends=backends,
-                unit=group['timing_unit'], scope=scope, ratios_to_cpp=dict(aot=backends['aot']['median_ns'] / backends['cpp']['median_ns'])))
-            if label == 'aot' and workload.startswith('representative/'):
-                notes = NATIVE_BASELINES.get(workload.split('/')[1])
-                if notes:
-                    pair_records[-1]['contract_notes'] = notes
-        summary['groups'][label] = dict(pairs=pair_records, unpaired_controls=group['unpaired_controls'],
-            raw_samples=str(target), command=command, all_expected_cases_passed=True)
-        print(f'Existing suite: {label}, {len(pair_records)} pairs, {len(rows)} checked cases', flush=True)
+        measured = aggregate_existing_group(document, label, group, repetitions)
+        summary['cases'].update(measured['cases'])
+        record = measured['group']
+        record.update(raw_samples=str(target), command=command)
+        summary['groups'][label] = record
+        print(f"Existing suite: {label}, {len(record['pairs'])} pairs, {len(measured['cases'])} checked cases", flush=True)
     return summary
 
 
-def render_existing(summary: dict) -> str:
-    lines = ['# Existing AOT / C++ suites', '',
+def render_existing(summary: dict, cases: dict) -> str:
+    lines = ['# Existing workload suites and controls', '',
         'Existing timing units remain unchanged. These suites have no new owned-allocation or tail profile; no absent metric is represented as zero.', '',
         '| Group / workload | Unit | C++ ns | AOT ns | AOT/C++ | CV C++ / AOT |',
         '| --- | --- | ---: | ---: | ---: | --- |']
@@ -189,4 +222,11 @@ def render_existing(summary: dict) -> str:
             cpp, aot = (pair['backends'][backend] for backend in ('cpp', 'aot'))
             lines.append(f"| {pair['workload']} | {pair['unit']} | {cpp['median_ns']:.2f} | {aot['median_ns']:.2f} | {pair['ratios_to_cpp']['aot']:.2f} | {cpp['wall_cv']:.1%} / {aot['wall_cv']:.1%} |")
         lines += ['', f"{label}: {len(group['unpaired_controls'])} unpaired/alternative controls retained separately; no fabricated C++ ratio.", '']
+    lines += ['| Unpaired / alternative control | Unit | Median ns | CV |',
+              '| --- | --- | ---: | ---: |']
+    for group in summary['groups'].values():
+        for name in group['unpaired_controls']:
+            record = cases[name]
+            lines.append(f"| {name} | {record['unit']} | {record['median_ns']:.2f} | {record['wall_cv']:.1%} |")
+    lines += ['', 'Reactive lifecycle and allocation counters retain their original names and scopes in JSON.', '']
     return '\n'.join(lines) + '\n'

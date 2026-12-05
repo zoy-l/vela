@@ -55,8 +55,6 @@ constexpr auto kDeclarations = std::to_array<StandardDeclaration>({
   #computation: dynamic = null;
   #callback: dynamic = null;
   #baseline: dynamic = null;
-  #candidate: dynamic = null;
-  #failure: dynamic = null;
   #constructor() {}
   dispose(): void;
 }

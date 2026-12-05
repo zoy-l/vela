@@ -128,6 +128,22 @@ class ProductionReportTest(unittest.TestCase):
         self.assertNotIn('latency', summary['cases']['cpp'])
         self.assertIn('native/example', render(summary))
 
+    def test_reactive_controls_are_visible_without_changing_cpp_ratio_summaries(self):
+        selected, throughput, profiles = fixture()
+        summary = summarize(throughput, selected, profiles, 1)
+        original_ratios = copy.deepcopy(summary['ratio_summary'])
+        name = 'reactivity/jit/signal_batch/real_time'
+        record = dict(suite='reactivity', unit='ns per benchmark iteration', median_ns=100,
+                      wall_cv=0, counters={'watch_callbacks': 1})
+        existing = dict(cases={name: record}, groups={'reactivity': dict(
+            pairs=[], unpaired_controls=[name])})
+        attach_existing(summary, existing)
+        self.assertEqual(summary['cases'][name], record)
+        self.assertEqual(summary['ratio_summary']['complete_workloads'],
+                         original_ratios['complete_workloads'])
+        self.assertNotIn('ratios_to_cpp', summary['cases'][name])
+        self.assertIn(name, render(summary))
+
     def test_registry_semantics_and_utf8_byte_offset(self):
         containers = {case['name']: case for case in container_cases()}
         self.assertEqual(containers['containers/map/NaN_zero']['expected'], 28)

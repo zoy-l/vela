@@ -225,13 +225,14 @@ std::expected<void, NativePublicationError> NativeDispatchSnapshot::PrepareGloba
         const auto previous_flags = previous_image->global_flags.values()[existing->second.index];
         const auto& previous = previous_image->function(old_index);
         const auto& candidate = description.function(initializers[index]);
-        constexpr auto kBindingFlags = static_cast<std::uint32_t>(GlobalFlag::Constant);
+        constexpr auto kBindingFlags =
+            static_cast<std::uint32_t>(GlobalFlag::Constant) | kReactiveGlobalFlags;
         if ((previous_flags & kBindingFlags) != (global_flags[index] & kBindingFlags) ||
             !IsSameNativeType(*previous_image, previous_image->types.values()[previous.result_type],
                               description, description.types.values()[candidate.result_type])) {
           return std::unexpected(NativePublicationError{
               .status = NativePublicationStatus::RequiresReload,
-              .message = "global slot type or mutability changed; Reload is required",
+              .message = "global slot type, mutability or reactivity changed; Reload is required",
               .declaration = identity,
           });
         }
@@ -709,9 +710,10 @@ std::expected<Value, ExecutionStatus> NativeDispatch::LoadGlobal(NativeExecution
   const NativeInitializationScope initialization(isolate_->native_control());
   auto instance = NativeInstance::Borrow(*current_->state.AsObject());
   const NativeInstanceScope scope(execution, instance);
-  const auto initializer = instance.image().function(entry.initializer).entry;
+  const auto& image = instance.image();
+  const auto initializer = image.function(entry.initializer).entry;
   return internal::InitializeNativeGlobal(execution, initializer, *slot.storage.AsObject(), 0,
-                                          slot.state);
+                                          slot.state, image.global_flags.values()[entry.index]);
 }
 
 std::expected<void, ExecutionStatus> NativeDispatch::StoreGlobal(

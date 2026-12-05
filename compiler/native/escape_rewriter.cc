@@ -44,6 +44,7 @@ class ScalarRewriter final {
         program_(&program),
         live_(live),
         original_(std::move(function_->instructions)),
+        origins_(std::exchange(plan.origins, {})),
         targets_(original_.size() + 1) {
     if (program_->native_mode == NativeProgramMode::Reloadable) {
       plan_->checkpoints.resize(original_.size());
@@ -170,7 +171,7 @@ class ScalarRewriter final {
     auto& code = function_->instructions;
     const auto position = code.size();
     code.push_back(std::move(instruction));
-    plan_->origins.push_back(position_);
+    plan_->origins.push_back(origins_.empty() ? position_ : origins_[position_]);
     plan_->borrowed_calls.emplace_back(std::nullopt);
     return position;
   }
@@ -300,7 +301,7 @@ class ScalarRewriter final {
                            const State& values) {
     auto& site = plan_->allocations.at(receiver.allocation);
     site.stack_record = true;
-    BorrowedCall record{.fields = {}};
+    BorrowedCall record{.fields = {}, .update_callback = receiver.update_callback};
     const auto& capture_cells = receiver.layout->capture_cells;
     for (std::size_t field = 0; field < site.fields.size(); ++field) {
       auto storage = site.fields[field];
@@ -332,7 +333,7 @@ class ScalarRewriter final {
                           std::optional<std::size_t> allocation,
                           const State& values) {
     const auto left = ScalarObject(*plan_, values.at(instruction.lhs));
-    if (const auto receiver = BorrowedReceiver(*plan_, instruction, values)) {
+    if (const auto receiver = BorrowedReceiver(*plan_, *program_, instruction, values)) {
       RewriteBorrowedCall(instruction, *receiver, values);
       return;
     }
@@ -399,6 +400,7 @@ class ScalarRewriter final {
   const ir::Program* program_;
   std::span<const std::vector<ir::RegisterId>> live_;
   std::vector<ir::Instruction> original_;
+  std::vector<std::size_t> origins_;
   std::vector<std::size_t> targets_;
   std::vector<std::pair<std::size_t, std::size_t>> branches_;
   std::size_t position_ = 0;

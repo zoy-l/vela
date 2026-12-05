@@ -21,6 +21,8 @@ namespace {
 
 TEST(ParserTest, ReactiveDeclarationsKeepTheirStorageAndDeferredBodiesWhenCloned) {
   const auto parsed = ParseSource(R"(
+export signal sharedCount: int = 0;
+export computed sharedTotal = sharedCount + 1;
 class Counter {
   signal #count: int = 1;
   computed twice = this.#count * 2;
@@ -34,6 +36,17 @@ func main(): void {
 )");
   ASSERT_TRUE(parsed.diagnostics.empty());
   const auto copy = CloneProgram(parsed.program, SourceLocation{});
+  ASSERT_EQ(copy.globals.size(), 2U);
+  const auto& signal = copy.globals[0];
+  EXPECT_EQ(signal.reactivity, Reactivity::Signal);
+  EXPECT_EQ(signal.binding, BindingKind::Mutable);
+  EXPECT_EQ(signal.export_kind, ExportKind::Exported);
+  const auto& computed = copy.globals[1];
+  EXPECT_EQ(computed.reactivity, Reactivity::Computed);
+  EXPECT_EQ(computed.binding, BindingKind::Constant);
+  EXPECT_EQ(computed.export_kind, ExportKind::Exported);
+  ASSERT_NE(computed.initializer, nullptr);
+  EXPECT_EQ(computed.initializer->kind, Expression::Kind::Lambda);
   const auto& fields = copy.classes.front().fields;
   ASSERT_EQ(fields.size(), 3U);
   EXPECT_EQ(fields[0].reactivity, Reactivity::Signal);
@@ -67,8 +80,6 @@ func main(): void { const computed = signal(1); print(computed); }
 
 TEST(ParserTest, ReactiveDeclarationsRejectUnsupportedScopesAndStorageCombinations) {
   for (const auto* const source : {
-           "signal value = 1;",
-           "computed value = 1;",
            "struct S { signal value: int = 1; }",
            "class C { static signal value: int = 1; }",
            "class C { signal static value: int = 1; }",

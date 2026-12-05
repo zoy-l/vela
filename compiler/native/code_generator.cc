@@ -30,6 +30,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Metadata.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -87,6 +88,7 @@
 #include "compiler/native/runtime_helper_inliner.h"
 #include "compiler/native/struct_values.h"
 #include "compiler/native/target_version_emitter.h"
+#include "compiler/native/transient_computed.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
@@ -504,9 +506,13 @@ bool CanUseScalarCaptureLeaf(const ir::Function& function, NativeDebugging debug
     if (instruction.opcode == Opcode::GetField) {
       const auto& result = function.value_types[instruction.dst];
       const auto& receiver = function.value_types[instruction.lhs];
-      const auto capture = instruction.lhs == 0 && (IsCaptureCell(result) || IsScalar(result));
+      const auto capture = instruction.lhs == 0 &&
+                           (IsScalar(result) || (IsReferenceKind(result.kind) &&
+                                                  result.value_layout == nullptr));
       const auto cell = IsCaptureCell(receiver) && instruction.index == 0 && IsScalar(result);
-      return !instruction.field_declaration && (capture || cell);
+      const auto scalar_field = receiver.kind == Kind::Class && receiver.value_layout == nullptr &&
+                                IsScalar(result);
+      return !instruction.field_declaration && (capture || cell || scalar_field);
     }
     if (instruction.opcode == Opcode::SetField) {
       return !instruction.field_declaration && instruction.index == 0 &&
@@ -542,7 +548,7 @@ bool CanUseBorrowedLeaf(const EscapePlan& plan, NativeDebugging debugging) {
     // 借用字段是调用者的位置；叶调用期间只允许标量写入，保持调用者的引用根有效。
     if (instruction.opcode == Opcode::Move &&
         plan.borrowed_field_slots.at(instruction.dst).has_value() &&
-        ManagedSlotCount(function.value_types[instruction.dst]) != 0) {
+        ManagedSlotCount(function.value_types[instruction.lhs]) != 0) {
       return false;
     }
     return !HasLeafEffects(function, instruction);
@@ -1042,6 +1048,10 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
         .nullary_entry = nullary,
         .reflection_entry = reflection,
         .resume = resume,
+        .can_inline_forwarded_computed_read =
+            IsClosedLinkedProgram(program.native_mode, placement) &&
+            debugging == NativeDebugging::Safepoints &&
+            ir::IsNullaryDoubleParameterForwarder(function),
         .math_intrinsic = FindMathIntrinsic(function, program.layouts),
         .inline_scalar = operand,
     };
@@ -1192,8 +1202,9 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
   if (range_root) {
     emission_entries = declarations.specialized;
   }
-  const auto analysis = PlanFunctionAnalysis(program, index, debugging, emission_tier, escape,
-                                             global_access.readonly_slots, declarations.borrowable);
+  const auto analysis =
+      PlanFunctionAnalysis(program, field_targets, index, debugging, emission_tier, escape,
+                           global_access.readonly_slots, declarations.borrowable, placement);
   auto emitted = EmitFunction(module, program, calls, field_targets, root_access, global_access,
                               image, index, analysis, emission_entries, body_dependencies,
                               debugging, placement, emission_tier);
@@ -1222,8 +1233,8 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
   }
   if (target.baseline_body != nullptr) {
     const auto optimized_analysis =
-        PlanFunctionAnalysis(program, index, debugging, NativeCodeTier::Optimized, escape,
-                             global_access.readonly_slots, {});
+        PlanFunctionAnalysis(program, field_targets, index, debugging, NativeCodeTier::Optimized,
+                             escape, global_access.readonly_slots, {}, placement);
     auto optimized_metrics =
         EmitFunction(module, program, calls, field_targets, generic_access, global_access, image,
                      index, optimized_analysis, optimized, body_dependencies, debugging, placement,
@@ -1344,23 +1355,42 @@ std::vector<std::uint8_t> ReflectedFunctions(const ir::Program& program,
   return functions;
 }
 
-void EmitClosedNullaryDispatch(llvm::Module& module, std::span<const GeneratedFunction> functions) {
+void EmitClosedNullaryDispatch(llvm::Module& module,
+                               const ir::Program& program,
+                               std::span<const GeneratedFunction> functions,
+                               std::span<const std::uint8_t> reflected) {
+  std::vector<std::uint8_t> callable(reflected.begin(), reflected.end());
+  for (const auto& type : program.classes) {
+    if (const auto target = type.callable; target && target->mode != CallableMode::VirtualMethod) {
+      callable[target->function] = 1;
+    }
+    for (const auto target : type.dispatch_targets) {
+      if (target != kInvalidFunctionTarget) {
+        callable[target] = 1;
+      }
+    }
+  }
   auto& context = module.getContext();
   auto* pointer = llvm::PointerType::getUnqual(context);
   auto* type = llvm::FunctionType::get(NativeWideResultType(module),
                                        {pointer, pointer, llvm::Type::getInt32Ty(context)}, false);
   auto* dispatch = llvm::Function::Create(type, llvm::GlobalValue::InternalLinkage,
                                           kClosedNullaryDispatchSymbol, module);
-  // 表大小参与普通 LLVM 内联成本；大型映像不强制把完整分派表复制到每个调用点。
-  dispatch->addFnAttr(llvm::Attribute::InlineHint);
+  std::size_t instructions = 0;
+  bool small = true;
   Builder builder(llvm::BasicBlock::Create(context, "entry", dispatch));
   auto* invalid = llvm::BasicBlock::Create(context, "invalid", dispatch);
   auto* selected = builder.CreateSwitch(dispatch->getArg(2), invalid);
   for (std::size_t index = 0; index < functions.size(); ++index) {
     auto* entry = functions[index].nullary_entry;
-    if (entry == nullptr) {
+    // 只有实际 callable 布局、虚调用或反射能产生函数值；宿主导出本身不使函数可间接调用。
+    // 避免 setup/全局初始化等大型无参主体挤入每个零参闭包共享的分派表。
+    if (entry == nullptr || callable[index] == 0) {
       continue;
     }
+    const auto& source = program.functions[index];
+    instructions += source.instructions.size();
+    small = small && CanInlineSmallFunction(source);
     auto* target = llvm::BasicBlock::Create(context, "target", dispatch);
     selected->addCase(builder.getInt32(static_cast<std::uint32_t>(index)), target);
     builder.SetInsertPoint(target);
@@ -1372,12 +1402,49 @@ void EmitClosedNullaryDispatch(llvm::Module& module, std::span<const GeneratedFu
   builder.CreateRet(EncodeNullaryResult(builder,
                                         llvm::Constant::getNullValue(NativeRecordType(context)),
                                         Status(builder, ExecutionStatus::TypeError)));
+  // 与普通短函数共用源 IR 预算；包装中的冷错误和安全点分支不应挡住小型闭包分派。
+  // 大型候选集仍交给 LLVM 成本模型，避免复制整张表。
+  dispatch->addFnAttr(small && instructions <= kMaximumInlineInstructions
+                          ? llvm::Attribute::AlwaysInline
+                          : llvm::Attribute::InlineHint);
+}
+
+void BindComputedReaders(const ir::Program& program,
+                         const FieldTargets& fields,
+                         const runtime::NativeImage& image,
+                         FunctionDeclarations& declarations) {
+  const auto functions = image.functions.values();
+  bool has_computed_readers = false;
+  for (std::size_t index = 0; index < functions.size(); ++index) {
+    const auto* read = functions[index].reactive_read;
+    if (read == nullptr || read->kind != runtime::NativeReactiveRead::Kind::ComputedField) {
+      continue;
+    }
+    const auto& function = program.functions[index];
+    if (function.return_type.kind != frontend::TypeDescriptor::Kind::Double ||
+        function.return_type.nullable) {
+      continue;
+    }
+    const auto* owner = fields.FindClass(function.value_types[function.instructions.front().dst]);
+    if (owner != nullptr && owner->kind == ir::Class::Kind::Instance && !owner->callable) {
+      declarations.baseline[index].computed_reader_slot = read->slot;
+      declarations.optimized[index].computed_reader_slot = read->slot;
+      has_computed_readers = true;
+    }
+  }
+  // 在同一描述绑定边界收齐程序级事实，所有调用点和入口变体直接消费完整资格。
+  for (auto* generated : {&declarations.baseline, &declarations.optimized}) {
+    for (auto& function : *generated) {
+      function.can_inline_forwarded_computed_read &= has_computed_readers;
+    }
+  }
 }
 
 std::expected<llvm::Constant*, std::string> EmitModuleImage(
     NativeModule& output,
     const ir::Program& program,
     const FunctionDeclarations& declarations,
+    std::shared_ptr<NativeImageData> description,
     const std::string& module_name,
     NativeDebugging debugging,
     NativeCodeTier tier) {
@@ -1392,9 +1459,10 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
   std::vector<llvm::Function*> callbacks;
   std::vector<llvm::Constant*> awaited;
   const auto count = generated.size();
+  const auto reflected = ReflectedFunctions(program, placement);
   if (output.optimization == NativeOptimization::Release &&
       IsClosedLinkedProgram(program.native_mode, placement)) {
-    EmitClosedNullaryDispatch(module, generated);
+    EmitClosedNullaryDispatch(module, program, generated, reflected);
   }
   entries.reserve(count);
   nullary_entries.reserve(count);
@@ -1402,7 +1470,6 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
   host_entries.reserve(count);
   callbacks.reserve(count);
   awaited.reserve(count);
-  const auto reflected = ReflectedFunctions(program, placement);
   for (std::size_t index = 0; index < count; ++index) {
     const auto& function = generated[index];
     entries.push_back(function.entry);
@@ -1414,7 +1481,6 @@ std::expected<llvm::Constant*, std::string> EmitModuleImage(
     callbacks.push_back(function.integer_callback);
     awaited.push_back(function.has_linear_async_plan ? function.folded_async_plan : nullptr);
   }
-  auto description = DescribeNativeImage(program);
   RequireReflectionReceiverLayouts(program, optimized, debugging, tier, *description);
   for (std::size_t index = 0; index < generated.size(); ++index) {
     if (const auto operand = generated[index].inline_scalar) {
@@ -1610,6 +1676,83 @@ static ArrayAnalysisMode SelectArrayAnalysisMode(NativeProgramMode mode,
                                                   : ArrayAnalysisMode::FixedStorage;
 }
 
+static void PrepareTransientComputedVariant(EscapePlan& plan, std::uint32_t callback) {
+  if (callback != kInvalidFunctionTarget) {
+    plan.transient_computed_callback = callback;
+  }
+  for (auto& instruction : plan.function.Rewrite().instructions) {
+    if (instruction.opcode != Opcode::Return && instruction.opcode != Opcode::CallIndirect) {
+      instruction = {
+          .opcode = Opcode::LoadNull,
+          .dst = instruction.dst,
+          .location = instruction.location,
+      };
+    }
+  }
+}
+
+static std::expected<void, std::string> EmitBorrowedVariants(
+    llvm::Module& module,
+    const ir::Program& program,
+    const NativeCallPlan& calls,
+    const FieldTargets& fields,
+    std::span<const ArrayAccessFacts> arrays,
+    const GlobalAccessFacts& globals,
+    llvm::Constant* image,
+    std::span<const GeneratedFunction> generated,
+    NativeDebugging debugging,
+    NativeCodePlacement placement) {
+  std::vector<GeneratedFunction> entries;
+  // update 变体发射时可以产生 transient 变体，第二轮读取新发布的元数据。
+  for (const auto key : {kBorrowedUpdateTargetMetadata, kTransientComputedTargetMetadata}) {
+    std::vector<llvm::Function*> variants;
+    for (auto& function : module) {
+      if (function.getMetadata(key) != nullptr) {
+        variants.push_back(&function);
+      }
+    }
+    if (variants.empty()) {
+      continue;
+    }
+    if (entries.empty()) {
+      entries.assign(generated.begin(), generated.end());
+    }
+    const bool update = key == kBorrowedUpdateTargetMetadata;
+    for (auto* variant : variants) {
+      const auto* metadata = variant->getMetadata(key);
+      const auto index = static_cast<std::uint32_t>(
+          llvm::mdconst::extract<llvm::ConstantInt>(metadata->getOperand(0))->getZExtValue());
+      const auto callback = static_cast<std::uint32_t>(
+          llvm::mdconst::extract<llvm::ConstantInt>(metadata->getOperand(1))->getZExtValue());
+      EscapePlan plan(program.functions[index]);
+      if (update) {
+        plan.update_callback = callback;
+      } else {
+        PrepareTransientComputedVariant(plan, callback);
+      }
+      const auto registers = plan.function.get().register_count;
+      plan.borrowed_field_slots.resize(registers);
+      plan.mutable_borrowed_field_slots.resize(registers);
+      plan.ResetOrigins();
+      const auto original = entries[index];
+      entries[index].borrowed = variant;
+      entries[index].borrowed_leaf = nullptr;
+      variant->setLinkage(llvm::GlobalValue::InternalLinkage);
+      variant->setMetadata(key, nullptr);
+      variant->addFnAttr(llvm::Attribute::InlineHint);
+      const auto array_access = update ? arrays[index].emission() : ArrayEmissionFacts{};
+      const auto emitted =
+          EmitBorrowedFunction(module, program, calls, fields, array_access, globals, image, index,
+                               plan, entries, debugging, placement);
+      if (!emitted) {
+        return std::unexpected(emitted.error());
+      }
+      entries[index] = original;
+    }
+  }
+  return {};
+}
+
 std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& program,
                                                             const NativeCallPlan& calls,
                                                             const FieldTargets& field_targets,
@@ -1643,10 +1786,12 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   // 在逃逸改写前分析一次规范程序，同一调用域的所有入口共享不可变事实。
   const auto array_access = AnalyzeArrayAccess(program, array_mode);
   const auto& closed_access = array_access.closed;
+  auto description = DescribeNativeImage(program);
   HostEntryPlan host_plan{.needed = {}, .globals = {}};
   if (IsClosedLinkedProgram(program.native_mode, placement) &&
       debugging == NativeDebugging::Safepoints) {
     host_plan = DeclareHostEntries(module, program, *declarations);
+    BindComputedReaders(program, field_targets, *description->image(), *declarations);
   }
   DeclareRangeSpecializations(module, program, closed_access, *declarations);
   const auto fold_async = optimization == NativeOptimization::Release &&
@@ -1658,8 +1803,8 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   }
   const auto& generated = declarations->baseline;
   const auto& optimized = declarations->optimized;
-  const auto emitted_image =
-      EmitModuleImage(output, program, *declarations, module_name, debugging, tier);
+  const auto emitted_image = EmitModuleImage(output, program, *declarations, std::move(description),
+                                             module_name, debugging, tier);
   if (!emitted_image) {
     return diagnostic(emitted_image.error());
   }
@@ -1687,6 +1832,12 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
     // 恢复布局由只读描述共享；优化 JIT 与封闭代码采用相同的有界展开预算，
     // 各逻辑帧仍保留独立的恢复位置和活跃值，不展开基线动态分派。
     PlanRecursiveExpansion(output, program, index, *emitted, *declarations, placement, tier);
+  }
+  if (const auto variants =
+          EmitBorrowedVariants(module, program, calls, field_targets, array_access.generic,
+                               global_access, image, generated, debugging, placement);
+      !variants) {
+    return diagnostic(variants.error());
   }
   output.function_metrics = std::move(metrics);
   if (fold_async) {

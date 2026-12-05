@@ -71,8 +71,28 @@ bool FunctionEmitter::IsLeafCall(std::optional<CallableTarget> target,
   return entry == CallEntry::Leaf || entry == CallEntry::BorrowedLeaf;
 }
 
+bool FunctionEmitter::CanInlineReactiveRead(const ir::Instruction& instruction) const {
+  if (program_.native_mode != NativeProgramMode::Closed) {
+    return false;
+  }
+  if (ir::IsBuiltinCall(instruction, Builtin::ReactiveReadComputed)) {
+    return true;
+  }
+  if (!ir::IsBuiltinCall(instruction, Builtin::ReactiveReadComputedField) &&
+      (!ir::IsBuiltinCall(instruction, Builtin::ReactiveReadField) ||
+       source_.value_types.at(instruction.dst).value_layout != nullptr)) {
+    return false;
+  }
+  const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
+  return storage != nullptr && storage->kind == ir::Class::Kind::Instance;
+}
+
 bool FunctionEmitter::HasInlineRuntimePath(std::size_t index) const {
   const auto& instruction = source_.instructions.at(index);
+  if (!ClosedNullaryTargets(instruction).empty() || CanInlineReactiveRead(instruction) ||
+      CanInlineForwardedComputedRead(instruction)) {
+    return true;
+  }
   if (instruction.opcode == Opcode::SetField && !instruction.inline_value &&
       source_.value_types.at(instruction.lhs).value_layout != nullptr) {
     return !HasErasedArguments(instruction);
@@ -570,6 +590,18 @@ std::expected<void, std::string> FunctionEmitter::EmitInstruction(
     case Opcode::Move:
       Store(instruction.dst, Load(instruction.lhs), source_.value_types.at(instruction.lhs));
       break;
+    case Opcode::CheckTransientComputed: {
+      auto* scopes = LoadMemory(
+          builder_.getInt64Ty(),
+          ByteAddress(ControlState(), offsetof(runtime::NativeControlState, reactive_scopes)),
+          MemoryRegion::Execution);
+      Store(instruction.dst, builder_.CreateICmpEQ(scopes, builder_.getInt64(0)),
+            source_.value_types[instruction.dst]);
+      break;
+    }
+    case Opcode::CallTransientComputed:
+      EmitTransientComputedCall(instruction);
+      break;
     case Opcode::AddInt:
     case Opcode::SubInt:
     case Opcode::MulInt:
@@ -617,10 +649,17 @@ std::expected<void, std::string> FunctionEmitter::EmitInstruction(
             {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
       break;
     case Opcode::Jump:
-      builder_.CreateBr(blocks_.at(instruction.index));
+      if (repeated_reactive_loop_ && repeated_reactive_loop_->backedge == instruction_index_) {
+        EmitReactiveLoopBackedge(*repeated_reactive_loop_);
+      } else {
+        builder_.CreateBr(blocks_.at(instruction.index));
+      }
       break;
     case Opcode::JumpIfFalse:
     case Opcode::JumpIfNull: {
+      if (repeated_reactive_loop_ && repeated_reactive_loop_->exit_test == instruction_index_) {
+        CaptureReactiveLoopEpoch();
+      }
       llvm::Value* condition = nullptr;
       if (instruction.opcode == Opcode::JumpIfFalse) {
         condition = builder_.CreateNot(Payload(instruction.lhs));
@@ -635,7 +674,11 @@ std::expected<void, std::string> FunctionEmitter::EmitInstruction(
       break;
     }
     case Opcode::Call:
-      EmitCall(instruction, {.function = instruction.index});
+      if (CanInlineForwardedComputedRead(instruction)) {
+        EmitForwardedComputedRead(instruction);
+      } else {
+        EmitCall(instruction, {.function = instruction.index});
+      }
       break;
     case Opcode::Await:
       EmitAwait(instruction);
@@ -712,6 +755,7 @@ const NativeFrameLayout& FunctionEmitter::PlanFrame() {
     const auto entry = target ? SelectCallEntry(*target, index).entry : CallEntry::Body;
     if (entry == CallEntry::Leaf || entry == CallEntry::BorrowedLeaf ||
         entry == CallEntry::ScalarField ||
+        !ClosedNullaryTargets(source_.instructions[index]).empty() ||
         (member != nullptr && member->kind == reflection::MemberKind::Method &&
          generated_[member->target].leaf != nullptr)) {
       requirements.leaf_calls = true;
@@ -1033,6 +1077,7 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   CacheGlobals();
   CacheFields();
   PlanCallableReceiverCaptures();
+  PlanRepeatedReactiveLoop();
   BindArguments();
   if (kind_ == NativeEntryKind::Leaf && generated_[function_index_].budgeted_recursion) {
     auto* budget = body_->getArg(LeafEntryLayout(source_.parameter_count).budget);
@@ -1071,6 +1116,7 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
 namespace {
 
 NativeRootPlan EscapeRoots(const ir::Program& program,
+                           const FieldTargets& field_targets,
                            std::size_t function_index,
                            const EscapePlan& escape,
                            NativeDebugging debugging,
@@ -1119,7 +1165,7 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
     requirements.values = required;
   }
   return PlanNativeRoots(function, program.functions, program.native_mode, debugging, requirements,
-                         readonly_globals);
+                         readonly_globals, &field_targets);
 }
 
 void PlanConstantOperands(const ir::Function& function,
@@ -1293,18 +1339,22 @@ void PlanConstantOperands(const ir::Function& function,
 
 NativeFunctionAnalysis PlanFunctionAnalysis(
     const ir::Program& program,
+    const FieldTargets& field_targets,
     std::size_t function_index,
     NativeDebugging debugging,
     NativeCodeTier tier,
     EscapeOptimization optimization,
     std::span<const std::uint8_t> readonly_globals,
-    std::span<const std::optional<BorrowedLayout>> borrowable) {
-  auto escape = PlanEscapes(program, function_index, optimization, tier, borrowable);
+    std::span<const std::optional<BorrowedLayout>> borrowable,
+    NativeCodePlacement placement) {
+  auto escape = PlanEscapes(program, function_index, field_targets, optimization, tier, borrowable,
+                            placement);
   if (program.native_mode == NativeProgramMode::Closed &&
       debugging == NativeDebugging::Safepoints && optimization == EscapeOptimization::Enabled) {
     ScalarReplaceAsyncArrays(escape, program);
   }
-  auto roots = EscapeRoots(program, function_index, escape, debugging, readonly_globals);
+  auto roots =
+      EscapeRoots(program, field_targets, function_index, escape, debugging, readonly_globals);
   return {.escape = std::move(escape), .roots = std::move(roots)};
 }
 
@@ -1334,9 +1384,9 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
     const auto& frame = initial.PlanFrame();
     if (frame.bytes > kMaximumNativeStackBytes) {
       // 在 LLVM body 发射前完成表示选择；超预算记录使用普通调用所需的堆物化。
-      const auto scalar = PlanFunctionAnalysis(program, function_index, debugging, tier,
-                                               EscapeOptimization::ScalarReplacement,
-                                               global_access.readonly_slots, {});
+      const auto scalar = PlanFunctionAnalysis(program, field_targets, function_index, debugging,
+                                               tier, EscapeOptimization::ScalarReplacement,
+                                               global_access.readonly_slots, {}, placement);
       return EmitFunction(module, program, calls, field_targets, array_access, global_access, image,
                           function_index, scalar, generated, body_dependencies, debugging,
                           placement, tier);

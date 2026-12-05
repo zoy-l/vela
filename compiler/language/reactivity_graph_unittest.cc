@@ -2,9 +2,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
+#include "base/execution_status.h"
 #include "base/reactivity.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/test_support/execution_expectations.h"
@@ -17,6 +19,7 @@
 #include "runtime/reactivity/context.h"
 #include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/graph.h"
+#include "runtime/reactivity/sources.h"
 #include "runtime/reactivity/storage.h"
 
 namespace vela::compiler {
@@ -31,6 +34,30 @@ void FinishReactiveCollection(runtime::NativeContext& context) noexcept {
 
 void StartReactiveCollection(runtime::NativeContext& context) noexcept {
   context.isolate().heap().StartCollection();
+}
+
+TEST(ReactiveGraphTest, PrivateCacheStatePreservesIndependentEvaluationAndValidationFlags) {
+  ComputedState state;
+  EXPECT_FALSE(state.has_cache());
+  EXPECT_FALSE(state.has_successful_cache());
+  state.SetFlag(ComputedState::Flag::Computing);
+  state.SetFlag(ComputedState::Flag::Evaluating);
+  state.Cache(ExecutionStatus::Returned);
+  EXPECT_TRUE(state.has_successful_cache());
+  EXPECT_TRUE(state.HasFlag(ComputedState::Flag::Computing));
+  EXPECT_TRUE(state.HasFlag(ComputedState::Flag::Evaluating));
+  state.ClearFlag(ComputedState::Flag::Evaluating);
+  state.Cache(ExecutionStatus::Thrown);
+  EXPECT_TRUE(state.has_cache());
+  EXPECT_FALSE(state.has_successful_cache());
+  EXPECT_EQ(state.status(), ExecutionStatus::Thrown);
+  EXPECT_TRUE(state.HasFlag(ComputedState::Flag::Computing));
+  EXPECT_FALSE(state.HasFlag(ComputedState::Flag::Evaluating));
+  state.ClearCache();
+  EXPECT_FALSE(state.has_cache());
+  EXPECT_TRUE(state.HasFlag(ComputedState::Flag::Computing));
+  state.ClearFlag(ComputedState::Flag::Computing);
+  EXPECT_EQ(state.bits(), 0U);
 }
 
 TEST(ReactiveGraphTest, ComputedSlotsAfterInheritedAndFlattenedFieldsRetainTheirOwnCaches) {
@@ -56,6 +83,39 @@ func main(): int {
   ASSERT_TRUE(result) << result.error();
   EXPECT_EQ(*result, kAnswer);
   isolate.heap().Collect();
+}
+
+TEST(ReactiveGraphTest, ExternallyPrimedCacheAllocatesItsSourceOnlyWhenCollected) {
+  runtime::Isolate isolate(1);
+  const auto program = test::CompileSource(R"(
+let bodies = 0;
+class Model {
+  signal value: int = 21;
+  computed doubled: int { bodies++; return this.value * 2; }
+}
+const model = Model();
+let subscription: WatchSubscription? = null;
+let delivered = 0;
+func prime(): int { return model.doubled; }
+func main(): int {
+  subscription = Reactive.watch(() => model.doubled, (current, previous) => { delivered = current; });
+  if (bodies != 1) { return -1; }
+  Reactive.update(() => { model.value = 22; });
+  return model.doubled == 44 && bodies == 2 ? 42 : -1;
+}
+func verify(): int { return delivered == 44 ? 42 : -1; }
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectInteger(*program.instance, kAnswer, "prime");
+  EXPECT_EQ(isolate.reactivity().source_owner_count(), 1U);
+  test::ExpectInteger(*program.instance, kAnswer, "prime");
+  EXPECT_EQ(isolate.reactivity().source_owner_count(), 1U);
+  isolate.heap().Collect();
+  test::ExpectAnswer(*program.instance);
+  std::ignore = isolate.scheduler().PumpOne();
+  test::ExpectInteger(*program.instance, kAnswer, "verify");
+  EXPECT_EQ(isolate.reactivity().source_owner_count(), 3U);
 }
 
 TEST(ReactiveGraphTest, DirectDirtyBranchDropsItsObsoletePendingChainBeforeEvaluatingIt) {
@@ -185,18 +245,15 @@ func dispose(): int {
   const auto owner = test::Execute(*program.instance, "owner");
   ASSERT_TRUE(owner.Succeeded());
   const auto& cell = *runtime::Heap::LoadField(*owner.value.AsObject(), 4).AsObject();
-  using runtime::reactive_internal::DecodePointer;
-  using runtime::reactive_internal::Dependency;
-  using runtime::reactive_internal::DependencyStorage;
+  using runtime::reactive_internal::DependencyHead;
   using runtime::reactive_internal::Read;
-  const auto* map = Read(cell, ComputedStorageField::Dependencies).AsObject();
-  std::array<runtime::HeapObject*, 4> original{};
-  auto* record =
-      DecodePointer<runtime::HeapObject>(Read(cell, ComputedStorageField::DependencyHead));
+  const auto* map = Read(cell, ComputedStorageField::DependencyIndex).AsObject();
+  std::array<runtime::ReactiveDependency*, 4> original{};
+  auto* record = DependencyHead(cell);
   for (auto& entry : original) {
     ASSERT_NE(record, nullptr);
     entry = record;
-    record = Dependency(*record).next;
+    record = record->next;
   }
   EXPECT_EQ(record, nullptr);
   auto& heap = isolate.heap();
@@ -205,17 +262,16 @@ func dispose(): int {
     const auto result = test::Execute(*program.instance, "reorder");
     ASSERT_TRUE(result.Succeeded()) << result.message;
     EXPECT_EQ(result.value.AsInteger(), kAnswer);
-    EXPECT_EQ(Read(cell, ComputedStorageField::Dependencies).AsObject(), map);
-    record = DecodePointer<runtime::HeapObject>(Read(cell, ComputedStorageField::DependencyHead));
+    EXPECT_EQ(Read(cell, ComputedStorageField::DependencyIndex).AsObject(), map);
+    record = DependencyHead(cell);
     for (std::size_t index = 0; index < original.size(); ++index) {
       ASSERT_NE(record, nullptr);
       EXPECT_NE(std::ranges::find(original, record), original.end());
-      const auto* edge = Dependency(*record).active_edge;
-      ASSERT_NE(edge, nullptr);
-      EXPECT_EQ(edge->record, record);
-      EXPECT_EQ(DependencyStorage::Kind(*record), runtime::ReactiveDependencyKind::Signal);
-      EXPECT_TRUE(DependencyStorage::IsSuccessful(*record));
-      record = Dependency(*record).next;
+      ASSERT_TRUE(record->IsLinked());
+      EXPECT_EQ(&runtime::ReactiveSources::Consumer(*record), &cell);
+      EXPECT_EQ(record->kind, runtime::ReactiveDependencyKind::Signal);
+      EXPECT_TRUE(record->successful);
+      record = record->next;
     }
     EXPECT_EQ(record, nullptr);
     EXPECT_EQ(isolate.reactivity().graph()->edge_count(), 5U);
@@ -224,9 +280,121 @@ func dispose(): int {
   test::ExpectInteger(*program.instance, kAnswer, "dispose");
   heap.Collect();
   for (const auto* entry : original) {
-    EXPECT_EQ(Dependency(*entry).active_edge, nullptr);
-    EXPECT_EQ(DependencyStorage::Kind(*entry), runtime::ReactiveDependencyKind::Signal);
-    EXPECT_TRUE(DependencyStorage::IsSuccessful(*entry));
+    EXPECT_FALSE(entry->IsLinked());
+    EXPECT_EQ(entry->kind, runtime::ReactiveDependencyKind::Signal);
+    EXPECT_TRUE(entry->successful);
+  }
+}
+
+TEST(ReactiveGraphTest, WarmOrderedReadsKeepFirstReadOrderAndFailureInputsAcrossReactivation) {
+  runtime::Isolate isolate(1);
+  ASSERT_TRUE(
+      isolate.RegisterNative(runtime::NativeFunction::Bind<FinishReactiveCollection>("collect")));
+  const auto program = test::CompileSource(R"(
+external func collect(): void;
+let visits = 0;
+let bodies = 0;
+class Model {
+  signal order: int = 0;
+  signal a: int = 1;
+  signal b: int = 2;
+  signal c: int = 3;
+  signal d: int = 4;
+  computed first: int { visits = visits * 10 + 1; return this.a; }
+  computed second: int { visits = visits * 10 + 2; return this.b; }
+  computed third: int { visits = visits * 10 + 3; return this.c; }
+  computed fourth: int { visits = visits * 10 + 4; return this.d; }
+  computed total: int {
+    bodies++;
+    const first = this.first;
+    const order = this.order;
+    if (order == 0) { return first + this.second + this.third; }
+    collect();
+    const third = this.third;
+    const again = this.first;
+    if (order == 2) {
+      const fourth = this.fourth;
+      throw Error(message: 'retry ' + fourth.toString());
+    }
+    return first + third + again + this.second;
+  }
+}
+const model = Model();
+let subscription: WatchSubscription? = null;
+func main(): int {
+  subscription = Reactive.watch(() => model.total, (current, previous) => {});
+  return model.total == 6 ? 42 : -1;
+}
+func warm(): int {
+  Reactive.update(() => { model.a++; });
+  return model.total == model.a + model.b + model.c ? 42 : -1;
+}
+func reorder(): int {
+  Reactive.update(() => { model.order = 1; model.a = 4; model.b = 5; model.c = 6; });
+  visits = 0;
+  const value = model.total;
+  return value == 19 && visits == 132 ? 42 : -1;
+}
+func repeat(): int {
+  Reactive.update(() => { model.a = 7; model.b = 8; model.c = 9; });
+  visits = 0;
+  const value = model.total;
+  return value == 31 && visits == 132 ? 42 : -1;
+}
+func fail(): int {
+  const current = subscription;
+  if (current != null) { current.dispose(); }
+  subscription = null;
+  Reactive.update(() => { model.order = 2; model.a = 10; model.b = 11;
+                         model.c = 12; model.d = 13; });
+  const before = bodies;
+  try { const unused = model.total; return unused; }
+  catch (error: Error) { return error.message == 'retry 13' && bodies == before + 1 ? 42 : -1; }
+}
+func retry(): int {
+  const before = bodies;
+  Reactive.update(() => { model.b = 12; });
+  try { const unused = model.total; return unused; }
+  catch (error: Error) { return error.message == 'retry 13' && bodies == before + 1 ? 42 : -1; }
+}
+func recover(): int {
+  Reactive.update(() => { model.order = 0; model.b = 11; });
+  return model.total == 33 ? 42 : -1;
+}
+func dormantWarm(): int {
+  Reactive.update(() => { model.a = 11; });
+  return model.total == 34 ? 42 : -1;
+}
+func reactivate(): int {
+  subscription = Reactive.watch(() => model.total, (current, previous) => {});
+  return model.total == 34 ? 42 : -1;
+}
+func afterActivation(): int {
+  Reactive.update(() => { model.a = 12; model.b = 13; model.c = 14; });
+  visits = 0;
+  const value = model.total;
+  return value == 39 && visits == 123 ? 42 : -1;
+}
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectAnswer(*program.instance);
+  for (const auto* function : std::array{
+           "warm",
+           "warm",
+           "reorder",
+           "repeat",
+           "fail",
+           "retry",
+           "recover",
+           "dormantWarm",
+           "reactivate",
+           "afterActivation",
+       }) {
+    SCOPED_TRACE(function);
+    test::ExpectInteger(*program.instance, kAnswer, function);
+    std::ignore = isolate.scheduler().PumpOne();
+    isolate.heap().Collect();
   }
 }
 
@@ -445,6 +613,53 @@ func disposeSecond(): int {
   EXPECT_EQ(graph.edge_count(), 0U);
 }
 
+TEST(ReactiveGraphTest, LosingBothObserverPathsReleasesACycleAfterReconciliation) {
+  runtime::Isolate isolate(1);
+  const auto program = test::CompileSource(R"(
+let firstRoot: WatchSubscription? = null;
+let secondRoot: WatchSubscription? = null;
+let toggle: () => void = () => {};
+func main(): int {
+  signal cyclic = false;
+  let readFirst: () => int = () => 0;
+  computed second: int {
+    if (!cyclic) { return 42; }
+    try { return readFirst(); }
+    catch (error: Error) { return 42; }
+  }
+  computed first = second;
+  readFirst = () => first;
+  firstRoot = Reactive.watch(() => first, (current, previous) => {});
+  secondRoot = Reactive.watch(() => second, (current, previous) => {});
+  toggle = () => { Reactive.update(() => { cyclic = true; }); };
+  return 42;
+}
+func formCycle(): int { toggle(); return 42; }
+func disposeFirst(): int {
+  const watch = firstRoot;
+  if (watch != null) { watch.dispose(); }
+  return 42;
+}
+func disposeSecond(): int {
+  const watch = secondRoot;
+  if (watch != null) { watch.dispose(); }
+  return 42;
+}
+)",
+                                           isolate);
+  ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
+  test::ExpectAnswer(*program.instance);
+  test::ExpectInteger(*program.instance, kAnswer, "formCycle");
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  const auto& graph = *isolate.reactivity().graph();
+  EXPECT_EQ(graph.edge_count(), 5U);
+  test::ExpectInteger(*program.instance, kAnswer, "disposeFirst");
+  EXPECT_EQ(graph.observer_count(), 3U);
+  test::ExpectInteger(*program.instance, kAnswer, "disposeSecond");
+  EXPECT_EQ(graph.observer_count(), 0U);
+  EXPECT_EQ(graph.edge_count(), 0U);
+}
+
 TEST(ReactiveGraphTest, ActualDirtyGetterCallsRespectStackLimitsAndRecoverAfterCaughtOverflow) {
   runtime::Isolate isolate;
   const auto program = test::CompileSource(R"(
@@ -588,7 +803,8 @@ func main(): int {
   EXPECT_EQ(isolate.reactivity().graph()->edge_count(), 0U);
 }
 
-TEST(ReactiveGraphTest, GcDuringEdgePreparationDrainsDeferredUnwatchingBeforeActivationReturns) {
+TEST(ReactiveGraphTest,
+     GcDuringObserverPreparationDrainsDeferredUnwatchingBeforeActivationReturns) {
   runtime::Isolate isolate;
   ASSERT_TRUE(isolate.RegisterNative(
       runtime::NativeFunction::Bind<FinishReactiveCollection>("finishCollection")));
@@ -607,7 +823,7 @@ func main(): int {
   for (let index = 0; index < 128; index++) { models.push(Model()); }
   current = Reactive.watch(() => {
     let sum = 0;
-    for (const model in models) { sum += model.value; }
+    for (const model in models) { sum += model.total; }
     finishCollection();
     old = null;
     startCollection();
@@ -620,8 +836,8 @@ func main(): int {
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
   test::ExpectAnswer(*program.instance);
   const auto& graph = *isolate.reactivity().graph();
-  EXPECT_EQ(graph.observer_count(), 1U);
-  EXPECT_EQ(graph.edge_count(), 128U);
+  EXPECT_EQ(graph.observer_count(), 129U);
+  EXPECT_EQ(graph.edge_count(), 256U);
 }
 
 TEST(ReactiveGraphTest, DormantDependencyRecordsReactivateAcrossGcWithoutReevaluatingValidCaches) {

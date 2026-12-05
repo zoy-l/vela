@@ -123,11 +123,44 @@ std::optional<std::size_t> RegisterFlow::OriginDefinition(RegisterId reg) const 
   return origin ? definitions[*origin].last : std::nullopt;
 }
 
+bool IsNullaryFunctionCall(const Function& function, const Instruction& instruction) {
+  if (instruction.opcode != Opcode::CallIndirect || instruction.index != 0) {
+    return false;
+  }
+  const auto& type = function.value_types[instruction.rhs];
+  return type.kind == frontend::TypeDescriptor::Kind::Function && !type.nullable;
+}
+
+bool IsNullaryDoubleParameterForwarder(const Function& function) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto& signature = function.signature;
+  const auto& result = function.return_type;
+  const auto code = std::span(function.instructions);
+  if (!CanAnalyzeSynchronousFunction(function) || !signature || signature->hidden_parameters != 1 ||
+      signature->receiver || function.parameter_count != 2 ||
+      function.value_types.front().kind != Kind::Function || result.kind != Kind::Double ||
+      result.nullable || code.size() < 2 || code.back().opcode != Opcode::Return) {
+    return false;
+  }
+  const auto body = code.first(code.size() - 1);
+  const auto call = std::ranges::find(body, Opcode::CallIndirect, &Instruction::opcode);
+  const auto is_move = [](const auto& instruction) { return instruction.opcode == Opcode::Move; };
+  if (call == body.end() || !IsNullaryFunctionCall(function, *call) ||
+      !std::ranges::all_of(body.begin(), call, is_move) ||
+      !std::ranges::all_of(call + 1, body.end(), is_move)) {
+    return false;
+  }
+  const auto flow = AnalyzeRegisterFlow(function, AnalyzeRegisterAccesses(function, {}));
+  return flow.origins[call->rhs] == 1 &&
+         flow.OriginDefinition(code.back().dst) == static_cast<std::size_t>(call - body.begin());
+}
+
 std::uint32_t CallArgumentCount(const Instruction& instruction) {
   switch (instruction.opcode) {
     case Opcode::CallIndirect:
       return instruction.index;
     case Opcode::CallVirtual:
+    case Opcode::CallTransientComputed:
       return static_cast<std::uint32_t>(instruction.immediate);
     case Opcode::BuiltinCall:
       return instruction.index == static_cast<std::uint32_t>(Builtin::ReflectionInvoke)
@@ -152,6 +185,7 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::LoadInt:
     case Opcode::LoadDouble:
     case Opcode::LoadString:
+    case Opcode::CheckTransientComputed:
     case Opcode::NewArray:
     case Opcode::NewCollection:
     case Opcode::NewInstance:
@@ -213,6 +247,8 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
           .defines_value = !instruction.no_normal_return,
           .argument_count = CallArgumentCount(instruction),
       };
+    case Opcode::CallTransientComputed:
+      return {.defines_value = true, .argument_count = CallArgumentCount(instruction)};
     case Opcode::BuiltinCall:
       if (IsBuiltinCall(instruction, Builtin::JsonPrivateResultRead) ||
           IsBuiltinCall(instruction, Builtin::JsonPrivateErrorCompare)) {
@@ -785,6 +821,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
       return {};
     case Opcode::IsType:
     case Opcode::ExceptionValue:
+    case Opcode::CheckTransientComputed:
       return {.reads_state = true};
     case Opcode::AddInt:
     case Opcode::SubInt:
@@ -881,6 +918,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
     case Opcode::Call:
     case Opcode::CallIndirect:
     case Opcode::CallVirtual:
+    case Opcode::CallTransientComputed:
     case Opcode::GetGlobal:
     case Opcode::AsyncCall:
       // 全局读取可能执行惰性初始化器，内建操作可能调用 getter/toJson/动态目标。

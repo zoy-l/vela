@@ -6,7 +6,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -219,15 +218,19 @@ std::optional<CountedLoop> MatchLoopExit(llvm::Loop& loop,
   auto* incoming = index->getIncomingValueForBlock(loop.getLoopLatch());
   const auto step = MatchCheckedUpdate(incoming, loop, kAdditiveUpdates);
   auto* plain = llvm::dyn_cast<llvm::BinaryOperator>(incoming);
-  // 前一轮范围分析或 LLVM 已将受查步进化简为 NSW。保留这一证明，使内联后
-  // 才出现的归约和有界安全点仍可被后续 pass 识别；普通回绕加减不能作此推导。
-  if (!step && (plain == nullptr || !plain->hasNoSignedWrap() ||
-                (plain->getOpcode() != llvm::Instruction::Add &&
-                 plain->getOpcode() != llvm::Instruction::Sub))) {
+  // 后续变换可能丢失步进的 NSW 标记。下面同时要求严格 signed 比较、单位方向
+  // 及条件对步进的支配，继续边本身即证明该步进不会越过 int64 边界。
+  if (!step && (plain == nullptr || (plain->getOpcode() != llvm::Instruction::Add &&
+                                     plain->getOpcode() != llvm::Instruction::Sub))) {
     return std::nullopt;
   }
   llvm::Instruction* increment = step ? step->call : static_cast<llvm::Instruction*>(plain);
   if (!loop.contains(increment) || !dominators.dominates(block, increment->getParent())) {
+    return std::nullopt;
+  }
+  if (!step && !plain->hasNoSignedWrap() &&
+      !dominators.dominates(llvm::BasicBlockEdge(block, branch->getSuccessor(1 - exit_edge)),
+                            plain->getParent())) {
     return std::nullopt;
   }
   const auto direction = MatchStepDirection(*index, *increment);
@@ -455,7 +458,7 @@ enum class GuardLoadMode : std::uint8_t { Stable, BoundedPoll };
 bool IsDeferredPollLoad(const llvm::LoadInst& load) {
   return !load.isVolatile() && load.isAtomic() &&
          load.getOrdering() == llvm::AtomicOrdering::Monotonic &&
-         load.getMetadata(kNativePollReadyStateMetadata) != nullptr;
+         load.getMetadata(kNativePollRequestMetadata) != nullptr;
 }
 
 void CollectGuardWrites(BoundedRegion& region) {
@@ -1284,38 +1287,43 @@ bool CanMovePolls(const llvm::Loop& loop, const BoundedRegion& region) {
   });
 }
 
-bool HasElementReduction(const std::optional<CountedLoop>& shape) {
-  if (!shape) {
-    return false;
-  }
-  const auto& counted = *shape;
-  const auto& loop = *counted.loop;
-  if (std::distance(loop.getHeader()->phis().begin(), loop.getHeader()->phis().end()) != 2) {
-    return false;
-  }
-  for (auto& phi : loop.getHeader()->phis()) {
-    if (&phi == counted.index) {
-      continue;
-    }
-    const auto update = MatchCheckedUpdate(phi.getIncomingValueForBlock(loop.getLoopLatch()), loop,
-                                           {llvm::Intrinsic::sadd_with_overflow});
-    if (!update) {
-      return false;
-    }
-    auto* left = update->call->getArgOperand(0);
-    auto* term = update->call->getArgOperand(1);
-    if (term == &phi) {
-      std::swap(left, term);
-    }
-    if (const auto* reversed = llvm::dyn_cast<llvm::IntrinsicInst>(term);
-        reversed != nullptr && reversed->getIntrinsicID() == llvm::Intrinsic::bswap) {
-      term = reversed->getArgOperand(0);
-    }
-    const auto* element = llvm::dyn_cast<llvm::LoadInst>(term);
-    return left == &phi && element != nullptr && element->isSimple() &&
-           HasStorageTag(*element, MemoryRegion::Elements);
-  }
-  return false;
+bool HasArrayReductionCandidate(const llvm::Loop& loop, const BoundedRegion& region) {
+  // 捕获变量在存储提升前还没有累加 PHI；先按逐项受查加法预留试算预算，
+  // 后续归约阶段再证明完整形状，不能因生产阶段的物理表示不同而漏掉预算。
+  return std::ranges::any_of(region.blocks, [&loop](const auto* block) {
+    return std::ranges::any_of(*block, [&loop](const auto& instruction) {
+      const auto* call = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+      if (call == nullptr || call->getIntrinsicID() != llvm::Intrinsic::sadd_with_overflow) {
+        return false;
+      }
+      const auto arguments = call->args();
+      const auto has_element = std::ranges::any_of(arguments, [](const auto& argument) {
+        const llvm::Value* term = argument.get();
+        if (const auto* reversed = llvm::dyn_cast<llvm::IntrinsicInst>(term);
+            reversed != nullptr && reversed->getIntrinsicID() == llvm::Intrinsic::bswap) {
+          term = reversed->getArgOperand(0);
+        }
+        const auto* element = llvm::dyn_cast<llvm::LoadInst>(term);
+        return element != nullptr && element->isSimple() &&
+               HasStorageTag(*element, MemoryRegion::Elements);
+      });
+      const auto has_accumulator = std::ranges::any_of(arguments, [&loop](const auto& argument) {
+        const llvm::Value* value = argument.get();
+        if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+          return phi->getParent() == loop.getHeader();
+        }
+        if (const auto* payload = llvm::dyn_cast<llvm::ExtractValueInst>(value);
+            payload != nullptr && payload->getNumIndices() == 1 &&
+            payload->getIndices().front() == 0) {
+          value = payload->getAggregateOperand();
+        }
+        const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+        return load != nullptr && load->isSimple() &&
+               HasStorageTag(*load, MemoryRegion::CaptureCellPayloads);
+      });
+      return has_element && has_accumulator;
+    });
+  });
 }
 
 class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
@@ -1350,7 +1358,7 @@ class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
       const auto counted = MatchCountedLoop(*loop, dominators, &stable);
       // 逐项受查求和可在后续阶段先做窄域试算；失败后仍会执行原循环，
       // 因此生产片段时即为两次遍历预留同一个免轮询预算。
-      const auto passes = HasElementReduction(counted) ? 2U : 1U;
+      const auto passes = HasArrayReductionCandidate(*loop, region) ? 2U : 1U;
       const auto limit = NativePollBudget(region.instructions) / passes;
       auto strip_mine = counted && limit != 0
                             ? PlanStripMining(*counted, region, aliases, assumptions, dominators)

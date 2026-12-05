@@ -18,6 +18,7 @@
 #include "runtime/native/native_deoptimization.h"
 #include "runtime/native/native_image.h"
 #include "runtime/reactivity/list_storage.h"
+#include "runtime/reactivity/storage.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
@@ -44,10 +45,7 @@ std::expected<std::optional<Value>, ExecutionStatus> InspectNativeDebugField(Hea
       return std::nullopt;
     }
     const auto& cell = *value->AsObject();
-    const auto status =
-        Heap::LoadField(cell, static_cast<std::uint32_t>(ComputedStorageField::Status));
-    if (!status.IsInteger() ||
-        status.AsInteger() != static_cast<std::int64_t>(ExecutionStatus::Returned)) {
+    if (!reactive_internal::ReadComputedState(cell).has_successful_cache()) {
       return std::nullopt;
     }
     return Heap::LoadField(cell, static_cast<std::uint32_t>(ComputedStorageField::Value));

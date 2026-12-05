@@ -83,7 +83,7 @@ class DevelopmentCommandTest(CommandTestCase):
         self.write("import 'player'; func main(): void { } export func read(): int { return score(); }")
         self.start(entry="main.vela")
         errors = [line for name, line in self.history if name == "err"]
-        files = [line for line in errors if line.startswith("[")]
+        files = [line for line in errors if re.match(r"\[\d+/\d+ · \d+%\] ", line)]
         self.assertEqual(files, ["[1/2 · 50%] main.vela", "[2/2 · 100%] player.vela"])
         last_file = errors.index(files[-1])
         self.assertEqual(errors[last_file + 1], "loading")

@@ -475,7 +475,23 @@ void FutureScheduler::ExecuteAction(const std::optional<ExecutionContext>& conte
 
 bool FutureScheduler::HasReactiveWork() const noexcept {
   const auto* graph = reactivity_ == nullptr ? nullptr : reactivity_->graph();
-  return graph != nullptr && graph->HasPending();
+  return graph != nullptr && graph->HasQueuedWork() && graph->HasPending();
+}
+
+FutureScheduler::MicrotaskKind FutureScheduler::NextMicrotask() const noexcept {
+  if (first_managed_microtask_ != nullptr) {
+    return MicrotaskKind::Managed;
+  }
+  if (first_microtask_) {
+    return MicrotaskKind::Inline;
+  }
+  if (!microtasks_.empty()) {
+    return MicrotaskKind::Queued;
+  }
+  if (HasReactiveWork()) {
+    return MicrotaskKind::Reactive;
+  }
+  return HasCheckpoint() ? MicrotaskKind::Checkpoint : MicrotaskKind::None;
 }
 
 void FutureScheduler::DrainCheckpoint(const std::function<bool()>& pending) {
@@ -493,22 +509,46 @@ void FutureScheduler::DrainCheckpoint(const std::function<bool()>& pending) {
 }
 
 void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending) {
+  DrainMicrotasks(pending, NextMicrotask());
+}
+
+void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending, MicrotaskKind next) {
   const auto previous_boundary = std::exchange(has_microtask_boundary_, static_cast<bool>(pending));
-  while ((HasMicrotasks() || HasCheckpoint() || HasReactiveWork()) && (!pending || pending())) {
-    if (first_managed_microtask_ != nullptr) {
-      ExecuteManagedMicrotask(*std::exchange(first_managed_microtask_, nullptr));
-    } else if (first_microtask_) {
-      auto action = std::move(*first_microtask_);
-      first_microtask_.reset();
-      ExecuteTask({.context = {}, .run = {}, .action = std::move(action)});
-    } else if (!microtasks_.empty()) {
-      auto task = std::move(microtasks_.front());
-      microtasks_.pop_front();
-      ExecuteTask(std::move(task));
-    } else if (HasReactiveWork()) {
-      reactivity_->graph()->DeliverWave();
-    } else {
-      DrainCheckpoint(pending);
+  for (; next != MicrotaskKind::None; next = NextMicrotask()) {
+    if (pending) {
+      if (!pending()) {
+        break;
+      }
+      // 调用者的边界函数可能执行用户代码，返回后按当前优先级重新选择。
+      next = NextMicrotask();
+    }
+    switch (next) {
+      case MicrotaskKind::None:
+        break;
+      case MicrotaskKind::Managed:
+        ExecuteManagedMicrotask(*std::exchange(first_managed_microtask_, nullptr));
+        break;
+      case MicrotaskKind::Inline: {
+        if (!first_microtask_) {
+          std::unreachable();
+        }
+        auto action = std::move(*first_microtask_);
+        first_microtask_.reset();
+        ExecuteTask({.context = {}, .run = {}, .action = std::move(action)});
+        break;
+      }
+      case MicrotaskKind::Queued: {
+        auto task = std::move(microtasks_.front());
+        microtasks_.pop_front();
+        ExecuteTask(std::move(task));
+        break;
+      }
+      case MicrotaskKind::Reactive:
+        reactivity_->graph()->DeliverWave();
+        break;
+      case MicrotaskKind::Checkpoint:
+        DrainCheckpoint(pending);
+        break;
     }
   }
   has_microtask_boundary_ = previous_boundary;
@@ -530,8 +570,8 @@ FuturePumpStep FutureScheduler::PumpNext(FuturePumpMode mode,
     if (pending && !pending()) {
       return FuturePumpStep::Idle;
     }
-    if (HasMicrotasks() || HasCheckpoint() || HasReactiveWork()) {
-      DrainMicrotasks(pending);
+    if (const auto next = NextMicrotask(); next != MicrotaskKind::None) {
+      DrainMicrotasks(pending, next);
       return FuturePumpStep::Executed;
     }
     ReceiveMessages();

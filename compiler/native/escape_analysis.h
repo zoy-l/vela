@@ -11,8 +11,11 @@
 #include "base/declaration.h"
 #include "base/native_program_mode.h"
 #include "compiler/ir/ir.h"
+#include "compiler/native/compile_options.h"
 
 namespace vela::compiler::native {
+
+struct FieldTargets;
 
 enum class EscapeOptimization : std::uint8_t { Disabled, ScalarReplacement, Enabled };
 
@@ -24,6 +27,7 @@ struct BorrowedLayout final {
 
 struct BorrowedCall final {
   std::vector<ir::RegisterId> fields;
+  std::optional<std::uint32_t> update_callback;
 };
 
 struct AllocationSite final {
@@ -87,6 +91,10 @@ struct EscapePlan final {
   // 分析与重写期间借用上游摘要；返回计划前清空，发射只消费 borrowed_calls。
   std::span<const std::optional<BorrowedLayout>> borrowable;
   std::vector<std::optional<BorrowedCall>> borrowed_calls;
+  // 同步 update 包装的借用变体只消费字段地址表，不创建 callable 身份。
+  std::optional<std::uint32_t> update_callback;
+  // 一次性 computed 的转发体沿用原 getter 帧，直接借用调用处的捕获槽。
+  std::optional<std::uint32_t> transient_computed_callback;
   std::vector<ir::RegisterId> borrowed_fields;
   std::vector<std::optional<std::uint32_t>> borrowed_field_slots;
   std::vector<std::uint8_t> mutable_borrowed_field_slots;
@@ -95,12 +103,13 @@ struct EscapePlan final {
   std::size_t reference_count = 0;
 };
 
-[[nodiscard]] EscapePlan PlanEscapes(
-    const ir::Program& program,
-    std::size_t function_index,
-    EscapeOptimization optimization = EscapeOptimization::Enabled,
-    NativeCodeTier tier = NativeCodeTier::Baseline,
-    std::span<const std::optional<BorrowedLayout>> borrowable = {});
+[[nodiscard]] EscapePlan PlanEscapes(const ir::Program& program,
+                                     std::size_t function_index,
+                                     const FieldTargets& fields,
+                                     EscapeOptimization optimization = EscapeOptimization::Enabled,
+                                     NativeCodeTier tier = NativeCodeTier::Baseline,
+                                     std::span<const std::optional<BorrowedLayout>> borrowable = {},
+                                     NativeCodePlacement placement = NativeCodePlacement::Dynamic);
 
 void ScalarReplaceAsyncArrays(EscapePlan& plan, const ir::Program& program);
 

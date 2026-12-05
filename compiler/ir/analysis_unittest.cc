@@ -390,6 +390,44 @@ TEST(AnalysisTest, ConstantEvaluationRetainsEscapesMutationsUnknownCallsAndInteg
   }
 }
 
+TEST(AnalysisTest, ConstantEvaluationPreservesExecutedBoundedLoopsForSourceObservation) {
+  constexpr std::uint32_t kWhileLoopExit = 7;
+  for (const auto conditional_backedge : {false, true}) {
+    SCOPED_TRACE(conditional_backedge);
+    Function function;
+    function.register_count = 4;
+    function.instructions = {
+        {.opcode = Opcode::LoadInt, .dst = 0, .location = {}},
+        {.opcode = Opcode::LoadInt, .dst = 1, .immediate = 1, .location = {}},
+        {.opcode = Opcode::LoadInt, .dst = 2, .immediate = 3, .location = {}},
+    };
+    if (conditional_backedge) {
+      function.instructions.insert(
+          function.instructions.end(),
+          {
+              {.opcode = Opcode::AddInt, .dst = 0, .lhs = 0, .rhs = 1, .location = {}},
+              {.opcode = Opcode::LessInt, .dst = 3, .lhs = 2, .rhs = 0, .location = {}},
+              {.opcode = Opcode::JumpIfFalse, .lhs = 3, .index = 3, .location = {}},
+              {.opcode = Opcode::Return, .dst = 0, .location = {}},
+          });
+    } else {
+      function.instructions.insert(
+          function.instructions.end(),
+          {
+              {.opcode = Opcode::LessInt, .dst = 3, .lhs = 0, .rhs = 2, .location = {}},
+              {.opcode = Opcode::JumpIfFalse, .lhs = 3, .index = kWhileLoopExit, .location = {}},
+              {.opcode = Opcode::AddInt, .dst = 0, .lhs = 0, .rhs = 1, .location = {}},
+              {.opcode = Opcode::Jump, .index = 3, .location = {}},
+              {.opcode = Opcode::Return, .dst = 0, .location = {}},
+          });
+    }
+    Optimize(function, {});
+    EXPECT_TRUE(std::ranges::any_of(function.instructions, [](const auto& instruction) {
+      return instruction.opcode == Opcode::AddInt;
+    }));
+  }
+}
+
 TEST(AnalysisTest, ConstantEvaluationDoesNotExecuteUnboundedLoopsDuringCompilation) {
   Function function;
   function.instructions = {{.opcode = Opcode::Jump, .location = {}}};

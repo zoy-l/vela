@@ -40,14 +40,6 @@ std::optional<ir::ClassId> BorrowedType(
   if ((parameter.kind != Kind::Class && !environment) || parameter.nullable) {
     return std::nullopt;
   }
-  for (std::size_t index = 1; index < function.parameter_count; ++index) {
-    const auto& type = function.value_types.at(index);
-    const auto kind = type.kind;
-    if ((kind == Kind::Class && type.value_layout == nullptr) || kind == Kind::Interface ||
-        kind == Kind::Dynamic || kind == Kind::Function) {
-      return std::nullopt;
-    }
-  }
   if (environment) {
     return closure;
   }

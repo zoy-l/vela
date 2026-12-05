@@ -163,7 +163,7 @@ def render(summary: dict) -> str:
     if 'coverage' in summary:
         text += '\n' + render_inventory(summary['coverage'])
     if 'existing_suites' in summary:
-        text += '\n' + render_existing(summary['existing_suites'])
+        text += '\n' + render_existing(summary['existing_suites'], summary['cases'])
     if 'soak' in summary:
         text += '\n' + render_soak(summary['soak'])
     return text

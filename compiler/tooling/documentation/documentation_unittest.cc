@@ -30,8 +30,10 @@ export struct Position<T> { x: T; y: T; length(): T { return this.x; } }
   EXPECT_FALSE(result.markdown.contains("class Position"));
 }
 
-TEST_F(DocumentationTest, ReactiveFieldsExposeLogicalPayloadsAndLazyReadonlyQualification) {
+TEST_F(DocumentationTest, ReactiveDeclarationsExposeLogicalPayloadsAndLazyReadonlyQualification) {
   const auto result = Generate(R"(
+export signal seed: int = 21;
+export computed answer: int = seed * 2;
 export class Model {
   signal value: int = 21;
   computed doubled = this.value * 2;
@@ -39,6 +41,8 @@ export class Model {
 }
 )");
   ASSERT_TRUE(result.Succeeded()) << frontend::DiagnosticsText(result.diagnostics);
+  EXPECT_TRUE(result.markdown.contains("signal seed: int = …;"));
+  EXPECT_TRUE(result.markdown.contains("computed answer: int = …;"));
   EXPECT_TRUE(result.markdown.contains("signal value: int = …;"));
   EXPECT_TRUE(result.markdown.contains("computed doubled: int = …;"));
   EXPECT_TRUE(result.markdown.contains("computed failure: int = …;"));

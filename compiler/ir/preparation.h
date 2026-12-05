@@ -16,12 +16,15 @@ struct PreparationOptions final {
   frontend::DeclarationIds* declarations = nullptr;
   std::uint64_t revision = 0;
   NativeProgramMode native_mode = NativeProgramMode::Closed;
+  // 归约融合会删除回调边界；仅不按源码步进的编译请求可启用，规范 IR 默认关闭。
+  ArrayReductionOptimization array_reductions = ArrayReductionOptimization::Disabled;
 };
 
 // 返回的 IR 拥有全部布局描述和源码路径，不借用 AST、语义模型或运行时状态。
 // 原生代码生成与符号绑定由后续阶段执行。
 [[nodiscard]] LoweringResult PrepareParsed(frontend::ParseResult parsed,
-                                           frontend::DiagnosticOptions options = {});
+                                           frontend::DiagnosticOptions options = {},
+                                           const PreparationOptions& preparation = {});
 
 // REPL 已完成会话级检查，沿用相同 lowering/优化及声明身份绑定。
 [[nodiscard]] LoweringResult PrepareProgram(const frontend::Program& source,

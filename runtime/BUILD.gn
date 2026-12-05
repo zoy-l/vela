@@ -127,6 +127,7 @@ source_set("runtime") {
     "heap/local_handle_stack.h",
     "heap/mutable_string_storage.h",
     "heap/native_buffer.h",
+    "heap/native_stack_roots.h",
     "isolate/external_resources.cc",
     "isolate/external_resources.h",
     "isolate/host_data.cc",
@@ -272,6 +273,7 @@ source_set("runtime") {
     "reactivity/native_list.h",
     "reactivity/native_update.cc",
     "reactivity/native_update.h",
+    "reactivity/native_update_borrowed.cc",
     "reactivity/native_watch.cc",
     "reactivity/native_watch.h",
     "reactivity/sources.cc",
@@ -353,6 +355,7 @@ action("runtime_helpers_bitcode") {
     "reactivity/native_computed.cc",
     "reactivity/native_fields.cc",
     "reactivity/native_update.cc",
+    "reactivity/native_update_borrowed.cc",
     "value/value_buffer.cc",
   ]
 
@@ -409,9 +412,15 @@ action("runtime_helpers_bitcode") {
             "vela_native_v1_json_result_compare",
             "vela_native_v1_json_result_release",
             "vela_native_v1_read_computed",
+            "vela_native_v1_call_transient_computed",
+            "vela_native_v1_try_read_computed",
+            "vela_native_v1_try_read_ordered_double",
+            "vela_native_v1_try_read_signal_field",
             "vela_native_v1_read_signal_field",
             "vela_native_v1_write_signal_field",
+            "vela_native_v1_write_inline_double_signal",
             "vela_native_v1_update_closure",
+            "vela_native_v1_update_borrowed",
           ]) {
     args += [
       "--root",

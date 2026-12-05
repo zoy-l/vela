@@ -16,6 +16,7 @@
 #include "base/execution_status.h"
 #include "base/source_location.h"
 #include "runtime/heap/heap.h"
+#include "runtime/heap/native_stack_roots.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_api.h"
 #include "runtime/native/native_call.h"
@@ -169,6 +170,42 @@ TEST(NativeAbiTest, NativeStackRootsKeepNestedFramesAndReleasePoppedValues) {
   EXPECT_EQ(*head, nullptr);
   heap.Collect();
   EXPECT_EQ(heap.object_count(), baseline);
+}
+
+TEST(NativeAbiTest, ScopedRootsPublishDuringMarkAndSweepAndRestoreTheGeneratedChain) {
+  for (const auto phase : {GcPhase::Idle, GcPhase::Mark, GcPhase::Sweep}) {
+    Isolate isolate;
+    auto& heap = isolate.heap();
+    heap.Collect();
+    const auto baseline = heap.object_count();
+    const auto retained = Value::String(heap.AllocateString("scoped root"));
+    ASSERT_NE(retained.AsString(), nullptr);
+    // 清扫的第一步只退休哨兵，尚未保根的字符串仍可由发布屏障标记。
+    ASSERT_NE(heap.AllocateValueSlots(0), nullptr);
+    if (phase != GcPhase::Idle) {
+      heap.StartCollection();
+      while (phase == GcPhase::Sweep && heap.phase() == GcPhase::Mark) {
+        heap.Step(1);
+      }
+    }
+    ASSERT_EQ(heap.phase(), phase);
+    auto** head = heap.native_stack_roots_head();
+    NativeStackRoots parent{.previous = *head};
+    *head = &parent;
+    const auto pop = [head](NativeStackRoots* frame) { *head = frame->previous; };
+    const std::unique_ptr<NativeStackRoots, decltype(pop)> parent_registration(&parent, pop);
+    {
+      const NativeRootScope roots(heap, std::span(&retained, 1));
+      EXPECT_EQ((*head)->previous, &parent);
+      heap.FinishCollection();
+      heap.Collect();
+      EXPECT_EQ(retained.AsString()->value(), "scoped root");
+      EXPECT_EQ(heap.object_count(), baseline + 1);
+    }
+    EXPECT_EQ(*head, &parent);
+    heap.Collect();
+    EXPECT_EQ(heap.object_count(), baseline);
+  }
 }
 
 TEST(NativeAbiTest, ArrayEntryArgumentsPublishNestedReferencesDuringMarkAndSweep) {

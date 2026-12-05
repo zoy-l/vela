@@ -429,6 +429,57 @@ export func calculate(initial: int): int {
   }));
 }
 
+TEST(NativeCompilerTest, BorrowedCaptureLeavesUseTheWrittenValueTypeAndKeepObservationSeparate) {
+  auto prepared = Prepare(R"(
+export func accumulate(values: int[]): int {
+  let total = 0;
+  values.forEach(value => { total += value; });
+  return total;
+}
+export func replace(values: string[]): string {
+  let current = '';
+  values.forEach(value => { current = value; });
+  return current;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  DevirtualizeNativeCalls(prepared.program);
+  const auto generated = GenerateForTest(prepared.program, "captured_stores",
+                                         NativeCodePlacement::Linked, NativeCodeTier::Baseline);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto& module = *generated->module;
+  const auto& functions = prepared.program.functions;
+  for (const auto& [name, scalar] :
+       std::array{std::pair{"accumulate", true}, std::pair{"replace", false}}) {
+    SCOPED_TRACE(name);
+    const auto source = std::ranges::find(functions, name, &ir::Function::name);
+    ASSERT_NE(source, functions.end());
+    const auto* body =
+        module.getFunction("captured_stores_body_" + std::to_string(source - functions.begin()));
+    ASSERT_NE(body, nullptr);
+    bool has_leaf = false;
+    bool has_observable = false;
+    for (const auto& instruction : llvm::instructions(body)) {
+      const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      const auto* target = call == nullptr ? nullptr : call->getCalledFunction();
+      if (target == nullptr || !target->getName().starts_with("captured_stores_borrowed_")) {
+        continue;
+      }
+      if (target->getName().ends_with("_leaf")) {
+        has_leaf = true;
+      } else {
+        has_observable = true;
+        if (scalar) {
+          EXPECT_TRUE(call->hasFnAttr(llvm::Attribute::NoInline));
+          EXPECT_NE(call->getMetadata(native::kNativeGuardFailureMetadata), nullptr);
+        }
+      }
+    }
+    EXPECT_EQ(has_leaf, scalar);
+    EXPECT_TRUE(has_observable);
+  }
+}
+
 TEST(NativeCompilerTest, DevirtualizesPrivateDynamicCallsWithOrderedArgumentSnapshots) {
   auto prepared = Prepare(R"(
 class Counter {
@@ -1011,7 +1062,7 @@ export func replaced(select: bool): void {
   ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
   const auto original = "update_closures_body_" + std::to_string(*wrapper_index);
   const auto specialized =
-      original + ".update.update_closures_nullary_" + std::to_string(*callback_index);
+      original + ".borrowed.update." + std::to_string(*callback_index);
   auto& module = *generated->module;
   const auto* body = module.getFunction(specialized);
   const auto* grow = module.getFunction(specialized + ".grow");
@@ -1023,7 +1074,7 @@ export func replaced(select: bool): void {
     const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
     const auto* target = call == nullptr ? nullptr : call->getCalledFunction();
     return target != nullptr &&
-           target->getName() == llvm::StringRef(runtime::kNativeUpdateClosureSymbol);
+           target->getName() == llvm::StringRef(runtime::kNativeUpdateBorrowedSymbol);
   }));
   EXPECT_TRUE(std::ranges::any_of(llvm::instructions(entry), [&](const auto& instruction) {
     const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
@@ -1081,6 +1132,106 @@ export func main(): int {
   EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeReadSignalFieldSymbol));
   EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeWriteSignalFieldSymbol));
   EXPECT_FALSE(result->llvm_ir.contains(runtime::kNativeReadComputedFieldSymbol));
+  // 最终优化会内联并删除快速入口；在发射阶段验证调用契约。
+  const auto generated =
+      GenerateForTest(prepared.program, "fixed_signal_reads", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto* fast =
+      generated->module->getFunction(std::string(runtime::kNativeTryReadSignalFieldSymbol));
+  ASSERT_NE(fast, nullptr);
+  EXPECT_FALSE(fast->use_empty());
+}
+
+TEST(NativeCompilerTest, PureForwardingMappersUseTheOrderedComputedReadEntryOnlyInLinkedAot) {
+  auto prepared = Prepare(R"(
+class Source { signal value: double = 13.0; }
+class Node {
+  const evaluate: () => double;
+  computed value: double = this.evaluate();
+}
+export func main(): double {
+  const source = Source();
+  const node = Node(evaluate: () => source.value + 1.0);
+  const readers: (() => double)[] = [() => node.value];
+  return readers.map(reader => reader()).reduce((sum, value) => sum + value, 0.0);
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  DevirtualizeNativeCalls(prepared.program);
+  for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
+    const auto generated = GenerateForTest(prepared.program, "forwarded_reads", placement);
+    ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+    const auto* read =
+        generated->module->getFunction(std::string(runtime::kNativeTryReadOrderedDoubleSymbol));
+    if (placement == NativeCodePlacement::Linked) {
+      ASSERT_NE(read, nullptr);
+      EXPECT_FALSE(read->use_empty());
+    } else {
+      EXPECT_EQ(read, nullptr);
+    }
+  }
+}
+
+TEST(NativeCompilerTest, ClosureParameterOriginsRequireOneInternalImmutableSource) {
+  for (const auto& [source, expected_indirect] : std::array{
+           std::pair{R"(
+func wrap(reader: () => int): () => int { return () => reader(); }
+export func main(): int { return wrap(() => 42)(); }
+)", 0U},
+           std::pair{R"(
+func wrap(reader: () => int): () => int { return () => reader(); }
+export func main(reader: () => int): int { return wrap(reader)(); }
+)", 1U},
+           std::pair{R"(
+func wrap(reader: () => int): () => int { return () => reader(); }
+export func main(): int {
+  const first = wrap(() => 20);
+  const second = wrap(() => 22);
+  return first() + second();
+}
+)", 1U},
+           std::pair{R"(
+func wrap(reader: () => int): () => int {
+  const read = () => reader();
+  reader = () => 42;
+  return read;
+}
+export func main(): int { return wrap(() => 1)(); }
+)", 1U},
+       }) {
+    SCOPED_TRACE(source);
+    const auto prepared = Prepare(source);
+    ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+    const auto compiled = Compile(prepared.program, {.exports = {"main"}});
+    ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+    std::size_t indirect = 0;
+    for (const auto& function : compiled->program.functions) {
+      indirect += static_cast<std::size_t>(std::ranges::count(
+          function.instructions, Opcode::CallIndirect, &ir::Instruction::opcode));
+    }
+    EXPECT_EQ(indirect, expected_indirect);
+  }
+}
+
+TEST(NativeCompilerTest, InlineSignalSnapshotsKeepTheirAllocatingReadBoundary) {
+  const auto prepared = Prepare(R"(
+struct Point { x: int; y: int; }
+class Model { signal point: Point = Point(x: 20, y: 22); }
+export func main(): int {
+  const model = Model();
+  const snapshot = model.point;
+  return snapshot.x + snapshot.y;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"main"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeReadSignalFieldSymbol));
+  const auto generated =
+      GenerateForTest(prepared.program, "inline_signal_reads", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  EXPECT_EQ(generated->module->getFunction(std::string(runtime::kNativeTryReadSignalFieldSymbol)),
+            nullptr);
 }
 
 TEST(NativeCompilerTest, ReactiveListsKeepTheirIndependentLayoutsAndControlledAotCalls) {
@@ -1966,6 +2117,52 @@ export func sum(): int {
   const auto entry = std::ranges::find(result->exports, "sum", &NativeExport::name);
   ASSERT_NE(entry, result->exports.end());
   const auto* function = module->getFunction("vela_aot_body_" + std::to_string(entry->function));
+  ASSERT_NE(function, nullptr);
+  EXPECT_TRUE(HasVectorIntegerAddition(*function)) << result->llvm_ir;
+}
+
+TEST(NativeCompilerTest, ChunksScalarSearchRegardlessOfTheResultConsumer) {
+  const auto prepared = Prepare(R"(
+export func locate(values: int[]): int {
+  return values.findIndex(value => value == 7);
+}
+export func compared(values: int[]): bool {
+  return values.findIndex(value => value == 7) == 7;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program, {.exports = {"locate", "compared"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  for (const auto& entry : result->exports) {
+    SCOPED_TRACE(entry.name);
+    const auto* function = module->getFunction("vela_aot_body_" + std::to_string(entry.function));
+    ASSERT_NE(function, nullptr);
+    EXPECT_TRUE(std::ranges::any_of(*function, [](const auto& block) {
+      return block.getName().starts_with("poll.chunk");
+    })) << result->llvm_ir;
+  }
+}
+
+TEST(NativeCompilerTest, VectorizesBorrowedScalarCaptureReductions) {
+  const auto prepared = Prepare(R"(
+export func sum(values: int[]): int {
+  let total = 0;
+  values.forEach(value => { total += value; });
+  return total;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"sum"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto* function =
+      module->getFunction("vela_aot_body_" + std::to_string(result->exports.front().function));
   ASSERT_NE(function, nullptr);
   EXPECT_TRUE(HasVectorIntegerAddition(*function)) << result->llvm_ir;
 }

@@ -24,6 +24,7 @@
 #include "runtime/dynamic/dynamic_call.h"
 #include "runtime/heap/heap.h"
 #include "runtime/heap/native_buffer.h"
+#include "runtime/heap/native_stack_roots.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_control.h"
@@ -39,26 +40,6 @@
 
 namespace vela::runtime {
 namespace {
-
-// 同步实参覆盖整次调用，严格按栈序退出；与生成帧共用根链，并保留新根发布屏障。
-class NativeArgumentRoots final {
- public:
-  NativeArgumentRoots(Heap& heap, std::span<const Value> values) noexcept
-      : head_(heap.native_stack_roots_head()),
-        frame_{.values = values.data(), .count = values.size(), .previous = *head_} {
-    *head_ = &frame_;
-    heap.WriteRootBarrier(values);
-  }
-  ~NativeArgumentRoots() { *head_ = frame_.previous; }
-  NativeArgumentRoots(const NativeArgumentRoots&) = delete;
-  NativeArgumentRoots& operator=(const NativeArgumentRoots&) = delete;
-  NativeArgumentRoots(NativeArgumentRoots&&) = delete;
-  NativeArgumentRoots& operator=(NativeArgumentRoots&&) = delete;
-
- private:
-  NativeStackRoots** head_;
-  NativeStackRoots frame_;
-};
 
 template <class Arguments>
 std::expected<Value, ExecutionStatus> InvokeBoundTarget(NativeExecution& execution,
@@ -155,6 +136,19 @@ std::uint8_t InvokeResolvedDeclaration(NativeExecution* execution,
   return origin.image().function(target.function).entry(execution, arguments, count, result);
 }
 
+std::optional<Value> NativeCallableReceiver(HeapObject& object) {
+  switch (Heap::ClassOf(object)->callable()->mode) {
+    case CallableMode::Plain:
+      return std::nullopt;
+    case CallableMode::Closure:
+      return Value::Object(&object);
+    case CallableMode::BoundMethod:
+    case CallableMode::VirtualMethod:
+      return Heap::LoadField(object, 0);
+  }
+  std::unreachable();
+}
+
 [[clang::always_inline]] void BindNativeCallable(HeapObject& object,
                                                  const NativeProgramState& state,
                                                  HeapObject& environment,
@@ -164,17 +158,7 @@ std::uint8_t InvokeResolvedDeclaration(NativeExecution* execution,
   auto& target = resolved.target;
   target.function = Heap::NativeFunctionIndex(object);
   resolved.function = &functions[target.function];
-  switch (Heap::ClassOf(object)->callable()->mode) {
-    case CallableMode::Plain:
-      break;
-    case CallableMode::Closure:
-      target.implicit = Value::Object(&object);
-      break;
-    case CallableMode::BoundMethod:
-    case CallableMode::VirtualMethod:
-      target.implicit = Heap::LoadField(object, 0);
-      break;
-  }
+  target.implicit = NativeCallableReceiver(object);
 }
 
 [[clang::always_inline]] std::expected<HeapObject*, ExecutionStatus> FindCallableEnvironment(
@@ -193,6 +177,33 @@ std::uint8_t InvokeResolvedDeclaration(NativeExecution* execution,
     return std::unexpected(ExecutionStatus::TypeError);
   }
   return environment;
+}
+
+struct SameInstanceNullary final {
+  const NativeFunctionDescription* function;
+  HeapObject* implicit;
+  std::uint32_t index;
+};
+
+// 已属于当前实例的零参调用不构造完整参数解析记录；捕获环境继续由 callable 保活。
+[[clang::always_inline]] std::optional<SameInstanceNullary> FindSameInstanceNullary(
+    const NativeInstance& instance,
+    HeapObject* callable) {
+  auto* environment = callable != nullptr ? Heap::NativeEnvironment(*callable) : nullptr;
+  if (environment != instance.state().front().AsObject()) {
+    return std::nullopt;
+  }
+  const auto index = Heap::NativeFunctionIndex(*callable);
+  const auto& function = instance.image().function(index);
+  if (function.nullary_entry == nullptr) {
+    return std::nullopt;
+  }
+  const auto implicit = NativeCallableReceiver(*callable);
+  return SameInstanceNullary{
+      .function = &function,
+      .implicit = implicit ? implicit->AsObject() : nullptr,
+      .index = index,
+  };
 }
 
 [[clang::always_inline]] std::expected<NativeResolvedCallable, ExecutionStatus>
@@ -386,11 +397,7 @@ std::expected<void, ExecutionStatus> CompleteCallableArguments(
     auto* implicit = target.implicit ? target.implicit->AsObject() : nullptr;
     const auto output = dispatch == nullptr ? function.nullary_entry(&execution, implicit)
                                             : dispatch(&execution, implicit, target.function);
-    const auto status = DecodeNativeNullaryStatus(output);
-    if (status == ToNativeStatus(ExecutionStatus::Returned)) {
-      *result = DecodeNativeNullaryValue(output);
-    }
-    return status;
+    return internal::StoreNativeResult(result, output);
   }
   const auto input = std::span(arguments, count + 1);
   const auto hidden = target.implicit ? 1U : 0U;
@@ -428,7 +435,7 @@ std::expected<void, ExecutionStatus> CompleteCallableArguments(
   const auto hidden = target.implicit ? 1U : 0U;
   const auto& instance = execution.instance();
   auto& heap = execution.isolate().heap();
-  const NativeArgumentRoots arguments_root(heap, arguments);
+  const NativeRootScope arguments_root(heap, arguments);
   constexpr std::size_t kInlineArguments = 8;
   // 显式实参已保根；没有隐式实参或缺省值时不构造额外存储和空根区间。
   const auto owned_count = function.parameter_count - arguments.size();
@@ -492,11 +499,8 @@ std::expected<Value, ExecutionStatus> InvokeResolvedNativeCallable(
   const auto& instance = execution.instance();
   if (arguments.empty() && function.nullary_entry != nullptr) {
     // 此入口只为零显式实参签名生成，解析 callable 后无需再制定缺省参数计划。
-    const auto output =
-        function.nullary_entry(&execution, target.implicit ? target.implicit->AsObject() : nullptr);
-    const auto status = static_cast<ExecutionStatus>(DecodeNativeNullaryStatus(output));
-    return internal::DecodeNativeCallResult(instance, function, DecodeNativeNullaryValue(output),
-                                            status);
+    return internal::InvokeNativeNullaryTarget(
+        execution, function, target.implicit ? target.implicit->AsObject() : nullptr);
   }
   const auto plan = PlanCallableArguments(function, arguments.size(), hidden);
   if (!plan) {
@@ -740,9 +744,17 @@ ResolveNativeMethod(const NativeInstance& caller, CallableTarget method, Value r
   };
 }
 
-std::expected<NativeResolvedCallable, ExecutionStatus> ResolveNativeCallable(
-    const NativeInstance& caller,
-    Value callable) {
+[[clang::always_inline]] std::expected<NativeResolvedCallable, ExecutionStatus>
+ResolveNativeCallable(const NativeInstance& caller, Value callable) {
+  auto* object = callable.AsObjectOrNull();
+  auto* environment = object != nullptr ? Heap::NativeEnvironment(*object) : nullptr;
+  if (environment == caller.state().front().AsObject()) {
+    // 同一 managed 程序状态已经确定 isolate、映像和分派域；直接消费当前实例的元数据。
+    // 不缓存此借用，跨版本和跨实例调用仍在各自的域边界验证后进入捕获实例。
+    std::expected<NativeResolvedCallable, ExecutionStatus> resolved(std::in_place);
+    BindNativeCallable(*object, caller.program(), *environment, *resolved);
+    return resolved;
+  }
   return ResolveCallableInDomain(Domain(caller), callable);
 }
 
@@ -846,7 +858,7 @@ NativeArrayEntry::NativeArrayEntry(NativeInstance& instance,
     return std::unexpected(status);
   }
   auto& instance = *instance_;
-  const NativeArgumentRoots roots(instance.isolate().heap(), input);
+  const NativeRootScope roots(instance.isolate().heap(), input);
   NativeExecution execution(instance, parent);
   return CompleteInvocation(execution, std::unexpected(status), failure);
 }
@@ -872,7 +884,7 @@ NativeArrayEntry::NativeArrayEntry(NativeInstance& instance,
     std::uint8_t status,
     const NativeValue* output) const {
   auto& instance = *instance_;
-  const NativeArgumentRoots roots(instance.isolate().heap(), input);
+  const NativeRootScope roots(instance.isolate().heap(), input);
   NativeExecution execution(instance, parent);
   if (status != kNativeHostMiss) {
     const auto completed = MaterializeHostContext(execution, *context, status);
@@ -902,12 +914,18 @@ std::expected<Value, ExecutionStatus> InvokeNativeCallable(NativeExecution& exec
                                                            Value callable,
                                                            std::span<const Value> arguments) {
   auto& heap = execution.isolate().heap();
-  const RootRange callable_root(heap, &callable, 1, std::nullopt);
-  const auto callback = ResolveCallableInDomain(Domain(execution.instance()), callable);
+  const NativeRootScope callable_root(heap, std::span(&callable, 1));
+  const auto& instance = execution.instance();
+  if (arguments.empty()) {
+    if (const auto target = FindSameInstanceNullary(instance, callable.AsObjectOrNull())) {
+      return internal::InvokeNativeNullaryTarget(execution, *target->function, target->implicit);
+    }
+  }
+  const auto callback = ResolveNativeCallable(instance, callable);
   if (!callback) {
     return std::unexpected(callback.error());
   }
-  if (callback->state == execution.instance().state().front().AsObject()) {
+  if (callback->state == instance.state().front().AsObject()) {
     return InvokeResolvedNativeCallable(execution, *callback, arguments);
   }
   return InvokeCapturedCallable(execution, *callback, arguments);
@@ -1031,27 +1049,14 @@ extern "C" std::uint8_t vela_native_v1_call_indirect(NativeExecution* execution,
   return InvokeCapturedEncodedCallable(*execution, *resolved, arguments, count, result);
 }
 
-extern "C" std::uint8_t vela_native_v1_call_nullary(NativeExecution* execution,
-                                                    HeapObject* callable,
-                                                    NativeValue* result) {
-  const auto& instance = execution->instance();
-  const auto resolved = ResolveCallableInDomain(Domain(instance), Value::Object(callable));
-  if (!resolved) {
-    return ToNativeStatus(resolved.error());
-  }
-  NativeValue implicit;
-  if (resolved->state == instance.state().front().AsObject()) {
-    return InvokeEncodedCallable(*execution, *resolved, &implicit, 0, result);
-  }
-  return InvokeCapturedEncodedCallable(*execution, *resolved, &implicit, 0, result);
-}
+namespace {
 
-extern "C" std::uint8_t vela_native_v1_call_dispatched_nullary(NativeExecution* execution,
-                                                               HeapObject* callable,
-                                                               NativeNullaryDispatch dispatch,
-                                                               NativeValue* result) {
+[[clang::noinline]] std::uint8_t InvokeGeneralNullary(NativeExecution* execution,
+                                                      HeapObject* callable,
+                                                      NativeNullaryDispatch dispatch,
+                                                      NativeValue* result) {
   const auto& instance = execution->instance();
-  const auto resolved = ResolveCallableInDomain(Domain(instance), Value::Object(callable));
+  const auto resolved = ResolveNativeCallable(instance, Value::Object(callable));
   if (!resolved) {
     return ToNativeStatus(resolved.error());
   }
@@ -1060,6 +1065,34 @@ extern "C" std::uint8_t vela_native_v1_call_dispatched_nullary(NativeExecution* 
     return InvokeEncodedCallable(*execution, *resolved, &implicit, 0, result, dispatch);
   }
   return InvokeCapturedEncodedCallable(*execution, *resolved, &implicit, 0, result, dispatch);
+}
+
+[[clang::always_inline]] std::uint8_t InvokeNullary(NativeExecution* execution,
+                                                    HeapObject* callable,
+                                                    NativeNullaryDispatch dispatch,
+                                                    NativeValue* result) {
+  if (const auto target = FindSameInstanceNullary(execution->instance(), callable)) {
+    const auto output = dispatch == nullptr
+                            ? target->function->nullary_entry(execution, target->implicit)
+                            : dispatch(execution, target->implicit, target->index);
+    return internal::StoreNativeResult(result, output);
+  }
+  return InvokeGeneralNullary(execution, callable, dispatch, result);
+}
+
+}  // namespace
+
+extern "C" std::uint8_t vela_native_v1_call_nullary(NativeExecution* execution,
+                                                    HeapObject* callable,
+                                                    NativeValue* result) {
+  return InvokeNullary(execution, callable, nullptr, result);
+}
+
+extern "C" std::uint8_t vela_native_v1_call_dispatched_nullary(NativeExecution* execution,
+                                                               HeapObject* callable,
+                                                               NativeNullaryDispatch dispatch,
+                                                               NativeValue* result) {
+  return InvokeNullary(execution, callable, dispatch, result);
 }
 
 extern "C" std::uint8_t vela_native_v1_call_virtual(NativeExecution* execution,

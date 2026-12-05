@@ -29,6 +29,7 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_loader.h"
 #include "compiler/frontend/modules/source_progress.h"
+#include "compiler/ir/lowerer.h"
 #include "compiler/ir/preparation.h"
 #include "compiler/native/compile_progress.h"
 #include "compiler/project/project_config.h"
@@ -160,7 +161,8 @@ int ExecuteBuild(BuildArguments arguments, std::ostream& errors) {
   }
   auto& options = arguments.options;
   options.module_name += '_' + ContentFingerprint(identity.bytes()).Hex();
-  auto prepared = ir::PrepareParsed(std::move(parsed), configuration->diagnostics);
+  auto prepared = ir::PrepareParsed(std::move(parsed), configuration->diagnostics,
+                                    {.array_reductions = ir::ArrayReductionOptimization::Enabled});
   frontend::WriteDiagnostics(errors, prepared.diagnostics);
   if (!prepared.Succeeded()) {
     return kSourceErrorExitCode;

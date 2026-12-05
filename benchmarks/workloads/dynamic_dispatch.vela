@@ -14,7 +14,7 @@ func run(): int {
   let checksum = 0;
   const size = data.values.length;
   for (let index = 0; index < size; index ++) {
-    const value: int = receiver.next(data.values[index]);
+    const value: int = receiver.next(data.values[index]) as int;
     checksum += value;
   }
   return checksum;

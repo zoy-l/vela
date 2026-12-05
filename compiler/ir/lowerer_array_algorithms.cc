@@ -174,6 +174,9 @@ RegisterId Lowerer::EmitArrayCallback(RegisterId callback,
 }
 
 Lowerer::LoweredValue Lowerer::LowerArrayAlgorithm(const frontend::Expression& expression) {
+  if (const auto reduced = LowerArrayMapReduction(expression)) {
+    return *reduced;
+  }
   const auto location = expression.location;
   // 所有输入先保存到帧槽；实参中的赋值不能改变已求值的 receiver 或其他实参。
   const auto slots = std::max<std::size_t>(expression.arguments.size() + 1, 3);

@@ -544,7 +544,6 @@ class FutureScheduler final {
  private:
   friend class Heap;
   friend class Isolate;
-  friend struct ReactiveObserver;
   friend class ReactiveGraph;
   friend class Future;
   friend class Timer;
@@ -588,9 +587,12 @@ class FutureScheduler final {
     }
   };
   enum class TimerQueue : std::uint8_t { Empty, Deadline, Immediate, Managed };
+  enum class MicrotaskKind : std::uint8_t { None, Managed, Inline, Queued, Reactive, Checkpoint };
 
   [[nodiscard]] bool HasReactiveWork() const noexcept;
+  [[nodiscard]] MicrotaskKind NextMicrotask() const noexcept;
   void DrainMicrotasks(const std::function<bool()>& pending);
+  void DrainMicrotasks(const std::function<bool()>& pending, MicrotaskKind next);
   [[nodiscard]] bool HasMicrotasks() const noexcept {
     return first_managed_microtask_ != nullptr || first_microtask_ || !microtasks_.empty();
   }

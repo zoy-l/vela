@@ -47,14 +47,43 @@ export func calculate(mode: int): int {
     const values = [1, 2];
     return values.map(value => { values.push(value); return value; })[0];
   }
+  if (mode == 9) {
+    const box = ReferenceArgument(value: 21);
+    return addReferences(box, box);
+  }
+  if (mode == 10) {
+    return addReferences(ReferenceArgument(value: 20), ReferenceArgument(value: 22));
+  }
+  if (mode == 11) {
+    const invoke = (reader: () => int): int => { collect(); return reader(); };
+    return invoke(makeNullaryReader(0));
+  }
+  if (mode == 12) {
+    const others = [ReferenceArgument(value: 22)];
+    return addReferences(ReferenceArgument(value: 20), others[0]);
+  }
   return pipeline([2, 9223372036854775807, 9], 7);
 }
 
 export func readCalls(): int { return read(); }
 
 external func collect(): void;
+class ReferenceArgument { value: int; }
+func addReferences(box: ReferenceArgument, other: ReferenceArgument): int {
+  collect();
+  return box.value + other.value;
+}
 export func privateCapture(mode: int): int {
   let total = 0;
+  if (mode == 2 || mode == 3) {
+    const values: int[] = [];
+    for (let index = 0; index < 1537; index++) { values.push(1); }
+    values.push(mode == 2 ? 9223372036854775807 : -100);
+    try { values.forEach(value => { total += value; }); }
+    catch (error: Error) { collect(); return total; }
+    collect();
+    return total;
+  }
   if (mode == 0) {
     [1, 2, 3].forEach(value => { total += value; });
     [4, 5].forEach(value => { total += value; });
@@ -73,7 +102,10 @@ export func privateReferenceCapture(): string {
   return text;
 }
 
-class Replacement { value: int; }
+class Replacement {
+  value: int;
+  read(): int { return this.value; }
+}
 class Holder { value: Replacement; }
 let published: Replacement? = null;
 func replaceHolder(holder: Holder): void { holder.value = Replacement(value: 42); }
@@ -84,12 +116,45 @@ export func replacedBorrowedReference(): int {
   replaceHolder(holder);
   return holder.value == previous ? 0 : holder.value.value;
 }
+
+let nullaryTotal = 0;
+func plainNullaryReader(): int { return 42; }
+export func makeNullaryReader(mode: int): () => int {
+  const holder = Replacement(value: 40);
+  if (mode == 0) { return () => holder.value + 2; }
+  if (mode == 1) {
+    return () => { collect(); nullaryTotal++; return holder.value + nullaryTotal; };
+  }
+  if (mode == 3) { return () => holder.value + 3; }
+  if (mode == 4) { return () => holder.value + 4; }
+  if (mode == 5) { return () => holder.value + 5; }
+  if (mode == 6) { return () => holder.value + 6; }
+  if (mode == 7) { return () => holder.value + 7; }
+  if (mode == 8) { return () => holder.value + 8; }
+  if (mode == 9) { return () => holder.value + 9; }
+  if (mode == 10) { return () => holder.value + 10; }
+  if (mode == 11) { return () => holder.value + 11; }
+  if (mode == 12) { return plainNullaryReader; }
+  if (mode == 13) { return holder.read; }
+  return () => { nullaryTotal++; let zero = 0; return holder.value / zero; };
+}
+export func invokeNullaryReader(reader: () => int): int {
+  const readers: (() => int)[] = [reader];
+  const retained = Replacement(value: 73);
+  const invoke = (operation: () => int): int => operation();
+  try { const result = invoke(readers[0]); return result + retained.value; }
+  catch (error: Error) { collect(); return retained.value + nullaryTotal; }
+}
+export func readNullaryTotal(): int { return nullaryTotal; }
 """
 
 HOST_TESTS = r'''
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <utility>
+#include <memory>
 #include <gtest/gtest.h>
 #include "base/execution_status.h"
 #include "runtime/heap/heap.h"
@@ -109,16 +174,24 @@ static void CollectCapture(vela::runtime::NativeContext& context) noexcept {
   context.isolate().heap().Collect();
 }
 
-TEST(ClosureLoopAotTest, PreservesSignedRemaindersCapturesAndObservation) {
+class ClosureLoopAotTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(isolate.RegisterNative(
+        vela::runtime::NativeFunction::Bind<CollectCapture>("collect")));
+    instance = vela::runtime::NativeInstance::Instantiate(isolate, *CLOSURE_LOOP_IMAGE());
+    ASSERT_TRUE(instance) << instance.error().message;
+  }
+
+  vela::runtime::Isolate isolate{1};
+  std::expected<std::unique_ptr<vela::runtime::NativeInstance>,
+                vela::runtime::NativeInstantiationError> instance;
+};
+
+TEST_F(ClosureLoopAotTest, PreservesSignedRemaindersCapturesAndObservation) {
   using vela::ExecutionStatus;
   using vela::runtime::ExecuteNativeFunction;
   using vela::runtime::Value;
-  vela::runtime::Isolate isolate(1);
-  ASSERT_TRUE(isolate.RegisterNative(
-      vela::runtime::NativeFunction::Bind<CollectCapture>("collect")));
-  const auto instance =
-      vela::runtime::NativeInstance::Instantiate(isolate, *CLOSURE_LOOP_IMAGE());
-  ASSERT_TRUE(instance) << instance.error().message;
   const auto calculate = (*instance)->FindFunction("calculate");
   const auto read = (*instance)->FindFunction("readCalls");
   ASSERT_TRUE(calculate);
@@ -165,26 +238,21 @@ TEST(ClosureLoopAotTest, PreservesSignedRemaindersCapturesAndObservation) {
   EXPECT_EQ(run(6).status, ExecutionStatus::ExecutionStopped);
 }
 
-TEST(ClosureLoopAotTest, PrivateCaptureLocationsSurviveCollectionAndFailure) {
+TEST_F(ClosureLoopAotTest, PrivateCaptureLocationsSurviveCollectionAndFailure) {
   using vela::runtime::ExecuteNativeFunction;
   using vela::runtime::Value;
-  vela::runtime::Isolate isolate(1);
-  ASSERT_TRUE(isolate.RegisterNative(
-      vela::runtime::NativeFunction::Bind<CollectCapture>("collect")));
-  const auto instance =
-      vela::runtime::NativeInstance::Instantiate(isolate, *CLOSURE_LOOP_IMAGE());
-  ASSERT_TRUE(instance) << instance.error().message;
   const auto capture = (*instance)->FindFunction("privateCapture");
   const auto reference = (*instance)->FindFunction("privateReferenceCapture");
   const auto replaced = (*instance)->FindFunction("replacedBorrowedReference");
   ASSERT_TRUE(capture);
   ASSERT_TRUE(reference);
   ASSERT_TRUE(replaced);
-  for (const auto mode : {0, 1}) {
+  for (const auto& [mode, expected] : std::array{
+           std::pair{0, 15}, std::pair{1, 1}, std::pair{2, 1537}, std::pair{3, 1437}}) {
     const std::array arguments{Value::Integer(mode)};
     const auto result = ExecuteNativeFunction(**instance, *capture, arguments);
     ASSERT_TRUE(result.Succeeded()) << result.message;
-    EXPECT_EQ(result.value.AsInteger(), mode == 0 ? 15 : 1);
+    EXPECT_EQ(result.value.AsInteger(), expected);
   }
   const auto result = ExecuteNativeFunction(**instance, *reference);
   ASSERT_TRUE(result.Succeeded()) << result.message;
@@ -193,5 +261,74 @@ TEST(ClosureLoopAotTest, PrivateCaptureLocationsSurviveCollectionAndFailure) {
   const auto updated = ExecuteNativeFunction(**instance, *replaced);
   ASSERT_TRUE(updated.Succeeded()) << updated.message;
   EXPECT_EQ(updated.value.AsInteger(), 42);
+}
+
+TEST_F(ClosureLoopAotTest, BorrowedReferenceArgumentsKeepAliasesAndRootsAcrossCollection) {
+  using vela::runtime::ExecuteNativeFunction;
+  using vela::runtime::Value;
+  const auto calculate = (*instance)->FindFunction("calculate");
+  ASSERT_TRUE(calculate);
+  for (const auto mode : std::array{9, 10, 11, 12}) {
+    SCOPED_TRACE(mode);
+    const std::array arguments{Value::Integer(mode)};
+    const auto result = ExecuteNativeFunction(**instance, *calculate, arguments);
+    ASSERT_TRUE(result.Succeeded()) << result.message;
+    EXPECT_EQ(result.value.AsInteger(), 42);
+  }
+}
+
+TEST_F(ClosureLoopAotTest, IndirectNullaryReadsRetainRootsAndTheirOriginAcrossInstancesAndFailures) {
+  using vela::runtime::ExecuteNativeFunction;
+  using vela::runtime::Value;
+  const auto& origin = instance;
+  const auto caller =
+      vela::runtime::NativeInstance::Instantiate(isolate, *CLOSURE_LOOP_IMAGE());
+  ASSERT_TRUE(caller) << caller.error().message;
+  const auto make = (*origin)->FindFunction("makeNullaryReader");
+  const auto invoke = (*caller)->FindFunction("invokeNullaryReader");
+  const auto total = (*origin)->FindFunction("readNullaryTotal");
+  ASSERT_TRUE(make);
+  ASSERT_TRUE(invoke);
+  ASSERT_TRUE(total);
+  for (const auto& [mode, expected] :
+       std::array{std::pair{0, 115}, std::pair{1, 114}, std::pair{2, 73}}) {
+    SCOPED_TRACE(mode);
+    const std::array input{Value::Integer(mode)};
+    const auto made = ExecuteNativeFunction(**origin, *make, input);
+    ASSERT_TRUE(made.Succeeded()) << made.message;
+    const std::array arguments{made.value};
+    const vela::runtime::RootRange roots(isolate.heap(), arguments.data(), arguments.size());
+    isolate.heap().Collect();
+    const auto foreign = ExecuteNativeFunction(**caller, *invoke, arguments);
+    ASSERT_TRUE(foreign.Succeeded()) << foreign.message;
+    EXPECT_EQ(foreign.value.AsInteger(), expected);
+    const auto local = ExecuteNativeFunction(**origin, *invoke, arguments);
+    ASSERT_TRUE(local.Succeeded()) << local.message;
+    EXPECT_EQ(local.value.AsInteger(), mode == 2 ? 77 : expected + mode);
+  }
+  const auto origin_total = ExecuteNativeFunction(**origin, *total);
+  const auto caller_total = ExecuteNativeFunction(**caller, *total);
+  ASSERT_TRUE(origin_total.Succeeded()) << origin_total.message;
+  ASSERT_TRUE(caller_total.Succeeded()) << caller_total.message;
+  EXPECT_EQ(origin_total.value.AsInteger(), 4);
+  EXPECT_EQ(caller_total.value.AsInteger(), 0);
+  // 超过小候选预算仍走同一调用语义；普通函数及绑定方法不能误入闭包 typed 体。
+  for (std::int64_t mode = 3; mode < 14; ++mode) {
+    SCOPED_TRACE(mode);
+    const std::array input{Value::Integer(mode)};
+    const auto made = ExecuteNativeFunction(**origin, *make, input);
+    ASSERT_TRUE(made.Succeeded()) << made.message;
+    const std::array arguments{made.value};
+    const vela::runtime::RootRange roots(isolate.heap(), arguments.data(), arguments.size());
+    isolate.heap().Collect();
+    auto expected = 113 + mode;
+    if (mode == 12) { expected = 115; }
+    if (mode == 13) { expected = 113; }
+    for (auto* instance : std::array{origin->get(), caller->get()}) {
+      const auto result = ExecuteNativeFunction(*instance, *invoke, arguments);
+      ASSERT_TRUE(result.Succeeded()) << result.message;
+      EXPECT_EQ(result.value.AsInteger(), expected);
+    }
+  }
 }
 '''

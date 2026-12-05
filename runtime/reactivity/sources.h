@@ -1,9 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <ranges>
+#include <span>
 
 #include "base/declaration.h"
 #include "base/execution_status.h"
@@ -12,7 +15,7 @@ namespace vela::runtime {
 
 class Heap;
 struct HeapObject;
-struct ReactiveEdge;
+struct ReactiveDependency;
 
 struct ReactiveVersion final {
   std::uint64_t identity = 0;
@@ -20,11 +23,51 @@ struct ReactiveVersion final {
   bool operator==(const ReactiveVersion&) const = default;
 };
 
+struct ReactiveSubscriber final {
+  HeapObject* consumer = nullptr;
+  ReactiveDependency* record = nullptr;
+};
+
+// 连续存放传播所需的借用，不再逐边分配。稳定压实维持登记顺序，
+// 删除后槽数至多为活跃项的两倍，遍历成本不随历史峰值保留。
+class ReactiveSubscribers final {
+ public:
+  ReactiveSubscribers() = default;
+  ~ReactiveSubscribers() = default;
+  ReactiveSubscribers(const ReactiveSubscribers&) = delete;
+  ReactiveSubscribers& operator=(const ReactiveSubscribers&) = delete;
+  ReactiveSubscribers(ReactiveSubscribers&&) = delete;
+  ReactiveSubscribers& operator=(ReactiveSubscribers&&) = delete;
+  [[nodiscard]] bool IsEmpty() const noexcept { return count_ == 0; }
+  [[nodiscard]] std::span<const ReactiveSubscriber> values() const noexcept {
+    return {data_ == nullptr ? &single_ : data_, size_};
+  }
+  [[nodiscard]] auto live_values() const noexcept {
+    return values() | std::views::filter([](const ReactiveSubscriber& entry) {
+             return entry.consumer != nullptr;
+           });
+  }
+  [[nodiscard]] std::expected<void, ExecutionStatus> Append(Heap& heap,
+                                                            HeapObject& consumer,
+                                                            ReactiveDependency& record) noexcept;
+  void Remove(Heap& heap, ReactiveDependency& record) noexcept;
+  void Release(Heap& heap) noexcept;
+
+ private:
+  void Compact() noexcept;
+  [[nodiscard]] std::expected<void, ExecutionStatus> Grow(Heap& heap) noexcept;
+  ReactiveSubscriber single_;
+  ReactiveSubscriber* data_ = nullptr;
+  std::size_t size_ = 0;
+  std::size_t count_ = 0;
+  std::size_t capacity_ = 1;
+};
+
 struct ReactiveSourceRecord final {
+  HeapObject* owner = nullptr;
   DeclarationId declaration;
   ReactiveVersion stamp;
-  ReactiveEdge* subscribers = nullptr;
-  ReactiveEdge* last_subscriber = nullptr;
+  ReactiveSubscribers subscribers;
 };
 
 // 拥有者的一基句柄索引弱记录，不保活拥有者。GC 释放对象前必须注销该句柄，
@@ -48,38 +91,58 @@ class ReactiveSources final {
   [[nodiscard]] ReactiveSourceRecord* FindSource(const HeapObject& owner,
                                                  DeclarationId declaration) const noexcept;
   void Forget(const HeapObject& owner) noexcept;
-  static void Link(ReactiveEdge& edge) noexcept;
-  static void Unlink(ReactiveEdge& edge) noexcept;
+  [[nodiscard]] static std::expected<void, ExecutionStatus>
+  Link(Heap& heap, HeapObject& consumer, ReactiveDependency& record) noexcept;
+  static void Unlink(Heap& heap, ReactiveDependency& record) noexcept;
+  [[nodiscard]] static HeapObject& Consumer(const ReactiveDependency& record) noexcept;
 
   [[nodiscard]] std::size_t owner_count() const noexcept { return size_; }
 
  private:
+  static constexpr std::uint32_t kOwnersPerPage = 32;
+
   struct Owner final {
-    HeapObject* object = nullptr;
     ReactiveSourceRecord first;
     ReactiveSourceRecord** fields = nullptr;
     std::size_t size = 0;
     std::size_t capacity = 0;
+    std::uint32_t next_free = kOwnersPerPage;
   };
-  struct Entry final {
-    Owner* owner = nullptr;
+  struct OwnerPage final {
+    std::array<Owner, kOwnersPerPage> owners;
+    std::uint32_t index = 0;
+    std::uint32_t used = 0;
+    std::uint32_t live = 0;
+    std::uint32_t free_slot = kOwnersPerPage;
+    OwnerPage* next = nullptr;
+    OwnerPage** previous = nullptr;
+  };
+  struct PageEntry final {
+    OwnerPage* page = nullptr;
     std::uint32_t next_free = 0;
   };
   [[nodiscard]] static bool CanObserve(const HeapObject& owner) noexcept;
-  [[nodiscard]] Owner* FindOwner(const HeapObject& owner) const noexcept;
-  [[nodiscard]] std::expected<void, ExecutionStatus> PrepareInsert() noexcept;
+  [[nodiscard]] Owner* FindOwner(std::uint32_t handle) const noexcept;
+  [[nodiscard]] static ReactiveSourceRecord* FindField(Owner& record,
+                                                       DeclarationId declaration) noexcept;
+  [[nodiscard]] std::expected<void, ExecutionStatus> GrowDirectory() noexcept;
+  [[nodiscard]] std::expected<OwnerPage*, ExecutionStatus> AddPage() noexcept;
   [[nodiscard]] std::expected<void, ExecutionStatus> GrowFields(Owner& owner) noexcept;
-  [[nodiscard]] std::expected<ReactiveSourceRecord*, ExecutionStatus> CreateField(
+  [[nodiscard]] std::expected<ReactiveSourceRecord*, ExecutionStatus> CreateOwner(
       HeapObject& owner,
       DeclarationId declaration) noexcept;
-  void ReleaseOwner(Owner& owner) noexcept;
-  [[nodiscard]] static ReactiveSourceRecord& EdgeSource(const ReactiveEdge& edge) noexcept;
+  [[nodiscard]] std::expected<ReactiveSourceRecord*, ExecutionStatus> CreateField(
+      Owner& record,
+      DeclarationId declaration) noexcept;
+  void ReleaseRecords(Owner& owner) noexcept;
+  void ReleasePage(OwnerPage& page) noexcept;
 
   Heap* heap_;
-  Entry* entries_ = nullptr;
-  std::size_t capacity_ = 0;
-  std::size_t used_ = 0;
-  std::uint32_t free_slot_ = 0;
+  PageEntry* pages_ = nullptr;
+  std::size_t page_capacity_ = 0;
+  std::uint32_t used_pages_ = 0;
+  std::uint32_t free_page_ = 0;
+  OwnerPage* available_ = nullptr;
   std::size_t size_ = 0;
   std::uint64_t next_identity_ = 0;
 };

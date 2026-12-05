@@ -18,6 +18,7 @@
 #include "runtime/heap/native_buffer.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/reactivity/context.h"
+#include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/list_storage.h"
 #include "runtime/reactivity/native_computed.h"
@@ -110,7 +111,7 @@ std::expected<void, ExecutionStatus> ReactiveList::Observe(Isolate& isolate, Hea
   if (!stamp) {
     return std::unexpected(stamp.error());
   }
-  const auto recorded = RecordReactiveRead(isolate, list, **stamp, ReactiveDependencyKind::List);
+  const auto recorded = RecordReactiveRead(isolate, **stamp, ReactiveDependencyKind::List);
   return recorded ? std::expected<void, ExecutionStatus>{} : std::unexpected(recorded.error());
 }
 

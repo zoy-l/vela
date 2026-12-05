@@ -142,12 +142,14 @@ bool FunctionEmitter::CanDeferRoots() const {
 }
 
 bool FunctionEmitter::CanDelayRootRegistration() const {
-  if (tier_ != NativeCodeTier::Optimized ||
+  if ((tier_ != NativeCodeTier::Optimized &&
+       !IsClosedLinkedProgram(program_.native_mode, placement_)) ||
       (kind_ != NativeEntryKind::Initial && kind_ != NativeEntryKind::ScalarField) ||
       !roots_.bounded_polls || !CanUseSynchronousStackFrame()) {
     return false;
   }
-  // 无循环帧在首次可观察边界统一挂链。循环仍在入口登记，保持其根链不变量。
+  // 封闭 AOT 与优化 JIT 共用边界协议；无循环帧在首次可观察边界统一挂链。
+  // 循环仍在入口登记，保持其根链不变量。
   for (std::size_t index = 0; index < source_.instructions.size(); ++index) {
     if (ir::IsBackJump(source_.instructions[index], index)) {
       return false;
@@ -293,6 +295,7 @@ void FunctionEmitter::EmitFrameEntry() {
   llvm::Value* stack_roots_head = nullptr;
   llvm::Value* previous_stack_roots = nullptr;
   const bool on_stack = frame_bytes_ <= kMaximumNativeStackBytes;
+  delayed_root_registration_ = !source_.is_async && CanDelayRootRegistration();
   if (IsRecovering()) {
     // 优化帧已预留基线存储，并持有根区间直到恢复返回；此处不分配资源或重复登记根。
   } else if ((leaf_entry_ || deferred_roots_) && roots_.count != 0) {
@@ -307,7 +310,6 @@ void FunctionEmitter::EmitFrameEntry() {
     MarkInvariant(*head);
     stack_roots_head_ = head;
     stack_roots_frame_ = frame;
-    delayed_root_registration_ = !source_.is_async && CanDelayRootRegistration();
     if (!delayed_root_registration_) {
       previous_stack_roots = LinkStackRoots();
       stack_roots_head = head;
@@ -390,7 +392,7 @@ void FunctionEmitter::EmitTraceFrame(llvm::Value* frame, Builder& cleanup, llvm:
       cleanup.getPtrTy(),
       cleanup.CreateConstGEP1_64(cleanup.getInt8Ty(), frame, offsetof(NativeTraceFrame, previous)));
   StoreExecutionState(cleanup, previous, depth);
-  if (delayed_root_registration_) {
+  if (delayed_root_registration_ && stack_roots_frame_ != nullptr) {
     auto* previous_roots = cleanup.CreateLoad(
         cleanup.getPtrTy(),
         cleanup.CreateConstGEP1_64(cleanup.getInt8Ty(), stack_roots_frame_,
@@ -599,7 +601,9 @@ void FunctionEmitter::PrepareTraceFrame() {
   auto* frame = trace_frame_;
   if (delayed_root_registration_) {
     InitializeTraceFrame(frame);
-    LinkStackRoots();
+    if (stack_roots_frame_ != nullptr) {
+      LinkStackRoots();
+    }
   }
   StoreMemory(previous, ByteAddress(frame, offsetof(NativeTraceFrame, previous)),
               MemoryRegion::Execution);

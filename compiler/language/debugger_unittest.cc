@@ -75,6 +75,30 @@ void CollectAndCheckFrame(const runtime::NativeDebugContext& context,
   }
 }
 
+TEST(DebuggerTest, KeepsEveryMapAndReductionCallbackObservableWhenStepping) {
+  runtime::Isolate isolate(1);
+  const auto compiled = test::CompileDebugSource(R"(
+func main(): int {
+  const total = [1.0, 2.0, 3.0].map(value => value)
+      .reduce((sum, value) => sum + value, 0.0);
+  return total.toInt() + 36;
+}
+)",
+                                                 isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  std::string previous;
+  std::size_t callbacks = 0;
+  CallbackDebugger debugger(isolate, [&](const runtime::NativeDebugContext& context) {
+    const auto name = context.top_frame().name();
+    if (name.starts_with("$lambda") && name != previous) {
+      ++callbacks;
+    }
+    previous = name;
+  });
+  test::ExpectAnswer(*compiled.instance);
+  EXPECT_EQ(callbacks, 6U);
+}
+
 TEST(DebuggerTest, ContinuesThroughAwaitAndScheduledCallbacks) {
   runtime::Isolate isolate(1);
   const auto compiled = test::CompileDebugSource(R"(

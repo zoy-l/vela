@@ -203,6 +203,46 @@ struct NativeFunctionDependencies final {
   NativeTable<NativeDependencyBlock> blocks;
 };
 
+// 封闭映像的有界响应式读形状，记录运行时绑定接收者与操作数所需的信息。
+struct NativeReactiveRead final {
+  enum class Kind : std::uint8_t {
+    None,
+    ComputedField,
+    ConstantAfterCall,
+    ForwardedField,
+    SignalAdd,
+    ComputedAdd,
+    Signal,
+    Cutoff,
+    CountedReaderSum,
+    CountedWatchRead,
+    GlobalReaderSum,
+    ReaderAdd,
+    RepeatedSignalSum,
+    GlobalSignalSum,
+  };
+  enum class OperandKind : std::uint8_t { Literal, Capture };
+  static constexpr std::uint64_t kMaxSignalSumTerms = 64;
+
+  Kind kind = Kind::None;
+  OperandKind operand_kind = OperandKind::Literal;
+  std::uint32_t slot = kNoNativeIndex;
+  DeclarationId declaration;
+  std::uint64_t operand = 0;
+
+  struct CounterSlots final {
+    std::uint32_t object;
+    std::uint32_t value;
+  };
+
+  [[nodiscard]] bool IsSignalRead() const noexcept {
+    return kind == Kind::Signal || kind == Kind::SignalAdd || kind == Kind::RepeatedSignalSum;
+  }
+  [[nodiscard]] bool IsFixedRead() const noexcept {
+    return IsSignalRead() || kind == Kind::ComputedAdd || kind == Kind::Cutoff;
+  }
+};
+
 struct NativeFunctionDescription final {
   NativeText name;
   NativeText native_symbol;
@@ -228,6 +268,7 @@ struct NativeFunctionDescription final {
   const NativeFunctionDependencies* dependencies = nullptr;
   // 仅供直接消费完成值的调用者使用；普通入口仍交付独立 Future。
   const NativeFoldedAsyncPlan* awaited = nullptr;
+  const NativeReactiveRead* reactive_read = nullptr;
 
   [[nodiscard]] bool HasDefaults() const noexcept {
     return std::ranges::any_of(parameters.values(), &NativeCallParameter::HasDefault);

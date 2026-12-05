@@ -1,85 +1,79 @@
 #pragma once
 
-#include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <span>
 
-#include "runtime/reactivity/native_computed.h"
-#include "runtime/reactivity/sources.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
-struct ReactiveEdge;
-}
 
-namespace vela::runtime::reactive_internal {
+class Heap;
+struct ReactiveSourceRecord;
+struct ReactiveDependencyBlock;
 
-// 身份索引保活记录及 owner；其余链只借用非移动地址。GC 清扫前由弱图解除
-// 所有不可达消费者的反向边，不能让它们借用已经释放的前向记录。
-struct DependencyStorage final {
-  DependencyStorage(HeapObject& source_owner, std::uint64_t observed_version) noexcept
-      : owner(&source_owner), version(observed_version) {}
+enum class ReactiveDependencyKind : std::uint8_t { Signal, Computed, List };
 
-  HeapObject* owner;
-  std::uint64_t version;
-  HeapObject* next = nullptr;
-  HeapObject* previous = nullptr;
-  HeapObject* pending_next = nullptr;
-  ReactiveEdge* active_edge = nullptr;
+// 活跃记录的地址在所属计算的读集里保持稳定。反向订阅、游标和索引均只借用地址。
+struct ReactiveDependency final {
+  static constexpr auto kUnlinked = std::numeric_limits<std::size_t>::max();
+  ReactiveSourceRecord* source = nullptr;
+  ReactiveDependency* next = nullptr;
+  ReactiveDependency* previous = nullptr;
+  ReactiveDependency* pending_next = nullptr;
+  ReactiveDependencyBlock* block = nullptr;
+  std::uint64_t version = 0;
+  std::uint64_t seen = 0;
+  std::uint64_t activation = 0;
+  std::size_t source_slot = kUnlinked;
+  ReactiveDependencyKind kind = ReactiveDependencyKind::Signal;
+  bool successful = false;
 
-  // 此 kind 不含实例字段或数组长度；对象头元数据保存借用的源记录、收集世代和标记。
-  static void Initialize(HeapObject& record,
-                         ReactiveSourceRecord& source,
-                         std::uint64_t seen,
-                         ReactiveDependencyKind kind) noexcept {
-    record.SetNativePayload(&source);
-    SetSeen(record, seen);
-    record.inline_field_offset = static_cast<std::uint8_t>(kind);
-  }
-  [[nodiscard]] static ReactiveSourceRecord& Source(const HeapObject& record) noexcept {
-    return *static_cast<ReactiveSourceRecord*>(record.native_payload());
-  }
-  [[nodiscard]] static std::uint64_t Seen(const HeapObject& record) noexcept {
-    return std::bit_cast<std::uint64_t>(std::array{record.length, record.auxiliary_length});
-  }
-  static void SetSeen(HeapObject& record, std::uint64_t seen) noexcept {
-    const auto words = std::bit_cast<std::array<std::uint32_t, 2>>(seen);
-    record.length = words[0];
-    record.auxiliary_length = words[1];
-  }
-  [[nodiscard]] static ReactiveDependencyKind Kind(const HeapObject& record) noexcept {
-    return static_cast<ReactiveDependencyKind>(record.inline_field_offset & kKindMask);
-  }
-  [[nodiscard]] static bool IsSuccessful(const HeapObject& record) noexcept {
-    return (record.inline_field_offset & kSuccessful) != 0;
-  }
-  // 新成功读集会删除其余旧记录；一旦属于成功集，该标记在记录存活期间始终有效。
-  static void MarkSuccessful(HeapObject& record) noexcept {
-    record.inline_field_offset =
-        static_cast<std::uint8_t>(record.inline_field_offset | kSuccessful);
-  }
-
- private:
-  static constexpr std::uint8_t kSuccessful = 1U << 7U;
-  static constexpr std::uint8_t kKindMask = kSuccessful - 1U;
-  static_assert(static_cast<std::uint8_t>(ReactiveDependencyKind::List) < kSuccessful);
+  [[nodiscard]] bool IsLinked() const noexcept { return source_slot != kUnlinked; }
 };
 
-inline DependencyStorage& Dependency(HeapObject& object) noexcept {
-  return *StorageAfter<DependencyStorage>(object);
-}
+// 计算单元和各块沿 next 拥有 GC 边。空块退出链表，每次扫描至多访问一块记录。
+struct ReactiveDependencyBlock final {
+  ReactiveDependencyBlock(HeapObject& header, std::uint32_t record_capacity) noexcept
+      : object(&header), capacity(record_capacity) {}
 
-inline const DependencyStorage& Dependency(const HeapObject& object) noexcept {
-  return *StorageAfter<DependencyStorage>(object);
-}
+  HeapObject* object;
+  std::uint32_t capacity;
+  std::uint32_t used = 0;
+  std::uint32_t live = 0;
+  ReactiveDependency* free = nullptr;
+  ReactiveDependencyBlock* next = nullptr;
+  ReactiveDependencyBlock** previous = nullptr;
+  ReactiveDependencyBlock* next_available = nullptr;
+  ReactiveDependencyBlock** previous_available = nullptr;
 
-inline bool IsSuccessfulDependency(Value successful_epoch, const HeapObject& record) noexcept {
-  if (successful_epoch.IsNull()) {
-    return false;
+  [[nodiscard]] std::span<const ReactiveDependency> records() const noexcept {
+    return {StorageAfter<ReactiveDependency>(*this), used};
   }
-  const auto epoch = std::bit_cast<std::uint64_t>(successful_epoch.AsInteger());
-  return DependencyStorage::IsSuccessful(record) || DependencyStorage::Seen(record) == epoch;
+};
+
+namespace reactive_internal {
+
+struct DependencyArena final {
+  ReactiveDependency first;
+  ReactiveDependencyBlock* blocks = nullptr;
+  ReactiveDependencyBlock* available = nullptr;
+};
+
+[[nodiscard]] std::size_t ComputationStorageSize() noexcept;
+[[nodiscard]] DependencyArena& ComputationDependencies(HeapObject& cell) noexcept;
+[[nodiscard]] const DependencyArena& ComputationDependencies(const HeapObject& cell) noexcept;
+[[nodiscard]] ReactiveDependency* ReserveDependency(Heap& heap, HeapObject& cell) noexcept;
+void ReleaseDependency(Heap& heap, HeapObject& cell, ReactiveDependency& record) noexcept;
+
+inline bool IsSuccessfulDependency(Value successful_epoch, const ReactiveDependency& record) {
+  return !successful_epoch.IsNull() &&
+         (record.successful ||
+          record.seen == std::bit_cast<std::uint64_t>(successful_epoch.AsInteger()));
 }
 
-}  // namespace vela::runtime::reactive_internal
+}  // namespace reactive_internal
+}  // namespace vela::runtime

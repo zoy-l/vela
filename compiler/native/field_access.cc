@@ -131,11 +131,6 @@ class FieldKindKnowledge final {
 
 }  // namespace
 
-const ir::Class* FieldTargets::FindClass(const frontend::TypeDescriptor& type) const {
-  const auto owner = classes.find(frontend::NonNullableTypeName(type));
-  return owner == classes.end() ? nullptr : owner->second;
-}
-
 FieldStorage FieldTargets::Describe(const ir::Function& function,
                                     const ir::Instruction& instruction) const {
   const auto reading = instruction.opcode == Opcode::GetField;

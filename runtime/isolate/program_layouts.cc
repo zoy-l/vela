@@ -253,6 +253,9 @@ ClassLayout* LayoutInstantiation::Class(std::size_t index) {
   }
   auto options =
       class_options_.empty() ? ClassLayoutOptions{} : class_options_.subspan(index).front();
+  if (description.kind == layout::Class::Kind::ComputedCell) {
+    options.storage = ClassStorage::ReactiveComputation;
+  }
   options.callable = description.callable;
   if (options.nominal == nullptr) {
     std::vector<const InterfaceType*> interfaces;

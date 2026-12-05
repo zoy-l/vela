@@ -49,6 +49,11 @@ struct NativePlainCodec {
 };
 
 template <class T>
+inline constexpr bool kNativeScalarOrVoid =
+    std::is_void_v<T> || std::is_same_v<T, bool> || std::is_same_v<T, std::int64_t> ||
+    std::is_same_v<T, double>;
+
+template <class T>
 struct NativeLogicalAbi {
   using Type = HeapObject*;
   static constexpr bool kEnum = false;
@@ -464,8 +469,16 @@ struct NativeCheckedAdapter {
     auto& context = execution->context();
     Scope scope(context);
     auto abi = std::tuple<typename NativeAbiCodec<Args>::Argument...>(arguments...);
-    auto result = CompleteNativeResult(*execution, function,
-                                       InvokeArguments<0>(target, *execution, function, abi));
+    auto invoked = InvokeArguments<0>(target, *execution, function, abi);
+    if constexpr (kNativeScalarOrVoid<Result>) {
+      if (invoked) {
+        // 实例绑定已精确匹配 C++ 签名；标量 codec 的成功结果无需再经过动态类型校验。
+        // 错误仍走统一的 UTF-8、载荷恢复和原生异常路径。
+        *output = NativeAbiCodec<Result>::Encode(*invoked);
+        return static_cast<std::uint8_t>(ExecutionStatus::Returned);
+      }
+    }
+    auto result = CompleteNativeResult(*execution, function, std::move(invoked));
     if (!result) {
       return static_cast<std::uint8_t>(result.error());
     }
@@ -482,9 +495,7 @@ struct NativeAdapterBase {
   static constexpr bool kNeedsScope =
       kNeedsContext || NativeCodec<Result>::kNeedsScope || (NativeCodec<Args>::kNeedsScope || ...);
   static constexpr bool kDirect =
-      std::is_same_v<R, Result> &&
-      (std::is_void_v<Result> || std::is_same_v<Result, bool> ||
-       std::is_same_v<Result, std::int64_t> || std::is_same_v<Result, double>) &&
+      std::is_same_v<R, Result> && kNativeScalarOrVoid<Result> &&
       !(NativeCodec<Args>::kNeedsScope || ...) &&
       !(std::is_same_v<typename NativeAbiCodec<Args>::Type, NativeValue> || ...);
   static constexpr bool kAllDirectArguments =

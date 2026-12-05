@@ -579,7 +579,7 @@ void FunctionEmitter::StoreHostReturnPosition() {
 void FunctionEmitter::EmitHostLeafCall(const ir::Instruction& instruction,
                                        CallableTarget selected) {
   const auto& callee = program_.functions[selected.function];
-  auto arguments = CallArguments(instruction, selected, std::nullopt);
+  auto arguments = CallArguments(instruction, selected, nullptr);
   auto* result = arguments.back();
   const HostEntryLayout layout(callee.parameter_count);
   arguments.insert(arguments.begin() + layout.depth,

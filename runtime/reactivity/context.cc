@@ -1,6 +1,8 @@
 #include "runtime/reactivity/context.h"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -11,7 +13,6 @@
 #include "base/reactivity.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
-#include "runtime/native/native_control.h"
 #include "runtime/reactivity/graph.h"
 #include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/sources.h"
@@ -21,24 +22,6 @@
 
 namespace vela::runtime {
 
-std::expected<ReactiveUpdateScope, ExecutionStatus> ReactiveUpdateScope::Enter(
-    ReactiveContext& context) noexcept {
-  const auto entered = context.BeginUpdate();
-  if (!entered) {
-    return std::unexpected(entered.error());
-  }
-  return ReactiveUpdateScope(context);
-}
-
-ReactiveUpdateScope::ReactiveUpdateScope(ReactiveUpdateScope&& other) noexcept
-    : context_(std::exchange(other.context_, nullptr)) {}
-
-ReactiveUpdateScope::~ReactiveUpdateScope() {
-  if (context_ != nullptr) {
-    context_->EndUpdate();
-  }
-}
-
 ReactiveTaskScope::ReactiveTaskScope(ReactiveContext& context) noexcept
     : context_(&context),
       previous_depth_(std::exchange(context.update_depth_, 0)),
@@ -47,33 +30,6 @@ ReactiveTaskScope::ReactiveTaskScope(ReactiveContext& context) noexcept
 ReactiveTaskScope::~ReactiveTaskScope() {
   context_->update_depth_ = previous_depth_;
   context_->collector_ = previous_collector_;
-}
-
-std::expected<void, ExecutionStatus> ReactiveContext::BeginUpdate() noexcept {
-  if (phase_ != ReactivePhase::Execution) {
-    return std::unexpected(ExecutionStatus::ReactiveReadOnly);
-  }
-  ++update_depth_;
-  ++isolate_->native_control().state().reactive_scopes;
-  return {};
-}
-
-void ReactiveContext::EndUpdate() noexcept {
-  --update_depth_;
-  if (update_depth_ == 0 && list_journal_ != nullptr) {
-    list_journal_->Seal();
-  }
-  --isolate_->native_control().state().reactive_scopes;
-}
-
-std::expected<void, ExecutionStatus> ReactiveContext::CheckWrite() const noexcept {
-  if (phase_ != ReactivePhase::Execution) {
-    return std::unexpected(ExecutionStatus::ReactiveReadOnly);
-  }
-  if (update_depth_ == 0) {
-    return std::unexpected(ExecutionStatus::ReactiveWriteOutsideUpdate);
-  }
-  return {};
 }
 
 std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveContext::ObserveSource(
@@ -93,9 +49,10 @@ std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveContext::ObserveSo
 std::expected<ReactiveSourceRecord*, ExecutionStatus> ReactiveContext::ObserveComputationSource(
     HeapObject& computation) noexcept {
   using reactive_internal::DecodePointer;
-  const auto cached = reactive_internal::Read(computation, ComputedStorageField::SourceRecord);
-  if (!cached.IsNull()) {
-    return DecodePointer<ReactiveSourceRecord>(cached);
+  auto* cached = DecodePointer<ReactiveSourceRecord>(
+      reactive_internal::Read(computation, ComputedStorageField::SourceRecord));
+  if (cached != nullptr) {
+    return cached;
   }
   const auto observed = ObserveSource(computation, {});
   if (!observed) {
@@ -125,7 +82,7 @@ void ReactiveContext::SourceChanged(const HeapObject& owner, DeclarationId decla
     ++source->stamp.version;
   }
   if (graph_ != nullptr) {
-    graph_->Invalidate(source->subscribers);
+    graph_->Invalidate(*source);
   }
 }
 
@@ -133,6 +90,27 @@ void ReactiveContext::ForgetSources(const HeapObject& owner) noexcept {
   if (sources_ != nullptr) {
     sources_->Forget(owner);
   }
+}
+
+HeapObject* ReactiveContext::AllocateSignalCell(Value value) noexcept {
+  if (signal_layout_ == nullptr) {
+    constexpr std::array<std::uint32_t, 1> references{0};
+    signal_layout_ = isolate_->CreateClassLayout(1, references);
+  }
+  auto& heap = isolate_->heap();
+  const std::array fields{value};
+  const RootRange roots(heap, fields.data(), fields.size(), std::nullopt);
+  return heap.AllocateInstance(*signal_layout_, fields);
+}
+
+HeapObject* ReactiveContext::AllocateComputedCell(Value read) {
+  auto& heap = isolate_->heap();
+  const RootRange root(heap, &read, 1, std::nullopt);
+  auto* cell = heap.AllocateInstance(computation_layout());
+  if (cell != nullptr) {
+    reactive_internal::Store(heap, *cell, ComputedStorageField::Function, read);
+  }
+  return cell;
 }
 
 void ReactiveContext::Shutdown() noexcept {
@@ -182,46 +160,15 @@ std::size_t ReactiveContext::source_owner_count() const noexcept {
   return sources_ == nullptr ? 0 : sources_->owner_count();
 }
 
-void ReactiveContext::ComputedChanged(const HeapObject& owner) noexcept {
-  ++reactive_internal::ComputationSource(owner).stamp.version;
-  ++validation_epoch_;
-  if (graph_ != nullptr) {
-    graph_->ConfirmChange(owner);
+void ReactiveContext::ComputedChanged(const HeapObject& owner,
+                                      const HeapObject* pull_consumer) noexcept {
+  auto* source = reactive_internal::DecodePointer<ReactiveSourceRecord>(
+      reactive_internal::Read(owner, ComputedStorageField::SourceRecord));
+  AdvanceComputedVersion(source);
+  // 尚未被其他计算或订阅观察的缓存没有消费者版本，首次观察时才建立稳定源身份。
+  if (source != nullptr && graph_ != nullptr) {
+    graph_->ConfirmChange(*source, pull_consumer);
   }
-}
-
-ReactiveComputationScope::ReactiveComputationScope(ReactiveContext& context,
-                                                   HeapObject& owner) noexcept
-    : context_(&context),
-      owner_(&owner),
-      previous_(std::exchange(context.collector_, &owner)),
-      collection_(ReactiveReadScope::Collect(context)) {
-  reactive_internal::Store(context_->isolate_->heap(), owner, ComputedStorageField::Evaluating,
-                           Value::Boolean(true));
-}
-
-ReactiveComputationScope::~ReactiveComputationScope() {
-  reactive_internal::Store(context_->isolate_->heap(), *owner_, ComputedStorageField::Evaluating,
-                           Value::Boolean(false));
-  context_->collector_ = previous_;
-}
-
-ReactiveReadScope ReactiveReadScope::Collect(ReactiveContext& context) noexcept {
-  return {context, ReactivePhase::Collection};
-}
-
-ReactiveReadScope ReactiveReadScope::Commit(ReactiveContext& context) noexcept {
-  return {context, ReactivePhase::BindingCommit};
-}
-
-ReactiveReadScope::ReactiveReadScope(ReactiveContext& context, ReactivePhase phase) noexcept
-    : context_(&context), previous_(std::exchange(context.phase_, phase)) {
-  ++context_->isolate_->native_control().state().reactive_scopes;
-}
-
-ReactiveReadScope::~ReactiveReadScope() {
-  context_->phase_ = previous_;
-  --context_->isolate_->native_control().state().reactive_scopes;
 }
 
 }  // namespace vela::runtime

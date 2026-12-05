@@ -42,8 +42,7 @@ struct NativeRetainedFunction;
 struct LayoutCounts;
 struct ReflectionHandle;
 class ReactiveList;
-struct ReactiveSourceRecord;
-enum class ReactiveDependencyKind : std::uint8_t;
+struct ReactiveDependencyBlock;
 
 // 同步原生根严格后进先出；生成帧的槽在发布前清空，宿主实参保留新根写屏障。
 // 根链不持有独立外部资源。
@@ -270,12 +269,8 @@ class Heap final {
   [[nodiscard]] HeapObject* AllocateArray(const ArrayLayout& layout, std::size_t length) noexcept;
   [[nodiscard]] HeapObject* AllocateReactiveList(const ArrayLayout& layout,
                                                  std::size_t length) noexcept;
-  // 私有依赖记录以固定类型字段持有版本、读集链及源强引用。
-  [[nodiscard]] HeapObject* AllocateReactiveDependency(HeapObject& owner,
-                                                       ReactiveSourceRecord& source,
-                                                       std::uint64_t version,
-                                                       ReactiveDependencyKind kind,
-                                                       std::uint64_t epoch) noexcept;
+  [[nodiscard]] ReactiveDependencyBlock* AllocateReactiveDependencyBlock(
+      std::uint32_t capacity) noexcept;
   // 仅用于尚未发布的列表字面量填充，不授予任何脚本可调用的修改入口。
   [[nodiscard]] std::expected<void, ArrayAccessError>
   InitializeReactiveListElement(HeapObject& list, std::uint32_t index, Value value) noexcept;
@@ -495,6 +490,17 @@ class Heap final {
   [[nodiscard]] std::expected<void, ExecutionStatus> SetField(HeapObject& object,
                                                               std::uint32_t index,
                                                               Value value) noexcept;
+  // 与 LoadField 共用已验证的布局契约；仍发布初始化状态和增量 GC 写屏障。
+  void StoreField(HeapObject& object, std::uint32_t index, Value value) noexcept {
+    const auto& layout = *object.layout;
+    FieldStorage::Store(ObjectFieldStorage(object), layout.field_count(), index, value);
+    if (layout.storage() == ClassStorage::Reloadable) {
+      InstanceFields(object).SetFieldState(index, FieldState::Ready);
+    }
+    if (value.IsReference()) {
+      WriteBarrier(object, value);
+    }
+  }
   // 原生代码已完成类型化存储；引用写入仍须经过同一个增量 GC 屏障。
   void WriteBarrier(HeapObject& source, Value value) noexcept {
     if (IsCollecting() && source.mark_bit == barrier_state_.mark_bit) {
@@ -565,6 +571,7 @@ class Heap final {
   static void ReleaseRegExp(HeapObject& object) noexcept;
   friend class RootRange;
   friend class FutureScheduler;
+  friend class ReactiveGraph;
   friend class LocalHandleStack;
   friend class NativeMaterialization;
   friend class Future;
@@ -596,6 +603,8 @@ class Heap final {
   void MarkObject(HeapObject& object) noexcept;
   void TraceMarkedObject(HeapObject& object) noexcept;
   void ProcessGrayObject(HeapObject& object) noexcept;
+  void TraceReactiveComputation(const HeapObject& object) noexcept;
+  void TraceReactiveDependencyBlock(const HeapObject& object) noexcept;
   void DrainGray() noexcept;
   void DrainGrayIfSweeping() noexcept;
   void WriteBarrierSlow(Value value) noexcept;

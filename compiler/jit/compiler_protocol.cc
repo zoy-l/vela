@@ -439,7 +439,7 @@ struct WireRecords {
     return InlineSlotKind::NullableDouble;
   }
   static constexpr auto EnumMaximum(layout::Class::Kind /*unused*/) {
-    return layout::Class::Kind::Struct;
+    return layout::Class::Kind::ComputedCell;
   }
   static constexpr auto EnumMaximum(ir::Class::Kind /*unused*/) { return ir::Class::Kind::Struct; }
   static constexpr auto EnumMaximum(ir::StructReceiver::Kind /*unused*/) {

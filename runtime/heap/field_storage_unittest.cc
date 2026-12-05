@@ -13,6 +13,21 @@
 namespace vela::runtime {
 namespace {
 
+TEST(FieldStorageTest, RawPayloadPreservesAdjacentValuesAndItsExistingTag) {
+  constexpr std::uint32_t kCount = 3;
+  constexpr std::uint64_t kPayload = 0xffff0000abcdef12ULL;
+  constexpr std::int64_t kNeighbor = 42;
+  std::array<std::byte, FieldStorage::Size(kCount)> storage{};
+  FieldStorage::Store(storage, kCount, 0, Value::Integer(kNeighbor));
+  FieldStorage::Store(storage, kCount, 1, Value::Null());
+  FieldStorage::Store(storage, kCount, 2, Value::Boolean(true));
+  FieldStorage::StorePayload(storage, 1, kPayload);
+  EXPECT_EQ(FieldStorage::LoadPayload(storage, 1), kPayload);
+  EXPECT_TRUE(FieldStorage::Load(storage, kCount, 1).IsNull());
+  EXPECT_EQ(FieldStorage::Load(storage, kCount, 0).AsInteger(), kNeighbor);
+  EXPECT_TRUE(FieldStorage::Load(storage, kCount, 2).AsBoolean());
+}
+
 TEST(FieldStorageTest, CompactSlotsPreservePayloadBitsAndIndependentKinds) {
   const std::array values{
       Value::Null(),

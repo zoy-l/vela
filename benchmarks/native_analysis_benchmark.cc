@@ -126,7 +126,7 @@ void ObjectAnalysis(benchmark::State& state, AnalysisPass pass) {
   const auto fields = compiler::native::FindFieldTargets(program);
   for (auto iteration : state) {
     if (pass == AnalysisPass::Escapes) {
-      auto plan = compiler::native::PlanEscapes(program, function);
+      auto plan = compiler::native::PlanEscapes(program, function, fields);
       if (plan.allocations.empty() || !plan.allocations.front().can_scalar_replace) {
         state.SkipWithError("Object did not undergo scalar replacement");
         return;

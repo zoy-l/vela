@@ -166,13 +166,15 @@ void SemanticIndex::CollectDeclarations() {
   }
   for (const auto& declaration : program_.globals) {
     const auto checked = model_.globals.find(declaration.name);
-    DeclareSymbol(declaration,
-                  declaration.binding == frontend::BindingKind::Constant ? CompletionKind::Constant
-                                                                         : CompletionKind::Variable,
-                  [&] { return TypeText(declaration.type); });
+    const auto symbol_id = DeclareSymbol(declaration,
+                                         declaration.binding == frontend::BindingKind::Constant
+                                             ? CompletionKind::Constant
+                                             : CompletionKind::Variable,
+                                         [&] { return TypeText(declaration.type); });
+    auto& symbol = symbols_[symbol_id];
+    symbol.reactivity = declaration.reactivity;
     if (checked != model_.globals.end()) {
-      symbols_[names_.at(declaration.name)].completion.detail =
-          DisplaySymbolName(checked->second.type.name);
+      symbol.completion.detail = DisplaySymbolName(checked->second.type.name);
     }
   }
   for (const auto declarations :

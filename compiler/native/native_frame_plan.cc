@@ -31,7 +31,7 @@ std::size_t TemporaryArgumentCount(const ir::Function& source, const ir::Instruc
   }
   switch (instruction.opcode) {
     case Opcode::CallIndirect:
-      if (CanUseNullaryCall(source, instruction)) {
+      if (ir::IsNullaryFunctionCall(source, instruction)) {
         return 0;
       }
       return static_cast<std::size_t>(ir::CallArgumentCount(instruction)) + 2;

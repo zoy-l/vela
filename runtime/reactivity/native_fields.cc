@@ -8,11 +8,14 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 
 #include "base/builtin.h"
 #include "base/declaration.h"
 #include "base/execution_status.h"
+#include "runtime/heap/field_storage.h"
 #include "runtime/heap/heap.h"
+#include "runtime/heap/instance_storage.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_dispatch.h"
@@ -108,17 +111,13 @@ std::expected<Value, ExecutionStatus> ReadSignalField(NativeExecution& execution
   return ReadField(execution, owner, declaration, slot);
 }
 
-std::expected<Value, ExecutionStatus> WriteSignalField(NativeExecution& execution,
-                                                       HeapObject& owner,
-                                                       DeclarationId declaration,
-                                                       std::uint32_t slot,
-                                                       Value value) {
+std::expected<Value, ExecutionStatus> StorePermittedSignalField(NativeExecution& execution,
+                                                                HeapObject& owner,
+                                                                DeclarationId declaration,
+                                                                std::uint32_t slot,
+                                                                Value value) {
   auto& isolate = execution.isolate();
   auto& context = isolate.reactivity();
-  const auto permission = context.CheckWrite();
-  if (!permission) {
-    return std::unexpected(RejectWrite(execution, declaration, permission.error()));
-  }
   const auto previous = ReadField(execution, owner, declaration, slot);
   if (!previous) {
     return std::unexpected(previous.error());
@@ -134,7 +133,47 @@ std::expected<Value, ExecutionStatus> WriteSignalField(NativeExecution& executio
   return Value::Null();
 }
 
+std::expected<Value, ExecutionStatus> WriteSignalField(NativeExecution& execution,
+                                                       HeapObject& owner,
+                                                       DeclarationId declaration,
+                                                       std::uint32_t slot,
+                                                       Value value) {
+  const auto permission = execution.isolate().reactivity().CheckWrite();
+  if (!permission) {
+    return std::unexpected(RejectWrite(execution, declaration, permission.error()));
+  }
+  return StorePermittedSignalField(execution, owner, declaration, slot, value);
+}
+
+// 迁移、值类型快照和拒写诊断可以分配；只在这些路径发布独立根区间。
+[[clang::noinline]] std::uint8_t WriteRetainedSignalField(
+    NativeExecution& execution,
+    HeapObject& owner,
+    DeclarationId declaration,
+    std::uint32_t slot,
+    Value value,
+    std::expected<void, ExecutionStatus> permission) {
+  const std::array retained{Value::Object(&owner), value};
+  const RootRange root(execution.isolate().heap(), retained.data(), retained.size(), std::nullopt);
+  if (!permission) {
+    return ToNativeStatus(RejectWrite(execution, declaration, permission.error()));
+  }
+  const auto stored = StorePermittedSignalField(execution, owner, declaration, slot, value);
+  return ToNativeStatus(stored ? ExecutionStatus::Returned : stored.error());
+}
+
 }  // namespace
+
+extern "C" std::uint8_t vela_native_v1_try_read_computed(NativeExecution* execution,
+                                                         HeapObject* cell,
+                                                         NativeValue* result) noexcept {
+  const auto cached = TryReadCachedComputed(*execution, *cell);
+  if (!cached) {
+    return 0;
+  }
+  *result = EncodeNativeValue(*cached);
+  return 1;
+}
 
 extern "C" std::uint8_t vela_native_v1_read_computed(NativeExecution* execution,
                                                      HeapObject* cell,
@@ -164,16 +203,68 @@ extern "C" std::uint8_t vela_native_v1_read_signal_field(NativeExecution* execut
       result, ReadSignalField(*execution, *owner, {.value = declaration}, slot));
 }
 
+extern "C" std::uint8_t vela_native_v1_try_read_signal_field(NativeExecution* execution,
+                                                             HeapObject* owner,
+                                                             std::uint64_t declaration,
+                                                             std::uint32_t slot,
+                                                             NativeValue* result) noexcept {
+  const auto value = TryReadFixedSignal(*execution, *owner, {.value = declaration}, slot);
+  if (!value) {
+    return 0;
+  }
+  *result = EncodeNativeValue(*value);
+  return 1;
+}
+
 extern "C" std::uint8_t vela_native_v1_write_signal_field(NativeExecution* execution,
                                                           HeapObject* owner,
                                                           std::uint64_t declaration,
                                                           std::uint32_t slot,
                                                           const NativeValue* value) {
-  const std::array retained{Value::Object(owner), DecodeNativeValue(*value)};
-  const RootRange root(execution->isolate().heap(), retained.data(), retained.size(), std::nullopt);
-  const auto stored =
-      WriteSignalField(*execution, *owner, {.value = declaration}, slot, retained[1]);
-  return ToNativeStatus(stored ? ExecutionStatus::Returned : stored.error());
+  const auto input = DecodeNativeValue(*value);
+  const auto& layout = *Heap::ClassOf(*owner);
+  const auto fields = layout.value_fields();
+  auto& isolate = execution->isolate();
+  auto& context = isolate.reactivity();
+  const auto permission = context.CheckWrite();
+  if (layout.storage() == ClassStorage::Inline &&
+      (fields.empty() || fields[slot].layout == nullptr) && permission) {
+    const auto physical = fields.empty() ? slot : fields[slot].offset;
+    const auto previous = Heap::LoadField(*owner, physical);
+    const bool changed = !IsSameReactiveValue(previous, input);
+    // 即使响应式相等也写入真实载荷，保留 NaN 位模式和等值引用替换。
+    std::ignore = isolate.heap().SetField(*owner, physical, input);
+    if (changed) {
+      context.SourceChanged(*owner, {.value = declaration});
+    }
+    return ToNativeStatus(ExecutionStatus::Returned);
+  }
+  return WriteRetainedSignalField(*execution, *owner, {.value = declaration}, slot, input,
+                                  permission);
+}
+
+extern "C" std::uint8_t vela_native_v1_write_inline_double_signal(NativeExecution* execution,
+                                                                  HeapObject* owner,
+                                                                  std::uint64_t declaration,
+                                                                  InlineSignalSlot physical_slot,
+                                                                  double input) {
+  auto& context = execution->isolate().reactivity();
+  const auto permission = context.CheckWrite();
+  const DeclarationId field{.value = declaration};
+  if (!permission) {
+    return ToNativeStatus(RejectWrite(*execution, field, permission.error()));
+  }
+  // 封闭类的 IR 提供物理槽。旧标签参与比较，写入 double 不发布 GC 边。
+  const auto storage = InlineObjectFieldStorage(*owner);
+  const auto count = Heap::ClassOf(*owner)->field_count();
+  const auto slot = std::to_underlying(physical_slot);
+  const auto previous = FieldStorage::Load(storage, count, slot);
+  const auto value = Value::Double(input);
+  FieldStorage::Store(storage, count, slot, value);
+  if (!IsSameReactiveValue(previous, value)) {
+    context.SourceChanged(*owner, field);
+  }
+  return ToNativeStatus(ExecutionStatus::Returned);
 }
 
 std::expected<Value, ExecutionStatus> ExecuteReactiveField(NativeExecution& execution,

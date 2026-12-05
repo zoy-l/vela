@@ -201,6 +201,14 @@ class NativeFrame final {
 
 namespace internal {
 
+inline std::uint8_t StoreNativeResult(NativeValue* output, NativeNullaryResult result) noexcept {
+  const auto status = DecodeNativeNullaryStatus(result);
+  if (status == ToNativeStatus(ExecutionStatus::Returned)) {
+    *output = DecodeNativeNullaryValue(result);
+  }
+  return status;
+}
+
 // 只在成功时写入 ABI 输出；失败保留原错误类别及调用方的输出槽。
 inline std::uint8_t StoreNativeResult(NativeValue* output,
                                       std::expected<Value, ExecutionStatus> result) {

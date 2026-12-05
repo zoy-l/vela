@@ -1,6 +1,7 @@
 #include "compiler/native/escape_analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/escape_dataflow.h"
+#include "compiler/native/call_targets.h"
 
 #include <algorithm>
 #include <bit>
@@ -19,9 +20,13 @@
 #include "base/callable.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "base/reactivity.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/optimizer.h"
 #include "compiler/ir/register_set.h"
+#include "compiler/native/compile_options.h"
+#include "compiler/native/native_image_data.h"
+#include "compiler/native/transient_computed.h"
 
 namespace vela::compiler::native {
 namespace internal {
@@ -144,41 +149,75 @@ bool HasAmbiguousScalarOrigin(const EscapePlan& plan, const Provenance& value) {
   return false;
 }
 
+const Provenance* BorrowedFieldValue(const EscapePlan& plan,
+                                     const State& values,
+                                     std::size_t position,
+                                     std::optional<ir::ClassId> cell) {
+  const auto& field = values.at(position);
+  if (!cell) {
+    return &field;
+  }
+  const auto child = ScalarObject(plan, field);
+  if (!field.initialized || !child || (MayHeap(values) & (std::uint64_t{1} << *child)) != 0) {
+    return nullptr;
+  }
+  const auto& projected = plan.allocations[*child];
+  return projected.type == *cell ? &values[projected.state_offset] : nullptr;
+}
+
 std::optional<BorrowedObject> BorrowedReceiver(const EscapePlan& plan,
+                                               const ir::Program& program,
                                                const ir::Instruction& instruction,
                                                const State& values) {
   if (instruction.opcode != Opcode::Call || plan.borrowable.empty()) {
     return std::nullopt;
   }
-  const auto& layout = plan.borrowable[instruction.index];
   const auto object = ScalarObject(plan, values.at(instruction.lhs));
-  if (!layout || !object || (MayHeap(values) & (std::uint64_t{1} << *object)) != 0) {
+  if (!object || (MayHeap(values) & (std::uint64_t{1} << *object)) != 0) {
     return std::nullopt;
   }
   const auto& site = plan.allocations.at(*object);
-  if (site.type != layout->type) {
+  std::optional<std::uint32_t> update_callback;
+  auto target = instruction.index;
+  const auto* callee = &program.functions[target];
+  if (IsReactiveUpdateWrapper(*callee)) {
+    const auto& callable = program.classes[site.type].callable;
+    if (!callable || callable->mode != CallableMode::Closure) {
+      return std::nullopt;
+    }
+    target = callable->function;
+    callee = &program.functions[target];
+    if (callee->parameter_count != 1 ||
+        callee->return_type.kind != frontend::TypeDescriptor::Kind::Void) {
+      return std::nullopt;
+    }
+    update_callback = target;
+  }
+  const auto& layout = plan.borrowable[target];
+  if (!layout || site.type != layout->type) {
     return std::nullopt;
   }
   const auto virtual_objects = ~MustHeap(values);
-  for (std::size_t field = 0; field < site.fields.size(); ++field) {
-    const auto* value = &values.at(site.state_offset + field);
-    if (const auto cell = layout->capture_cells[field]) {
-      const auto child = ScalarObject(plan, *value);
-      if (!value->initialized || !child || (MayHeap(values) & (std::uint64_t{1} << *child)) != 0) {
-        return std::nullopt;
-      }
-      const auto& projected = plan.allocations[*child];
-      if (projected.type != *cell) {
-        return std::nullopt;
-      }
-      value = &values[projected.state_offset];
+  // 显式实参可以是真实托管引用，但不能借此传递尚未物化的接收者或其他虚拟身份。
+  for (std::size_t parameter = 1; parameter < callee->parameter_count; ++parameter) {
+    const auto& argument = values.at(instruction.lhs + parameter);
+    if ((argument.objects & virtual_objects) != 0) {
+      return std::nullopt;
     }
-    if (!value->initialized || (value->objects & virtual_objects) != 0 ||
+  }
+  for (std::size_t field = 0; field < site.fields.size(); ++field) {
+    const auto* value =
+        BorrowedFieldValue(plan, values, site.state_offset + field, layout->capture_cells[field]);
+    if (value == nullptr || !value->initialized || (value->objects & virtual_objects) != 0 ||
         HasAmbiguousScalarOrigin(plan, *value)) {
       return std::nullopt;
     }
   }
-  return BorrowedObject{.allocation = *object, .layout = &*layout};
+  return BorrowedObject{
+      .allocation = *object,
+      .layout = &*layout,
+      .update_callback = update_callback,
+  };
 }
 
 void InvalidateBorrowedFields(const EscapePlan& plan,
@@ -226,7 +265,7 @@ EscapeOperands ClassifyOperands(const EscapePlan& plan,
       break;
     }
     case Opcode::Call:
-      operands.borrowed = BorrowedReceiver(plan, instruction, values);
+      operands.borrowed = BorrowedReceiver(plan, program, instruction, values);
       operands.needs_heap =
           !operands.borrowed && !ir::IsTrivialConstructor(program.functions.at(instruction.index));
       break;
@@ -631,6 +670,130 @@ std::optional<std::size_t> ScalarObject(const EscapePlan& plan, const Provenance
 
 using namespace internal;
 
+namespace {
+
+struct ComputedGetterStore final {
+  std::size_t allocation;
+  std::size_t store;
+  std::uint32_t function;
+};
+
+bool IsDirectGetterStore(const ir::Instruction& instruction,
+                         ir::RegisterId closure,
+                         const ir::Function& function) {
+  constexpr auto kFunctionSlot = static_cast<std::uint32_t>(ComputedStorageField::Function);
+  return instruction.opcode == Opcode::SetField && instruction.lhs == closure &&
+         instruction.index == kFunctionSlot && !instruction.field_declaration &&
+         !instruction.inline_value &&
+         function.value_types[instruction.dst].name == ir::kComputedCellName;
+}
+
+std::optional<ComputedGetterStore> FindComputedGetterStore(
+    const ir::Program& program,
+    const FieldTargets& fields,
+    const ir::Function& function,
+    std::span<const ir::RegisterUse> uses,
+    std::span<const ir::RegisterDefinition> defs,
+    std::span<const std::optional<BorrowedLayout>> borrowed,
+    std::size_t index,
+    std::size_t end) {
+  const auto& code = function.instructions;
+  const auto& allocation = code[index];
+  if (allocation.opcode != Opcode::NewInstance || allocation.inline_value ||
+      uses[allocation.dst].count != 2 || defs[allocation.dst].count != 1 || index + 2 >= end) {
+    return {};
+  }
+  const auto& capture = code[index + 1];
+  if (capture.opcode != Opcode::SetField || capture.dst != allocation.dst || capture.index != 0 ||
+      capture.field_declaration || capture.inline_value) {
+    return {};
+  }
+  const auto& type = program.classes[allocation.index];
+  if (!type.callable || type.callable->mode != CallableMode::Closure) {
+    return {};
+  }
+  const auto target = type.callable->function;
+  const auto& layout = borrowed[target];
+  if (!layout || layout->type != allocation.index || layout->capture_cells.size() != 1 ||
+      layout->capture_cells.front() || !IsForwardedComputedGetter(program, fields, target)) {
+    return {};
+  }
+  auto reg = allocation.dst;
+  for (auto store = index + 2; store < end; ++store) {
+    const auto& next = code[store];
+    if (IsDirectGetterStore(next, reg, function)) {
+      const auto& cell = defs[next.dst];
+      if (cell.count != 1 || !cell.first || code[*cell.first].opcode != Opcode::NewInstance) {
+        return {};
+      }
+      return ComputedGetterStore{.allocation = index, .store = store, .function = target};
+    }
+    if (next.dst == capture.lhs) {
+      break;
+    }
+    if (next.opcode == Opcode::Move && next.lhs == reg && uses[next.dst].count == 1 &&
+        defs[next.dst].count == 1) {
+      reg = next.dst;
+    } else if (next.opcode != Opcode::NewInstance ||
+               program.classes[next.index].name != ir::kComputedCellName) {
+      break;
+    }
+  }
+  return {};
+}
+
+void BorrowComputedGetters(EscapePlan& plan,
+                           const ir::Program& program,
+                           const FieldTargets& fields,
+                           std::span<const std::optional<BorrowedLayout>> borrowed) {
+  if (borrowed.empty()) {
+    return;
+  }
+  const auto& source = plan.function.get();
+  if (std::ranges::none_of(source.instructions, [&](const auto& instruction) {
+        return instruction.opcode == Opcode::NewInstance &&
+               program.classes[instruction.index].name == ir::kComputedCellName;
+      })) {
+    return;
+  }
+  const auto accesses = ir::AnalyzeRegisterAccesses(source, program.functions);
+  const auto uses = ir::FindRegisterUses(source, accesses);
+  const auto defs = ir::FindRegisterDefinitions(source, accesses);
+  std::vector<ComputedGetterStore> stores;
+  for (const auto& block : ir::BuildFlowGraph(source).blocks) {
+    for (auto index = block.begin; index < block.end; ++index) {
+      if (auto store = FindComputedGetterStore(program, fields, source, uses, defs, borrowed, index,
+                                               block.end)) {
+        stores.push_back(*store);
+      }
+    }
+  }
+  if (stores.empty()) {
+    return;
+  }
+  auto& code = plan.function.Rewrite().instructions;
+  for (const auto& store : stores) {
+    const auto& capture = code[store.allocation + 1];
+    auto& destination = code[store.store];
+    destination.lhs = capture.lhs;
+    // 原生分流的私有字段初始化以一基函数编号携带借用入口。
+    destination.immediate = static_cast<std::int64_t>(store.function) + 1;
+    for (auto index = store.allocation; index < store.store; ++index) {
+      auto& instruction = code[index];
+      if (index > store.allocation + 1 && instruction.opcode != Opcode::Move) {
+        continue;
+      }
+      instruction = {
+          .opcode = Opcode::LoadNull,
+          .dst = instruction.dst,
+          .location = instruction.location,
+      };
+    }
+  }
+}
+
+}  // namespace
+
 ir::Function& EscapeFunction::Rewrite() {
   if (const auto* borrowed = std::get_if<std::reference_wrapper<const ir::Function>>(&function_)) {
     function_.emplace<ir::Function>(borrowed->get());
@@ -645,20 +808,28 @@ void EscapePlan::ResetOrigins() {
 
 EscapePlan PlanEscapes(const ir::Program& program,
                        std::size_t function_index,
+                       const FieldTargets& fields,
                        EscapeOptimization optimization,
                        NativeCodeTier tier,
-                       std::span<const std::optional<BorrowedLayout>> borrowable) {
+                       std::span<const std::optional<BorrowedLayout>> borrowable,
+                       NativeCodePlacement placement) {
   EscapePlan plan(program.functions.at(function_index));
   if (optimization == EscapeOptimization::Enabled &&
       program.native_mode == NativeProgramMode::Closed) {
     plan.borrowable = borrowable;
+    if (placement == NativeCodePlacement::Linked) {
+      LowerTransientComputedReads(plan, program, fields);
+    }
+    BorrowComputedGetters(plan, program, fields, borrowable);
   }
   const auto& function = plan.function.get();
   std::vector<std::optional<std::size_t>> allocations(function.instructions.size());
   const auto state_size = IndexAllocations(plan, program, optimization, tier, allocations);
   const auto preserve = [&] {
     plan.borrowable = {};
-    plan.ResetOrigins();
+    if (plan.origins.empty()) {
+      plan.ResetOrigins();
+    }
   };
   if (EligibleCount(plan) == 0) {
     preserve();

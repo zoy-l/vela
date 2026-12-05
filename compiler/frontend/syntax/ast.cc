@@ -22,6 +22,18 @@
 
 namespace vela::frontend {
 
+std::string_view ReactivityKeyword(Reactivity reactivity) {
+  switch (reactivity) {
+    case Reactivity::None:
+      return {};
+    case Reactivity::Signal:
+      return "signal";
+    case Reactivity::Computed:
+      return "computed";
+  }
+  std::unreachable();
+}
+
 void InitializeNullableDefault(const TypeName& type, std::unique_ptr<Expression>& initializer) {
   if (type.kind == TypeName::Kind::Nullable && initializer == nullptr) {
     initializer = std::make_unique<Expression>();

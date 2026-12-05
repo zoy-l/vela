@@ -104,13 +104,25 @@ llvm::Value* NativeRequestAddress(Builder& builder, llvm::Value* control) {
 }
 
 llvm::Value* LoadNativeRequestBits(Builder& builder, llvm::Value* requests_address) {
-  auto* requests = builder.CreateLoad(builder.getInt8Ty(), requests_address);
-  requests->setMetadata(
-      kNativePollReadyStateMetadata,
-      llvm::MDNode::get(builder.getContext(), llvm::ConstantAsMetadata::get(builder.getInt8(0))));
+  auto& context = builder.getContext();
+  auto* byte = builder.getInt8Ty();
+  auto* external = builder.CreateConstGEP1_64(
+      byte, requests_address, offsetof(runtime::NativeSafepointRequests, external));
+  auto* requests = builder.CreateLoad(byte, external);
+  auto* request_tag = llvm::MDNode::get(context, {});
+  auto* ready_tag =
+      llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(builder.getInt8(0)));
+  requests->setMetadata(kNativePollRequestMetadata, request_tag);
+  requests->setMetadata(kNativePollReadyStateMetadata, ready_tag);
   // 慢路径用 acquire 消费请求；零值探测不读取跨线程发布的数据。
   requests->setAtomic(llvm::AtomicOrdering::Monotonic);
-  return requests;
+  auto* local_address = builder.CreateConstGEP1_64(
+      byte, requests_address, offsetof(runtime::NativeSafepointRequests, owner));
+  auto* local = builder.CreateLoad(byte, local_address);
+  local->setAtomic(llvm::AtomicOrdering::Monotonic);
+  local->setMetadata(kNativePollRequestMetadata, request_tag);
+  local->setMetadata(kNativePollReadyStateMetadata, ready_tag);
+  return builder.CreateOr(requests, local);
 }
 
 llvm::Value* LoadNativeRequests(Builder& builder, llvm::Value* control) {
@@ -924,11 +936,6 @@ bool CanUseNullaryEntry(const ir::Function& function) {
   const auto& type = function.value_types.front();
   return type.value_layout == nullptr && !type.nullable && IsReferenceKind(type.kind) &&
          type.kind != Kind::String;
-}
-
-bool CanUseNullaryCall(const ir::Function& source, const ir::Instruction& instruction) {
-  const auto& type = source.value_types[instruction.rhs];
-  return instruction.index == 0 && type.kind == Kind::Function && !type.nullable;
 }
 
 namespace {

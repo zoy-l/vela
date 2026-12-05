@@ -12,6 +12,8 @@
 
 namespace vela::compiler::native {
 
+struct FieldTargets;
+
 enum class NativeDebugging : std::uint8_t { Safepoints, SourceLines, Instructions };
 inline constexpr std::uint8_t kNativeSafepointBoundary = 1U << 0U;
 inline constexpr std::uint8_t kNativeSafepointBeforeRuntime = 1U << 1U;
@@ -63,11 +65,14 @@ struct NativeFunctionMetrics final {
 
 // readonly_globals 借用封闭链接程序的全局分析事实；仅同步 Safepoints 入口使用。
 // 常量池和只读全局已由实例持有根，其仅含 Move/null 的派生值无需重复的帧根。
+// fields 仅传给普通同步入口；调用方保活闭包环境，其不可变捕获与 const 字段可传递存活性。
+// 借用入口的参数是字段位置而非完整 callable，不使用该证明。
 [[nodiscard]] NativeRootPlan PlanNativeRoots(const ir::Function& function,
                                              std::span<const ir::Function> functions,
                                              NativeProgramMode mode,
                                              NativeDebugging debugging,
                                              NativeRecoveryRequirements recovery = {},
-                                             std::span<const std::uint8_t> readonly_globals = {});
+                                             std::span<const std::uint8_t> readonly_globals = {},
+                                             const FieldTargets* fields = nullptr);
 
 }  // namespace vela::compiler::native

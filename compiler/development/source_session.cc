@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <mutex>
@@ -142,12 +143,37 @@ std::expected<void, SourceCandidateError> CheckDeclarationContracts(
     }
     if (found != origins.end()) {
       for (const auto& member : found->second->members) {
-        members.emplace(std::tuple(declaration.identity, member.kind, member.name),
+        members.emplace(MemberContracts::key_type{declaration.identity, member.kind, member.name},
                         MemberContract{.origin = found->second, .member = &member});
       }
     }
   }
   return CheckMemberContracts(previous_members, members);
+}
+
+std::expected<void, SourceCandidateError> CheckGlobalReactivity(
+    const ir::Program& previous,
+    const ir::Program& current,
+    const frontend::DeclarationIds& identities) {
+  absl::flat_hash_map<DeclarationId, std::uint32_t> previous_flags;
+  previous_flags.reserve(previous.global_declarations.size());
+  for (std::size_t index = 0; index < previous.global_declarations.size(); ++index) {
+    previous_flags.emplace(previous.global_declarations[index],
+                           previous.global_flags[index] & kReactiveGlobalFlags);
+  }
+  const auto records = identities.records();
+  for (std::size_t index = 0; index < current.global_declarations.size(); ++index) {
+    const auto identity = current.global_declarations[index];
+    const auto found = previous_flags.find(identity);
+    if (found != previous_flags.end() &&
+        found->second != (current.global_flags[index] & kReactiveGlobalFlags)) {
+      const auto& key = records[static_cast<std::size_t>(identity.value)].key;
+      const auto& module = records[static_cast<std::size_t>(key.owner.value)].key;
+      return std::unexpected(
+          ContractError(identity, module.name, key.name, "global reactivity changed"));
+    }
+  }
+  return {};
 }
 
 std::expected<void, SourceCandidateError> ApplyChanges(CompiledSourceSnapshot& candidate,
@@ -352,6 +378,11 @@ std::expected<SourceCandidate, SourceCandidateError> SourceSession::Prepare(
                                      });
   if (!prepared.Succeeded()) {
     return std::unexpected(SourceError(std::move(prepared.diagnostics)));
+  }
+  if (auto compatible =
+          CheckGlobalReactivity(*base->program, prepared.program, candidate->identities);
+      !compatible) {
+    return std::unexpected(std::move(compatible.error()));
   }
   candidate->program = std::make_shared<const ir::Program>(std::move(prepared.program));
   DescribeReflectionChanges(*base->program, *candidate->program, candidate->changes);

@@ -187,6 +187,11 @@ void BindGlobalIdentities(Program& program,
     if (global.binding == frontend::BindingKind::Constant) {
       flags |= static_cast<std::uint32_t>(GlobalFlag::Constant);
     }
+    if (global.reactivity == frontend::Reactivity::Signal) {
+      flags |= static_cast<std::uint32_t>(GlobalFlag::Signal);
+    } else if (global.reactivity == frontend::Reactivity::Computed) {
+      flags |= static_cast<std::uint32_t>(GlobalFlag::Computed);
+    }
     if (global.export_kind == frontend::ExportKind::Local) {
       flags |= static_cast<std::uint32_t>(GlobalFlag::ModuleLocal);
     }
@@ -217,7 +222,8 @@ LoweringResult PrepareProgram(const frontend::Program& source,
   frontend::DeclarationIds local_identities;
   auto& identities = options.declarations == nullptr ? local_identities : *options.declarations;
   const auto declarations = BindDeclarations(source, model, identities, options.revision);
-  auto lowered = Lowerer(source, model, declarations, options.native_mode).Lower();
+  auto lowered =
+      Lowerer(source, model, declarations, options.native_mode, options.array_reductions).Lower();
   if (!lowered.Succeeded()) {
     return lowered;
   }
@@ -248,7 +254,9 @@ LoweringResult PrepareProgram(const frontend::Program& source,
   return lowered;
 }
 
-LoweringResult PrepareParsed(frontend::ParseResult parsed, frontend::DiagnosticOptions options) {
+LoweringResult PrepareParsed(frontend::ParseResult parsed,
+                             frontend::DiagnosticOptions options,
+                             const PreparationOptions& preparation) {
   if (!parsed.diagnostics.empty()) {
     return {.program = {}, .diagnostics = std::move(parsed.diagnostics)};
   }
@@ -256,7 +264,7 @@ LoweringResult PrepareParsed(frontend::ParseResult parsed, frontend::DiagnosticO
   if (!checked.Succeeded()) {
     return {.program = {}, .diagnostics = std::move(checked.diagnostics)};
   }
-  auto lowered = PrepareProgram(parsed.program, checked.model);
+  auto lowered = PrepareProgram(parsed.program, checked.model, preparation);
   for (auto& diagnostic : checked.diagnostics) {
     lowered.diagnostics.push_back(std::move(diagnostic));
   }

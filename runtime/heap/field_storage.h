@@ -24,6 +24,19 @@ class FieldStorage final {
   [[nodiscard]] static constexpr std::size_t Size(std::uint32_t count) noexcept {
     return static_cast<std::size_t>(count) * (kPayloadBytes + kKindBytes);
   }
+  [[nodiscard]] static std::uint64_t LoadPayload(std::span<const std::byte> storage,
+                                                 std::uint32_t index) noexcept {
+    std::uint64_t payload = 0;
+    std::memcpy(&payload, storage.subspan(static_cast<std::size_t>(index) * kPayloadBytes).data(),
+                kPayloadBytes);
+    return payload;
+  }
+  static void StorePayload(std::span<std::byte> storage,
+                           std::uint32_t index,
+                           std::uint64_t payload) noexcept {
+    std::memcpy(storage.subspan(static_cast<std::size_t>(index) * kPayloadBytes).data(), &payload,
+                kPayloadBytes);
+  }
   [[nodiscard]] static Value Load(std::span<const std::byte> storage,
                                   std::uint32_t count,
                                   std::uint32_t index) noexcept {

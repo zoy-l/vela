@@ -13,6 +13,7 @@ namespace vela::runtime {
 
 class Isolate;
 class ClassLayout;
+class Value;
 struct CollectionLayout;
 class ReactiveGraph;
 class ReactiveListJournal;
@@ -61,9 +62,18 @@ class ReactiveContext final {
   [[nodiscard]] std::size_t source_owner_count() const noexcept;
   [[nodiscard]] HeapObject* collector() const noexcept { return collector_; }
   [[nodiscard]] const CollectionLayout& dependency_map_layout();
-  void ComputedChanged(const HeapObject& owner) noexcept;
+  // 唯一订阅者已消费版本时，发布方只更新版本，无需浅层通知。
+  void AdvanceComputedVersion(ReactiveSourceRecord* source) noexcept {
+    ++validation_epoch_;
+    if (source != nullptr) {
+      ++source->stamp.version;
+    }
+  }
+  void ComputedChanged(const HeapObject& owner, const HeapObject* pull_consumer) noexcept;
   [[nodiscard]] std::expected<ReactiveGraph*, ExecutionStatus> EnsureGraph();
   [[nodiscard]] ReactiveGraph* graph() const noexcept { return graph_; }
+  [[nodiscard]] HeapObject* AllocateSignalCell(Value value) noexcept;
+  [[nodiscard]] HeapObject* AllocateComputedCell(Value read);
   [[nodiscard]] const ClassLayout& computation_layout();
   [[nodiscard]] const ClassLayout& binding_layout();
   void BeforeSweep() noexcept;
@@ -83,6 +93,7 @@ class ReactiveContext final {
   ReactiveSources* sources_ = nullptr;
   HeapObject* collector_ = nullptr;
   const CollectionLayout* dependency_map_layout_ = nullptr;
+  const ClassLayout* signal_layout_ = nullptr;
   const ClassLayout* computation_layout_ = nullptr;
   const ClassLayout* binding_layout_ = nullptr;
   ReactiveGraph* graph_ = nullptr;
@@ -148,6 +159,7 @@ class ReactiveComputationScope final {
 
  private:
   ReactiveContext* context_;
+  // 只有失败缓存重新求值才需要区分求值重入与失败读集校验。
   HeapObject* owner_;
   HeapObject* previous_;
   ReactiveReadScope collection_;

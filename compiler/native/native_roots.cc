@@ -1,4 +1,5 @@
 #include "compiler/native/native_roots.h"
+#include "compiler/native/field_access.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -14,6 +15,7 @@
 
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "compiler/frontend/syntax/ast.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/register_set.h"
@@ -46,10 +48,29 @@ void PropagateCopies(std::span<const std::vector<ir::RegisterId>> copies,
   }
 }
 
+bool HasImmutableField(const ir::Function& function,
+                       const ir::Instruction& instruction,
+                       const FieldTargets& fields) {
+  const auto& receiver = function.value_types[instruction.lhs];
+  if (receiver.kind == frontend::TypeDescriptor::Kind::Function) {
+    // 闭包字段在创建后不再替换；可变捕获的内容另存于 Cell，其载荷不满足此条件。
+    return !instruction.field_declaration;
+  }
+  const auto* owner = fields.FindClass(receiver);
+  if (owner == nullptr || owner->kind != ir::Class::Kind::Instance || owner->callable ||
+      function.is_generated_constructor) {
+    return false;
+  }
+  const auto& field = owner->fields[instruction.index];
+  return field.binding == frontend::BindingKind::Constant &&
+         field.reactivity == frontend::Reactivity::None;
+}
+
 std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
                                                    std::span<const ir::RegisterAccess> accesses,
                                                    std::span<const std::uint8_t> readonly_globals,
-                                                   std::span<const ir::RegisterId> materialized) {
+                                                   std::span<const ir::RegisterId> materialized,
+                                                   const FieldTargets* fields) {
   const auto count = function.register_count;
   std::vector<std::uint8_t> rooted(count);
   if (function.is_async) {
@@ -61,6 +82,14 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
   for (ir::RegisterId reg = 0; reg < function.parameter_count; ++reg) {
     unknown[reg] = 1;
     defined[reg] = 1;
+  }
+  const auto& signature = function.signature;
+  if (fields != nullptr && signature && signature->hidden_parameters == 1 &&
+      !signature->receiver &&
+      function.value_types.front().kind == frontend::TypeDescriptor::Kind::Function) {
+    // 普通闭包入口由调用方保活 callable；它的不可变字段链覆盖本次同步调用。
+    rooted[0] = 1;
+    unknown[0] = 0;
   }
   for (const auto reg : materialized) {
     unknown[reg] = 1;
@@ -86,6 +115,15 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
         break;
       case Opcode::Move:
         copies[instruction.lhs].push_back(reg);
+        break;
+      case Opcode::GetField:
+        if (fields != nullptr && !instruction.inline_value &&
+            function.value_types[reg].value_layout == nullptr &&
+            HasImmutableField(function, instruction, *fields)) {
+          copies[instruction.lhs].push_back(reg);
+        } else {
+          unknown[reg] = 1;
+        }
         break;
       default:
         unknown[reg] = 1;
@@ -341,7 +379,8 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
                                NativeProgramMode mode,
                                NativeDebugging debugging,
                                NativeRecoveryRequirements recovery,
-                               std::span<const std::uint8_t> readonly_globals) {
+                               std::span<const std::uint8_t> readonly_globals,
+                               const FieldTargets* fields) {
   std::vector<ir::RegisterAccess> accesses;
   std::vector<ir::InstructionEffects> effects;
   const auto needs_function_analysis =
@@ -364,9 +403,10 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
   const auto graph = ir::BuildFlowGraph(function);
   if (mode != NativeProgramMode::Closed || debugging != NativeDebugging::Safepoints) {
     readonly_globals = {};
+    fields = nullptr;
   }
   const auto instance_roots =
-      FindInstanceRootedValues(function, accesses, readonly_globals, recovery.materialized);
+      FindInstanceRootedValues(function, accesses, readonly_globals, recovery.materialized, fields);
   const auto required = recovery.values;
   const auto blocks = ir::AnalyzeBlockLiveness(function, graph, accesses, effects, required,
                                                recovery.uniform_values);

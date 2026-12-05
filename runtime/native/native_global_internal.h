@@ -1,14 +1,17 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 
+#include "base/declaration.h"
 #include "base/execution_status.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_program_state.h"
+#include "runtime/reactivity/context.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime::internal {
@@ -28,7 +31,8 @@ inline std::expected<Value, ExecutionStatus> InitializeNativeGlobal(
     NativeEntry entry,
     HeapObject& storage,
     std::size_t index,
-    NativeProgramState::GlobalState& state) {
+    NativeProgramState::GlobalState& state,
+    std::uint32_t flags) {
   using State = NativeProgramState::GlobalState;
   if (state == State::Initializing) {
     return std::unexpected(ExecutionStatus::CyclicInitialization);
@@ -40,8 +44,22 @@ inline std::expected<Value, ExecutionStatus> InitializeNativeGlobal(
     state = State::Uninitialized;
     return std::unexpected(status);
   }
-  const auto value = DecodeNativeValue(result);
-  StoreNativeGlobal(execution.isolate().heap(), storage, index, state, value);
+  auto value = DecodeNativeValue(result);
+  auto& isolate = execution.isolate();
+  if (IsReactiveGlobal(flags)) {
+    // signal 的入口返回初值，computed 的入口返回延迟求值闭包。
+    // 单元分配成功后才发布，失败保留惰性初始化重试。
+    auto& reactive = isolate.reactivity();
+    auto* cell = (flags & static_cast<std::uint32_t>(GlobalFlag::Computed)) != 0
+                     ? reactive.AllocateComputedCell(value)
+                     : reactive.AllocateSignalCell(value);
+    if (cell == nullptr) {
+      state = State::Uninitialized;
+      return std::unexpected(ExecutionStatus::OutOfMemory);
+    }
+    value = Value::Object(cell);
+  }
+  StoreNativeGlobal(isolate.heap(), storage, index, state, value);
   return value;
 }
 

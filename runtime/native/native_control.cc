@@ -21,8 +21,18 @@ namespace vela::runtime {
 namespace {
 
 constexpr std::uint8_t kQueuedAction = 1U << 1U;
-constexpr std::uint8_t kPendingPublication = 1U << 2U;
 constexpr std::uint8_t kDebuggerAttached = 1U << 3U;
+
+[[clang::noinline]] absl::AnyInvocable<void()> TakeQueuedSafepoint(NativeSafepointQueue& queue) {
+  const std::scoped_lock lock(queue.mutex);
+  auto queued = std::move(queue.actions.front());
+  queue.actions.pop_front();
+  if (queue.actions.empty()) {
+    queue.requests.external.fetch_and(static_cast<std::uint8_t>(~kQueuedAction),
+                                      std::memory_order_release);
+  }
+  return queued;
+}
 
 }  // namespace
 
@@ -30,7 +40,7 @@ NativeSafepointEndpoint::NativeSafepointEndpoint(std::shared_ptr<NativeSafepoint
     : queue_(std::move(queue)) {}
 
 void NativeSafepointEndpoint::RequestStop() const noexcept {
-  queue_->requests.fetch_or(kNativeStopRequested, std::memory_order_release);
+  queue_->requests.external.fetch_or(kNativeStopRequested, std::memory_order_release);
   const std::scoped_lock lock(queue_->mutex);
   queue_->closed = true;
   if (const auto wakeup = queue_->wakeup.lock()) {
@@ -45,7 +55,7 @@ std::expected<void, NativeSafepointError> NativeSafepointEndpoint::Post(
     return std::unexpected(NativeSafepointError::Stopped);
   }
   queue_->actions.push_back(std::move(action));
-  queue_->requests.fetch_or(kQueuedAction, std::memory_order_release);
+  queue_->requests.external.fetch_or(kQueuedAction, std::memory_order_release);
   if (const auto wakeup = queue_->wakeup.lock()) {
     wakeup->release();
   }
@@ -74,8 +84,8 @@ NativeControl::~NativeControl() {
     const std::scoped_lock lock(queue_->mutex);
     queue_->closed = true;
     retired.swap(queue_->actions);
-    queue_->requests.fetch_and(static_cast<std::uint8_t>(~kQueuedAction),
-                               std::memory_order_relaxed);
+    queue_->requests.external.fetch_and(static_cast<std::uint8_t>(~kQueuedAction),
+                                        std::memory_order_relaxed);
   }
   // 外部端点可以继续持有已关闭的队列，但不应延长执行栈缓存的寿命。
   queue_->control.stack_pool.ReleaseSegments();
@@ -88,10 +98,9 @@ NativeSafepointEndpoint NativeControl::endpoint() const {
 void NativeControl::SetDebugger(NativeDebugger* debugger) noexcept {
   debugger_ = debugger;
   if (debugger != nullptr) {
-    queue_->requests.fetch_or(kDebuggerAttached, std::memory_order_release);
+    queue_->requests.SetOwnerBits(kDebuggerAttached);
   } else {
-    queue_->requests.fetch_and(static_cast<std::uint8_t>(~kDebuggerAttached),
-                               std::memory_order_release);
+    queue_->requests.ClearOwnerBits(kDebuggerAttached);
   }
 }
 
@@ -116,23 +125,9 @@ bool NativeControl::IsInitializing() const noexcept {
   return queue_->control.initializations != 0;
 }
 
-std::expected<void, NativeSafepointError> NativeControl::ScheduleSafepoint(
-    absl::AnyInvocable<void()> action) {
-  if (IsStopRequested()) {
-    return std::unexpected(NativeSafepointError::Stopped);
-  }
-  if (pending_) {
-    return std::unexpected(NativeSafepointError::AlreadyPending);
-  }
-  pending_ = std::move(action);
-  queue_->requests.fetch_or(kPendingPublication, std::memory_order_release);
-  return {};
-}
-
 void NativeControl::CancelSafepoint() noexcept {
-  pending_ = {};
-  queue_->requests.fetch_and(static_cast<std::uint8_t>(~kPendingPublication),
-                             std::memory_order_release);
+  publications_[pending_slot_] = {};
+  queue_->requests.ClearOwnerBits(kPendingPublication);
 }
 
 ExecutionStatus NativeControl::ProcessSafepoint(NativeExecution* execution) {
@@ -140,37 +135,41 @@ ExecutionStatus NativeControl::ProcessSafepoint(NativeExecution* execution) {
     return Poll();
   }
   processing_ = true;
-  absl::AnyInvocable<void()> queued;
-  if ((queue_->requests.load(std::memory_order_acquire) & kQueuedAction) != 0) {
-    const std::scoped_lock lock(queue_->mutex);
-    queued = std::move(queue_->actions.front());
-    queue_->actions.pop_front();
-    if (queue_->actions.empty()) {
-      queue_->requests.fetch_and(static_cast<std::uint8_t>(~kQueuedAction),
-                                 std::memory_order_release);
+  auto& queue = *queue_;
+  const auto publish = [&] {
+    if (auto& action = publications_[pending_slot_]; action && CanPublish()) {
+      pending_slot_ ^= 1U;
+      ++queue.control.observation_epoch;
+      queue.requests.ClearOwnerBits(kPendingPublication);
+      action();
+      action = {};
     }
+  };
+  const auto finish = [&] {
+    processing_ = false;
+    auto* debugger = debugger_;
+    if (debugger != nullptr && execution != nullptr && execution->current_frame() != nullptr &&
+        !debugging_ && !IsStopRequested()) {
+      debugging_ = true;
+      ++queue.control.observation_epoch;
+      const NativeDebugContext context(*execution);
+      debugger->AtSafepoint(context);
+      debugging_ = false;
+    }
+    return Poll();
+  };
+  if ((queue.requests.external.load(std::memory_order_acquire) & kQueuedAction) != 0) {
+    auto queued = TakeQueuedSafepoint(queue);
+    if (queued) {
+      ++queue.control.observation_epoch;
+      queued();
+    } else {
+      publish();
+    }
+    return finish();
   }
-  if (queued) {
-    ++queue_->control.observation_epoch;
-    queued();
-  } else if (CanPublish() && pending_) {
-    auto action = std::move(pending_);
-    ++queue_->control.observation_epoch;
-    queue_->requests.fetch_and(static_cast<std::uint8_t>(~kPendingPublication),
-                               std::memory_order_release);
-    action();
-  }
-  processing_ = false;
-  auto* debugger = debugger_;
-  if (debugger != nullptr && execution != nullptr && execution->current_frame() != nullptr &&
-      !debugging_ && !IsStopRequested()) {
-    debugging_ = true;
-    ++queue_->control.observation_epoch;
-    const NativeDebugContext context(*execution);
-    debugger->AtSafepoint(context);
-    debugging_ = false;
-  }
-  return Poll();
+  publish();
+  return finish();
 }
 
 NativeInitializationScope::NativeInitializationScope(NativeControl& control) noexcept
@@ -187,7 +186,7 @@ bool NativeControl::CanProcessSafepoint() const noexcept {
 }
 
 bool NativeControl::HasReadySafepoint() const noexcept {
-  const auto requests = queue_->requests.load(std::memory_order_acquire);
+  const auto requests = queue_->requests.Load(std::memory_order_acquire);
   return (requests & kNativeStopRequested) == 0 && !HasHostBorrow() && !processing_ &&
          ((requests & kQueuedAction) != 0 ||
           ((requests & kPendingPublication) != 0 && !IsInitializing()));

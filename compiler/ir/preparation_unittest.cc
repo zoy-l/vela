@@ -9,12 +9,14 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "base/builtin.h"
 #include "base/layout_description.h"
 #include "base/native_program_mode.h"
+#include "base/reactivity.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/declaration_ids.h"
 #include "compiler/frontend/modules/source_loader.h"
@@ -44,6 +46,36 @@ void WithPreparedModes(std::string_view source, const Verify& verify) {
     ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
     ASSERT_NO_FATAL_FAILURE(verify(prepared.program, mode));
   }
+}
+
+TEST(PreparationTest, ComputedStorageDescribesOnlyItsManagedReferences) {
+  WithPreparedModes(R"(
+class Counter {
+  signal value: int = 1;
+  computed twice: int = this.value * 2;
+}
+export func read(): int { return Counter().twice; }
+)",
+                    [](const Program& program, NativeProgramMode) {
+                      const auto cell = std::ranges::find(program.classes, kComputedCellName,
+                                                          &Class::name);
+                      ASSERT_NE(cell, program.classes.end());
+                      const auto index = static_cast<std::size_t>(cell - program.classes.begin());
+                      auto expected = std::vector(kComputedReferenceFields.begin(),
+                                                   kComputedReferenceFields.end());
+                      std::ranges::sort(expected);
+                      const auto& layout = program.layouts.classes[index];
+                      EXPECT_EQ(layout.kind, layout::Class::Kind::ComputedCell);
+                      EXPECT_EQ(layout.reference_fields, expected);
+                      ASSERT_EQ(cell->field_types.size(), kComputedStorageFieldCount);
+                      for (std::uint32_t slot = 0; slot < kComputedStorageFieldCount; ++slot) {
+                        const auto& type = cell->field_types[slot];
+                        const auto reference = std::ranges::binary_search(expected, slot);
+                        EXPECT_EQ(type.kind, reference ? frontend::TypeDescriptor::Kind::Dynamic
+                                                       : frontend::TypeDescriptor::Kind::Int);
+                        EXPECT_EQ(type.nullable, !reference);
+                      }
+                    });
 }
 
 TEST(PreparationTest, BuiltinExpressionsDeclarePreviouslyUnrecordedResultTypes) {

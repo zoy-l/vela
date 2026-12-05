@@ -266,7 +266,7 @@ void Documentation::FieldDeclaration(const frontend::Class& owner, const fronten
     output_ << "static ";
   }
   if (field.reactivity != frontend::Reactivity::None) {
-    output_ << (field.reactivity == frontend::Reactivity::Signal ? "signal " : "computed ");
+    output_ << frontend::ReactivityKeyword(field.reactivity) << ' ';
   } else if (field.binding == frontend::BindingKind::Constant) {
     output_ << "const ";
   }
@@ -391,8 +391,12 @@ void Documentation::Emit(Declaration declaration) {
     }
     case Declaration::Kind::Global: {
       const auto& global = program.globals.at(declaration.index);
-      output_ << (global.binding == frontend::BindingKind::Constant ? "const " : "let ")
-              << global.name;
+      if (global.reactivity != frontend::Reactivity::None) {
+        output_ << frontend::ReactivityKeyword(global.reactivity) << ' ';
+      } else {
+        output_ << (global.binding == frontend::BindingKind::Constant ? "const " : "let ");
+      }
+      output_ << global.name;
       if (global.type.kind != frontend::TypeName::Kind::Inferred) {
         output_ << ": " << global.type.ToString();
       }

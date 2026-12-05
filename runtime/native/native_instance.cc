@@ -510,10 +510,12 @@ NativeInstance NativeInstance::BorrowRooted(HeapObject& state) noexcept {
 std::expected<Value, ExecutionStatus> NativeInstance::InitializeGlobal(NativeExecution& execution,
                                                                        std::size_t index) {
   auto& state = data_->global_state(index);
-  const auto function = data_->image->global_initializers.values()[index];
-  const auto entry = data_->image->function(function).entry;
+  const auto& image = *data_->image;
+  const auto function = image.global_initializers.values()[index];
+  const auto entry = image.function(function).entry;
   auto& storage = *data_->values[NativeProgramState::kGlobals].AsObject();
-  return internal::InitializeNativeGlobal(execution, entry, storage, index, state);
+  return internal::InitializeNativeGlobal(execution, entry, storage, index, state,
+                                          image.global_flags.values()[index]);
 }
 
 std::expected<void, NativeInstantiationError> NativeInstance::BindImports(

@@ -59,6 +59,7 @@ struct Class final {
     Metadata,
     ReflectionIdentity,
     Struct,
+    ComputedCell,
   };
   std::string name;
   std::string native_key;

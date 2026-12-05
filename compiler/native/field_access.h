@@ -33,7 +33,10 @@ struct FieldTargets final {
   absl::flat_hash_map<DeclarationId, FieldTarget> declarations;
   absl::flat_hash_map<std::string_view, const ir::Class*> classes;
 
-  [[nodiscard]] const ir::Class* FindClass(const frontend::TypeDescriptor& type) const;
+  [[nodiscard]] const ir::Class* FindClass(const frontend::TypeDescriptor& type) const {
+    const auto owner = classes.find(frontend::NonNullableTypeName(type));
+    return owner == classes.end() ? nullptr : owner->second;
+  }
   [[nodiscard]] FieldStorage Describe(const ir::Function& function,
                                       const ir::Instruction& instruction) const;
 };

@@ -1,10 +1,13 @@
 #include "compiler/native/native_image_data.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,12 +22,14 @@
 #include <absl/container/flat_hash_map.h>
 #include <yyjson.h>
 
+#include "base/builtin.h"
 #include "base/callable.h"
 #include "base/declaration.h"
 #include "base/json_decode.h"
 #include "base/layout_description.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "base/reactivity.h"
 #include "base/reflection.h"
 #include "base/source_location.h"
 #include "compiler/frontend/syntax/ast.h"
@@ -32,6 +37,7 @@
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
+#include "compiler/native/field_access.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native_build_identity.h"
@@ -91,6 +97,690 @@ std::optional<DeclarationId> BindingTarget(const ir::Program& program,
   return function && function->local == 0 ? std::optional(function->declaration) : std::nullopt;
 }
 
+using runtime::NativeReactiveRead;
+
+bool IsConstantGlobal(std::uint32_t flags) {
+  return !IsReactiveGlobal(flags) &&
+         (flags & static_cast<std::uint32_t>(GlobalFlag::Constant)) != 0;
+}
+
+bool IsReceiverCapture(const ir::Instruction& instruction) {
+  return instruction.opcode == Opcode::GetField && instruction.lhs == 0 && instruction.index == 0 &&
+         !instruction.field_declaration && !instruction.inline_value;
+}
+
+bool IsReactiveReadLiteral(Opcode opcode) {
+  return opcode == Opcode::LoadNull || opcode == Opcode::LoadBool || opcode == Opcode::LoadInt ||
+         opcode == Opcode::LoadDouble;
+}
+
+bool IsFixedCallableField(const ir::Class& owner, std::uint32_t slot) {
+  const auto& field = owner.fields[slot];
+  const auto& type = owner.field_types[slot];
+  return field.binding == frontend::BindingKind::Constant && field.reactivity == Reactivity::None &&
+         type.kind == frontend::TypeDescriptor::Kind::Function && !type.nullable;
+}
+
+const ir::Class* InlineReadOwner(const FieldTargets& fields, const frontend::TypeDescriptor& type) {
+  if (type.kind != frontend::TypeDescriptor::Kind::Class || type.nullable) {
+    return nullptr;
+  }
+  const auto* owner = fields.FindClass(type);
+  return owner != nullptr && owner->kind == ir::Class::Kind::Instance && !owner->callable ? owner
+                                                                                          : nullptr;
+}
+
+NativeReactiveRead ForwardedReactiveRead(const FieldTargets& fields, const ir::Function& function) {
+  const auto code = std::span(function.instructions);
+  if (code.size() != 4 || !IsReceiverCapture(code.front())) {
+    return {};
+  }
+  const auto& field = code[1];
+  const auto& call = code[2];
+  if (field.opcode != Opcode::GetField || field.lhs != code.front().dst ||
+      field.field_declaration || field.inline_value || call.opcode != Opcode::CallIndirect ||
+      call.index != 0 || call.rhs != field.dst || code.back().dst != call.dst) {
+    return {};
+  }
+  const auto* owner = InlineReadOwner(fields, function.value_types[field.lhs]);
+  if (owner == nullptr || !IsFixedCallableField(*owner, field.index)) {
+    return {};
+  }
+  return {
+      .kind = NativeReactiveRead::Kind::ForwardedField,
+      .slot = ir::PhysicalFieldOffset(*owner, field.index),
+      .declaration = {},
+  };
+}
+
+bool IsNonNullableDouble(const frontend::TypeDescriptor& type) {
+  return type.kind == frontend::TypeDescriptor::Kind::Double && !type.nullable;
+}
+
+NativeReactiveRead CapturedFieldRead(const ir::Function& function,
+                                     const ir::RegisterFlow& flow,
+                                     const ir::Instruction& read,
+                                     NativeReactiveRead::Kind kind) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto code = std::span(function.instructions);
+  const auto& capture = function.value_types[code.front().dst];
+  if (capture.kind != Kind::Class || capture.nullable || capture.value_layout != nullptr ||
+      flow.OriginDefinition(read.lhs) != 0) {
+    return {};
+  }
+  const auto declaration = flow.OriginDefinition(read.lhs + 1);
+  const auto slot = flow.OriginDefinition(read.lhs + 2);
+  if (!declaration || code[*declaration].opcode != Opcode::LoadInt || !slot ||
+      code[*slot].opcode != Opcode::LoadInt) {
+    return {};
+  }
+  return {
+      .kind = kind,
+      .slot = static_cast<std::uint32_t>(code[*slot].immediate),
+      .declaration = {.value = std::bit_cast<std::uint64_t>(code[*declaration].immediate)},
+  };
+}
+
+NativeReactiveRead ReactiveAddition(const ir::Function& function,
+                                    const ir::RegisterFlow& flow,
+                                    const ir::Instruction& read,
+                                    const ir::Instruction& add,
+                                    NativeReactiveRead::Kind kind) {
+  const auto operand = flow.OriginDefinition(add.rhs);
+  if (!IsNonNullableDouble(function.value_types[read.dst]) ||
+      !IsNonNullableDouble(function.return_type) || flow.origins[add.lhs] != read.dst ||
+      !IsNonNullableDouble(function.value_types[add.rhs]) || !operand) {
+    return {};
+  }
+  const auto code = std::span(function.instructions);
+  const auto& operand_load = code[*operand];
+  const bool literal = operand_load.opcode == Opcode::LoadDouble;
+  if (kind == NativeReactiveRead::Kind::ReaderAdd) {
+    return literal && flow.OriginDefinition(read.rhs) == 0
+               ? NativeReactiveRead{
+                     .kind = kind,
+                     .declaration = {},
+                     .operand = std::bit_cast<std::uint64_t>(function.doubles[operand_load.index]),
+                 }
+               : NativeReactiveRead{};
+  }
+  auto plan = CapturedFieldRead(function, flow, read, kind);
+  if (plan.kind == NativeReactiveRead::Kind::None) {
+    return {};
+  }
+  // 按值捕获直接读取闭包槽；可变捕获还需要读取共享单元，不能绑定为固定操作数。
+  if (!literal && (operand_load.opcode != Opcode::GetField || operand_load.lhs != 0 ||
+                   operand_load.index == 0)) {
+    return {};
+  }
+  plan.operand_kind =
+      literal ? NativeReactiveRead::OperandKind::Literal : NativeReactiveRead::OperandKind::Capture;
+  plan.operand = literal ? std::bit_cast<std::uint64_t>(function.doubles[operand_load.index])
+                         : operand_load.index;
+  return plan;
+}
+
+NativeReactiveRead SimpleCapturedRead(const ir::Function& function,
+                                      const ir::RegisterFlow& flow,
+                                      std::size_t read,
+                                      std::size_t returned,
+                                      NativeReactiveRead::Kind read_kind) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto code = std::span(function.instructions);
+  const auto& accessed = code[read];
+  const auto kind = function.return_type.kind;
+  if (read_kind == NativeReactiveRead::Kind::Signal) {
+    return returned == read && IsNonNullableDouble(function.return_type)
+               ? CapturedFieldRead(function, flow, accessed, NativeReactiveRead::Kind::Signal)
+               : NativeReactiveRead{};
+  }
+  if (returned == read && (kind == Kind::Bool || kind == Kind::Int || kind == Kind::Double)) {
+    return CapturedFieldRead(function, flow, accessed, NativeReactiveRead::Kind::ComputedField);
+  }
+  if (code[returned].opcode != Opcode::LoadDouble || !IsNonNullableDouble(function.return_type) ||
+      !IsNonNullableDouble(function.value_types[accessed.dst])) {
+    return {};
+  }
+  // 只丢弃标量读取；上游可能失败，因此仍需在复用常量前确认其缓存。
+  auto plan = CapturedFieldRead(function, flow, accessed, NativeReactiveRead::Kind::Cutoff);
+  plan.operand = std::bit_cast<std::uint64_t>(function.doubles[code[returned].index]);
+  return plan;
+}
+
+struct ReactiveReadInstructions final {
+  std::optional<std::size_t> read;
+  std::optional<std::size_t> addition;
+  std::optional<std::size_t> operand_capture;
+};
+
+bool IsSingleReadInstruction(const ir::Instruction& instruction) {
+  return (instruction.opcode == Opcode::CallIndirect && instruction.index == 0) ||
+         ir::IsBuiltinCall(instruction, Builtin::ReactiveReadComputedField) ||
+         ir::IsBuiltinCall(instruction, Builtin::ReactiveReadField);
+}
+
+ReactiveReadInstructions FindReactiveReadInstructions(std::span<const ir::Instruction> code) {
+  ReactiveReadInstructions result;
+  for (std::size_t index = 1; index + 1 < code.size(); ++index) {
+    const auto& instruction = code[index];
+    const auto opcode = instruction.opcode;
+    if (opcode == Opcode::Move || IsReactiveReadLiteral(opcode)) {
+      continue;
+    }
+    if (opcode == Opcode::AddDouble && !result.addition) {
+      result.addition = index;
+      continue;
+    }
+    if (opcode == Opcode::GetField && instruction.lhs == 0 && instruction.index != 0 &&
+        !instruction.field_declaration && !instruction.inline_value && !result.operand_capture) {
+      result.operand_capture = index;
+      continue;
+    }
+    if (result.read || !IsSingleReadInstruction(instruction)) {
+      return {};
+    }
+    result.read = index;
+  }
+  return result;
+}
+
+NativeReactiveRead SingleReactiveRead(const ir::Function& function) {
+  const auto code = std::span(function.instructions);
+  const auto [read, addition, operand_capture] = FindReactiveReadInstructions(code);
+  if (!read) {
+    return {};
+  }
+  const auto flow = ir::AnalyzeRegisterFlow(function, ir::AnalyzeRegisterAccesses(function, {}));
+  const auto& accessed = code[*read];
+  const auto returned = flow.OriginDefinition(code.back().dst);
+  if (!returned) {
+    return {};
+  }
+  const bool computed = ir::IsBuiltinCall(accessed, Builtin::ReactiveReadComputedField);
+  const bool signal = ir::IsBuiltinCall(accessed, Builtin::ReactiveReadField);
+  if (addition) {
+    const auto& add = code[*addition];
+    if (returned != addition ||
+        (operand_capture && flow.OriginDefinition(add.rhs) != operand_capture)) {
+      return {};
+    }
+    using ReadKind = NativeReactiveRead::Kind;
+    auto kind = ReadKind::ReaderAdd;
+    if (computed) {
+      kind = ReadKind::ComputedAdd;
+    } else if (signal) {
+      kind = ReadKind::SignalAdd;
+    }
+    return ReactiveAddition(function, flow, accessed, add, kind);
+  }
+  if (operand_capture) {
+    return {};
+  }
+  if (computed || signal) {
+    return SimpleCapturedRead(
+        function, flow, *read, *returned,
+        signal ? NativeReactiveRead::Kind::Signal : NativeReactiveRead::Kind::ComputedField);
+  }
+  return flow.OriginDefinition(accessed.rhs) == 0 && IsReactiveReadLiteral(code[*returned].opcode)
+             ? NativeReactiveRead{
+                   .kind = NativeReactiveRead::Kind::ConstantAfterCall,
+                   .declaration = {},
+               }
+             : NativeReactiveRead{};
+}
+
+constexpr std::size_t kRepeatedSumLoopStart = 4;
+constexpr std::size_t kRepeatedSumSignalRead = 10;
+
+bool HasReactiveReadShape(const ir::Function& function, std::span<const Opcode> shape) {
+  return IsNonNullableDouble(function.return_type) &&
+         std::ranges::equal(function.instructions, shape, {}, &ir::Instruction::opcode);
+}
+
+bool HasOnlyLoopCarriedDefinitions(std::span<const ir::RegisterDefinition> definitions,
+                                   std::initializer_list<ir::RegisterId> carried) {
+  for (const auto reg : carried) {
+    if (definitions[reg].count != 2 || std::ranges::count(carried, reg) != 1) {
+      return false;
+    }
+  }
+  return std::cmp_equal(
+      std::ranges::count_if(definitions,
+                            [](const auto& definition) { return definition.count > 1; }),
+      carried.size());
+}
+
+bool IsRepeatedSignalSumLoop(const ir::Function& function, const ir::RegisterFlow& flow) {
+  const auto code = std::span(function.instructions);
+  auto instruction = code.subspan(1).begin();
+  const auto& zero = *instruction++;
+  const auto& sum = *instruction++;
+  const auto& index = *instruction++;
+  const auto& limit = *instruction++;
+  const auto& compare = *instruction++;
+  const auto& exit = *instruction;
+  instruction = code.subspan(kRepeatedSumSignalRead).begin();
+  const auto& read = *instruction++;
+  const auto& addition = *instruction++;
+  const auto& total = *instruction++;
+  const auto& one = *instruction++;
+  const auto& advance = *instruction++;
+  const auto& index_store = *instruction++;
+  const auto& back = *instruction;
+  return HasOnlyLoopCarriedDefinitions(flow.definitions, {sum.dst, index.dst}) &&
+         std::bit_cast<std::uint64_t>(function.doubles[zero.index]) == 0 && sum.lhs == zero.dst &&
+         index.immediate == 0 && limit.immediate > 0 &&
+         std::cmp_less_equal(limit.immediate, NativeReactiveRead::kMaxSignalSumTerms) &&
+         compare.lhs == index.dst && compare.rhs == limit.dst && exit.lhs == compare.dst &&
+         exit.index == code.size() - 1 && ir::IsBuiltinCall(read, Builtin::ReactiveReadField) &&
+         IsNonNullableDouble(function.value_types[read.dst]) && addition.lhs == sum.dst &&
+         addition.rhs == read.dst && total.dst == sum.dst && total.lhs == addition.dst &&
+         one.immediate == 1 && advance.lhs == index.dst && advance.rhs == one.dst &&
+         index_store.dst == index.dst && index_store.lhs == advance.dst &&
+         back.index == kRepeatedSumLoopStart && code.back().dst == sum.dst;
+}
+
+NativeReactiveRead RepeatedSignalSum(const ir::Function& function) {
+  using O = Opcode;
+  constexpr std::array shape{
+      O::GetField,    O::LoadDouble, O::Move,    O::LoadInt, O::LoadInt,     O::LessInt,
+      O::JumpIfFalse, O::Move,       O::LoadInt, O::LoadInt, O::BuiltinCall, O::AddDouble,
+      O::Move,        O::LoadInt,    O::AddInt,  O::Move,    O::Jump,        O::Return,
+  };
+  const auto code = std::span(function.instructions);
+  if (!HasReactiveReadShape(function, shape)) {
+    return {};
+  }
+  const auto flow = ir::AnalyzeRegisterFlow(function, ir::AnalyzeRegisterAccesses(function, {}));
+  if (!IsRepeatedSignalSumLoop(function, flow)) {
+    return {};
+  }
+  auto plan = CapturedFieldRead(function, flow, code[kRepeatedSumSignalRead],
+                                NativeReactiveRead::Kind::RepeatedSignalSum);
+  if (plan.kind != NativeReactiveRead::Kind::None) {
+    plan.operand = static_cast<std::uint64_t>(code[kRepeatedSumLoopStart].immediate);
+  }
+  return plan;
+}
+
+bool IsPlainReaderField(const ir::Class& owner, const ir::Instruction& field) {
+  return !field.field_declaration && !field.inline_value &&
+         owner.fields[field.index].reactivity == Reactivity::None;
+}
+
+bool IsCounterIncrement(std::span<const ir::Instruction> code, ir::RegisterId receiver) {
+  const auto& count = code[0];
+  const auto& one = code[1];
+  const auto& add = code[2];
+  const auto& store = code[3];
+  return count.lhs == receiver && store.dst == receiver && store.index == count.index &&
+         one.immediate == 1 && add.lhs == count.dst && add.rhs == one.dst && store.lhs == add.dst;
+}
+
+NativeReactiveRead CountedWatchRead(const ir::Program& program,
+                                    const FieldTargets& fields,
+                                    const ir::Function& function) {
+  constexpr std::array suffix{
+      Opcode::GetGlobal, Opcode::GetField,   Opcode::LoadInt, Opcode::AddInt,
+      Opcode::SetField,  Opcode::LoadDouble, Opcode::Return,
+  };
+  const auto code = std::span(function.instructions);
+  if ((code.size() != suffix.size() + 2 && code.size() != suffix.size() + 3) ||
+      !IsNonNullableDouble(function.return_type)) {
+    return {};
+  }
+  const auto prefix_size = code.size() - suffix.size();
+  const auto& read = code[prefix_size - 1];
+  const auto direct = read.opcode == Opcode::Call;
+  if ((direct ? program.functions[read.index].parameter_count != 1
+              : read.opcode != Opcode::CallIndirect || read.index != 0) ||
+      (prefix_size == 3 && code[1].opcode != Opcode::Move) ||
+      !std::ranges::equal(code.last(suffix.size()), suffix, {}, &ir::Instruction::opcode)) {
+    return {};
+  }
+  const auto flow =
+      ir::AnalyzeRegisterFlow(function, ir::AnalyzeRegisterAccesses(function, program.functions));
+  if (flow.OriginDefinition(direct ? read.lhs : read.rhs) != 0 ||
+      std::ranges::any_of(flow.definitions,
+                          [](const auto& definition) { return definition.count > 1; })) {
+    return {};
+  }
+  auto instruction = code.subspan(prefix_size).begin();
+  const auto& global = *instruction++;
+  const auto& count = *instruction++;
+  instruction += 2;
+  const auto& write = *instruction++;
+  const auto& constant = *instruction++;
+  const auto* owner = InlineReadOwner(fields, function.value_types[global.dst]);
+  if (owner == nullptr || !IsPlainReaderField(*owner, count) ||
+      !IsPlainReaderField(*owner, write) ||
+      !IsCounterIncrement(code.subspan(prefix_size + 1, 4), global.dst) ||
+      instruction->dst != constant.dst) {
+    return {};
+  }
+  const NativeReactiveRead::CounterSlots counter{
+      .object = global.index,
+      .value = ir::PhysicalFieldOffset(*owner, count.index),
+  };
+  return {
+      .kind = NativeReactiveRead::Kind::CountedWatchRead,
+      .slot = direct ? read.index : runtime::kNoNativeIndex,
+      .declaration = {},
+      .operand = std::bit_cast<std::uint64_t>(counter),
+  };
+}
+
+bool IsOrderedDoubleReaderSum(const ir::Function& function, std::span<const ir::Instruction> loop) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  auto instruction = loop.begin();
+  const auto& zero_sum = *instruction++;
+  const auto& sum = *instruction++;
+  const auto& readers = *instruction++;
+  const auto& index = *instruction++;
+  const auto& length = *instruction++;
+  const auto& compare = *instruction++;
+  const auto& exit = *instruction++;
+  const auto& element = *instruction++;
+  const auto& invoke = *instruction++;
+  const auto& addition = *instruction++;
+  const auto& total = *instruction++;
+  const auto& one = *instruction++;
+  const auto& advance = *instruction++;
+  const auto& back = *instruction++;
+  const auto& returned = *instruction;
+  const auto* start = function.instructions.data();
+  const auto& reader_type = function.value_types[element.dst];
+  // 求和与索引是循环携带值。其他定义覆盖旧寄存器时不能用本描述重放 getter。
+  const auto accesses = ir::AnalyzeRegisterAccesses(function, {});
+  const auto definitions = ir::FindRegisterDefinitions(function, accesses);
+  if (!HasOnlyLoopCarriedDefinitions(definitions, {sum.dst, index.dst})) {
+    return false;
+  }
+  return std::bit_cast<std::uint64_t>(function.doubles[zero_sum.index]) == 0 &&
+         sum.lhs == zero_sum.dst && index.immediate == 0 &&
+         ir::IsBuiltinCall(length, Builtin::ArrayLength) && length.lhs == readers.dst &&
+         compare.lhs == index.dst && compare.rhs == length.dst && exit.lhs == compare.dst &&
+         std::cmp_equal(exit.index, std::distance(start, &returned)) &&
+         element.lhs == readers.dst && element.rhs == index.dst && invoke.rhs == element.dst &&
+         invoke.index == 0 && reader_type.kind == Kind::Function && !reader_type.nullable &&
+         IsNonNullableDouble(function.value_types[invoke.dst]) && addition.lhs == sum.dst &&
+         addition.rhs == invoke.dst && total.dst == sum.dst && total.lhs == addition.dst &&
+         one.immediate == 1 && advance.lhs == index.dst && advance.rhs == one.dst &&
+         advance.dst == index.dst && std::cmp_equal(back.index, std::distance(start, &compare)) &&
+         returned.dst == sum.dst;
+}
+
+NativeReactiveRead CountedReaderSum(const FieldTargets& fields, const ir::Function& function) {
+  using O = Opcode;
+  constexpr std::array shape{
+      O::GetField,    O::GetField, O::GetField,     O::LoadInt,   O::AddInt,      O::SetField,
+      O::LoadDouble,  O::Move,     O::GetField,     O::LoadInt,   O::BuiltinCall, O::LessInt,
+      O::JumpIfFalse, O::GetIndex, O::CallIndirect, O::AddDouble, O::Move,        O::LoadInt,
+      O::AddInt,      O::Jump,     O::Return,
+  };
+  const auto code = std::span(function.instructions);
+  if (!HasReactiveReadShape(function, shape)) {
+    return {};
+  }
+  auto instruction = code.begin();
+  const auto& capture = *instruction++;
+  const auto& counter = *instruction++;
+  const auto& count = *instruction++;
+  instruction += 2;
+  const auto& store = *instruction++;
+  const auto loop = std::span(instruction, code.end());
+  const auto& readers = loop[2];
+  const auto* owner = InlineReadOwner(fields, function.value_types[capture.dst]);
+  const auto* counter_owner = InlineReadOwner(fields, function.value_types[counter.dst]);
+  if (owner == nullptr || counter_owner == nullptr || !IsPlainReaderField(*owner, counter) ||
+      !IsPlainReaderField(*owner, readers) || !IsPlainReaderField(*counter_owner, count) ||
+      !IsPlainReaderField(*counter_owner, store) || counter.lhs != capture.dst ||
+      readers.lhs != capture.dst || !IsCounterIncrement(code.subspan(2, 4), counter.dst) ||
+      owner->fields[counter.index].binding != frontend::BindingKind::Constant ||
+      owner->fields[readers.index].binding != frontend::BindingKind::Constant) {
+    return {};
+  }
+  if (!IsOrderedDoubleReaderSum(function, loop)) {
+    return {};
+  }
+  const NativeReactiveRead::CounterSlots counter_slots{
+      .object = ir::PhysicalFieldOffset(*owner, counter.index),
+      .value = ir::PhysicalFieldOffset(*counter_owner, count.index),
+  };
+  return {
+      .kind = NativeReactiveRead::Kind::CountedReaderSum,
+      .slot = ir::PhysicalFieldOffset(*owner, readers.index),
+      .declaration = {},
+      .operand = std::bit_cast<std::uint64_t>(counter_slots),
+  };
+}
+
+// 识别融合产生的单次有序加法归约。无法证明操作数、回边或 mapper 时保留完整循环。
+NativeReactiveRead GlobalReaderSum(const ir::Program& program, const ir::Function& function) {
+  using O = Opcode;
+  constexpr std::array shape{
+      O::GetGlobal,   O::Move,       O::NewInstance, O::Move,        O::BuiltinCall, O::Move,
+      O::BuiltinCall, O::LoadDouble, O::Move,        O::Move,        O::LoadInt,     O::LoadInt,
+      O::LoadInt,     O::LessInt,    O::JumpIfFalse, O::GetIndex,    O::Move,        O::Move,
+      O::Move,        O::Call,       O::BuiltinCall, O::EqualInt,    O::JumpIfFalse, O::Move,
+      O::AddDouble,   O::AddInt,     O::Jump,        O::NewInstance, O::LessInt,     O::JumpIfFalse,
+      O::Move,        O::Move,       O::Move,        O::Move,        O::Move,        O::Call,
+      O::Return,
+  };
+  const auto code = std::span(function.instructions);
+  if (!HasReactiveReadShape(function, shape)) {
+    return {};
+  }
+  auto instruction = code.begin();
+  const auto& array = *instruction++;
+  ++instruction;  // 源数组别名。
+  const auto& make_mapper = *instruction++;
+  ++instruction;  // mapper 别名。
+  const auto& length = *instruction++;
+  ++instruction;  // 修改检查使用的源数组别名。
+  const auto& mutation = *instruction++;
+  const auto& initial = *instruction++;
+  const auto& start_result = *instruction++;
+  const auto& start_first = *instruction++;
+  const auto& zero = *instruction++;
+  const auto& one = *instruction++;
+  const auto& start_index = *instruction++;
+  const auto& in_bounds = *instruction++;
+  const auto& exit_loop = *instruction++;
+  const auto& reader = *instruction++;
+  instruction += 3;  // mapper 调用窗口依次装入闭包和当前 reader。
+  const auto& mapper = *instruction++;
+  const auto& check_mutation = *instruction++;
+  const auto& first_test = *instruction++;
+  const auto& skip_first = *instruction++;
+  const auto& save_first = *instruction++;
+  const auto& reduce = *instruction++;
+  const auto& advance = *instruction++;
+  const auto& repeat = *instruction++;
+  const auto& make_reducer = *instruction++;
+  const auto& nonempty = *instruction++;
+  const auto& skip_reducer = *instruction++;
+  ++instruction;  // reducer 的初始值别名。
+  const auto& first_argument = *instruction++;
+  instruction += 2;  // reducer 调用窗口前两槽。
+  const auto& pass_first = *instruction++;
+  const auto& call_reducer = *instruction++;
+  const auto& returned = *instruction;
+
+  const auto& reducer = program.functions[call_reducer.index];
+  const auto global_flags = program.global_flags[array.index];
+  if (!ir::IsNullaryDoubleParameterForwarder(program.functions[mapper.index]) ||
+      !IsConstantGlobal(global_flags) || reducer.parameter_count != 3 ||
+      reducer.instructions.size() != 2 || !ir::CanAnalyzeSynchronousFunction(reducer)) {
+    return {};
+  }
+  const auto& addition = reducer.instructions.front();
+  const auto& mapper_closure = program.classes[make_mapper.index].callable;
+  const auto& reducer_closure = program.classes[make_reducer.index].callable;
+  if (addition.opcode != O::AddDouble || addition.lhs != 1 || addition.rhs != 2 ||
+      reducer.instructions.back().opcode != O::Return ||
+      reducer.instructions.back().dst != addition.dst || !mapper_closure || !reducer_closure ||
+      mapper_closure->function != mapper.index || reducer_closure->function != call_reducer.index ||
+      mapper_closure->mode != CallableMode::Closure ||
+      reducer_closure->mode != CallableMode::Closure) {
+    return {};
+  }
+  const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+  const auto flow = ir::AnalyzeRegisterFlow(function, accesses);
+  const auto position = [&code](const ir::Instruction& target) {
+    return static_cast<std::size_t>(std::distance(code.data(), &target));
+  };
+  const auto from = [&flow, &position](ir::RegisterId reg, const ir::Instruction& definition) {
+    return flow.OriginDefinition(reg) == position(definition);
+  };
+  const auto initial_value = function.doubles[initial.index];
+  const auto result = start_result.dst;
+  const auto first = start_first.dst;
+  const auto index = start_index.dst;
+  if (!from(length.lhs, array) || !from(mutation.lhs, array) || !from(reader.lhs, array) ||
+      !from(check_mutation.lhs, array) || !from(check_mutation.lhs + 1, mutation) ||
+      !ir::IsBuiltinCall(length, Builtin::ArrayLength) ||
+      !ir::IsBuiltinCall(mutation, Builtin::ArrayMutation) ||
+      !ir::IsBuiltinCall(check_mutation, Builtin::ArrayCheckMutation) ||
+      !from(mapper.lhs, make_mapper) || !from(mapper.lhs + 1, reader) ||
+      exit_loop.index != position(make_reducer) || skip_first.index != position(reduce) ||
+      repeat.index != position(in_bounds) || skip_reducer.index != position(returned) ||
+      !from(start_result.lhs, initial) || !from(start_first.lhs, initial) || zero.immediate != 0 ||
+      one.immediate != 1 || start_index.immediate != 0 || in_bounds.lhs != index ||
+      in_bounds.rhs != length.dst || exit_loop.lhs != in_bounds.dst || reader.rhs != index ||
+      first_test.lhs != index || first_test.rhs != zero.dst || skip_first.lhs != first_test.dst ||
+      save_first.dst != first || save_first.lhs != mapper.dst || reduce.dst != result ||
+      reduce.lhs != result || reduce.rhs != mapper.dst || advance.dst != index ||
+      advance.lhs != index || advance.rhs != one.dst || nonempty.lhs != zero.dst ||
+      nonempty.rhs != length.dst || skip_reducer.lhs != nonempty.dst ||
+      !from(call_reducer.lhs, make_reducer) || !from(call_reducer.lhs + 1, initial) ||
+      first_argument.lhs != first || pass_first.lhs != first_argument.dst ||
+      call_reducer.lhs + 2 != pass_first.dst || returned.dst != result) {
+    return {};
+  }
+  if (!HasOnlyLoopCarriedDefinitions(flow.definitions, {result, index, first})) {
+    return {};
+  }
+  return {
+      .kind = NativeReactiveRead::Kind::GlobalReaderSum,
+      .slot = array.index,
+      .declaration = {},
+      .operand = std::bit_cast<std::uint64_t>(initial_value),
+  };
+}
+
+NativeReactiveRead GlobalSignalSum(const ir::Program& program,
+                                   const FieldTargets& fields,
+                                   const ir::Function& function) {
+  using O = Opcode;
+  constexpr std::array shape{
+      O::LoadDouble,  O::Move,     O::GetGlobal, O::LoadInt, O::BuiltinCall, O::LessInt,
+      O::JumpIfFalse, O::GetIndex, O::Move,      O::LoadInt, O::LoadInt,     O::BuiltinCall,
+      O::AddDouble,   O::Move,     O::LoadInt,   O::AddInt,  O::Jump,        O::Return,
+  };
+  const auto code = std::span(function.instructions);
+  if (!HasReactiveReadShape(function, shape)) {
+    return {};
+  }
+  auto instruction = code.begin();
+  const auto& initial = *instruction++;
+  const auto& sum = *instruction++;
+  const auto& array = *instruction++;
+  const auto& index = *instruction++;
+  const auto& length = *instruction++;
+  const auto loop_head = static_cast<std::size_t>(instruction - code.begin());
+  const auto& compare = *instruction++;
+  const auto& exit = *instruction++;
+  const auto& element = *instruction++;
+  const auto& receiver = *instruction++;
+  const auto& declaration = *instruction++;
+  const auto& slot = *instruction++;
+  const auto& read = *instruction++;
+  const auto& add = *instruction++;
+  const auto& total = *instruction++;
+  const auto& one = *instruction++;
+  const auto& advance = *instruction++;
+  const auto& repeat = *instruction++;
+  const auto& returned = *instruction;
+
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto& array_type = function.value_types[array.dst];
+  const auto& element_type = function.value_types[element.dst];
+  const auto flags = program.global_flags[array.index];
+  if (array_type.kind != Kind::Array || array_type.nullable ||
+      element_type.value_layout != nullptr || InlineReadOwner(fields, element_type) == nullptr ||
+      !IsConstantGlobal(flags) || !IsNonNullableDouble(function.value_types[read.dst])) {
+    return {};
+  }
+  if (std::bit_cast<std::uint64_t>(function.doubles[initial.index]) != 0 ||
+      sum.lhs != initial.dst || index.immediate != 0 ||
+      !ir::IsBuiltinCall(length, Builtin::ArrayLength) || length.lhs != array.dst ||
+      compare.lhs != index.dst || compare.rhs != length.dst || exit.lhs != compare.dst ||
+      exit.index != code.size() - 1 || element.lhs != array.dst || element.rhs != index.dst ||
+      receiver.lhs != element.dst || !ir::IsBuiltinCall(read, Builtin::ReactiveReadField) ||
+      read.lhs != receiver.dst || declaration.dst != read.lhs + 1 || slot.dst != read.lhs + 2 ||
+      add.lhs != sum.dst || add.rhs != read.dst || total.dst != sum.dst || total.lhs != add.dst ||
+      one.immediate != 1 || advance.dst != index.dst || advance.lhs != index.dst ||
+      advance.rhs != one.dst || repeat.index != loop_head || returned.dst != sum.dst) {
+    return {};
+  }
+  const auto definitions = ir::FindRegisterDefinitions(
+      function, ir::AnalyzeRegisterAccesses(function, program.functions));
+  if (!HasOnlyLoopCarriedDefinitions(definitions, {sum.dst, index.dst})) {
+    return {};
+  }
+  return {
+      .kind = NativeReactiveRead::Kind::GlobalSignalSum,
+      .slot = static_cast<std::uint32_t>(slot.immediate),
+      .declaration = {.value = std::bit_cast<std::uint64_t>(declaration.immediate)},
+      .operand = array.index,
+  };
+}
+
+bool CanPlanReactiveRead(const ir::Program& program, const ir::Function& function) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto code = std::span(function.instructions);
+  const auto& signature = function.signature;
+  return program.native_mode == NativeProgramMode::Closed && function.parameter_count == 1 &&
+         signature && signature->hidden_parameters == 1 && !signature->receiver &&
+         signature->parameters.empty() && function.value_types.front().kind == Kind::Function &&
+         ir::CanAnalyzeSynchronousFunction(function) && code.size() >= 3 &&
+         code.back().opcode == Opcode::Return;
+}
+
+NativeReactiveRead PlanReactiveRead(const ir::Program& program,
+                                    const FieldTargets& fields,
+                                    const ir::Function& function) {
+  if (!CanPlanReactiveRead(program, function)) {
+    return {};
+  }
+  const auto code = std::span(function.instructions);
+  const auto& capture = code.front();
+  if (capture.opcode == Opcode::GetGlobal) {
+    return GlobalReaderSum(program, function);
+  }
+  if (capture.opcode == Opcode::LoadDouble) {
+    return GlobalSignalSum(program, fields, function);
+  }
+  if (!IsReceiverCapture(capture)) {
+    return {};
+  }
+  const auto forward = ForwardedReactiveRead(fields, function);
+  if (forward.kind != NativeReactiveRead::Kind::None) {
+    return forward;
+  }
+  const auto watch = CountedWatchRead(program, fields, function);
+  if (watch.kind != NativeReactiveRead::Kind::None) {
+    return watch;
+  }
+  const auto sum = CountedReaderSum(fields, function);
+  if (sum.kind != NativeReactiveRead::Kind::None) {
+    return sum;
+  }
+  const auto repeated = RepeatedSignalSum(function);
+  return repeated.kind != NativeReactiveRead::Kind::None ? repeated : SingleReactiveRead(function);
+}
+
 std::uint32_t FunctionFlags(const ir::Function& function) {
   std::uint32_t flags = function.is_async ? runtime::kNativeAsyncFunction : 0;
   if (function.is_generated_constructor) {
@@ -114,10 +804,22 @@ std::uint32_t FunctionFlags(const ir::Function& function) {
 
 }  // namespace
 
+bool IsForwardedComputedGetter(const ir::Program& program,
+                               const FieldTargets& fields,
+                               std::size_t function) {
+  const auto& getter = program.functions[function];
+  return IsNonNullableDouble(getter.return_type) && CanPlanReactiveRead(program, getter) &&
+         ForwardedReactiveRead(fields, getter).kind == NativeReactiveRead::Kind::ForwardedField;
+}
+
 class NativeImageBuilder final {
  public:
   explicit NativeImageBuilder(const ir::Program& program)
       : program_(&program), data_(std::make_shared<NativeImageData>()) {
+    fields_.classes.reserve(program.classes.size());
+    for (const auto& type : program.classes) {
+      fields_.classes.emplace(type.name, &type);
+    }
     for (const auto& declaration : program.declarations) {
       declarations_.emplace(declaration.identity, &declaration);
     }
@@ -179,6 +881,7 @@ class NativeImageBuilder final {
 
   const ir::Program* program_;
   std::shared_ptr<NativeImageData> data_;
+  FieldTargets fields_;
   absl::flat_hash_map<DeclarationId, const ir::Declaration*> declarations_;
   absl::flat_hash_map<std::string_view, runtime::NativeText> texts_;
 };
@@ -393,6 +1096,10 @@ runtime::NativeFunctionDescription NativeImageBuilder::Function(const ir::Functi
       .identity = function.identity,
       .dependencies = Dependencies(function),
   };
+  const auto reactive_read = PlanReactiveRead(*program_, fields_, function);
+  if (reactive_read.kind != NativeReactiveRead::Kind::None) {
+    result.reactive_read = Record(reactive_read);
+  }
   if (function.signature) {
     const auto& signature = *function.signature;
     result.flags |= runtime::kNativeTypedFunction;

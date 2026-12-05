@@ -145,13 +145,25 @@ void Parser::ParseDeclaration(Program& program) {
       Synchronize();
     }
   };
-  const auto kind = Peek().kind;
-  if (ReactiveDeclaration() != Reactivity::None) {
-    AddDiagnostic(Peek().location, "reactive declarations are not allowed at module scope");
-    static_cast<void>(ParseVariableDeclaration());
+  if (IsVariableDeclaration()) {
+    reject_attributes("attributes are not supported on global variables");
+    auto declaration = ParseVariableDeclaration();
+    if (!declaration) {
+      Synchronize();
+      return;
+    }
+    program.globals.push_back({
+        .name = std::move(declaration->name),
+        .type = std::move(declaration->type),
+        .initializer = std::move(declaration->expression),
+        .location = declaration->location,
+        .binding = declaration->binding,
+        .reactivity = declaration->reactivity,
+        .export_kind = export_kind,
+    });
     return;
   }
-  switch (kind) {
+  switch (Peek().kind) {
     case TokenKind::External:
       if (tokens_[current_ + 1].kind == TokenKind::Class) {
         Advance();
@@ -196,24 +208,6 @@ void Parser::ParseDeclaration(Program& program) {
       Advance();
       append(ParseClass(ClassKind::Value), program.classes);
       break;
-    case TokenKind::Let:
-    case TokenKind::Const: {
-      reject_attributes("attributes are not supported on global variables");
-      auto declaration = ParseVariableDeclaration();
-      if (!declaration) {
-        Synchronize();
-        break;
-      }
-      program.globals.push_back({
-          .name = std::move(declaration->name),
-          .type = std::move(declaration->type),
-          .initializer = std::move(declaration->expression),
-          .location = declaration->location,
-          .binding = declaration->binding,
-          .export_kind = export_kind,
-      });
-      break;
-    }
     default:
       append(ParseFunction(), program.functions);
       break;

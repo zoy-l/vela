@@ -28,6 +28,15 @@
 #include "compiler/native/struct_values.h"
 
 namespace vela::compiler::native {
+bool IsReactiveUpdateWrapper(const ir::Function& function) {
+  const auto& code = function.instructions;
+  return function.parameter_count == 1 && !function.is_async &&
+         function.return_type.kind == frontend::TypeDescriptor::Kind::Void &&
+         function.value_types.front().kind == frontend::TypeDescriptor::Kind::Function &&
+         code.size() == 2 && ir::IsBuiltinCall(code.front(), Builtin::ReactiveUpdate) &&
+         code.front().lhs == 0 && code.back().opcode == Opcode::Return;
+}
+
 namespace {
 
 bool HasScalarFieldBody(const ir::Function& function, NativeProgramMode mode);
@@ -36,13 +45,7 @@ bool IsUpdateWrapperCall(const ir::Instruction& instruction, const ir::Program& 
   if (program.native_mode != NativeProgramMode::Closed || instruction.opcode != Opcode::Call) {
     return false;
   }
-  const auto& wrapper = program.functions[instruction.index];
-  const auto& code = wrapper.instructions;
-  return wrapper.parameter_count == 1 && !wrapper.is_async &&
-         wrapper.return_type.kind == frontend::TypeDescriptor::Kind::Void &&
-         wrapper.value_types.front().kind == frontend::TypeDescriptor::Kind::Function &&
-         code.size() == 2 && ir::IsBuiltinCall(code.front(), Builtin::ReactiveUpdate) &&
-         code.front().lhs == 0 && code.back().opcode == Opcode::Return;
+  return IsReactiveUpdateWrapper(program.functions[instruction.index]);
 }
 
 void SortUnique(std::vector<std::size_t>& values) {
@@ -452,6 +455,9 @@ bool CanInlineSmallFunction(const ir::Function& function) {
   return std::ranges::all_of(function.instructions, [&](const ir::Instruction& instruction) {
     return instruction.opcode == Opcode::Return || instruction.opcode == Opcode::GetField ||
            instruction.opcode == Opcode::SetField ||
+           ir::IsBuiltinCall(instruction, Builtin::ReactiveReadField) ||
+           ir::IsBuiltinCall(instruction, Builtin::ReactiveReadComputed) ||
+           ir::IsBuiltinCall(instruction, Builtin::ReactiveReadComputedField) ||
            !ir::AnalyzeEffects(function, instruction).MayCollectOnSuccess();
   });
 }

@@ -886,8 +886,14 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
     return nullptr;
   }
   if (captured_declarations_.mutables.contains(declaration)) {
-    captured_mutables_.insert(binding_id);
-    if (reactivity == Reactivity::None && captured_declarations_.assigned.contains(declaration)) {
+    const bool assigned =
+        reactivity == Reactivity::None && captured_declarations_.assigned.contains(declaration);
+    // 函数引用没有可写的值类型 receiver；从未重新赋值的引用不需要共享 cell 身份。
+    // 其他可变类型仍沿用原来的存储契约，尤其是可原地修改的 struct receiver。
+    if (reactivity != Reactivity::None || type.kind != Type::Kind::Function || assigned) {
+      captured_mutables_.insert(binding_id);
+    }
+    if (reactivity == Reactivity::None && assigned) {
       unstable_captures_.insert(binding_id);
     }
   }
@@ -906,21 +912,29 @@ bool TypeChecker::IsAssignable(const Expression& expression) {
          expression.kind == Expression::Kind::Index;
 }
 
-void TypeChecker::CheckVariableDeclaration(const Statement& statement) {
-  if (statement.reactivity == Reactivity::Signal) {
-    PreferReactiveListLiterals(*statement.expression);
+TypeChecker::Type TypeChecker::CheckBindingInitializer(const Expression& expression,
+                                                       Reactivity reactivity,
+                                                       const Type* expected) {
+  if (reactivity == Reactivity::Signal) {
+    PreferReactiveListLiterals(expression);
   }
+  const bool computed = reactivity == Reactivity::Computed;
+  auto initializer = CheckExpression(expression, computed ? nullptr : expected);
+  if (computed && initializer.kind == Type::Kind::Function) {
+    return function_types_.at(initializer.name).return_type;
+  }
+  if (expected != nullptr && !computed) {
+    RecordConversion(expression, *expected, initializer);
+  }
+  return initializer;
+}
+
+void TypeChecker::CheckVariableDeclaration(const Statement& statement) {
   const bool inferred = statement.type.kind == TypeName::Kind::Inferred;
   Type type = inferred ? InvalidType() : ResolveType(statement.type, VoidTypePolicy::Forbidden);
   const bool computed = statement.reactivity == Reactivity::Computed;
-  const Type initializer =
-      CheckExpression(*statement.expression, inferred || computed ? nullptr : &type);
-  const Type payload = computed && initializer.kind == Type::Kind::Function
-                           ? function_types_.at(initializer.name).return_type
-                           : initializer;
-  if (!inferred && !computed) {
-    RecordConversion(*statement.expression, type, initializer);
-  }
+  const auto payload = CheckBindingInitializer(*statement.expression, statement.reactivity,
+                                               inferred ? nullptr : &type);
   if (inferred) {
     type = payload;
   }

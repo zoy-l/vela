@@ -899,7 +899,8 @@ class NativeObjectTest(CommandTestCase):
             "class_entry": ["createGraph", "createLink", "borrowedRecursion"],
             "callback_entry": ["savedCallbacks"],
             "closure_loop": ["readCalls", "privateCapture", "privateReferenceCapture",
-                             "replacedBorrowedReference"],
+                             "replacedBorrowedReference", "makeNullaryReader",
+                             "invokeNullaryReader", "readNullaryTotal"],
             "integer_future": ["zero", "divide"],
             "global_leaf_entry": ["repair"],
             "integer_loop_entry": ["assignArray", "callArray", "weightedArray", "writeArray",
@@ -909,7 +910,21 @@ class NativeObjectTest(CommandTestCase):
             "host_entry": HOST_ENTRY_EXTRA_EXPORTS,
             "reactivity": ["verify", "makeRead", "change", "replace", "list", "argument",
                            "coreSetup", "coreChange", "coreFail", "coreRetry", "coreRecover", "coreDispose",
-                           "deepSetup", "deepWork", "deepObsolete", "deepFail", "deepRecover"],
+                           "borrowedUpdateGc", "borrowedUpdateFailure", "borrowedUpdateNested",
+                           "borrowedUpdateReadonly",
+                           "transientCapture", "transientBounds", "transientCollecting",
+                           "transientRejectedWrite",
+                           "makeClosureRootReader",
+                           "deepSetup", "deepWork", "deepObsolete", "deepFail", "deepRecover",
+                           "streamedReduction", "forwardedReduction", "forwardedReductionFailure", "boundReaderSum",
+                           "fixedReadSetup", "fixedReadWrite", "repeatedSignalSum",
+                           "repeatedConditionalSum", "globalSignalSum",
+                           "fixedReadVerify", "failingReadSetup", "failingReadWrite",
+                           "countedWatchSetup", "countedWatchWrite", "countedWatchReplace", "countedWatchCount",
+                           "readyWaveSetup", "readyWaveWrite", "readyWaveRead",
+                           "additionSetup", "additionReadPrefix", "additionVerify",
+                           "validationSetup", "validationWrite", "validationAddBranch",
+                           "validationVerify", "validationDispose"],
         }.get(name, [])]
         self.command([self.executable, "build", entry, "--emit=obj",
                       *["--export=" + value for value in exports], "-o", object_file])
@@ -944,7 +959,7 @@ class NativeObjectTest(CommandTestCase):
     def test_forwarded_closures_preserve_remainders_and_failure_prefixes(self) -> None:
         object_file, manifest = self.emit("closure_loop", CLOSURE_LOOP_SOURCE)
         host = CLOSURE_LOOP_TESTS.replace("CLOSURE_LOOP_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 2 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 4 tests.")
 
     def test_integer_async_returns_preserve_future_contracts(self) -> None:
         object_file, manifest = self.emit("integer_future", INTEGER_FUTURE_SOURCE)
@@ -1221,7 +1236,7 @@ export func calculate(): int {
     def test_reactivity_and_host_list_bindings_execute_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("reactivity", REACTIVITY_SOURCE)
         host = REACTIVITY_TESTS.replace("REACTIVITY_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 4 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 16 tests.")
 
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """

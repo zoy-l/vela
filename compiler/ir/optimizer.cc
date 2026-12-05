@@ -418,11 +418,10 @@ void FoldConstantFunction(Function& function, std::vector<std::size_t>* origins)
   }
   Constants constants;
   EmptyAggregates aggregates;
-  // 只沿已证明的路径求值；有限燃料保证编译不会执行无界的源码循环。
-  constexpr std::size_t kEvaluationFuel = 1024;
+  // 只沿已证明的前向路径求值；实际执行的回边留给原生优化，
+  // 保留规范 IR 中的循环观察点及源位置。零次循环仍可沿前向退出边折叠。
   std::size_t position = 0;
-  for (std::size_t step = 0; step < kEvaluationFuel && position < function.instructions.size();
-       ++step) {
+  while (position < function.instructions.size()) {
     const auto& instruction = function.instructions[position];
     if (instruction.construction || instruction.completes_construction ||
         instruction.class_index_constant || instruction.no_normal_return) {
@@ -432,13 +431,12 @@ void FoldConstantFunction(Function& function, std::vector<std::size_t>* origins)
       MaterializeConstantReturn(function, position, constants, origins);
       return;
     }
-    if (instruction.opcode == Opcode::Jump) {
-      position = instruction.index;
-      continue;
-    }
-    if (instruction.opcode == Opcode::JumpIfFalse || instruction.opcode == Opcode::JumpIfNull) {
-      const auto next = EvaluateBranch(instruction, constants, position);
-      if (!next) {
+    if (instruction.opcode == Opcode::Jump || instruction.opcode == Opcode::JumpIfFalse ||
+        instruction.opcode == Opcode::JumpIfNull) {
+      const auto next = instruction.opcode == Opcode::Jump
+                            ? std::optional<std::size_t>(instruction.index)
+                            : EvaluateBranch(instruction, constants, position);
+      if (!next || *next <= position) {
         return;
       }
       position = *next;

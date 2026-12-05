@@ -1,5 +1,6 @@
 #include "runtime/native/native_control.h"
 
+#include <barrier>
 #include <optional>
 #include <thread>
 
@@ -29,7 +30,7 @@ TEST(NativeControlTest, ObservationEpochChangesOnlyWhenHostWorkActuallyRuns) {
 TEST(NativeControlTest, SafepointRequestsPreserveIndependentSourcesUntilEachIsConsumed) {
   NativeControl control;
   const auto& requests = *control.state().requests;
-  EXPECT_EQ(requests.load(), 0);
+  EXPECT_EQ(requests.Load(), 0);
   int calls = 0;
   ASSERT_TRUE(control.ScheduleSafepoint([&] { ++calls; }));
   const auto endpoint = control.endpoint();
@@ -37,17 +38,17 @@ TEST(NativeControlTest, SafepointRequestsPreserveIndependentSourcesUntilEachIsCo
   ASSERT_TRUE(endpoint.Post([&] { ++calls; }));
   for (int expected = 1; expected <= 3; ++expected) {
     SCOPED_TRACE(expected);
-    EXPECT_NE(requests.load(), 0);
+    EXPECT_NE(requests.Load(), 0);
     EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
     EXPECT_EQ(calls, expected);
   }
-  EXPECT_EQ(requests.load(), 0);
+  EXPECT_EQ(requests.Load(), 0);
 
   ASSERT_TRUE(control.ScheduleSafepoint([&] { ++calls; }));
   std::jthread request([&] { endpoint.RequestStop(); });
   request.join();
   control.CancelSafepoint();
-  EXPECT_NE(requests.load(), 0);
+  EXPECT_NE(requests.Load(), 0);
   EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::ExecutionStopped);
   EXPECT_EQ(calls, 3);
 }
@@ -60,19 +61,50 @@ TEST(NativeControlTest, DetachingDebuggerDoesNotClearQueuedOrScheduledWork) {
   NativeControl control;
   const auto& requests = *control.state().requests;
   control.SetDebugger(&debugger);
-  EXPECT_NE(requests.load(), 0);
+  EXPECT_NE(requests.Load(), 0);
   EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
-  EXPECT_NE(requests.load(), 0);
+  EXPECT_NE(requests.Load(), 0);
   int calls = 0;
   ASSERT_TRUE(control.endpoint().Post([&] { ++calls; }));
   ASSERT_TRUE(control.ScheduleSafepoint([&] { ++calls; }));
   control.SetDebugger(nullptr);
-  EXPECT_NE(requests.load(), 0);
+  EXPECT_NE(requests.Load(), 0);
   control.CancelSafepoint();
-  EXPECT_NE(requests.load(), 0);
+  EXPECT_NE(requests.Load(), 0);
   EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
   EXPECT_EQ(calls, 1);
-  EXPECT_EQ(requests.load(), 0);
+  EXPECT_EQ(requests.Load(), 0);
+}
+
+TEST(NativeControlTest, LocalCancellationPreservesConcurrentExternalActions) {
+  NativeControl control;
+  const auto endpoint = control.endpoint();
+  constexpr int kRequests = 64;
+  std::barrier start(2);
+  int external_calls = 0;
+  int local_calls = 0;
+  bool posted_all = true;
+  std::jthread producer([&] {
+    start.arrive_and_wait();
+    for (int index = 0; index < kRequests; ++index) {
+      if (!endpoint.Post([&] { ++external_calls; })) {
+        posted_all = false;
+      }
+    }
+  });
+  start.arrive_and_wait();
+  for (int index = 0; index < kRequests; ++index) {
+    ASSERT_TRUE(control.ScheduleSafepoint([&] { ++local_calls; }));
+    control.CancelSafepoint();
+    EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+  }
+  producer.join();
+  ASSERT_TRUE(posted_all);
+  while (control.HasReadySafepoint()) {
+    EXPECT_EQ(control.ProcessSafepoint(), ExecutionStatus::Returned);
+  }
+  EXPECT_EQ(local_calls, 0);
+  EXPECT_EQ(external_calls, kRequests);
 }
 
 TEST(NativeControlTest, StopWaitsForTheOutermostHostBorrowToReturn) {

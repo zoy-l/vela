@@ -8,11 +8,13 @@
 
 #include <gtest/gtest.h>
 
+#include "base/builtin.h"
 #include "base/callable.h"
 #include "base/declaration.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "compiler/frontend/typing/semantic_model.h"
+#include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/native_roots.h"
 
@@ -69,6 +71,37 @@ ir::Program ScalarVirtualProgram(NativeProgramMode mode) {
       {.opcode = Opcode::Return, .dst = 2, .location = {}},
   };
   return program;
+}
+
+TEST(NativeCallPlanTest, ReactiveFieldReadsCanInlineWithoutBecomingNoncollectingLeaves) {
+  for (const auto builtin : {Builtin::ReactiveReadField, Builtin::ReactiveReadComputedField}) {
+    SCOPED_TRACE(static_cast<std::uint32_t>(builtin));
+    ir::Function function;
+    function.parameter_count = 1;
+    function.register_count = 4;
+    function.return_type = {.kind = frontend::TypeDescriptor::Kind::Int, .name = "int"};
+    function.value_types = {
+        {.kind = frontend::TypeDescriptor::Kind::Class, .name = "Model"},
+        function.return_type,
+        function.return_type,
+        function.return_type,
+    };
+    function.instructions = {
+        {.opcode = Opcode::LoadInt, .dst = 1, .immediate = 1, .location = {}},
+        {.opcode = Opcode::LoadInt, .dst = 2, .location = {}},
+        {.opcode = Opcode::BuiltinCall,
+         .dst = 3,
+         .lhs = 0,
+         .immediate = 3,
+         .index = static_cast<std::uint32_t>(builtin),
+         .location = {},
+        },
+        {.opcode = Opcode::Return, .dst = 3, .location = {}},
+    };
+    EXPECT_TRUE(ir::AnalyzeEffects(function, function.instructions[2]).MayCollectOnSuccess());
+    EXPECT_TRUE(CanInlineSmallFunction(function));
+    EXPECT_EQ(PlanNonrecursiveLeaf(function, NativeDebugging::Safepoints), LeafKind::None);
+  }
 }
 
 TEST(NativeCallPlanTest, VirtualLoopTargetsRetainBodyDependenciesAndCanonicalInstructions) {

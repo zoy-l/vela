@@ -110,6 +110,11 @@ Unpaired/alternative controls retain measurements without fabricated C++ ratios.
 retain their timing units and validators; their throughput-only records have no invented memory
 or tail-latency values.
 
+The integrated run also collects every registered `reactivity/*` signal and reactive-list case.
+These optimized-JIT and shared-runtime controls appear individually in the report, with medians
+and variation per benchmark iteration. JSON retains their original lifecycle and allocation
+counters. They have no independent C++ reference and do not enter AOT/C++ ratio summaries.
+
 `--production-soak` runs each selected long-run case/backend in a fresh process. A fixed 65,536-call
 buffer exports every latency window to JSONL, and RSS snapshots are taken about once per second.
 Reports show the last window's p95/p99 and the worst window's p99, not a pooled run-wide percentile.

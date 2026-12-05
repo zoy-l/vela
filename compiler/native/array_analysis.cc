@@ -12,6 +12,7 @@
 
 #include "base/builtin.h"
 #include "base/callable.h"
+#include "base/declaration.h"
 #include "base/layout_description.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
@@ -41,11 +42,6 @@ class ArrayAliases final {
     parents_.resize(count);
     ranks_.resize(count);
     std::ranges::iota(parents_, std::size_t{0});
-    if (closed_) {
-      for (const auto initializer : program.global_initializers) {
-        initializers_.at(initializer) = true;
-      }
-    }
     for (std::size_t index = 0; index < program.functions.size(); ++index) {
       for (const auto& instruction : program.functions.at(index).instructions) {
         MergeInstruction(index, instruction, program);
@@ -53,7 +49,12 @@ class ArrayAliases final {
     }
     if (closed_) {
       for (std::size_t global = 0; global < program.global_initializers.size(); ++global) {
+        if (IsReactiveGlobal(program.global_flags[global])) {
+          // GetGlobal 返回响应式单元，初始化器返回的数组不会成为该槽的别名。
+          continue;
+        }
         const auto index = program.global_initializers.at(global);
+        initializers_.at(index) = true;
         for (const auto& instruction : program.functions.at(index).instructions) {
           if (instruction.opcode == Opcode::Return) {
             Unite(Node(index, instruction.dst), global);

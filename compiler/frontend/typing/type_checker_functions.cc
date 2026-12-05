@@ -239,7 +239,10 @@ void TypeChecker::CaptureLocal(const Expression& expression, const LocalBinding&
           .name = expression.text,
           .type = binding.type,
           .binding = binding.id,
-          .kind = binding.kind,
+          .kind = binding.kind == BindingKind::Mutable && binding.reactivity == Reactivity::None &&
+                          !captured_mutables_.contains(binding.id)
+                      ? BindingKind::Constant
+                      : binding.kind,
           .reactivity = binding.reactivity,
       });
     }

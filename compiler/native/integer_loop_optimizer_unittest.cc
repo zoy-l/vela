@@ -1,5 +1,6 @@
 #include "compiler/native/integer_loop_optimizer.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -28,6 +29,7 @@
 #include <llvm/IR/ValueSymbolTable.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Casting.h>
+#include <llvm/Support/AtomicOrdering.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -36,6 +38,7 @@
 #include "compiler/native/memory_regions.h"
 #include "compiler/test_support/native_pass_test_support.h"
 #include "runtime/native/native_memory_layout.h"
+#include "runtime/native/native_control.h"
 
 namespace vela::compiler::native {
 namespace {
@@ -115,8 +118,7 @@ INSTANTIATE_TEST_SUITE_P(ExitEdges, BoundedLeafGuardTest, testing::Bool());
 class IntegerLoopOptimizerTest
     : public testing::TestWithParam<std::tuple<bool, bool, LoopComparison>> {};
 
-TEST_P(IntegerLoopOptimizerTest,
-       UsesStepFlagsAndStrictSignedConditionsWithoutAssumingUnsignedBounds) {
+TEST_P(IntegerLoopOptimizerTest, ProvesStrictSignedUnitStepsWithoutAssumingUnsignedBounds) {
   const auto [proven, descending, comparison] = GetParam();
   llvm::LLVMContext context;
   llvm::SMDiagnostic diagnostic;
@@ -182,9 +184,8 @@ failed:
   std::string generated;
   llvm::raw_string_ostream output(generated);
   module->print(output, nullptr);
-  // CVP 可从严格 signed 条件重新证明单位步进；未知 unsigned 上界仍可能跨越符号位。
-  const auto bounded =
-      comparison == LoopComparison::Signed || (proven && comparison == LoopComparison::SameSign);
+  // 严格 signed 或同号比较本身证明单位步进安全；未知 unsigned 上界仍可跨越符号位。
+  const auto bounded = comparison != LoopComparison::Unsigned;
   EXPECT_EQ(checked_updates, bounded ? 0U : 1U) << generated;
 }
 
@@ -283,7 +284,7 @@ failed:
   EXPECT_FALSE(checked->use_empty());
 }
 
-class BoundedPollOptimizerTest : public testing::TestWithParam<std::tuple<bool, bool, bool>> {};
+class BoundedPollOptimizerTest : public testing::TestWithParam<std::tuple<bool, bool, bool, bool>> {};
 
 bool HasUnpolledArrayLoad(const llvm::Loop& loop) {
   bool has_array_load = false;
@@ -313,7 +314,7 @@ header:
   %more = icmp slt i64 %index, %count
   br i1 %more, label %poll, label %done
 poll:
-  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0
+  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0, !vela.poll.request !1
   %pending = icmp ne i8 %requests, 0
   br i1 %pending, label %process, label %calculate, !vela.poll.bounded !1
 process:
@@ -332,13 +333,57 @@ done:
 !1 = !{}
 )";
 
+TEST(BoundedPollShapeTest, RequiresTheContinuingEdgeToGuardAnUnflaggedStep) {
+  for (const auto before_condition : {false, true}) {
+    SCOPED_TRACE(before_condition);
+    llvm::LLVMContext context;
+    const auto module = test::ParseModule(kBoundedPollLoop, context);
+    ASSERT_NE(module, nullptr);
+    auto& function = *module->getFunction("sum");
+    const auto& symbols = *function.getValueSymbolTable();
+    auto* step = llvm::cast<llvm::BinaryOperator>(symbols.lookup("next.index"));
+    step->setHasNoSignedWrap(false);
+    if (before_condition) {
+      auto* header = llvm::cast<llvm::BasicBlock>(symbols.lookup("header"));
+      step->moveBefore(header->getTerminator()->getIterator());
+      auto* done = llvm::cast<llvm::BasicBlock>(symbols.lookup("done"));
+      auto* returned = llvm::cast<llvm::ReturnInst>(done->getTerminator());
+      llvm::IRBuilder<> builder(returned);
+      returned->setOperand(0, builder.CreateXor(returned->getReturnValue(), step));
+    }
+    ASSERT_FALSE(llvm::verifyModule(*module));
+    test::RunFunctionPasses(function, AddIntegerReductionAndPollPasses);
+    EXPECT_FALSE(llvm::verifyModule(*module));
+    const auto chunked = std::ranges::any_of(
+        function, [](const auto& block) { return block.getName().starts_with("poll.chunk"); });
+    EXPECT_EQ(chunked, !before_condition);
+  }
+}
+
 TEST_P(BoundedPollOptimizerTest, TracksReadyStateAfterBranchInversionAndRejectsObservableBodies) {
-  const auto [inverted, observable, marked] = GetParam();
+  const auto [inverted, observable, marked, owner_requests] = GetParam();
   llvm::LLVMContext context;
   llvm::SMDiagnostic diagnostic;
   auto module = llvm::parseAssemblyString(kBoundedPollLoop, diagnostic, context);
   ASSERT_NE(module, nullptr) << diagnostic.getMessage().str();
   auto& function = *module->getFunction("sum");
+  if (owner_requests) {
+    const auto& symbols = *function.getValueSymbolTable();
+    auto* requests = llvm::cast<llvm::LoadInst>(symbols.lookup("requests"));
+    auto* pending = llvm::cast<llvm::ICmpInst>(symbols.lookup("pending"));
+    llvm::IRBuilder<> builder(pending);
+    auto* address = builder.CreateConstGEP1_64(
+        builder.getInt8Ty(), requests->getPointerOperand(),
+        offsetof(runtime::NativeSafepointRequests, owner));
+    auto* local = builder.CreateLoad(builder.getInt8Ty(), address);
+    local->setAtomic(llvm::AtomicOrdering::Monotonic);
+    local->setMetadata(kNativePollRequestMetadata, requests->getMetadata(kNativePollRequestMetadata));
+    if (marked) {
+      local->setMetadata(kNativePollReadyStateMetadata,
+                         requests->getMetadata(kNativePollReadyStateMetadata));
+    }
+    pending->setOperand(0, builder.CreateOr(requests, local));
+  }
   for (auto& block : function) {
     if (observable && block.getName() == "calculate") {
       llvm::IRBuilder<> builder(&*block.getFirstInsertionPt());
@@ -369,7 +414,8 @@ TEST_P(BoundedPollOptimizerTest, TracksReadyStateAfterBranchInversionAndRejectsO
 
 INSTANTIATE_TEST_SUITE_P(PollProofs,
                          BoundedPollOptimizerTest,
-                         testing::Combine(testing::Bool(), testing::Bool(), testing::Bool()));
+                         testing::Combine(testing::Bool(), testing::Bool(), testing::Bool(),
+                                           testing::Bool()));
 
 class BoundedPollExitTest : public testing::TestWithParam<void (*)(llvm::FunctionPassManager&)> {};
 
@@ -397,7 +443,7 @@ header:
   %more = icmp slt i64 %i, %bound
   br i1 %more, label %poll, label %done
 poll:
-  %request = load atomic i8, ptr %requests monotonic, align 1, !vela.poll.ready.state !0
+  %request = load atomic i8, ptr %requests monotonic, align 1, !vela.poll.ready.state !0, !vela.poll.request !1
   %pending = icmp ne i8 %request, 0
   br i1 %pending, label %process, label %bounds, !vela.poll.bounded !1
 process:
@@ -427,7 +473,7 @@ done:
   auto* bound = llvm::cast<llvm::ZExtInst>(symbols.lookup("bound"));
   llvm::IRBuilder<> snapshot(bound);
   auto* address = snapshot.CreateConstGEP1_64(snapshot.getInt8Ty(), function.getArg(0),
-                                             runtime::NativeMemoryLayout::kObjectLength);
+                                              runtime::NativeMemoryLayout::kObjectLength);
   auto* tag = NativeMemoryTag(context, MemoryRegion::HeapHeader);
   auto* original = snapshot.CreateLoad(snapshot.getInt32Ty(), address);
   original->setMetadata(llvm::LLVMContext::MD_tbaa, tag);
@@ -437,8 +483,8 @@ done:
   llvm::IRBuilder<> current(valid);
   auto& read = source == ChunkLengthSource::Previous ? previous : current;
   auto* owner = function.getArg(source == ChunkLengthSource::OtherArray ? 1U : 0U);
-  auto* checked_address = read.CreateConstGEP1_64(read.getInt8Ty(), owner,
-                                                runtime::NativeMemoryLayout::kObjectLength);
+  auto* checked_address =
+      read.CreateConstGEP1_64(read.getInt8Ty(), owner, runtime::NativeMemoryLayout::kObjectLength);
   auto* length = read.CreateLoad(read.getInt32Ty(), checked_address, "checked.length");
   length->setMetadata(llvm::LLVMContext::MD_tbaa, tag);
   valid->setOperand(1, read.CreateZExt(length, valid->getOperand(0)->getType()));
@@ -471,9 +517,9 @@ done:
 INSTANTIATE_TEST_SUITE_P(ArrayLengths,
                          ChunkArrayBoundsTest,
                          testing::Values(ChunkLengthSource::Current,
-                                          ChunkLengthSource::Previous,
-                                          ChunkLengthSource::OtherArray,
-                                          ChunkLengthSource::Modified));
+                                         ChunkLengthSource::Previous,
+                                         ChunkLengthSource::OtherArray,
+                                         ChunkLengthSource::Modified));
 
 TEST_P(BoundedPollExitTest, VersionsPostTestCountsAndKeepsCheckedArithmeticAndRequestHandling) {
   llvm::LLVMContext context;
@@ -490,7 +536,7 @@ empty.return:
 header:
   %index = phi i64 [ 0, %entry ], [ %next.index, %latch ]
   %total = phi i64 [ 0, %entry ], [ %next.total, %latch ]
-  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0
+  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0, !vela.poll.request !1
   %pending = icmp ne i8 %requests, 0
   br i1 %pending, label %process, label %calculate, !vela.poll.bounded !1
 process:
@@ -561,7 +607,7 @@ header:
   %more = icmp ult i64 %index, %count
   br i1 %more, label %poll, label %done
 poll:
-  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0
+  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0, !vela.poll.request !1
   %pending = icmp ne i8 %requests, 0
   br i1 %pending, label %process, label %calculate, !vela.poll.bounded !1
 process:
@@ -606,7 +652,7 @@ entry:
 header:
   %index = phi i64 [ 0, %entry ], [ %next.index, %latch ]
   %total = phi i64 [ 4, %entry ], [ %next.total, %latch ]
-  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0
+  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0, !vela.poll.request !1
   %pending = icmp ne i8 %requests, 0
   br i1 %pending, label %process, label %calculate, !vela.poll.bounded !1
 process:
@@ -764,7 +810,7 @@ types:
   %valid = and i1 %integer, %positional
   br i1 %valid, label %poll, label %slow
 poll:
-  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0
+  %requests = load atomic i8, ptr %requests.address monotonic, align 1, !vela.poll.ready.state !0, !vela.poll.request !1
   %pending = icmp ne i8 %requests, 0
   br i1 %pending, label %process, label %calculate, !vela.poll.bounded !1
 process:

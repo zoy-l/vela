@@ -262,13 +262,24 @@ void DevirtualizeDynamicMethodCalls(ir::Function& function,
   ir::Optimize(function, program.functions);
 }
 
-ir::ClassId ReturnedClosure(const ir::Program& program, const ir::Function& function) {
+const ir::RegisterFlow& CachedRegisterFlow(const ir::Program& program,
+                                           const ir::Function& function,
+                                           std::optional<ir::RegisterFlow>& cached) {
+  if (!cached) {
+    const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+    cached = ir::AnalyzeRegisterFlow(function, accesses);
+  }
+  return *cached;
+}
+
+ir::ClassId ReturnedClosure(const ir::Program& program,
+                            const ir::Function& function,
+                            std::optional<ir::RegisterFlow>& cached) {
   if (function.return_type.kind != TypeKind::Function || function.return_type.nullable ||
       !ir::CanAnalyzeSynchronousFunction(function)) {
     return kNoClass;
   }
-  const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
-  const auto flow = ir::AnalyzeRegisterFlow(function, accesses);
+  const auto& flow = CachedRegisterFlow(program, function, cached);
   const auto& code = function.instructions;
   auto selected = kNoClass;
   for (const auto& instruction : code) {
@@ -296,13 +307,17 @@ class ClosureOrigins final {
       : program_(&program),
         results_(program.functions.size(), kNoClass),
         receivers_(program.functions.size(), kNoClass),
+        parameters_(program.functions.size()),
         captures_(program.classes.size()) {
+    std::vector<std::optional<ir::RegisterFlow>> flows(program.functions.size());
     for (std::size_t index = 0; index < results_.size(); ++index) {
-      results_[index] = ReturnedClosure(program, program.functions[index]);
+      results_[index] = ReturnedClosure(program, program.functions[index], flows[index]);
     }
     FindReceivers();
-    for (const auto& function : program.functions) {
-      FindCaptures(function);
+    FindParameters(flows);
+    for (std::size_t index = 0; index < program.functions.size(); ++index) {
+      FindCaptures(index, flows[index]);
+      flows[index].reset();
     }
   }
 
@@ -326,6 +341,10 @@ class ClosureOrigins final {
 
  private:
   enum class CaptureState : std::uint8_t { Unseen, Initialized, Unknown };
+  struct Origin final {
+    CaptureState state = CaptureState::Unseen;
+    ir::ClassId type = kNoClass;
+  };
   struct Captures final {
     CaptureState state = CaptureState::Unseen;
     std::vector<ir::ClassId> slots;
@@ -361,29 +380,135 @@ class ClosureOrigins final {
     }
   }
 
-  [[nodiscard]] ir::ClassId InitializerClosure(const ir::Function& function,
-                                               const ir::RegisterFlow& flow,
-                                               ir::RegisterId value) const {
+  [[nodiscard]] Origin ValueOrigin(std::size_t function_index,
+                                   const ir::RegisterFlow& flow,
+                                   ir::RegisterId value) const {
+    const auto& function = program_->functions[function_index];
     const auto origin = flow.OriginDefinition(value);
     if (!origin) {
-      return kNoClass;
+      const auto parameter = flow.origins[value];
+      return parameter ? parameters_[function_index][*parameter]
+                       : Origin{.state = CaptureState::Unknown};
     }
     const auto& source = function.instructions[*origin];
     if (source.opcode == Opcode::Call) {
-      return results_[source.index];
+      const auto type = results_[source.index];
+      return {
+          .state = type == kNoClass ? CaptureState::Unknown : CaptureState::Initialized,
+          .type = type,
+      };
     }
     if (source.opcode == Opcode::NewInstance) {
       const auto& callable = program_->classes[source.index].callable;
       if (callable && callable->mode == CallableMode::Closure) {
-        return source.index;
+        return {.state = CaptureState::Initialized, .type = source.index};
       }
     }
-    return kNoClass;
+    return {.state = CaptureState::Unknown};
   }
 
-  void RecordCaptures(const ir::Function& function,
-                      const ir::FunctionFlow& flow,
+  static bool MergeOrigin(Origin& target, Origin value) {
+    if (value.state == CaptureState::Unseen || target.state == CaptureState::Unknown ||
+        (target.state == value.state && target.type == value.type)) {
+      return false;
+    }
+    if (value.state == CaptureState::Unknown || target.state == CaptureState::Initialized) {
+      target = {.state = CaptureState::Unknown};
+    } else {
+      target = value;
+    }
+    return true;
+  }
+
+  void InitializeParameters() {
+    const auto& functions = program_->functions;
+    for (std::size_t index = 0; index < functions.size(); ++index) {
+      parameters_[index].resize(functions[index].parameter_count);
+    }
+    const auto external = [&](std::size_t function) {
+      for (auto& origin : parameters_[function]) {
+        origin.state = CaptureState::Unknown;
+      }
+    };
+    for (std::size_t index = 0; index < functions.size(); ++index) {
+      if (functions[index].is_exported) {
+        external(index);
+      }
+    }
+    for (const auto& type : program_->classes) {
+      if (type.callable && type.callable->mode != CallableMode::VirtualMethod) {
+        external(type.callable->function);
+      }
+      for (const auto target : type.dispatch_targets) {
+        if (target != kInvalidFunctionTarget) {
+          external(target);
+        }
+      }
+    }
+    for (const auto& member : program_->reflection_members) {
+      if (reflection::IsCallable(member.kind) && member.target != kInvalidFunctionTarget &&
+          (member.flags & reflection::kVirtual) == 0) {
+        external(member.target);
+      }
+    }
+  }
+
+  bool MergeCallParameters(std::size_t caller_index,
+                           const ir::Instruction& call,
+                           std::optional<ir::RegisterFlow>& flow) {
+    const auto& functions = program_->functions;
+    const auto& caller = functions[caller_index];
+    const auto& callee = functions[call.index];
+    auto& origins = parameters_[call.index];
+    bool changed = false;
+    for (std::size_t parameter = 0; parameter < callee.parameter_count; ++parameter) {
+      const auto& type = callee.value_types[parameter];
+      auto& target = origins[parameter];
+      if (target.state == CaptureState::Unknown || type.kind != TypeKind::Function ||
+          type.nullable) {
+        continue;
+      }
+      const auto& values = CachedRegisterFlow(*program_, caller, flow);
+      const auto argument = call.lhs + static_cast<ir::RegisterId>(parameter);
+      changed |= MergeOrigin(target, ValueOrigin(caller_index, values, argument));
+    }
+    return changed;
+  }
+
+  void FindParameters(std::span<std::optional<ir::RegisterFlow>> flows) {
+    InitializeParameters();
+    const auto& functions = program_->functions;
+    // 仅直接调用链传递创建于当前实例的闭包。未知入口不收窄；工作队列在来源变化时推进。
+    std::vector<std::size_t> work;
+    work.reserve(functions.size());
+    std::vector<std::uint8_t> queued(functions.size(), 1);
+    for (std::size_t index = 0; index < functions.size(); ++index) {
+      work.push_back(index);
+    }
+    while (!work.empty()) {
+      const auto index = work.back();
+      work.pop_back();
+      queued[index] = 0;
+      const auto& function = functions[index];
+      for (const auto& call : function.instructions) {
+        if (call.opcode != Opcode::Call) {
+          continue;
+        }
+        const auto callee = call.index;
+        const bool changed = MergeCallParameters(index, call, flows[index]);
+        if (changed && queued[callee] == 0) {
+          queued[callee] = 1;
+          work.push_back(callee);
+        }
+      }
+    }
+  }
+
+  void RecordCaptures(std::size_t function_index,
+                      const ir::RegisterFlow& flow,
+                      const ir::FlowGraph& graph,
                       std::size_t index) {
+    const auto& function = program_->functions[function_index];
     const auto& code = function.instructions;
     const auto& allocation = code[index];
     auto& capture = captures_[allocation.index];
@@ -392,9 +517,9 @@ class ClosureOrigins final {
       capture.state = CaptureState::Unknown;
       return;
     }
-    const auto block = flow.graph.instruction_blocks[index];
+    const auto block = graph.instruction_blocks[index];
     const auto& fields = program_->classes[allocation.index].field_types;
-    const auto end = flow.graph.blocks[block].end;
+    const auto end = graph.blocks[block].end;
     if (end - (index + 1) < fields.size()) {
       capture.state = CaptureState::Unknown;
       return;
@@ -408,9 +533,10 @@ class ClosureOrigins final {
         capture.state = CaptureState::Unknown;
         return;
       }
-      const auto type = field.kind == TypeKind::Function && !field.nullable
-                            ? InitializerClosure(function, flow.values, store.lhs)
-                            : kNoClass;
+      const auto origin = field.kind == TypeKind::Function && !field.nullable
+                              ? ValueOrigin(function_index, flow, store.lhs)
+                              : Origin{.state = CaptureState::Unknown};
+      const auto type = origin.state == CaptureState::Initialized ? origin.type : kNoClass;
       slots.push_back(type);
       slots.resize(slots.size() + ir::FieldSlotCount(field) - 1, kNoClass);
     }
@@ -419,7 +545,8 @@ class ClosureOrigins final {
     capture.slots = std::move(slots);
   }
 
-  void FindCaptures(const ir::Function& function) {
+  void FindCaptures(std::size_t function_index, std::optional<ir::RegisterFlow>& cached) {
+    const auto& function = program_->functions[function_index];
     const auto& code = function.instructions;
     const auto is_candidate = [&](const ir::Instruction& instruction) {
       return instruction.opcode == Opcode::NewInstance &&
@@ -434,10 +561,11 @@ class ClosureOrigins final {
     if (std::ranges::none_of(code, is_candidate)) {
       return;
     }
-    const auto flow = ir::AnalyzeFunctionFlow(function, program_->functions);
+    const auto& flow = CachedRegisterFlow(*program_, function, cached);
+    const auto graph = ir::BuildFlowGraph(function);
     for (std::size_t index = 0; index < code.size(); ++index) {
       if (is_candidate(code[index])) {
-        RecordCaptures(function, flow, index);
+        RecordCaptures(function_index, flow, graph, index);
       }
     }
   }
@@ -445,6 +573,7 @@ class ClosureOrigins final {
   const ir::Program* program_;
   std::vector<ir::ClassId> results_;
   std::vector<ir::ClassId> receivers_;
+  std::vector<std::vector<Origin>> parameters_;
   std::vector<Captures> captures_;
 };
 

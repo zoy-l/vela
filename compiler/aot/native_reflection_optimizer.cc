@@ -14,6 +14,7 @@
 
 #include "base/builtin.h"
 #include "base/callable.h"
+#include "base/declaration.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
@@ -80,7 +81,7 @@ class ReflectionBindings final {
     for (std::size_t index = 0; index < functions.size(); ++index) {
       pending.push_back(index);
       for (const auto& instruction : functions[index].instructions) {
-        if (instruction.opcode == Opcode::GetGlobal && readonly_[instruction.index] != 0) {
+        if (instruction.opcode == Opcode::GetGlobal && HasInitializerFact(instruction.index)) {
           callers[program_->global_initializers[instruction.index]].push_back(index);
         } else if (instruction.opcode == Opcode::Call &&
                    functions[instruction.index].parameter_count == 0) {
@@ -112,6 +113,10 @@ class ReflectionBindings final {
   }
 
  private:
+  [[nodiscard]] bool HasInitializerFact(std::uint32_t slot) const {
+    return readonly_[slot] != 0 && !IsReactiveGlobal(program_->global_flags[slot]);
+  }
+
   static void BindFunction(ir::Function& function, std::span<const Fact> values) {
     for (auto& instruction : function.instructions) {
       if (!ir::IsBuiltinCall(instruction, Builtin::Reflection) &&
@@ -193,7 +198,7 @@ class ReflectionBindings final {
       case Opcode::LoadString:
         return {.kind = FactKind::String, .text = program_->strings[instruction.index]};
       case Opcode::GetGlobal:
-        return readonly_[instruction.index] != 0
+        return HasInitializerFact(instruction.index)
                    ? summaries_[program_->global_initializers[instruction.index]]
                    : Fact{};
       case Opcode::Call:

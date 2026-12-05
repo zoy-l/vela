@@ -119,8 +119,6 @@ def run_cases(executable: Path, cases: list[dict], directory: Path, report: dict
     if complete:
         score = statistics.mean(row['min_ms'] for row in report['results'])
         report['aggregate_ms'] = score
-        report['user_reference'] = dict(ms=60, ratio=score / 60,
-                                        source='User-supplied score; reference project not executed.')
         print(f'34-case mean of minima: {score:.6f} ms', flush=True)
     write_json(directory / 'results.json', report)
     if any(row['status'] != 'passed' for row in report['results']):

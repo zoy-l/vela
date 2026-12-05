@@ -42,10 +42,12 @@ bool NeedsHeap(const EscapePlan& plan,
                const ir::Instruction& instruction,
                const State& values);
 struct BorrowedObject final {
-  std::size_t allocation;
-  const BorrowedLayout* layout;
+  std::size_t allocation = 0;
+  const BorrowedLayout* layout = nullptr;
+  std::optional<std::uint32_t> update_callback;
 };
 std::optional<BorrowedObject> BorrowedReceiver(const EscapePlan& plan,
+                                               const ir::Program& program,
                                                const ir::Instruction& instruction,
                                                const State& values);
 void Transfer(const ir::Instruction& instruction,

@@ -413,6 +413,7 @@ Program AstCloner::CloneProgram(const Program& source) {
         .initializer = CloneExpression(global.initializer.get()),
         .location = Relocate(global.location),
         .binding = global.binding,
+        .reactivity = global.reactivity,
         .export_kind = global.export_kind,
     });
   }

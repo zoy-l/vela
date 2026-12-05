@@ -365,7 +365,7 @@ class IntegerFieldSleep final {
 
   void Resume() const {
     const auto& control = isolate_->native_control().state();
-    if (control.requests->load(std::memory_order_relaxed) != 0 ||
+    if (control.requests->Load(std::memory_order_relaxed) != 0 ||
         FoldedStackStatus(control) != ExecutionStatus::Returned) [[unlikely]] {
       ResumeObserved();
       return;
@@ -450,7 +450,7 @@ class FoldedAsyncFrame final {
       const auto final_step = step_ == steps.size();
       if (step.trace.size != 0 &&
           (stack_status != ExecutionStatus::Returned || (final_step && failure_) ||
-           (timer_ == nullptr && requests.load(std::memory_order_relaxed) != 0)) &&
+           (timer_ == nullptr && requests.Load(std::memory_order_relaxed) != 0)) &&
           ObserveStep(stack_status, step.trace.values(), CurrentStep()) !=
               ExecutionStatus::Returned) {
         stopped_ = true;
@@ -478,10 +478,10 @@ class FoldedAsyncFrame final {
     return step_ == plan_->steps.size ? FoldedAsyncStep::TimerResult : FoldedAsyncStep::WaitWorker;
   }
 
-  void Finish(NativeFoldedQueueEffect queued, const std::atomic<std::uint8_t>& requests) {
+  void Finish(NativeFoldedQueueEffect queued, const NativeSafepointRequests& requests) {
     if (timer_ != nullptr) {
       for (const auto& position : timer_->result_safepoints.values()) {
-        if (requests.load(std::memory_order_relaxed) != 0 &&
+        if (requests.Load(std::memory_order_relaxed) != 0 &&
             ObserveStep(ExecutionStatus::Returned, std::span(&position, 1),
                         FoldedAsyncStep::TimerResult) != ExecutionStatus::Returned) {
           return;
@@ -595,7 +595,7 @@ ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() const {
   }
   const auto& control = future.local_isolate_->native_control().state();
   const auto limit = CachedNativeStackLimit(control);
-  if (control.requests->load(std::memory_order_relaxed) != 0 ||
+  if (control.requests->Load(std::memory_order_relaxed) != 0 ||
       limit == NativeControlState::kUnknownStackLimit ||
       !HasNativeStackBudget(limit + plan->stack_reservation)) {
     return Completion::NeedsResume;

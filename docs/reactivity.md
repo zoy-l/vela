@@ -58,9 +58,9 @@ func demo(): WatchSubscription {
 示例的通知在外层同步执行片段退出后由所属 Isolate 的调度检查点交付，不在每条赋值后执行。
 宿主读绑定在检查点读取并提交初值；`watch` 的首次注册不调用变化回调。
 
-本设计覆盖函数内局部声明、脚本 class 实例字段、struct 整体读写、Reactive.list 内容观察、
-派生值、监听、宿主交付及 JIT/AOT/热重载的一致契约。首个交付范围不接纳全局或静态的响应式声明、
-struct 内的响应式成员、异步派生调度，以及 Map/Set 内部操作的自动追踪。
+本设计覆盖模块级、函数局部及脚本 class 实例字段中的 `signal` 和 `computed`，以及 struct 整体读写、
+Reactive.list 内容观察、监听、宿主交付和 JIT/AOT/热重载的一致契约。
+静态响应式成员、struct 内的响应式成员、异步派生调度及 Map/Set 内部操作的自动追踪仍在交付范围外。
 渲染节点、布局、视口虚拟化及业务 key 的选择归宿主或 UI 库。
 
 ## 2. 声明、类型与初始化
@@ -69,18 +69,18 @@ struct 内的响应式成员、异步派生调度，以及 Map/Set 内部操作�
 
 | 写法 | 类型与行为 |
 | --- | --- |
-| `signal count: int = 0;` | 可写的响应式局部存储；省略类型时按初值推导。 |
+| `signal count: int = 0;` | 可写的响应式模块或局部绑定；省略类型时按初值推导。 |
 | `signal health: int = 100;` | class 的可写实例字段；同一对象的不同引用共享字段身份。 |
 | `signal #health: int = 100;` | 保留现有私有字段访问规则。 |
 | `signal items = [1, 2];` | 默认推导为 Reactive.list<int>，直接创建列表和可观察引用槽。 |
 | `signal emptyItems: Reactive.list<Todo> = [];` | 元素类型由显式上下文给出，空字面量直接创建列表。 |
-| `computed remaining: int = expression;` | 只读派生声明；读取名称或成员取得缓存的结果。 |
+| `computed remaining: int = expression;` | 只读派生模块或局部绑定，也可作为实例字段。读取时按需计算并缓存结果。 |
 | `computed remaining = expression;` | 按表达式静态类型推导结果类型，不为推导执行表达式。 |
 | `computed remaining: int { ... }` | 多行求值体，必须显式标注结果类型，通过 return 返回结果。 |
 
 `signal`、`computed` 作为声明位置的上下文关键字。二者替代局部声明的 `let`/`const`，
-作为实例成员修饰符时替代对应存储标记，不能相互组合。标准公开观察入口固定为 `Reactive.watch`；
-watcher 仅作为内部观察节点的术语，公开订阅句柄为 `WatchSubscription`。
+作为实例成员修饰符时替代对应存储标记，不能相互组合。模块级响应式声明遵循普通模块绑定的作用域和导出规则。
+公开观察入口为 `Reactive.watch`，订阅句柄为 `WatchSubscription`。watcher 指内部观察节点。
 本方案不同时提供 `[Reactive]`、`Reactive(initial)` 或 `Signal<T>` 隐式解包等声明路径。
 
 声明对外仍具有 `T` 类型，不生成用户可见的 `.value`，也不引入 `Signal<T> -> T` 的隐式转换。

@@ -53,6 +53,7 @@ using runtime::NativeImage;
 using runtime::NativeJSONDecodeParameter;
 using runtime::NativeJSONDecodePlan;
 using runtime::NativeMemberDescription;
+using runtime::NativeReactiveRead;
 using runtime::NativeReflectionMember;
 using runtime::NativeReflectionType;
 using runtime::NativeSignatureDescription;
@@ -120,6 +121,7 @@ class ImageEmitter final {
   llvm::Constant* Functions(std::span<const NativeFunctionDescription> functions,
                             NativeImageEntries entries);
   llvm::Constant* Dependencies(const NativeFunctionDependencies* dependencies);
+  llvm::Constant* ReactiveRead(const NativeReactiveRead* read);
   llvm::Constant* DependencyBlocks(std::span<const NativeDependencyBlock> descriptions);
   llvm::Constant* Members(std::span<const NativeMemberDescription> members);
   llvm::Constant* JSONPlans(std::span<const NativeJSONDecodePlan> plans);
@@ -145,6 +147,7 @@ class ImageEmitter final {
   llvm::StructType* call_parameter_;
   llvm::StructType* location_;
   llvm::StructType* function_;
+  llvm::StructType* reactive_read_;
   llvm::StructType* dependencies_;
   llvm::StructType* dependency_block_;
   llvm::StructType* binding_;
@@ -302,13 +305,28 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           offsetof(NativeDeclarationDescription, generic_signature),
           offsetof(NativeDeclarationDescription, definition),
       });
+  reactive_read_ = RecordType<NativeReactiveRead>("vela.reactive.read",
+                                                  std::to_array<llvm::Type*>({
+                                                      llvm::Type::getInt8Ty(context_),
+                                                      llvm::Type::getInt8Ty(context_),
+                                                      word_,
+                                                      wide_,
+                                                      wide_,
+                                                  }),
+                                                  std::array{
+                                                      offsetof(NativeReactiveRead, kind),
+                                                      offsetof(NativeReactiveRead, operand_kind),
+                                                      offsetof(NativeReactiveRead, slot),
+                                                      offsetof(NativeReactiveRead, declaration),
+                                                      offsetof(NativeReactiveRead, operand),
+                                                  });
   function_ = RecordType<NativeFunctionDescription>(
       "vela.function",
       std::to_array<llvm::Type*>({
           text_,    text_,    table_,   table_,   pointer_, pointer_,
           pointer_, pointer_, pointer_, pointer_, wide_,    word_,
           word_,    word_,    word_,    word_,    word_,    function_identity_,
-          pointer_, pointer_,
+          pointer_, pointer_, pointer_,
       }),
       std::array{
           offsetof(NativeFunctionDescription, name),
@@ -331,6 +349,7 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           offsetof(NativeFunctionDescription, identity),
           offsetof(NativeFunctionDescription, dependencies),
           offsetof(NativeFunctionDescription, awaited),
+          offsetof(NativeFunctionDescription, reactive_read),
       });
   construction_ = RecordType<NativeConstructionDescription>(
       "vela.construction", std::to_array<llvm::Type*>({wide_, table_}),
@@ -738,6 +757,7 @@ llvm::Constant* ImageEmitter::Functions(std::span<const NativeFunctionDescriptio
             Dependencies(function.dependencies),
             entries.awaited[index] == nullptr ? llvm::Constant::getNullValue(pointer_)
                                               : entries.awaited[index],
+            ReactiveRead(function.reactive_read),
         }));
   }
   return Table(function_, constants);
@@ -786,6 +806,27 @@ llvm::Constant* ImageEmitter::Dependencies(const NativeFunctionDependencies* dep
                                        });
   auto* storage = new llvm::GlobalVariable(
       module_, dependencies_, true, llvm::GlobalValue::PrivateLinkage, record, "vela.dependencies");
+  return storage;
+}
+
+llvm::Constant* ImageEmitter::ReactiveRead(const NativeReactiveRead* read) {
+  if (read == nullptr) {
+    return llvm::Constant::getNullValue(pointer_);
+  }
+  auto* record = Record(reactive_read_,
+                        {
+                            llvm::ConstantInt::get(llvm::Type::getInt8Ty(context_),
+                                                   static_cast<std::uint8_t>(read->kind)),
+                            llvm::ConstantInt::get(llvm::Type::getInt8Ty(context_),
+                                                   static_cast<std::uint8_t>(read->operand_kind)),
+                            Word(read->slot),
+                            Wide(read->declaration.value),
+                            Wide(read->operand),
+                        });
+  auto* storage =
+      new llvm::GlobalVariable(module_, reactive_read_, true, llvm::GlobalValue::PrivateLinkage,
+                               record, "vela.reactive.read");
+  storage->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
   return storage;
 }
 

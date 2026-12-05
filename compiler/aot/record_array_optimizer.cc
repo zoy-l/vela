@@ -446,7 +446,8 @@ void PackPrivateRecordArrays(ir::Program& program) {
   }
   std::vector<RecordArray> candidates;
   for (std::uint32_t global = 0; global < program.global_initializers.size(); ++global) {
-    if ((program.global_flags[global] & kUnexposed) != 0 &&
+    const auto flags = program.global_flags[global];
+    if ((flags & kUnexposed) != 0 && !IsReactiveGlobal(flags) &&
         initializer_counts[program.global_initializers[global]] == 1 &&
         !reflected.contains(program.global_declarations[global])) {
       if (const auto candidate = FindRecordArray(program, global)) {
@@ -464,8 +465,10 @@ void PackPrivateRecordArrays(ir::Program& program) {
     if (std::ranges::all_of(users[index], [&](std::size_t function) {
           auto analysis = flows.find(function);
           if (analysis == flows.end()) {
-            analysis = flows.try_emplace(function, AnalyzeRecords(program.functions[function],
-                                                                  program.functions)).first;
+            analysis = flows
+                           .try_emplace(function, AnalyzeRecords(program.functions[function],
+                                                                 program.functions))
+                           .first;
           }
           return CanPackFunction(program, function, analysis->second, candidates[index]);
         })) {

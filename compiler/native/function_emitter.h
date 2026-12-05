@@ -3,6 +3,7 @@
 #include <absl/container/flat_hash_map.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constant.h>
+#include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
@@ -74,6 +75,8 @@ struct GeneratedFunction final {
   bool folded_async_starts_with_timer = false;
   bool has_linear_async_plan = false;
   bool budgeted_recursion = false;
+  bool can_inline_forwarded_computed_read = false;
+  std::optional<std::uint32_t> computed_reader_slot = std::nullopt;
   runtime::NativeFunction::Intrinsic math_intrinsic = runtime::NativeFunction::Intrinsic::None;
   std::optional<runtime::NativeInlineScalarOperand> inline_scalar;
   std::optional<std::uint64_t> leaf_forwarding_position = std::nullopt;
@@ -297,12 +300,17 @@ class FunctionEmitter final {
   void PrepareRuntimeCall();
   enum class CallEntry : std::uint8_t { Body, Borrowed, BorrowedLeaf, Leaf, ScalarField, Slot };
   struct CallSelection final {
-    CallSelection(CallEntry selected, std::optional<std::size_t> record)
+    CallSelection(CallEntry selected, const BorrowedCall* record)
         : entry(selected), borrowed(record) {}
     CallEntry entry;
-    std::optional<std::size_t> borrowed;
+    // 描述借用同一 EscapePlan；调用存储仍由当前指令索引定位。
+    const BorrowedCall* borrowed;
   };
   CallSelection SelectCallEntry(CallableTarget target, std::size_t instruction) const;
+  llvm::Value* EmitBodyCall(const ir::Instruction& instruction,
+                            CallableTarget selected,
+                            const CallSelection& selection,
+                            std::span<llvm::Value* const> arguments);
   llvm::Value* EmitScalarFieldCall(CallableTarget selected,
                                    std::span<llvm::Value* const> arguments);
   void PrepareObservableCall();
@@ -324,6 +332,10 @@ class FunctionEmitter final {
   llvm::Value* EmitDirectHostCall(const ir::Function& callee,
                                   llvm::Value* entries,
                                   std::span<llvm::Value* const> arguments);
+  llvm::CallInst* EmitCheckedHostCall(llvm::Value* target,
+                                      std::uint32_t function,
+                                      std::span<llvm::Value* const> parameters,
+                                      llvm::Value* output);
   llvm::Value* EmitHostFunctionCall(const SourceType& result_type,
                                     llvm::Value* target,
                                     std::span<llvm::Value* const> arguments);
@@ -343,6 +355,7 @@ class FunctionEmitter final {
   llvm::Value* Poll();
   bool IsBoundaryPollRequired(std::size_t index) const;
   bool HasInlineRuntimePath(std::size_t index) const;
+  bool CanInlineReactiveRead(const ir::Instruction& instruction) const;
   bool IsSynchronousTypedReturn(const ir::Instruction& instruction) const;
   void CacheRuntimeCalls();
   void PollAfterRuntimeCall();
@@ -485,6 +498,21 @@ class FunctionEmitter final {
   void EmitLocatedMapBuiltin(const ir::Instruction& instruction, Builtin builtin, llvm::Value* map);
   std::expected<void, std::string> EmitBuiltin(const ir::Instruction& instruction);
   void EmitReactiveFieldRead(const ir::Instruction& instruction, Builtin builtin);
+  void EmitReactiveFieldWrite(const ir::Instruction& instruction);
+  void EmitComputedRead(const ir::Instruction& instruction, llvm::Value* cell);
+  void EmitTransientComputedCall(const ir::Instruction& instruction);
+  void EmitTransientComputedCallback(const ir::Instruction& instruction, std::uint32_t callback);
+  llvm::Value* CheckedCallableIndex(llvm::Value* callable, llvm::BasicBlock* general);
+  void EmitClosedNullaryCall(const ir::Instruction& instruction,
+                             std::span<const CallableTarget> targets);
+  std::span<const CallableTarget> ClosedNullaryTargets(const ir::Instruction& instruction) const;
+  struct ReactiveReadEntries final {
+    llvm::FunctionCallee read;
+    llvm::FunctionCallee cached;
+  };
+  void EmitCachedReactiveRead(const ir::Instruction& instruction,
+                              ReactiveReadEntries entries,
+                              std::span<llvm::Value* const> arguments);
   std::expected<void, std::string> EmitReference(const ir::Instruction& instruction);
   void EmitNewInstance(const ir::Instruction& instruction);
   void EmitNewArray(const ir::Instruction& instruction);
@@ -536,6 +564,8 @@ class FunctionEmitter final {
   bool IsLeafCall(std::optional<CallableTarget> target, std::size_t instruction) const;
   void StoreCallResult(ir::RegisterId reg, const SourceType& type, llvm::Value* address);
   void EmitCall(const ir::Instruction& instruction, CallableTarget selected);
+  bool CanInlineForwardedComputedRead(const ir::Instruction& instruction) const;
+  void EmitForwardedComputedRead(const ir::Instruction& instruction);
   void EmitNamedBaselineCall(const ir::Instruction& instruction, CallableTarget selected);
   void EmitLeafCall(const ir::Instruction& instruction,
                     CallableTarget selected,
@@ -546,7 +576,7 @@ class FunctionEmitter final {
   llvm::Value* BoundCallReceiver(ir::RegisterId callable, const ir::Function& callee);
   std::vector<llvm::Value*> CallArguments(const ir::Instruction& instruction,
                                           CallableTarget selected,
-                                          std::optional<std::size_t> borrowed,
+                                          const BorrowedCall* borrowed,
                                           const ir::StructReceiver* array_receiver = nullptr);
   llvm::CallInst* CreateDirectCall(const ir::Instruction& instruction,
                                    llvm::Function& target,
@@ -603,6 +633,10 @@ class FunctionEmitter final {
   llvm::Value* AllocateAuxiliary(std::size_t bytes);
   void CacheFields();
   void PlanCallableReceiverCaptures();
+  void PlanRepeatedReactiveLoop();
+  void CaptureReactiveLoopEpoch();
+  struct RepeatedReactiveLoop;
+  void EmitReactiveLoopBackedge(const RepeatedReactiveLoop& plan);
   void EmitImport();
   llvm::Value* Output();
   void EmitAsyncFailure(llvm::Value* status);
@@ -646,6 +680,7 @@ class FunctionEmitter final {
   const std::vector<FieldKindWrite>& field_kind_writes_;
   const std::vector<std::optional<CallableTarget>>& direct_calls_;
   std::span<const GeneratedFunction> generated_;
+  mutable absl::flat_hash_map<std::size_t, std::vector<CallableTarget>> closed_nullary_targets_;
   llvm::Function* body_;
   NativeEntryKind kind_;
   NativeCodeTier tier_;
@@ -653,6 +688,16 @@ class FunctionEmitter final {
   std::vector<llvm::Value*> slots_;
   std::vector<llvm::Value*> records_;
   std::vector<llvm::BasicBlock*> blocks_;
+  struct RepeatedReactiveLoop final {
+    std::size_t exit_test;
+    std::size_t backedge;
+    ir::RegisterId index;
+    ir::RegisterId sum;
+    ir::RegisterId term;
+    std::uint32_t iterations;
+  };
+  std::optional<RepeatedReactiveLoop> repeated_reactive_loop_;
+  llvm::Value* reactive_loop_epoch_ = nullptr;
   llvm::BasicBlock* cleanup_ = nullptr;
   llvm::PHINode* status_ = nullptr;
   llvm::PHINode* released_array_ = nullptr;
@@ -752,12 +797,14 @@ struct NativeFunctionAnalysis final {
 
 [[nodiscard]] NativeFunctionAnalysis PlanFunctionAnalysis(
     const ir::Program& program,
+    const FieldTargets& field_targets,
     std::size_t function_index,
     NativeDebugging debugging,
     NativeCodeTier tier,
     EscapeOptimization optimization,
     std::span<const std::uint8_t> readonly_globals,
-    std::span<const std::optional<BorrowedLayout>> borrowable);
+    std::span<const std::optional<BorrowedLayout>> borrowable,
+    NativeCodePlacement placement);
 
 std::expected<NativeFunctionMetrics, std::string> EmitFunction(
     llvm::Module& module,

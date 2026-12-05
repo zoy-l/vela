@@ -50,6 +50,26 @@ bool IsFutureFactoryCall(const frontend::Expression& expression,
          receiver->text == frontend::kFutureTypeName && !model.bindings.contains(receiver.get());
 }
 
+std::vector<frontend::TypeDescriptor> CellFieldTypes(std::string_view name, std::uint32_t count) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  if (name != kComputedCellName) {
+    return std::vector<frontend::TypeDescriptor>(count, {.kind = Kind::Class, .name = name});
+  }
+  std::vector<frontend::TypeDescriptor> fields;
+  fields.reserve(count);
+  // 私有元数据与托管边共享同一布局定义；计数器和借用地址不参与 GC 引用扫描。
+  for (std::uint32_t slot = 0; slot < count; ++slot) {
+    const auto reference =
+        std::ranges::find(kComputedReferenceFields, slot) != kComputedReferenceFields.end();
+    fields.push_back({
+        .kind = reference ? Kind::Dynamic : Kind::Int,
+        .name = reference ? frontend::kDynamicTypeName : frontend::kIntTypeName,
+        .nullable = !reference,
+    });
+  }
+  return fields;
+}
+
 Opcode SelectIntegerOpcode(TokenKind operation) {
   switch (operation) {
     case TokenKind::Plus:
@@ -160,7 +180,9 @@ LoweringResult Lowerer::Lower() && {
   });
   const auto has_reactive_binding = [&](frontend::Reactivity kind) {
     return std::ranges::any_of(model_.reactive_bindings,
-                               [kind](const auto& binding) { return binding.second == kind; });
+                               [kind](const auto& binding) { return binding.second == kind; }) ||
+           std::ranges::any_of(source_.globals,
+                               [kind](const auto& global) { return global.reactivity == kind; });
   };
   const bool has_computed_field = std::ranges::any_of(source_.classes, [](const auto& owner) {
     return std::ranges::any_of(owner.fields, [](const auto& field) {
@@ -197,8 +219,7 @@ LoweringResult Lowerer::Lower() && {
     class_ids_.emplace(name, static_cast<ClassId>(program_.classes.size()));
     program_.classes.push_back({
         .name = name,
-        .field_types = std::vector<frontend::TypeDescriptor>(
-            cell.fields, {.kind = frontend::TypeDescriptor::Kind::Class, .name = name}),
+        .field_types = CellFieldTypes(name, cell.fields),
         .callable = std::nullopt,
         .interfaces = {},
         .dispatch_targets = {},
@@ -225,8 +246,12 @@ LoweringResult Lowerer::Lower() && {
     LowerFieldDefaultInitializers(owner);
   }
   for (const auto& global : source_.globals) {
-    LowerInitializer(InitializerKey(InitializerKind::Global, global.name), *global.initializer,
-                     model_.globals.at(global.name).type, global.location);
+    const auto& initializer = *global.initializer;
+    const auto& type = global.reactivity == frontend::Reactivity::Computed
+                           ? model_.expression_types.at(&initializer)
+                           : model_.globals.at(global.name).type;
+    LowerInitializer(InitializerKey(InitializerKind::Global, global.name), initializer, type,
+                     global.location);
   }
   for (const auto& lambda : model_.lambdas) {
     LowerFunction(*lambda.expression->function, lambda.signature, nullptr, &lambda);
@@ -1035,17 +1060,11 @@ Lowerer::LoweredValue Lowerer::LowerAssignment(const frontend::Expression& expre
 
 Lowerer::LoweredValue Lowerer::LowerName(const frontend::Expression& expression) {
   const Local* local = FindLocal(expression.text);
-  if (local == nullptr && model_.globals.contains(expression.text)) {
-    const auto result = AllocateRegister(expression.location);
-    Emit({
-        .opcode = Opcode::GetGlobal,
-        .dst = result,
-        .index = global_ids_.at(expression.text),
-        .location = expression.location,
-    });
-    return {.reg = result, .type = model_.globals.at(expression.text).type};
-  }
   if (local == nullptr) {
+    if (const auto global = model_.globals.find(expression.text); global != model_.globals.end()) {
+      return LowerGlobalMutationTarget(global->second, expression.location, MutationAccess::Read)
+          .value;
+    }
     return LowerFunctionValue(expression);
   }
   auto value = ReadLocal(*local, expression.location);
@@ -1107,15 +1126,12 @@ Lowerer::LoweredValue Lowerer::LowerNameAssignment(const frontend::Expression& e
   const auto& left = *expression.left;
   const auto& right = *expression.right;
   const Local* local = FindLocal(left.text);
-  if (local == nullptr && model_.globals.contains(left.text)) {
+  if (local == nullptr) {
     const auto value = LowerExpression(right);
-    Emit({
-        .opcode = Opcode::SetGlobal,
-        .lhs = value.reg,
-        .index = global_ids_.at(left.text),
-        .location = left.location,
-    });
-    return {.reg = value.reg, .type = model_.globals.at(left.text).type};
+    const auto& global = model_.globals.at(left.text);
+    const auto target = LowerGlobalMutationTarget(global, left.location, MutationAccess::Write);
+    StoreMutationTarget(target, value.reg, left.location);
+    return {.reg = value.reg, .type = global.type};
   }
   const LoweredValue value = LowerExpression(right);
   Emit({
@@ -1831,8 +1847,11 @@ void Lowerer::Emit(Instruction instruction, FieldWrite write) {
                     instruction.location);
     return;
   }
+  const bool initializes_inline_field = instruction.opcode == Opcode::SetField &&
+                                        write == FieldWrite::Initialization &&
+                                        native_mode_ == NativeProgramMode::Closed;
   if (const auto field = ReactiveFieldFor(instruction);
-      field &&
+      field && !initializes_inline_field &&
       (field->kind == frontend::Reactivity::Signal || instruction.opcode == Opcode::GetField)) {
     EmitReactiveField(instruction, *field, write);
     return;
@@ -1930,8 +1949,18 @@ void Lowerer::DeclareLocal(std::string_view name,
         .index = class_ids_.at(CaptureCellName(reactivity)),
         .location = location,
     });
-    Emit({.opcode = Opcode::SetField, .dst = boxed, .lhs = reg, .location = location},
-         FieldWrite::Initialization);
+    const auto slot = reactivity == frontend::Reactivity::Computed
+                          ? static_cast<std::uint32_t>(ComputedStorageField::Function)
+                          : 0U;
+    Emit(
+        {
+            .opcode = Opcode::SetField,
+            .dst = boxed,
+            .lhs = reg,
+            .index = slot,
+            .location = location,
+        },
+        FieldWrite::Initialization);
     reg = boxed;
   }
   // 同作用域的名称唯一性由 checker 保证；这里只建立寄存器与绑定的对应关系。
@@ -2085,6 +2114,33 @@ StructReceiver Lowerer::DescribeStructReceiver(const MutationTarget& target) {
   return place;
 }
 
+Lowerer::MutationTarget Lowerer::LowerGlobalMutationTarget(const frontend::GlobalDescriptor& global,
+                                                           frontend::SourceLocation location,
+                                                           MutationAccess access) {
+  const auto& declaration = *global.declaration;
+  const auto slot = global_ids_.at(declaration.name);
+  MutationTarget target;
+  target.kind = MutationTarget::Kind::Global;
+  target.slot = slot;
+  target.value.type = global.type;
+  if (declaration.reactivity != frontend::Reactivity::None) {
+    const auto cell =
+        EmitTemporary({.opcode = Opcode::GetGlobal, .index = slot, .location = location});
+    const frontend::TypeDescriptor type{
+        .kind = frontend::TypeDescriptor::Kind::Class,
+        .name = CaptureCellName(declaration.reactivity),
+    };
+    RecordValueType(cell, type);
+    target.kind = MutationTarget::Kind::Field;
+    target.receiver = {.reg = cell, .type = type};
+    target.slot = 0;
+  }
+  if (access == MutationAccess::Read) {
+    target.value = ReadMutationTarget(target, location);
+  }
+  return target;
+}
+
 Lowerer::MutationTarget Lowerer::LowerMutationTarget(const frontend::Expression& target) {
   MutationTarget destination;
   if (target.kind == frontend::Expression::Kind::Name) {
@@ -2099,9 +2155,8 @@ Lowerer::MutationTarget Lowerer::LowerMutationTarget(const frontend::Expression&
       };
       destination.value = ReadLocal(*local, target.location);
     } else {
-      destination.kind = MutationTarget::Kind::Global;
-      destination.slot = global_ids_.at(target.text);
-      destination.value = LowerExpression(target);
+      return LowerGlobalMutationTarget(model_.globals.at(target.text), target.location,
+                                       MutationAccess::Read);
     }
     return destination;
   }

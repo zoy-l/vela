@@ -31,6 +31,8 @@ enum class FieldLoopUnrolling : std::uint8_t { Disabled, Enabled };
 inline constexpr std::string_view kNativeRootClearMetadata = "vela.root.clear";
 inline constexpr std::string_view kNativeBoundedPollMetadata = "vela.poll.bounded";
 inline constexpr std::string_view kNativePollReadyStateMetadata = "vela.poll.ready.state";
+// 只标记控制请求；与 tier 等普通 ready-state 事实区分，允许延迟到下个有界轮询。
+inline constexpr std::string_view kNativePollRequestMetadata = "vela.poll.request";
 // 标记完整慢路中的操作或入口分支；有界克隆只沿其外侧的守卫成功边执行。
 inline constexpr std::string_view kNativeGuardFailureMetadata = "vela.guard.failure";
 inline constexpr std::uint64_t kNativeMaximumUnpolledIterations = 1024;

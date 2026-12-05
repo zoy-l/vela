@@ -297,12 +297,14 @@ bool CanCommitReductionStore(const llvm::StoreInst* store, const ArrayReduction&
   const auto field = store->getValueOperand() == reduction.element &&
                      HasStorageTag(*store, MemoryRegion::FieldPayloads);
   const auto kind = constant != nullptr && HasStorageTag(*store, MemoryRegion::FieldKinds);
-  // 整数归约提交原来的末项及其 kind；与浮点字段暂存不同，不限制为 Double 标签。
-  // 无调用和轮询的成功片段只提交一次不变描述；失败路径保留原写入前缀。
+  const auto capture = HasStorageTag(*store, MemoryRegion::CaptureCellPayloads) &&
+                       (constant != nullptr || store->getValueOperand() == reduction.sum.value);
+  // 整数归约提交原来的末项或捕获累加值及其标签；失败的试算不写捕获槽，
+  // 原受查循环重建已完成的写入前缀。成功片段没有用户调用、GC 或轮询。
   const auto state = loop.isLoopInvariant(store->getValueOperand()) &&
                      (HasStorageTag(*store, MemoryRegion::Execution) ||
                       HasStorageTag(*store, MemoryRegion::Roots));
-  return clear || field || kind || state;
+  return clear || field || kind || capture || state;
 }
 
 void CollectGuardInputs(llvm::Value* value,
@@ -514,10 +516,15 @@ llvm::BasicBlock* EmitTrial(const ArrayReduction& reduction,
     reduction.total->addIncoming(initial, validate);
   }
   llvm::IRBuilder<> committed(commit);
-  // 只在全部前缀求和均安全后提交最终字段值和根清空；原错误路径保留逐项写入顺序。
+  // 只在全部前缀求和均安全后提交最终载荷、标签和根清空；原错误路径保留逐项写入顺序。
   for (auto* store : reduction.stores) {
-    auto* stored =
-        store->getValueOperand() == reduction.element ? loaded : store->getValueOperand();
+    auto* original = store->getValueOperand();
+    auto* stored = original;
+    if (original == reduction.element) {
+      stored = loaded;
+    } else if (original == reduction.sum.value) {
+      stored = sum;
+    }
     auto* copied =
         committed.CreateAlignedStore(stored, store->getPointerOperand(), store->getAlign());
     copied->setMetadata(kNativeRootClearMetadata, store->getMetadata(kNativeRootClearMetadata));

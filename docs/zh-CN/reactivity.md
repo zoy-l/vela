@@ -28,7 +28,11 @@ func increment(counter: Counter): void {
 
 ## 声明、初始化与值语义
 
-函数内局部声明与脚本 class 实例字段支持 `signal`、`computed`。
+模块顶层、函数局部和脚本 class 实例字段支持 `signal` 和 `computed`。模块级声明可用
+`export` 导出，所有导入共享同一绑定。`signal` 在首次访问时初始化，赋值使用
+`Reactive.update`。`computed` 是只读绑定，读取时按需计算并缓存结果。
+[模块绑定](modules.md)
+
 `computed name = expression;` 可以推导结果类型；块体形式 `computed name: T { ... }`
 要求显式结果类型，并使用共享的返回路径检查。每个声明实例拥有独立的存储或计算身份，闭包保留该身份。
 

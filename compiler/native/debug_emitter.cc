@@ -7,7 +7,6 @@
 #include <llvm/IR/Constant.h>
 #include <llvm/IR/Module.h>
 
-#include "base/execution_status.h"
 #include "base/reactivity.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/native_values.h"
@@ -72,15 +71,12 @@ void FunctionEmitter::StoreDebugValues() {
         } else {
           // 诊断只展示已成功缓存的逻辑结果，不求值计算体，也不暴露缓存和依赖记录。
           const auto count = kComputedStorageFieldCount;
-          auto* status = ReadDebugCellField(
-              builder_, fields, count, static_cast<std::uint32_t>(ComputedStorageField::Status));
-          auto* ready = builder_.CreateAnd(
-              builder_.CreateICmpEQ(
-                  builder_.CreateExtractValue(status, 1),
-                  builder_.getInt8(static_cast<std::uint8_t>(runtime::NativeValueKind::Integer))),
-              builder_.CreateICmpEQ(
-                  builder_.CreateExtractValue(status, 0),
-                  builder_.getInt64(static_cast<std::uint64_t>(ExecutionStatus::Returned))));
+          auto* state = ReadDebugCellField(
+              builder_, fields, count, static_cast<std::uint32_t>(ComputedStorageField::State));
+          auto* ready = builder_.CreateICmpEQ(
+              builder_.CreateAnd(builder_.CreateExtractValue(state, 0),
+                                  builder_.getInt64(ComputedState::kStatusMask)),
+              builder_.getInt64(ComputedState::kReturned));
           value = builder_.CreateSelect(
               ready,
               ReadDebugCellField(builder_, fields, count,

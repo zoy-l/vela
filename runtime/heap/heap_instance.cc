@@ -182,13 +182,7 @@ std::expected<void, ExecutionStatus> Heap::SetField(HeapObject& object,
   if (layout == nullptr || index >= layout->field_count()) {
     return std::unexpected(ExecutionStatus::InvalidField);
   }
-  FieldStorage::Store(ObjectFieldStorage(object), layout->field_count(), index, value);
-  if (layout->storage() == ClassStorage::Reloadable) {
-    InstanceFields(object).SetFieldState(index, FieldState::Ready);
-  }
-  if (value.IsReference()) {
-    WriteBarrier(object, value);
-  }
+  StoreField(object, index, value);
   return {};
 }
 

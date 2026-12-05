@@ -24,6 +24,7 @@
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_operations.h"
 #include "runtime/native/native_stack.h"
+#include "runtime/reactivity/native_computed.h"
 #include "runtime/reactivity/native_fields.h"
 #include "runtime/reactivity/native_update.h"
 
@@ -61,10 +62,14 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
 #endif
   bind(runtime::kNativeSafepointSymbol, &runtime::vela_native_v3_safepoint);
   bind(runtime::kNativeReadComputedSymbol, &runtime::vela_native_v1_read_computed);
+  bind(runtime::kNativeBindBorrowedComputedSymbol, &runtime::vela_native_v1_bind_borrowed_computed);
+  bind(runtime::kNativeTryReadComputedSymbol, &runtime::vela_native_v1_try_read_computed);
   bind(runtime::kNativeReadComputedFieldSymbol, &runtime::vela_native_v1_read_computed_field);
   bind(runtime::kNativeReadSignalFieldSymbol, &runtime::vela_native_v1_read_signal_field);
+  bind(runtime::kNativeTryReadSignalFieldSymbol, &runtime::vela_native_v1_try_read_signal_field);
   bind(runtime::kNativeWriteSignalFieldSymbol, &runtime::vela_native_v1_write_signal_field);
   bind(runtime::kNativeUpdateClosureSymbol, &runtime::vela_native_v1_update_closure);
+  bind(runtime::kNativeUpdateBorrowedSymbol, &runtime::vela_native_v1_update_borrowed);
   bind(runtime::kNativeCanOptimizeSymbol, &runtime::vela_native_v4_can_optimize);
   bind(runtime::kNativeRecoverSymbol, &runtime::vela_native_v4_recover);
   bind(runtime::kNativeGrowStackSymbol, &runtime::vela_native_v1_grow_stack);

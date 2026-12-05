@@ -100,6 +100,7 @@ static_assert(std::is_standard_layout_v<InstanceStorage>);
 static_assert(std::is_standard_layout_v<NativeFieldCache>);
 static_assert(std::is_standard_layout_v<NativeGlobalCache>);
 static_assert(std::is_standard_layout_v<NativeControlState>);
+static_assert(std::is_standard_layout_v<NativeSafepointRequests>);
 static_assert(std::is_standard_layout_v<GcBarrierState>);
 static_assert(std::atomic<std::uint8_t>::is_always_lock_free);
 static_assert(sizeof(std::atomic<std::uint8_t>) == sizeof(std::uint8_t));

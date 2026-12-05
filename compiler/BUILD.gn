@@ -175,6 +175,7 @@ source_set("ir") {
     "ir/lowerer.h",
     "ir/lowerer_array.cc",
     "ir/lowerer_array_algorithms.cc",
+    "ir/lowerer_array_reduction.cc",
     "ir/lowerer_async.cc",
     "ir/lowerer_builtin.cc",
     "ir/lowerer_builtin_members.cc",
@@ -430,6 +431,8 @@ source_set("native") {
     "native/escape_analysis.cc",
     "native/escape_dataflow.h",
     "native/escape_rewriter.cc",
+    "native/transient_computed.cc",
+    "native/transient_computed.h",
     "native/field_access.cc",
     "native/field_loop_optimizer.cc",
     "native/field_loop_optimizer.h",
@@ -477,6 +480,7 @@ source_set("native") {
     "native/parallel_optimizer.h",
     "native/recursive_inliner.cc",
     "native/recursive_inliner.h",
+    "native/reactive_loop_emitter.cc",
     "native/reference_emitter.cc",
     "native/reflection_emitter.cc",
     "native/repeated_field_optimizer.cc",
@@ -581,6 +585,7 @@ source_set("native_image_data") {
   sources += [ "native/native_image_codec.cc" ]
   include_dirs = [ root_gen_dir ]
   deps = [
+    ":native_contracts",
     "//runtime:native_build_identity",
     "//third_party:yyjson",
   ]

@@ -2,7 +2,7 @@ import 'input' as data;
 
 func run(): int {
   const size = data.values.length;
-  const flags = data.values.map(value => 1);
+  const flags = data.values.map(_value => 1);
   for (let prime = 2; prime * prime < size; prime = prime + 1) {
     if (flags[prime] == 1) {
       for (

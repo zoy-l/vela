@@ -134,7 +134,6 @@ llvm::Value* Convert(Builder& builder,
                      const SourceType& target);
 enum class NativeEntryContract : std::uint8_t { External, Reflection, Nullary };
 bool CanUseNullaryEntry(const ir::Function& function);
-bool CanUseNullaryCall(const ir::Function& source, const ir::Instruction& instruction);
 struct ReflectionCallInputs final {
   llvm::Value* execution;
   llvm::Value* receiver;

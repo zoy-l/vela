@@ -110,7 +110,7 @@ std::optional<Value> TryCompletePrivateAsync(NativeExecution& execution,
     return std::nullopt;
   }
   // 空队列里的纯计划没有运行中间动作，整个完成可归于同一次控制请求读取。
-  if (execution.control_state().requests->load(std::memory_order_relaxed) != 0) {
+  if (execution.control_state().requests->Load(std::memory_order_relaxed) != 0) {
     return std::nullopt;
   }
   return Value::Integer(plan->value);

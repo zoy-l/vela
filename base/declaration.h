@@ -49,7 +49,20 @@ enum class DeclarationKind : std::uint8_t {
   EnumMember,
 };
 
-enum class GlobalFlag : std::uint8_t { Constant = 1, Private = 2, ModuleLocal = 4 };
+enum class GlobalFlag : std::uint8_t {
+  Constant = 1,
+  Private = 2,
+  ModuleLocal = 4,
+  Signal = 8,
+  Computed = 16,
+};
+
+inline constexpr auto kReactiveGlobalFlags = static_cast<std::uint32_t>(GlobalFlag::Signal) |
+                                             static_cast<std::uint32_t>(GlobalFlag::Computed);
+
+[[nodiscard]] constexpr bool IsReactiveGlobal(std::uint32_t flags) noexcept {
+  return (flags & kReactiveGlobalFlags) != 0;
+}
 
 // local 为零表示命名实现；非零表示同一外层版本内的匿名函数。
 struct FunctionIdentity final {

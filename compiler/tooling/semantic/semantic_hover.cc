@@ -16,7 +16,7 @@ std::string SemanticIndex::HoverSignature(const Completion& completion,
                                           frontend::Reactivity reactivity) {
   auto signature = completion.label;
   if (reactivity != frontend::Reactivity::None) {
-    return std::string(reactivity == frontend::Reactivity::Signal ? "signal " : "computed ") +
+    return std::string(frontend::ReactivityKeyword(reactivity)) + ' ' +
            (owner.empty() ? "" : owner + '.') + signature + ": " + completion.detail;
   }
   switch (completion.kind) {

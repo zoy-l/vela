@@ -46,6 +46,7 @@ struct InstructionEffects final {
 // 普通控制流分析不跨宿主实现、异步挂起或异常处理边。
 [[nodiscard]] bool CanAnalyzeSynchronousFunction(const Function& function);
 [[nodiscard]] bool IsTrivialConstructor(const Function& function);
+[[nodiscard]] bool IsNullaryFunctionCall(const Function& function, const Instruction& instruction);
 
 [[nodiscard]] inline bool IsBackJump(const Instruction& instruction, std::size_t index) {
   return IsJumpOpcode(instruction.opcode) && instruction.index <= index;
@@ -155,6 +156,7 @@ struct RegisterFlow final {
 };
 [[nodiscard]] RegisterFlow AnalyzeRegisterFlow(const Function& function,
                                                std::span<const RegisterAccess> accesses);
+[[nodiscard]] bool IsNullaryDoubleParameterForwarder(const Function& function);
 [[nodiscard]] RegisterId ReadOperand(const Instruction& instruction, Operand operand);
 void WriteOperand(Instruction& instruction, Operand operand, RegisterId value);
 

@@ -13,12 +13,24 @@ inline constexpr std::string_view kNativeReleaseFrameArraySymbol =
     "vela_native_v1_release_frame_array";
 inline constexpr std::string_view kNativeNewReactiveListSymbol = "vela_native_v1_new_reactive_list";
 inline constexpr std::string_view kNativeReadComputedSymbol = "vela_native_v1_read_computed";
+inline constexpr std::string_view kNativeCallTransientComputedSymbol =
+    "vela_native_v1_call_transient_computed";
+inline constexpr std::string_view kNativeBindBorrowedComputedSymbol =
+    "vela_native_v1_bind_borrowed_computed";
+inline constexpr std::string_view kNativeTryReadComputedSymbol = "vela_native_v1_try_read_computed";
+inline constexpr std::string_view kNativeTryReadOrderedDoubleSymbol =
+    "vela_native_v1_try_read_ordered_double";
 inline constexpr std::string_view kNativeReadComputedFieldSymbol =
     "vela_native_v1_read_computed_field";
 inline constexpr std::string_view kNativeReadSignalFieldSymbol = "vela_native_v1_read_signal_field";
+inline constexpr std::string_view kNativeTryReadSignalFieldSymbol =
+    "vela_native_v1_try_read_signal_field";
 inline constexpr std::string_view kNativeWriteSignalFieldSymbol =
     "vela_native_v1_write_signal_field";
+inline constexpr std::string_view kNativeWriteInlineDoubleSignalSymbol =
+    "vela_native_v1_write_inline_double_signal";
 inline constexpr std::string_view kNativeUpdateClosureSymbol = "vela_native_v1_update_closure";
+inline constexpr std::string_view kNativeUpdateBorrowedSymbol = "vela_native_v1_update_borrowed";
 inline constexpr std::string_view kNativePushRecordSymbol = "vela_native_v1_push_record";
 inline constexpr std::string_view kNativeNewCallableSymbol = "vela_native_v10_new_callable";
 inline constexpr std::string_view kNativeNewObjectSymbol = "vela_native_v10_new_object";

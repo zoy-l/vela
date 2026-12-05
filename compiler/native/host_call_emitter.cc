@@ -512,6 +512,28 @@ bool FunctionEmitter::CanInlineImportCall(const ir::Function& callee) const {
   return true;
 }
 
+llvm::CallInst* FunctionEmitter::EmitCheckedHostCall(llvm::Value* target,
+                                                     std::uint32_t function,
+                                                     std::span<llvm::Value* const> parameters,
+                                                     llvm::Value* output) {
+  std::vector<llvm::Value*> arguments{body_->getArg(0), builder_.getInt32(function)};
+  std::vector<llvm::Type*> types{builder_.getPtrTy(), builder_.getInt32Ty()};
+  for (auto* parameter : parameters) {
+    auto* value = parameter->getType()->isIntegerTy(1)
+                      ? builder_.CreateZExt(parameter, builder_.getInt8Ty())
+                      : parameter;
+    arguments.push_back(value);
+    types.push_back(value->getType());
+  }
+  arguments.push_back(output);
+  types.push_back(builder_.getPtrTy());
+  auto* signature = llvm::FunctionType::get(builder_.getInt8Ty(), types, false);
+  EmitHostBoundary(HostBorrow::Enter);
+  auto* called = builder_.CreateCall(signature, target, arguments);
+  EmitHostBoundary(HostBorrow::Exit);
+  return called;
+}
+
 llvm::BasicBlock* FunctionEmitter::EmitInlineImportCall(const ir::Instruction& instruction,
                                                         CallableTarget selected,
                                                         std::span<llvm::Value* const> arguments) {
@@ -525,17 +547,15 @@ llvm::BasicBlock* FunctionEmitter::EmitInlineImportCall(const ir::Instruction& i
   auto& context = module_.getContext();
   auto* entries = imports_.at(selected.function);
   auto* call_kind = builder_.CreateExtractValue(entries, 1);
-  auto* direct = llvm::BasicBlock::Create(context, "call.import.direct", body_);
-  auto* checked = llvm::BasicBlock::Create(context, "call.import.checked", body_);
+  auto* available = llvm::BasicBlock::Create(context, "call.import.available", body_);
+  auto* complete = llvm::BasicBlock::Create(context, "call.import.complete", body_);
   auto* done = llvm::BasicBlock::Create(context, "call.import.done", body_);
   // 调用者逻辑帧已经物化；嵌套调用返回时恢复深度，因此复用本次入口保存的值。
   auto* depth = builder_.CreateAdd(entry_depth_, builder_.getInt64(1));
-  auto* direct_kind = builder_.CreateICmpNE(
-      call_kind, builder_.getInt8(static_cast<std::uint8_t>(AotCallKind::Checked)));
   // 栈不足时进入同一个导入函数的完整入口，由它在宿主调用前扩栈。
-  builder_.CreateCondBr(builder_.CreateAnd(direct_kind, HasStackBudget(depth)), direct, checked,
+  builder_.CreateCondBr(HasStackBudget(depth), available, complete,
                         llvm::MDBuilder(context).createLikelyBranchWeights());
-  builder_.SetInsertPoint(direct);
+  builder_.SetInsertPoint(available);
   // 元数据由调用者初始化一次；位置必须逐次重置，因为宿主可修改当前指令位置。
   builder_.CreateStore(builder_.getInt32(selected.function),
                        ByteAddress(import_frame_, offsetof(NativeTraceFrame, position) +
@@ -545,13 +565,44 @@ llvm::BasicBlock* FunctionEmitter::EmitInlineImportCall(const ir::Instruction& i
       ByteAddress(import_frame_, offsetof(NativeTraceFrame, position) +
                                      offsetof(runtime::TracePosition, instruction)));
   EnterHostFrame();
+  auto* direct = llvm::BasicBlock::Create(context, "call.import.direct", body_);
+  auto* checked = llvm::BasicBlock::Create(context, "call.import.checked", body_);
+  builder_.CreateCondBr(
+      builder_.CreateICmpEQ(call_kind,
+                            builder_.getInt8(static_cast<std::uint8_t>(AotCallKind::Checked))),
+      checked, direct);
+  builder_.SetInsertPoint(checked);
+  const auto parameters = arguments.subspan(1, callee.parameter_count);
+  auto* called = EmitCheckedHostCall(builder_.CreateExtractValue(entries, 0), selected.function,
+                                     parameters, arguments.back());
+  auto* returned = llvm::BasicBlock::Create(context, "call.import.returned", body_);
+  auto* failed = llvm::BasicBlock::Create(context, "call.import.failed", body_);
+  builder_.CreateCondBr(
+      builder_.CreateICmpEQ(called, Status(builder_, ExecutionStatus::Returned)), returned, failed,
+      llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.SetInsertPoint(failed);
+  // 错误在借用的导入帧仍可见时物化；随后交回调用者处理 catch/finally 和原有根。
+  auto failure = module_.getOrInsertFunction(runtime::kNativeFailureSymbol, builder_.getInt8Ty(),
+                                             builder_.getPtrTy(), builder_.getInt8Ty());
+  auto* propagated = builder_.CreateCall(failure, {body_->getArg(0), called});
+  if (host_trace_active_ == nullptr) {
+    RestoreHostFrame();
+  }
+  Fail(propagated);
+  builder_.SetInsertPoint(returned);
+  if (host_trace_active_ == nullptr) {
+    RestoreHostFrame();
+  }
+  StoreCallResult(instruction.dst, callee.return_type, arguments.back());
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(direct);
   auto* result = EmitDirectHostCall(callee, entries, arguments.subspan(1, callee.parameter_count));
   if (host_trace_active_ == nullptr) {
     RestoreHostFrame();
   }
   Store(instruction.dst, result, callee.return_type);
   builder_.CreateBr(done);
-  builder_.SetInsertPoint(checked);
+  builder_.SetInsertPoint(complete);
   ReleaseBorrowedHostFrame();
   SetBorrowedCallerPosition();
   return done;
@@ -560,8 +611,6 @@ llvm::BasicBlock* FunctionEmitter::EmitInlineImportCall(const ir::Instruction& i
 void FunctionEmitter::EmitImport() {
   SetPosition();
   using AotCallKind = runtime::NativeFunction::AotCallKind;
-  auto* execution = body_->getArg(0);
-  auto* function = builder_.getInt32(static_cast<std::uint32_t>(function_index_));
   std::vector<llvm::Value*> parameters;
   for (std::size_t index = 0; index < source_.parameter_count; ++index) {
     const auto reg = static_cast<ir::RegisterId>(index);
@@ -605,21 +654,8 @@ void FunctionEmitter::EmitImport() {
     Finish(Status(builder_, ExecutionStatus::Returned));
     builder_.SetInsertPoint(checked);
   }
-  std::vector<llvm::Value*> arguments{execution, function};
-  std::vector<llvm::Type*> types{builder_.getPtrTy(), builder_.getInt32Ty()};
-  for (auto* parameter : parameters) {
-    auto* value = parameter->getType()->isIntegerTy(1)
-                      ? builder_.CreateZExt(parameter, builder_.getInt8Ty())
-                      : parameter;
-    arguments.push_back(value);
-    types.push_back(value->getType());
-  }
-  arguments.push_back(host_output);
-  types.push_back(builder_.getPtrTy());
-  auto* signature = llvm::FunctionType::get(builder_.getInt8Ty(), types, false);
-  EmitHostBoundary(HostBorrow::Enter);
-  auto* called = builder_.CreateCall(signature, target, arguments);
-  EmitHostBoundary(HostBorrow::Exit);
+  auto* called = EmitCheckedHostCall(target, static_cast<std::uint32_t>(function_index_),
+                                     parameters, host_output);
   CheckStatus(called);
   if (return_type.kind == Kind::Never) {
     Fail(Status(builder_, ExecutionStatus::InvalidEntry));

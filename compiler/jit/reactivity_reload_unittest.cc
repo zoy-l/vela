@@ -19,6 +19,7 @@
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "compiler/development/development_session.h"
+#include "compiler/frontend/diagnostic.h"
 #include "compiler/test_support/checkpoint_publication.h"
 #include "compiler/test_support/development_test_support.h"
 #include "runtime/async/future.h"
@@ -196,6 +197,48 @@ TEST_P(ReactiveReloadTest, RejectsReactiveQualificationPayloadAndContainerChange
     EXPECT_EQ(result.status, DevelopmentStatus::RequiresReload) << result.message;
     EXPECT_EQ(session().snapshot()->revision, 1U);
   }
+}
+
+TEST_P(ReactiveReloadTest, ModuleReactiveBindingsRetainTheirStateAndSubscriptionAcrossPublication) {
+  const std::string initial_total = "computed total: int = value + 1;";
+  const std::string revised_total = "computed total: int = value + 100;";
+  const std::string quota = "computed quota: int = 7;";
+  const std::string accessors = R"(
+let subscription: WatchSubscription? = null;
+let delivered = 0;
+export func start(): void {
+  subscription = Reactive.watch(() => total, (current, previous) => { delivered = current; });
+}
+export func advance(): void { Reactive.update(() => { value++; }); }
+export func notified(): int { return delivered; }
+)";
+  ASSERT_NO_FATAL_FAILURE(
+      test::ExpectAccepted(Update("signal value: int = 41;" + initial_total + quota + accessors)));
+  ASSERT_TRUE(session().Invoke("main.vela", "start"));
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(
+      Update("let padding = 0; signal value: int = 99;" + revised_total + quota + accessors)));
+  session().isolate().heap().Collect();
+  ASSERT_TRUE(session().Invoke("main.vela", "advance"));
+  EXPECT_EQ(session().isolate().scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  const auto delivered = session().Invoke("main.vela", "notified");
+  ASSERT_TRUE(delivered);
+  EXPECT_EQ(delivered->AsInteger(), 43);
+
+  const auto qualification = Update("let value: int = 41;" + revised_total + quota + accessors);
+  const auto signal_diagnostics = frontend::DiagnosticsText(qualification.diagnostics);
+  EXPECT_EQ(qualification.status, DevelopmentStatus::RequiresReload) << signal_diagnostics;
+  EXPECT_TRUE(signal_diagnostics.contains("value: global reactivity changed"));
+  const auto qualification_of_total =
+      Update("let padding = 0; signal value: int = 99; const total: int = 42;" + quota + accessors);
+  const auto computed_diagnostics = frontend::DiagnosticsText(qualification_of_total.diagnostics);
+  EXPECT_EQ(qualification_of_total.status, DevelopmentStatus::RequiresReload)
+      << computed_diagnostics;
+  EXPECT_TRUE(computed_diagnostics.contains("total: global reactivity changed"));
+  const auto payload =
+      Update("let padding = 0; signal value: int = 99; computed quota: double = 7.0;" +
+             revised_total + accessors);
+  EXPECT_EQ(payload.status, DevelopmentStatus::RequiresReload)
+      << payload.message << frontend::DiagnosticsText(payload.diagnostics);
 }
 
 TEST_P(ReactiveReloadTest, RejectsListArrayReplacement) {

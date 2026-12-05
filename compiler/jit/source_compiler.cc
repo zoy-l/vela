@@ -9,15 +9,21 @@
 #include "compiler/frontend/modules/source_loader.h"
 #include "compiler/frontend/modules/source_progress.h"
 #include "compiler/frontend/syntax/parser.h"
+#include "compiler/ir/lowerer.h"
 #include "compiler/ir/preparation.h"
 #include "compiler/jit/compiler.h"
+#include "compiler/native/native_roots.h"
 
 namespace vela::compiler::jit {
 
 SourceResult CompileParsed(Compiler& compiler,
                            frontend::ParseResult parsed,
                            const SourceOptions& options) {
-  auto prepared = ir::PrepareParsed(std::move(parsed), options.diagnostics);
+  const auto array_reductions = options.compilation.debugging == native::NativeDebugging::Safepoints
+                                    ? ir::ArrayReductionOptimization::Enabled
+                                    : ir::ArrayReductionOptimization::Disabled;
+  auto prepared = ir::PrepareParsed(std::move(parsed), options.diagnostics,
+                                    {.array_reductions = array_reductions});
   SourceResult result{.code = {}, .diagnostics = std::move(prepared.diagnostics)};
   if (frontend::HasErrors(result.diagnostics)) {
     return result;

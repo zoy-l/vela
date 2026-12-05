@@ -1,14 +1,20 @@
+#include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/Support/Casting.h>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 #include "base/callable.h"
@@ -18,11 +24,13 @@
 #include "base/opcode.h"
 #include "base/reactivity.h"
 #include "compiler/frontend/typing/semantic_model.h"
+#include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/closure_update_specializer.h"
 #include "compiler/native/compile_options.h"
+#include "compiler/native/escape_analysis.h"
 #include "compiler/native/function_emitter.h"
 #include "compiler/native/integer_loop_optimizer.h"
 #include "compiler/native/invariant_call_optimizer.h"
@@ -114,11 +122,18 @@ llvm::Value* FunctionEmitter::StructCallReceiver(const ir::Instruction& instruct
 
 FunctionEmitter::CallSelection FunctionEmitter::SelectCallEntry(CallableTarget target,
                                                                 std::size_t instruction) const {
-  const auto borrowed = !escape_.borrowed_calls.empty() && escape_.borrowed_calls[instruction]
-                            ? std::optional<std::size_t>{instruction}
-                            : std::nullopt;
-  if (borrowed) {
+  const BorrowedCall* borrowed = nullptr;
+  if (!escape_.borrowed_calls.empty()) {
+    const auto& call = escape_.borrowed_calls[instruction];
+    if (call) {
+      borrowed = &*call;
+    }
+  }
+  if (borrowed != nullptr) {
     // borrowed 入口接收标量字段地址记录；普通叶入口要求完整对象，二者不能互换。
+    if (borrowed->update_callback) {
+      return {CallEntry::Borrowed, borrowed};
+    }
     return {generated_[target.function].borrowed_leaf != nullptr ? CallEntry::BorrowedLeaf
                                                                  : CallEntry::Borrowed,
             borrowed};
@@ -126,17 +141,17 @@ FunctionEmitter::CallSelection FunctionEmitter::SelectCallEntry(CallableTarget t
   const auto callee = target.function;
   if (tier_ == NativeCodeTier::Optimized &&
       calls_.IsEntrySlotRequired({.caller = function_index_, .callee = callee})) {
-    return {CallEntry::Slot, std::nullopt};
+    return {CallEntry::Slot, nullptr};
   }
   // 优化编译将 leaf 同时挂到基线声明；恢复体仍须按基线 tier 选择完整入口。
   if (generated_[callee].leaf != nullptr &&
       (program_.native_mode == NativeProgramMode::Closed || tier_ == NativeCodeTier::Optimized)) {
-    return {CallEntry::Leaf, std::nullopt};
+    return {CallEntry::Leaf, nullptr};
   }
   if (HasRecovery() && generated_[callee].scalar_field_body != nullptr) {
-    return {CallEntry::ScalarField, std::nullopt};
+    return {CallEntry::ScalarField, nullptr};
   }
-  return {CallEntry::Body, std::nullopt};
+  return {CallEntry::Body, nullptr};
 }
 
 llvm::Value* FunctionEmitter::EmitScalarFieldCall(CallableTarget selected,
@@ -243,7 +258,7 @@ llvm::Value* FunctionEmitter::BoundCallReceiver(ir::RegisterId callable,
 
 std::vector<llvm::Value*> FunctionEmitter::CallArguments(const ir::Instruction& instruction,
                                                          CallableTarget selected,
-                                                         std::optional<std::size_t> borrowed,
+                                                         const BorrowedCall* borrowed,
                                                          const ir::StructReceiver* array_receiver) {
   const auto& callee = program_.functions.at(selected.function);
   std::vector<llvm::Value*> arguments{body_->getArg(0)};
@@ -251,8 +266,8 @@ std::vector<llvm::Value*> FunctionEmitter::CallArguments(const ir::Instruction& 
   const auto bound = selected.mode == CallableMode::BoundMethod;
   const auto implicit_receiver_count = static_cast<std::size_t>(closure || bound);
   for (std::size_t index = 0; index < callee.parameter_count; ++index) {
-    if (index == 0 && borrowed) {
-      arguments.push_back(records_.at(*borrowed));
+    if (index == 0 && borrowed != nullptr) {
+      arguments.push_back(records_.at(instruction_index_));
       continue;
     }
     if (bound && index == 0) {
@@ -285,7 +300,7 @@ std::vector<llvm::Value*> FunctionEmitter::CallArguments(const ir::Instruction& 
   if (!callee.native_symbol.empty()) {
     arguments.push_back(imports_.at(selected.function));
   }
-  if (borrowed) {
+  if (borrowed != nullptr) {
     // 调用者已发布自己的帧；借用入口沿用该深度快照，避免字段写入使深度读取失去循环不变性。
     arguments.push_back(builder_.CreateAdd(entry_depth_, builder_.getInt64(1)));
   }
@@ -405,8 +420,8 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
     arguments[1] = StructReceiverPlace(*array_receiver);
   }
   auto* called = builder_.CreateCall(target.body, arguments);
-  if (callee.struct_receiver || target.leaf_forwarding_position) {
-    // 保持观察路径独立，避免把栈登记或接收位置物化内联到可分块的循环。
+  if (borrowed || callee.struct_receiver || target.leaf_forwarding_position) {
+    // 保持观察路径独立，避免把栈登记、借用状态或接收位置物化内联到可分块的循环。
     called->addFnAttr(llvm::Attribute::NoInline);
     MarkGuardFailure(*called);
   }
@@ -420,7 +435,7 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
 void FunctionEmitter::EmitForwardedLeafCall(const ir::Instruction& instruction,
                                             CallableTarget selected) {
   const auto& callee = program_.functions[selected.function];
-  auto arguments = CallArguments(instruction, selected, std::nullopt);
+  auto arguments = CallArguments(instruction, selected, nullptr);
   auto* result = leaf_result_;
   arguments.back() = result;
   const LeafEntryLayout layout(callee.parameter_count);
@@ -439,6 +454,98 @@ void FunctionEmitter::EmitForwardedLeafCall(const ir::Instruction& instruction,
   Finish(status);
   builder_.SetInsertPoint(returned);
   StoreCallResult(instruction.dst, callee.return_type, result);
+}
+
+bool FunctionEmitter::CanInlineForwardedComputedRead(const ir::Instruction& instruction) const {
+  return roots_.bounded_polls && instruction.opcode == Opcode::Call &&
+         generated_[instruction.index].can_inline_forwarded_computed_read;
+}
+
+llvm::Value* FunctionEmitter::CheckedCallableIndex(llvm::Value* callable,
+                                                   llvm::BasicBlock* general) {
+  using runtime::NativeMemoryLayout;
+  auto* pointer = builder_.getPtrTy();
+  auto* environment =
+      LoadMemory(pointer, ByteAddress(callable, NativeMemoryLayout::kObjectNativePayload),
+                 MemoryRegion::HeapHeader);
+  auto* instance =
+      LoadMemory(pointer, ByteAddress(body_->getArg(0), NativeMemoryLayout::kExecutionInstance),
+                 MemoryRegion::Execution);
+  auto* state = LoadMemory(pointer, ByteAddress(instance, NativeMemoryLayout::kInstanceAnchor),
+                           MemoryRegion::Execution);
+  auto* inspect = llvm::BasicBlock::Create(module_.getContext(), "closure.inspect", body_);
+  builder_.CreateCondBr(builder_.CreateICmpEQ(environment, state), inspect, general,
+                        llvm::MDBuilder(module_.getContext()).createLikelyBranchWeights());
+  builder_.SetInsertPoint(inspect);
+  return LoadMemory(builder_.getInt32Ty(), ByteAddress(callable, NativeMemoryLayout::kObjectLength),
+                    MemoryRegion::HeapHeader);
+}
+
+void FunctionEmitter::EmitForwardedComputedRead(const ir::Instruction& instruction) {
+  using runtime::NativeMemoryLayout;
+  auto* pointer = builder_.getPtrTy();
+  auto* reader = Reference(instruction.lhs + 1);
+  auto& context = module_.getContext();
+  auto* inspect = llvm::BasicBlock::Create(context, "forward.read.inspect", body_);
+  auto* read = llvm::BasicBlock::Create(context, "forward.read.fixed", body_);
+  auto* ready = llvm::BasicBlock::Create(context, "forward.read.ready", body_);
+  auto* call = llvm::BasicBlock::Create(context, "forward.read.call", body_);
+  auto* done = llvm::BasicBlock::Create(context, "forward.read.done", body_);
+  builder_.CreateCondBr(builder_.CreateIsNotNull(reader), inspect, call);
+  builder_.SetInsertPoint(inspect);
+  auto* function = CheckedCallableIndex(reader, call);
+  auto* selected = builder_.CreateSwitch(function, call);
+  builder_.SetInsertPoint(read);
+  auto* slot = builder_.CreatePHI(builder_.getInt32Ty(), 0);
+  absl::flat_hash_map<std::uint32_t, llvm::BasicBlock*> slots;
+  for (std::size_t index = 0; index < generated_.size(); ++index) {
+    const auto fixed = generated_[index].computed_reader_slot;
+    if (!fixed) {
+      continue;
+    }
+    const auto [entry, inserted] = slots.try_emplace(*fixed, nullptr);
+    auto*& target = entry->second;
+    if (inserted) {
+      target = llvm::BasicBlock::Create(context, "forward.read.slot", body_);
+      builder_.SetInsertPoint(target);
+      builder_.CreateBr(read);
+      slot->addIncoming(builder_.getInt32(*fixed), target);
+    }
+    selected->addCase(builder_.getInt32(static_cast<std::uint32_t>(index)), target);
+  }
+  builder_.SetInsertPoint(read);
+  // 调用域和编号已绑定捕获字段的类型，封闭映像的字段载荷可直接定址。
+  auto* owner = LoadMemory(pointer, ByteAddress(reader, sizeof(runtime::HeapObject)),
+                           MemoryRegion::CallableCaptures);
+  auto* load = llvm::BasicBlock::Create(context, "closure.read.cell", body_);
+  builder_.CreateCondBr(builder_.CreateIsNotNull(owner), load, call);
+  builder_.SetInsertPoint(load);
+  auto* fields = ByteAddress(owner, NativeMemoryLayout::kInlineObjectFields);
+  auto* cell = LoadMemory(pointer, builder_.CreateInBoundsGEP(pointer, fields, slot),
+                          MemoryRegion::FieldPayloads);
+  auto entry = module_.getOrInsertFunction(runtime::kNativeTryReadOrderedDoubleSymbol,
+                                           builder_.getInt8Ty(), pointer, pointer, pointer);
+  auto* hit = builder_.CreateCall(entry, {body_->getArg(0), cell, result_});
+  builder_.CreateCondBr(builder_.CreateICmpNE(hit, builder_.getInt8(0)), ready, call,
+                        llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.SetInsertPoint(ready);
+  StoreCallResult(instruction.dst, source_.value_types[instruction.dst], result_);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(call);
+  // 请求观察、冷缓存和任意 reader 进入真实 mapper，保留两层脚本帧及错误位置。
+  if (!IsBoundaryPollRequired(instruction_index_)) {
+    Poll();
+  }
+  PrepareObservableCall();
+  EmitCall(instruction, {.function = instruction.index});
+  const auto next = instruction_index_ + 1;
+  if (!IsBoundaryPollRequired(next)) {
+    const auto previous = std::exchange(instruction_index_, next);
+    Poll();
+    instruction_index_ = previous;
+  }
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
 }
 
 void FunctionEmitter::EmitNamedBaselineCall(const ir::Instruction& instruction,
@@ -505,6 +612,125 @@ llvm::CallInst* FunctionEmitter::CreateDirectCall(const ir::Instruction& instruc
   return call;
 }
 
+std::span<const CallableTarget> FunctionEmitter::ClosedNullaryTargets(
+    const ir::Instruction& instruction) const {
+  if (!IsClosedLinkedProgram(program_.native_mode, placement_) || !roots_.bounded_polls ||
+      instruction.opcode != Opcode::CallIndirect ||
+      !ir::IsNullaryFunctionCall(source_, instruction) ||
+      !IsScalar(source_.value_types[instruction.dst])) {
+    return {};
+  }
+  const auto instruction_index =
+      static_cast<std::size_t>(&instruction - source_.instructions.data());
+  const auto [entry, inserted] = closed_nullary_targets_.try_emplace(instruction_index);
+  auto& targets = entry->second;
+  if (!inserted) {
+    return targets;
+  }
+  absl::flat_hash_set<std::uint32_t> selected;
+  for (const auto& type : program_.classes) {
+    const auto target = type.callable;
+    if (!target || target->mode != CallableMode::Closure) {
+      continue;
+    }
+    const auto index = target->function;
+    const auto& callee = program_.functions[index];
+    if (callee.parameter_count != 1 || callee.is_async || !callee.native_symbol.empty() ||
+        generated_[index].body == nullptr ||
+        !frontend::IsSameType(callee.return_type, source_.value_types[instruction.dst]) ||
+        !selected.insert(index).second) {
+      continue;
+    }
+    targets.push_back(*target);
+  }
+  return targets;
+}
+
+void FunctionEmitter::EmitClosedNullaryCall(const ir::Instruction& instruction,
+                                            std::span<const CallableTarget> targets) {
+  auto& context = module_.getContext();
+  auto* fallback = llvm::BasicBlock::Create(context, "closure.general", body_);
+  auto* done = llvm::BasicBlock::Create(context, "closure.done", body_);
+  auto* callable = CheckedReference(instruction.rhs);
+  // 只有当前实例内、编号明确的闭包使用 typed 入口；跨实例与其他 callable 仍走域验证。
+  auto* function = CheckedCallableIndex(callable, fallback);
+  constexpr auto kMaximumTypedClosureTargets = kMaximumInlineInstructions / 8;
+  if (targets.size() > kMaximumTypedClosureTargets) {
+    // 大型候选集共用 typed 体入口，不复制每个候选的热/冷分支，也不往返擦除结果标签。
+    // 实例守卫保证函数编号属于本表；空槽仍使用原通用调用契约。
+    auto* pointer = builder_.getPtrTy();
+    std::vector<llvm::Constant*> entries(program_.functions.size(),
+                                       llvm::ConstantPointerNull::get(pointer));
+    for (const auto target : targets) {
+      entries[target.function] = generated_[target.function].body;
+    }
+    auto* table_type = llvm::ArrayType::get(pointer, entries.size());
+    auto* table = new llvm::GlobalVariable(
+        module_, table_type, true, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantArray::get(table_type, entries), "closure.typed.entries");
+    table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    auto* slot = builder_.CreateInBoundsGEP(
+        table_type, table, {builder_.getInt64(0), builder_.CreateZExt(function, builder_.getInt64Ty())});
+    auto* entry = builder_.CreateLoad(pointer, slot);
+    auto* ready = llvm::BasicBlock::Create(context, "closure.typed", body_);
+    builder_.CreateCondBr(builder_.CreateIsNotNull(entry), ready, fallback);
+    builder_.SetInsertPoint(ready);
+    PrepareObservableCall();
+    auto* signature = generated_[targets.front().function].body->getFunctionType();
+    CheckStatus(builder_.CreateCall(signature, entry, {body_->getArg(0), callable, result_}));
+    StoreCallResult(instruction.dst, source_.value_types[instruction.dst], result_);
+    builder_.CreateBr(done);
+  } else {
+    auto* selected = builder_.CreateSwitch(function, fallback, static_cast<unsigned>(targets.size()));
+    for (const auto target : targets) {
+      auto* branch = llvm::BasicBlock::Create(context, "closure.typed", body_);
+      selected->addCase(builder_.getInt32(target.function), branch);
+      builder_.SetInsertPoint(branch);
+      if (!IsLeafCall(target, instruction_index_)) {
+        PrepareObservableCall();
+      }
+      EmitCall(instruction, target);
+      builder_.CreateBr(done);
+    }
+  }
+  builder_.SetInsertPoint(fallback);
+  PrepareObservableCall();
+  auto helper = module_.getOrInsertFunction(runtime::kNativeCallNullarySymbol, builder_.getInt8Ty(),
+                                            builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
+  CompleteCall(builder_.CreateCall(helper, {body_->getArg(0), callable, result_}), instruction.dst);
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+}
+
+llvm::Value* FunctionEmitter::EmitBodyCall(const ir::Instruction& instruction,
+                                           CallableTarget selected,
+                                           const CallSelection& selection,
+                                           std::span<llvm::Value* const> arguments) {
+  const auto& target = generated_[selected.function];
+  if (selection.borrowed != nullptr) {
+    const auto& update = selection.borrowed->update_callback;
+    if (update) {
+      // 包装与回调均保留独立逻辑帧；临时 callable 身份由字段地址表替代。
+      std::vector<llvm::Type*> parameters;
+      parameters.reserve(arguments.size());
+      for (auto* argument : arguments) {
+        parameters.push_back(argument->getType());
+      }
+      auto* type = llvm::FunctionType::get(builder_.getInt8Ty(), parameters, false);
+      const auto name = target.body->getName().str() + ".borrowed.update." + std::to_string(*update);
+      auto* body = llvm::cast<llvm::Function>(module_.getOrInsertFunction(name, type).getCallee());
+      body->setMetadata(
+          kBorrowedUpdateTargetMetadata,
+          llvm::MDNode::get(module_.getContext(),
+                            {llvm::ConstantAsMetadata::get(builder_.getInt32(selected.function)),
+                             llvm::ConstantAsMetadata::get(builder_.getInt32(*update)),}));
+      return builder_.CreateCall(body, arguments);
+    }
+  }
+  auto* body = selection.entry == CallEntry::Borrowed ? target.borrowed : target.body;
+  return CreateDirectCall(instruction, *body, arguments);
+}
+
 void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarget selected) {
   if (kind_ == NativeEntryKind::HostLeaf) {
     EmitHostLeafCall(instruction, selected);
@@ -518,7 +744,7 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   const auto& target = generated_[selected.function];
   if (kind_ == NativeEntryKind::Leaf && target.budgeted_recursion &&
       selected.function == function_index_) {
-    auto arguments = CallArguments(instruction, selected, std::nullopt);
+    auto arguments = CallArguments(instruction, selected, nullptr);
     const LeafEntryLayout layout(source_.parameter_count);
     auto* budget = body_->getArg(layout.budget);
     arguments.insert(arguments.begin() + layout.depth, entry_depth_);
@@ -568,10 +794,9 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   } else if (call_entry == CallEntry::ScalarField) {
     status = EmitScalarFieldCall(selected, arguments);
   } else {
-    auto* body = call_entry == CallEntry::Borrowed ? target.borrowed : target.body;
-    status = CreateDirectCall(instruction, *body, arguments);
+    status = EmitBodyCall(instruction, selected, selection, arguments);
   }
-  if (selection.borrowed && !leaf_call) {
+  if (selection.borrowed != nullptr && !leaf_call) {
     // 被调用方可能在抛错前修改引用字段；错误封套分配前刷新调用者根。
     // 有界借用叶只写标量，调用前保存的引用根在完整片段内仍然有效。
     StoreRoots(instruction_index_);

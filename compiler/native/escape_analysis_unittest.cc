@@ -13,6 +13,7 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/borrow_analysis.h"
+#include "compiler/native/field_access.h"
 #include "compiler/native/native_roots.h"
 #include "compiler/test_support/preparation_test_support.h"
 
@@ -31,7 +32,8 @@ std::expected<EscapePlan, std::string> Analyze(std::string_view source) {
   if (!program.Succeeded()) {
     return std::unexpected(frontend::DiagnosticsText(program.diagnostics));
   }
-  auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "sum"));
+  auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "sum"),
+                          FindFieldTargets(program.program));
   // 测试辅助结果离开局部 Program，显式转移为拥有函数的计划。
   static_cast<void>(plan.function.Rewrite());
   return plan;
@@ -49,7 +51,8 @@ export func sum(x: int, choose: bool): int {
 }
 )");
   ASSERT_TRUE(program.Succeeded()) << program.diagnostics.front().message;
-  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "sum"));
+  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "sum"),
+                                FindFieldTargets(program.program));
   ASSERT_EQ(plan.allocations.size(), 1U);
   EXPECT_TRUE(plan.allocations.front().can_scalar_replace);
   for (const auto& instruction : plan.function.get().instructions) {
@@ -143,7 +146,8 @@ export func size(text: string): int {
 }
 )");
   ASSERT_TRUE(program.Succeeded()) << program.diagnostics.front().message;
-  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "size"));
+  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "size"),
+                                FindFieldTargets(program.program));
   ASSERT_EQ(plan.allocations.size(), 1U);
   const auto& allocation = plan.allocations.front();
   ASSERT_TRUE(allocation.can_scalar_replace);
@@ -172,8 +176,11 @@ export func create(): Point { return Point(x: 42); }
 export func read(): int { return Custom(value: 42).x; }
 )");
   ASSERT_TRUE(program.Succeeded()) << program.diagnostics.front().message;
-  const auto published = PlanEscapes(program.program, FunctionIndex(program.program, "create"));
-  const auto constructed = PlanEscapes(program.program, FunctionIndex(program.program, "read"));
+  const auto fields = FindFieldTargets(program.program);
+  const auto published =
+      PlanEscapes(program.program, FunctionIndex(program.program, "create"), fields);
+  const auto constructed =
+      PlanEscapes(program.program, FunctionIndex(program.program, "read"), fields);
   ASSERT_EQ(published.allocations.size(), 1U);
   ASSERT_EQ(constructed.allocations.size(), 1U);
   EXPECT_TRUE(published.allocations.front().can_scalar_replace);
@@ -210,7 +217,8 @@ export func read(publishNow: bool): int {
 }
 )");
   ASSERT_TRUE(program.Succeeded()) << program.diagnostics.front().message;
-  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "read"));
+  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "read"),
+                                FindFieldTargets(program.program));
   ASSERT_EQ(plan.allocations.size(), 1U);
   EXPECT_TRUE(plan.allocations.front().materialized);
   const auto compiled = aot::Compile(program.program, {.exports = {"read"}, .preserve_ir = true});
@@ -232,7 +240,8 @@ export func create(): Link {
 }
 )");
   ASSERT_TRUE(program.Succeeded()) << program.diagnostics.front().message;
-  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "create"));
+  const auto plan = PlanEscapes(program.program, FunctionIndex(program.program, "create"),
+                                FindFieldTargets(program.program));
   ASSERT_EQ(plan.allocations.size(), 2U);
   for (const auto& allocation : plan.allocations) {
     EXPECT_TRUE(allocation.can_scalar_replace);
@@ -343,6 +352,49 @@ export func sum(values: int[], target: int): int {
   EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v10_new_callable"), std::string::npos);
 }
 
+TEST(EscapeAnalysisTest, BorrowedCallbacksAcceptManagedFunctionArgumentsWithoutMaterializing) {
+  const auto prepared = Prepare(R"(
+export func sum(readers: (() => int)[]): int {
+  return readers.map(reader => reader()).reduce((total, value) => total + value, 0);
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto compiled = aot::Compile(prepared.program, {.exports = {"sum"}, .preserve_ir = true});
+  ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+  const auto& metrics = compiled->function_metrics[FunctionIndex(compiled->program, "sum")];
+  EXPECT_EQ(metrics.eliminated_allocations, 2U);
+  EXPECT_EQ(metrics.stack_records, 2U);
+  EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v10_new_callable"), std::string::npos);
+}
+
+TEST(EscapeAnalysisTest, BorrowedReferenceArgumentsMaterializeVirtualAliasesBeforeTheCall) {
+  const auto prepared = Prepare(R"(
+export class Box { value: int; }
+func add(box: Box, other: Box): int { return box.value + other.value; }
+export func externalArgument(other: Box): int {
+  const box = Box(value: 20);
+  return add(box, other);
+}
+export func aliasArgument(): int {
+  const box = Box(value: 21);
+  return add(box, box);
+}
+export func privateArgument(): int {
+  return add(Box(value: 20), Box(value: 22));
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto compiled = aot::Compile(
+      prepared.program,
+      {.exports = {"externalArgument", "aliasArgument", "privateArgument"}, .preserve_ir = true});
+  ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+  const auto& program = compiled->program;
+  const auto& metrics = compiled->function_metrics;
+  EXPECT_EQ(metrics[FunctionIndex(program, "externalArgument")].stack_records, 1U);
+  EXPECT_EQ(metrics[FunctionIndex(program, "aliasArgument")].stack_records, 0U);
+  EXPECT_EQ(metrics[FunctionIndex(program, "privateArgument")].stack_records, 0U);
+}
+
 TEST(EscapeAnalysisTest, PublishedClosuresMaterializeTheirEnvironmentAndProgramOwnership) {
   const auto prepared = Prepare(R"(
 export func create(initial: int): (int) => int {
@@ -396,6 +448,28 @@ TEST(EscapeAnalysisTest, OverBudgetRecordsSelectHeapCallsBeforeBodyEmission) {
   const auto& metrics = compiled->function_metrics.at(FunctionIndex(compiled->program, "run"));
   EXPECT_EQ(metrics.stack_records, 0U);
   EXPECT_EQ(metrics.sunk_allocations, 1U);
+}
+
+TEST(EscapeAnalysisTest, SynchronousUpdatesBorrowPrivateClosuresAndMutableCaptures) {
+  const auto prepared = Prepare(R"(
+export func sum(value: int): int {
+  let total = 0;
+  Reactive.update(() => { total += value; });
+  return total;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto compiled = aot::Compile(prepared.program, {.exports = {"sum"}, .preserve_ir = true});
+  ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+  const auto& metrics = compiled->function_metrics[FunctionIndex(compiled->program, "sum")];
+  EXPECT_GE(metrics.eliminated_allocations, 2U);
+  EXPECT_EQ(metrics.stack_records, 1U);
+  EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v10_new_object"), std::string::npos);
+  EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v10_new_callable"), std::string::npos);
+#ifdef NDEBUG
+  // Release 运行时资源允许 helper 内联，Debug 资源保留 optnone 属性。
+  EXPECT_EQ(compiled->llvm_ir.find("@vela_native_v1_update_borrowed"), std::string::npos);
+#endif
 }
 
 }  // namespace
