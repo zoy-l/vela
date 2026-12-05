@@ -88,7 +88,7 @@ static Task<true> EventTask([[maybe_unused]] Scheduler<true>* scheduler, Event<t
 static Task<true> DelayedTask(Scheduler<true>* scheduler,
                               std::vector<std::int64_t>* trace,
                               std::int64_t identity) {
-  co_await Scheduler<true>::Delay{.scheduler = scheduler, .duration = {}};
+  co_await Scheduler<true>::Delay{.scheduler = scheduler, .duration = {}, .cancellation = {}};
   trace->push_back(identity);
   co_return identity;
 }

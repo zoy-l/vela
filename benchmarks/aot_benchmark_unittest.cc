@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -89,9 +90,10 @@ void VerifyBodyResults(runtime::NativeInstance& instance) {
       std::pair{AotKernel::ClassBodyMethods, CppClassBodyMethods},
   };
   runtime::NativeExecution execution(instance);
+  const std::span cases(kAotBenchmarkCases);
   for (const auto& [kernel, cpp] : kReferences) {
-    const auto problem = std::ranges::find(kAotBenchmarkCases, kernel, &AotBenchmarkCase::kernel);
-    ASSERT_NE(problem, kAotBenchmarkCases.end());
+    const auto problem = std::ranges::find(cases, kernel, &AotBenchmarkCase::kernel);
+    ASSERT_NE(problem, cases.end());
     SCOPED_TRACE(problem->name);
     EXPECT_EQ(problem->size, kAotWorkloadSize);
     const auto expected = cpp(problem->size);

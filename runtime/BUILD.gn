@@ -21,7 +21,7 @@ generated_file("native_build_identity") {
     "#include <string_view>",
     "namespace vela::runtime {",
     "inline constexpr std::string_view kNativeBuildIdentity = \"$vela_build_identity/$vela_build_config\";",
-    "inline constexpr std::string_view kNativeTargetIdentity = \"$vela_llvm_target\";",
+    "inline constexpr std::string_view kNativeTargetIdentity = \"$vela_native_target\";",
     "}",
     "",
   ]

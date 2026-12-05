@@ -197,7 +197,6 @@ def configure(variant: str, *, cc_wrapper: str = "sccache") -> Path:
     args.update(clang_link_configuration())
     if platform.system() == "Darwin":
         args["vela_sysroot"] = tools["sysroot"].as_posix()
-        args["vela_macos_deployment_target"] = MACOS_DEPLOYMENT_TARGET
     encoded_args = " ".join(
         f"{key}={gn_value(value)}" for key, value in args.items()
     )

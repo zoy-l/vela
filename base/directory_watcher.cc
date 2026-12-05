@@ -136,7 +136,6 @@ void DirectoryWatcher::Record(std::vector<FileChange>& changes) {
   if (changes_.invalidated || changes.empty()) {
     return;
   }
-  constexpr std::size_t kMaximumPendingEvents = 4096;
   const auto notify = changes_.paths.empty();
   if (changes.size() > kMaximumPendingEvents - changes_.paths.size()) {
     changes_.paths.clear();

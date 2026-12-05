@@ -9,8 +9,8 @@ declare_args() {
   vela_linker = ""
   vela_strip = ""
   vela_sysroot = ""
-  vela_macos_deployment_target = ""
   vela_python = ""
+  vela_native_target = ""
   vela_llvm_root = ""
   vela_llvm_rtti = ""
   vela_llvm_libraries = []
@@ -19,7 +19,6 @@ declare_args() {
   vela_llvm_loader_system_libraries = []
   vela_llvm_system_libraries = []
   vela_llvm_jit_system_libraries = []
-  vela_llvm_target = ""
   vela_llvm_tooling_libraries = []
   vela_llvm_tooling_system_libraries = []
   vela_clang_root = ""
@@ -34,5 +33,4 @@ assert(vela_cc != "" && vela_cxx != "" && vela_archiver != "" &&
        "vl config must provide the host tool paths")
 assert(target_os != "mac" || vela_sysroot != "",
        "vl config must provide the Xcode SDK")
-assert(target_os != "mac" || vela_macos_deployment_target != "",
-       "vl config must provide the macOS deployment target")
+assert(vela_native_target != "", "vl config must provide the native target triple")

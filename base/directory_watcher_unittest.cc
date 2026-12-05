@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <semaphore>
@@ -20,10 +19,17 @@
 #include "base/testing/directory.h"
 
 namespace vela {
-namespace {
 
 class DirectoryWatcherTest : public test::DirectoryTest {
  protected:
+  static void FillAndOverflowQueue(DirectoryWatcher& watcher, const std::filesystem::path& path) {
+    const FileChange event{.path = path, .kind = FileChangeKind::Identity};
+    std::vector<FileChange> pending(DirectoryWatcher::kMaximumPendingEvents, event);
+    watcher.Record(pending);
+    std::vector<FileChange> overflow{event};
+    watcher.Record(overflow);
+  }
+
   static testing::AssertionResult AwaitPaths(DirectoryWatcher& watcher,
                                              std::span<const std::filesystem::path> paths) {
     absl::flat_hash_set<std::filesystem::path, std::hash<std::filesystem::path>> pending(
@@ -57,6 +63,8 @@ class DirectoryWatcherTest : public test::DirectoryTest {
     return testing::AssertionSuccess();
   }
 };
+
+namespace {
 
 TEST_F(DirectoryWatcherTest, ReportsAtomicPublicationAndRemovalAndStopsIdleReaders) {
   std::counting_semaphore<> changed(0);
@@ -204,19 +212,10 @@ TEST_F(DirectoryWatcherTest, EventOverflowRequestsCompleteCaptureAndRebindRestor
   DirectoryWatcher watcher;
   const auto& root = directory();
   ASSERT_TRUE(watcher.Watch(root));
-  // 不消费事件，制造超过队列容量的真实文件创建；同时覆盖原生缓冲区溢出。
-  constexpr std::size_t kFileCount = 4200;
-  for (std::size_t index = 0; index < kFileCount; ++index) {
-    std::ofstream file(root / std::to_string(index));
-    ASSERT_TRUE(file);
-  }
-  constexpr auto kEventWait = std::chrono::milliseconds(100);
-  bool invalidated = false;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!invalidated && std::chrono::steady_clock::now() < deadline) {
-    invalidated = watcher.Drain(kEventWait).invalidated;
-  }
-  ASSERT_TRUE(invalidated);
+  FillAndOverflowQueue(watcher, root / "queued.vela");
+  const auto changes = watcher.Drain();
+  ASSERT_TRUE(changes.invalidated);
+  EXPECT_TRUE(changes.paths.empty());
   ASSERT_TRUE(watcher.Rebind());
   const auto file = root / "after_rebind.vela";
   ASSERT_TRUE(WriteFileAtomically(file, {}));

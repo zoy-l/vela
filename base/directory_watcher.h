@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -72,9 +73,11 @@ class DirectoryWatcher final {
   [[nodiscard]] FileChanges Drain(std::chrono::milliseconds timeout = {});
 
  private:
+  friend class DirectoryWatcherTest;
 #ifdef __APPLE__
   friend struct internal::MacDirectoryWatch;
 #endif
+  static constexpr std::size_t kMaximumPendingEvents = 4096;
   struct Subscription final {
     std::uint64_t subscription_id;
     DirectoryWatchScope scope;

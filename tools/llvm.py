@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 
 from tools.config import (
-    BUILD_TOOLS_ROOT, ROOT, executable_name, host_platform, llvm_tools,
+    BUILD_TOOLS_ROOT, MACOS_DEPLOYMENT_TARGET, ROOT, executable_name, host_platform, llvm_tools,
 )
 
 
@@ -213,9 +213,11 @@ def link_configuration() -> dict[str, str | list[str]]:
         "bitreader", "bitstreamreader", "option", "plugins", "profiledata", "targetparser",
         "binaryformat", "mc", "mcparser", "object", "windowsdriver", "frontendhlsl",
         "frontendopenmp", "core", "demangle", "support"))
+    native_target = (f"arm64-apple-macosx{MACOS_DEPLOYMENT_TARGET}.0" if sys.platform == "darwin"
+                     else query("--host-target")[0])
     return {"vela_llvm_root": directory.as_posix(),
             "vela_llvm_rtti": query("--has-rtti")[0],
-            "vela_llvm_target": query("--host-target")[0],
+            "vela_native_target": native_target,
             "vela_llvm_libraries": libraries,
             "vela_llvm_jit_libraries": jit_libraries,
             "vela_llvm_loader_libraries": loader_libraries,

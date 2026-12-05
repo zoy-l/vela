@@ -5,6 +5,10 @@
 #include <cstring>
 #include <utility>
 
+#ifdef __APPLE__
+#include <strings.h>
+#endif
+
 #include <llvm/ADT/StringRef.h>
 #include <llvm/ExecutionEngine/JITSymbol.h>
 #include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
@@ -48,6 +52,9 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind("memset", &std::memset);
   bind("memcpy", &std::memcpy);
   bind("memmove", &std::memmove);
+#ifdef __APPLE__
+  bind("bzero", &::bzero);
+#endif
   using UnaryMath = double (*)(double);
   using BinaryMath = double (*)(double, double);
   constexpr BinaryMath kAtan2 = std::atan2;
