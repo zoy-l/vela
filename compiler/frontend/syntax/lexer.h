@@ -24,6 +24,8 @@ struct LexResult final {
   std::vector<Token> tokens;
   Diagnostics diagnostics;
   std::vector<SourceComment> comments;
+  // 到达 EOF 时仍处于三引号内，含尚未结束的插值。
+  bool has_open_multiline_string = false;
 };
 
 class Lexer final {
@@ -72,6 +74,7 @@ class Lexer final {
 
   std::string_view source_;
   std::size_t current_ = 0;
+  std::size_t open_multiline_strings_ = 0;
   SourceLocation location_;
   SourceLocation token_location_;
   std::vector<Token> tokens_;

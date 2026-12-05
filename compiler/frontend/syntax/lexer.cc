@@ -78,6 +78,10 @@ bool IsDigit(char character) {
   return std::isdigit(value) != 0;
 }
 
+bool IsLineBreak(char character) {
+  return character == '\n' || character == '\r';
+}
+
 std::optional<std::uint32_t> HexDigit(char character) {
   if (character >= '0' && character <= '9') {
     return static_cast<std::uint32_t>(character - '0');
@@ -148,6 +152,7 @@ LexResult Lexer::Tokenize() {
       .tokens = std::move(tokens_),
       .diagnostics = std::move(diagnostics_),
       .comments = std::move(comments_),
+      .has_open_multiline_string = open_multiline_strings_ != 0,
   };
 }
 
@@ -474,28 +479,41 @@ void Lexer::ScanString(char quote) {
   const auto opening = token_location_;
   auto segment_location = opening;
   auto segment_start = current_ - 1;
+  const bool multiline = Peek() == quote && PeekNext() == quote;
+  const auto delimiter = multiline ? StringDelimiter::Triple : StringDelimiter::Single;
+  const auto delimiter_length = static_cast<std::size_t>(delimiter);
+  const auto spelling = source_.substr(segment_start, delimiter_length);
+  if (multiline) {
+    Advance();
+    Advance();
+    ++open_multiline_strings_;
+  }
   std::string value;
   bool interpolated = false;
   while (!IsAtEnd()) {
-    if (Peek() == quote) {
-      Advance();
+    const auto character = Peek();
+    if (character == quote && source_.substr(current_).starts_with(spelling)) {
+      current_ += delimiter_length;
+      location_.column += static_cast<std::uint32_t>(delimiter_length);
+      open_multiline_strings_ -= static_cast<std::size_t>(multiline);
       tokens_.push_back({
           .lexeme = std::move(value),
           .offset = segment_start,
           .length = current_ - segment_start,
           .location = segment_location,
           .kind = interpolated ? TokenKind::StringTail : TokenKind::StringLiteral,
+          .string_delimiter = delimiter,
       });
       return;
     }
-    if (Peek() == '\n' || Peek() == '\r') {
+    if (!multiline && IsLineBreak(character)) {
       AddDiagnostic(location_, "string literal cannot contain a raw newline");
       break;
     }
-    if (Peek() == '\\') {
+    if (character == '\\') {
       Advance();
       ScanEscape(value);
-    } else if (Peek() == '$' && PeekNext() == '{') {
+    } else if (character == '$' && PeekNext() == '{') {
       Advance();
       Advance();
       tokens_.push_back({
@@ -504,6 +522,7 @@ void Lexer::ScanString(char quote) {
           .length = current_ - segment_start,
           .location = segment_location,
           .kind = interpolated ? TokenKind::StringMiddle : TokenKind::StringHead,
+          .string_delimiter = delimiter,
       });
       interpolated = true;
       value.clear();
@@ -516,15 +535,25 @@ void Lexer::ScanString(char quote) {
       ScanStringRun(value, quote);
     }
   }
-  AddDiagnostic(opening, "unterminated string literal");
+  AddDiagnostic(
+      opening, multiline ? "unterminated multiline string literal" : "unterminated string literal");
 }
 
 void Lexer::ScanStringRun(std::string& value, char quote) {
+  const auto first = Peek();
+  if (IsLineBreak(first)) {
+    if (first == '\r' && PeekNext() == '\n') {
+      Advance();
+    }
+    value.push_back(Advance());
+    return;
+  }
   const auto start = current_;
   const auto start_location = location_;
+  Advance();
   while (!IsAtEnd()) {
     const char character = Peek();
-    if (character == quote || character == '\\' || character == '\n' || character == '\r' ||
+    if (character == quote || character == '\\' || IsLineBreak(character) ||
         (character == '$' && PeekNext() == '{')) {
       break;
     }
@@ -662,7 +691,7 @@ void Lexer::ScanUnicodeEscape(std::string& value, SourceLocation escape_location
 
 void Lexer::AddToken(TokenKind kind, std::size_t start) {
   const auto length = current_ - start;
-  const bool stores_text = IsMemberName(kind) || IsStringToken(kind) || kind == TokenKind::Void ||
+  const bool stores_text = IsMemberName(kind) || kind == TokenKind::Void ||
                            kind == TokenKind::Print || kind == TokenKind::Super ||
                            kind == TokenKind::IntegerLiteral || kind == TokenKind::DoubleLiteral;
   tokens_.push_back({

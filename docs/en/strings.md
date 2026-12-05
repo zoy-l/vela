@@ -24,15 +24,35 @@ see [P1 Unicode contracts](core_language.md#unicode-code-points-and-graphemes).
 
 ## Literals, escapes, and interpolation
 
-Single- and double-quoted literals have the same `string` type and interpolation
-rules. The formatter defaults to single quotes. Both styles support `\"`, `\'`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`,
-`\v`, `\0`, and `\$`. `\xHH` encodes the scalar U+00HH as UTF-8 (it does not
+Literals delimited by `'`, `"`, `'''`, or `"""` produce the same `string` type
+and support `${...}` interpolation and escapes. Use matching triple quotes for
+text that spans source lines.
+
+```vela
+const name = 'Vela';
+const message = '''
+  Hello, ${name}!
+  Ready.
+''';
+// message equals '\n  Hello, Vela!\n  Ready.\n'.
+```
+
+Triple-quoted strings keep indentation, blank lines, and the line breaks next
+to the delimiters. Source LF and CRLF both produce `\n`. A standalone carriage
+return in the source is preserved. One or two consecutive matching quote
+characters can appear inside the content. Escape a quote to include a sequence
+that would otherwise close the literal.
+
+All four forms support `\"`, `\'`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, `\v`, `\0`,
+and `\$`. `\xHH` encodes the scalar U+00HH as UTF-8 (it does not
 inject a possibly invalid raw byte). Unicode escapes use `\uXXXX` or `\u{H...}` with
 one to six hexadecimal digits in braces. A fixed-width high surrogate must be
 followed immediately by a fixed-width low-surrogate escape; together they
 encode one scalar value. Lone surrogates, surrogate values in braces, values
-above U+10FFFF, missing digits, unknown escapes, invalid source UTF-8, raw
-newlines, and unfinished strings/interpolations produce compilation diagnostics.
+above U+10FFFF, missing digits, unknown escapes, invalid source UTF-8, and
+unfinished strings or interpolations produce compilation diagnostics. An
+unescaped source line break in the text of a single- or double-quoted literal
+also produces a diagnostic.
 
 ```typescript
 const name = 'Vela';

@@ -358,6 +358,8 @@
     },
     "strings": {
       "patterns": [
+        { "name": "string.quoted.single.multiline.vela", "begin": "'''", "end": "'''", "patterns": [{ "include": "#string-content" }] },
+        { "name": "string.quoted.double.multiline.vela", "begin": "\"\"\"", "end": "\"\"\"", "patterns": [{ "include": "#string-content" }] },
         { "name": "string.quoted.single.vela", "begin": "'", "end": "'", "patterns": [{ "include": "#string-content" }] },
         { "name": "string.quoted.double.vela", "begin": "\"", "end": "\"", "patterns": [{ "include": "#string-content" }] }
       ]

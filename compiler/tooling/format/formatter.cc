@@ -19,10 +19,12 @@ namespace vela::tooling {
 namespace {
 
 using frontend::IsDeclarationStart;
+using frontend::StringDelimiter;
 using frontend::TokenKind;
 using frontend::TokenRole;
 
 enum class ItemKind : std::uint8_t { Syntax, LineComment, BlockComment };
+enum class SpellingContext : std::uint8_t { Syntax, String, Comment };
 
 struct FormatItem final {
   TokenKind kind = TokenKind::EndOfFile;
@@ -37,7 +39,21 @@ struct FormatItem final {
   }
 };
 
-void AppendStringRun(std::string& output, std::string_view text) {
+void AppendWithLf(std::string& output,
+                  std::string_view text,
+                  SpellingContext context = SpellingContext::Syntax) {
+  for (auto position = text.find('\r'); position != std::string_view::npos;
+       position = text.find('\r')) {
+    output.append(text.substr(0, position));
+    text.remove_prefix(position + 1);
+    if (!text.starts_with('\n') && context != SpellingContext::Comment) {
+      output.append(context == SpellingContext::String ? "\\r" : " ");
+    }
+  }
+  output.append(text);
+}
+
+void AppendSingleQuotedRun(std::string& output, std::string_view text) {
   for (std::size_t index = 0; index < text.size(); ++index) {
     const auto character = text.at(index);
     if (character == '\\') {
@@ -64,17 +80,22 @@ std::string StringSpelling(std::string_view source, std::span<const frontend::To
     if (!frontend::IsStringToken(kind)) {
       continue;
     }
-    output.append(source.substr(copied, token.offset - copied));
+    AppendWithLf(output, source.substr(copied, token.offset - copied));
     auto run = source.substr(token.offset, token.length);
+    copied = token.offset + token.length;
+    if (token.string_delimiter == StringDelimiter::Triple) {
+      // 独立的 CR 属于正文，转义后即使紧挨着 LF 也不会被当作 CRLF。
+      AppendWithLf(output, run, SpellingContext::String);
+      continue;
+    }
     if (kind == TokenKind::StringLiteral || kind == TokenKind::StringHead) {
       output += '\'';
       run.remove_prefix(1);
     }
     const auto interpolates = kind == TokenKind::StringHead || kind == TokenKind::StringMiddle;
     run.remove_suffix(interpolates ? 2 : 1);
-    AppendStringRun(output, run);
+    AppendSingleQuotedRun(output, run);
     output.append(interpolates ? "${" : "'");
-    copied = token.offset + token.length;
   }
   return output;
 }
@@ -489,14 +510,11 @@ void Formatter::Comment(const FormatItem& item, std::size_t index) {
     }
   }
   Space();
-  auto text = item.text;
-  if (text.ends_with('\r')) {
-    text.remove_suffix(1);
-  }
-  // 注释文本可以跨行；统一 CRLF 为 LF，保留其余原文。
+  const auto text = item.text;
+  // 跨行注释也使用 LF。
   if (text.contains('\r')) {
-    std::string normalized(text);
-    std::erase(normalized, '\r');
+    std::string normalized;
+    AppendWithLf(normalized, text, SpellingContext::Comment);
     Text(normalized);
   } else {
     Text(text);

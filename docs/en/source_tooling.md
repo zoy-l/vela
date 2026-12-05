@@ -35,15 +35,18 @@ This is deterministic layout, not a maximum-width
 guarantee for indivisible tokens or long expressions.
 
 Comments remain in source order, including trailing line comments and comments
-inside interpolations. Single and double quotes both produce `string` values
-and support `${...}` interpolation. Formatting uses single quotes, including
-nested string literals inside interpolation, escapes apostrophes, and removes
-unnecessary double-quote escapes. Other escape spellings and interpolation
-expression layout remain unchanged. Reformatting is idempotent and preserves syntax
-and decoded values. Type closings and an adjacent assignment can be formatted
-separately even when lexed as one compound token, as in
-`type Items<T extends Reader<int>> = T[];`. Formatting neither type checks nor executes source; files with
-unresolved imports or temporarily inconsistent types can still be formatted.
+inside interpolations. Formatting uses single quotes for ordinary literals,
+including nested literals in interpolations. It escapes apostrophes and removes
+unnecessary double-quote escapes while keeping the other escape spellings.
+Triple-quoted literals keep their delimiters, body whitespace and escape
+spellings. The formatter uses LF line endings and writes a standalone carriage
+return in a literal as `\r` to preserve its value.
+Formatting retains interpolation expression layout. Reformatting is idempotent
+and preserves syntax and decoded values. Type closings and an adjacent assignment
+can be formatted separately even when lexed as one compound token, as in
+`type Items<T extends Reader<int>> = T[];`. Files with unresolved imports or
+temporarily inconsistent types can still be formatted because the formatter
+checks syntax only.
 
 Map literals keep short entries on one line and use multiple lines for existing
 line breaks or long entries. Empty maps remain `{}`. Colons

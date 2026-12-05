@@ -290,6 +290,39 @@ TEST(LexerTest, QuotesSourceTextWithoutInterpolationOrControlByteLoss) {
   EXPECT_EQ(lexed.tokens.front().lexeme, value);
 }
 
+TEST(LexerTest, MultilineStringsPreserveWhitespaceAndSourceRanges) {
+  constexpr std::string_view kLiteral = "'''\r\n  can't'' wait \t\n\n 中\r\n  '''";
+  const auto lexed = Lexer(std::string(kLiteral) + "; 42", 7).Tokenize();
+  ASSERT_TRUE(lexed.diagnostics.empty());
+  EXPECT_FALSE(lexed.has_open_multiline_string);
+  ASSERT_EQ(lexed.tokens.size(), 4U);
+  const auto& literal = lexed.tokens.front();
+  EXPECT_EQ(literal.kind, TokenKind::StringLiteral);
+  EXPECT_EQ(literal.string_delimiter, StringDelimiter::Triple);
+  EXPECT_EQ(literal.lexeme, "\n  can't'' wait \t\n\n 中\n  ");
+  EXPECT_EQ(literal.offset, 0U);
+  EXPECT_EQ(literal.length, kLiteral.size());
+  EXPECT_EQ(lexed.tokens[2].location, (SourceLocation{.line = 5, .column = 8, .source_id = 7}));
+}
+
+TEST(LexerTest, MultilineStringErrorsPointToTheOriginalSource) {
+  const auto unclosed = Lexer("  \"\"\"first\nsecond").Tokenize();
+  ASSERT_EQ(unclosed.diagnostics.size(), 1U);
+  EXPECT_TRUE(unclosed.has_open_multiline_string);
+  EXPECT_EQ(unclosed.diagnostics.front().message, "unterminated multiline string literal");
+  EXPECT_EQ(unclosed.diagnostics.front().location, (SourceLocation{.line = 1, .column = 3}));
+
+  const auto invalid = Lexer("'''中\r\n  \xff'''").Tokenize();
+  ASSERT_EQ(invalid.diagnostics.size(), 1U);
+  EXPECT_EQ(invalid.diagnostics.front().message, "invalid UTF-8 in string literal");
+  EXPECT_EQ(invalid.diagnostics.front().location, (SourceLocation{.line = 2, .column = 3}));
+
+  const auto single_line = Lexer("'first\nsecond'").Tokenize();
+  ASSERT_FALSE(single_line.diagnostics.empty());
+  EXPECT_FALSE(single_line.has_open_multiline_string);
+  EXPECT_EQ(single_line.diagnostics.front().message, "string literal cannot contain a raw newline");
+}
+
 TEST(ParserTest, RejectsDestructuredCollectionBindings) {
   for (const std::string_view binding : {"[key, value]", "[key]", "[key,", "["}) {
     SCOPED_TRACE(binding);

@@ -129,6 +129,8 @@ enum class TokenRole : std::uint8_t {
   ReactiveDeclaration,
 };
 
+enum class StringDelimiter : std::uint8_t { None = 0, Single = 1, Triple = 3 };
+
 [[nodiscard]] constexpr bool IsStringToken(TokenKind kind) noexcept {
   return kind == TokenKind::StringLiteral || kind == TokenKind::StringHead ||
          kind == TokenKind::StringMiddle || kind == TokenKind::StringTail;
@@ -182,6 +184,7 @@ struct Token final {
   SourceLocation location;
   TokenKind kind = TokenKind::EndOfFile;
   TokenRole role = TokenRole::Ordinary;
+  StringDelimiter string_delimiter = StringDelimiter::None;
   // 类型解析消费的 '>' 前缀长度；保留原始复合 token，供格式化拆分其后的 '='。
   std::size_t type_closing_length = 0;
 };

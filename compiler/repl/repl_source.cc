@@ -170,7 +170,7 @@ std::expected<ReplSourceCandidate, ReplSourceError> ReplSource::Prepare(
   if (lexed.diagnostics.empty() && lexed.tokens.size() == 1) {
     return std::unexpected(ReplSourceError());
   }
-  if (HasOpenDelimiter(lexed)) {
+  if (lexed.has_open_multiline_string || HasOpenDelimiter(lexed)) {
     return std::unexpected(SubmissionFailure(SubmissionStatus::Incomplete));
   }
   const auto body = NormalizeBody(source, lexed);

@@ -231,7 +231,21 @@ void ExpectSameTokens(const frontend::LexResult& before, const frontend::LexResu
     const auto& right = *right_tokens[index];
     EXPECT_EQ(left.kind, right.kind);
     EXPECT_EQ(left.lexeme, right.lexeme);
+    EXPECT_EQ(left.string_delimiter, right.string_delimiter);
   }
+}
+
+TEST(FormatterTest, RetainsMultilineStringSpellingWhitespaceAndDecodedValues) {
+  constexpr std::string_view kSource =
+      "func main():void{print(\"${'''\r\n  first\r\r\n\r\n  ${\r\n"
+      "(\"nested\"\ris string) ? \"yes\" : \"no\"}\r\n'''}\");}";
+  const auto result = FormatSource(kSource);
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result,
+            "func main(): void {\n  print('${'''\n  first\\r\n\n  ${\n"
+            "('nested' is string) ? 'yes' : 'no'}\n'''}');\n}\n");
+  ExpectSameTokens(frontend::Lexer(kSource).Tokenize(), frontend::Lexer(*result).Tokenize());
+  ExpectIdempotent(*result);
 }
 
 TEST(FormatterTest, KeepsPostfixAndNullSafeOperatorsTightAndSpacesAllBinaryAssignments) {

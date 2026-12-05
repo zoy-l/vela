@@ -92,6 +92,21 @@ TEST_F(StringLanguageTest, PreservesDecodedQuotesAndEmptyInterpolation) {
   EXPECT_EQ(Text(R"(func main(): string { return "${""}"; })"), "");
 }
 
+TEST_F(StringLanguageTest, EvaluatesNestedMultilineLiteralsWithEscapesAndInterpolation) {
+  EXPECT_EQ(Text(R"(
+func main(): string {
+  const count = 2;
+  return '''
+  Hello '${count + 1}'
+
+  ${"""say ""hi""
+  \"\"\" \t${count}"""} \${literal}
+''' + '''''';
+}
+)"),
+            "\n  Hello '3'\n\n  say \"\"hi\"\"\n  \"\"\" \t2 ${literal}\n");
+}
+
 TEST_F(StringLanguageTest, HexEscapesEncodeUnicodeScalarsAndApostrophes) {
   EXPECT_EQ(Text(R"(func main(): string { return "\x41\xE9\'"; })"), "Aé'");
   EXPECT_EQ(Text(R"(func main(): string {

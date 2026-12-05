@@ -8,6 +8,7 @@ const path = require("node:path");
 const vscode = require("vscode");
 
 async function runVelaTask(file, stop = false) {
+  const existingTerminals = new Set(vscode.window.terminals);
   let listener, started, timer;
   const matches = event => event.execution.task.source === "Vela"
     && event.execution.task.execution.args[1] === file;
@@ -33,6 +34,10 @@ async function runVelaTask(file, stop = false) {
     clearTimeout(timer);
     listener.dispose();
     started?.dispose();
+    // Windows 上仍打开的任务终端会占用测试的临时工作目录。
+    for (const terminal of vscode.window.terminals) {
+      if (!existingTerminals.has(terminal)) terminal.dispose();
+    }
   }
 }
 
@@ -675,6 +680,25 @@ async function runEditorTests() {
     await vscode.commands.executeCommand("editor.action.commentLine");
     assert.equal(formatting.getText(), expected);
     console.log("PASS: language-configuration comment object works");
+
+    const multilineUri = vscode.Uri.file(path.join(directory, "multiline-strings.vela"));
+    await openTemporary(multilineUri, [
+      "func main(): string { const name = 'Vela';",
+      "  return '''start 'quote'",
+      "  line // remains text ${name} ${\"\"\"nested",
+      "  body \"quote\" remains text\"\"\"}",
+      "''' + 'suffix'; }"
+    ].join("\n"));
+    const multilineTokens = await vscode.commands.executeCommand("_workbench.captureSyntaxTokens", multilineUri);
+    for (const [text, scope] of [
+      ["line // remains text", "string.quoted.single.multiline.vela"],
+      ['body "quote" remains text', "string.quoted.double.multiline.vela"],
+      ["name", "meta.interpolation.vela"]
+    ]) {
+      assert.ok(multilineTokens.some(token => token.c.includes(text) && token.t.split(" ").includes(scope)),
+        `${text} must receive ${scope}`);
+    }
+    console.log("PASS: multiline string and interpolation scopes cross source lines");
 
     const quoteUri = vscode.Uri.file(path.join(directory, "quotes.vela"));
     const quoteSource = "func main():void{print();}";

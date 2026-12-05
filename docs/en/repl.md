@@ -21,8 +21,8 @@ and imports persist without replaying previously executed statements.
 Each submission contains declarations or statements/expressions and follows the
 ordinary static type and duplicate-declaration rules. Only new statements execute.
 An expression without a trailing semicolon prints its non-void result once;
-a semicolon suppresses printing. Unclosed delimiters prompt for continuation
-lines. EOF with unfinished syntax reports a source error.
+a semicolon suppresses printing. Unclosed delimiters, including `'''` and
+`"""`, prompt for continuation lines. EOF with unfinished syntax reports a source error.
 
 `.help` lists commands, `.source` prints accepted source, `.reset` rebuilds the
 script state, and `.quit` exits. These are console controls, not language keywords.

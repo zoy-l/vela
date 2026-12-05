@@ -26,12 +26,14 @@ Use **Tasks: Terminate Task** or the task terminal's stop control to stop the pr
 The working directory is the file's workspace folder, or its parent directory for
 a file outside the workspace.
 
-**Format Document** uses two-space indentation, single-quoted strings and a
-100-column target. Groups break according to their available line width and
+**Format Document** uses two-space indentation, single quotes for ordinary
+strings and a 100-column target. It preserves triple-quote delimiters and
+multiline string content. Groups break according to their available line width and
 comments. Multiline argument, parameter, array, map, enum and match lists use
 trailing commas. Empty blocks stay compact. Operators use syntax-aware spacing,
 and declarations are separated by blank lines.
-Both quote styles support interpolation. Changes are sent after a
+Syntax highlighting recognizes interpolation in ordinary and triple-quoted
+strings. Changes are sent after a
 short configurable delay (`vela.diagnosticsDelay`, default 150 ms). Import and
 module file changes trigger diagnostics as well. **Vela: Show Language
 Server Output** displays server startup errors and logs.

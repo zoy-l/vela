@@ -32,6 +32,19 @@ TEST(ReplSourceTest, ExternalFunctionsAcceptAnOmittedSemicolonAlongsideExternalC
 
 using test::DevelopmentReplTest;
 
+TEST_F(DevelopmentReplTest, ContinuesThroughMultilineStringContentAndInterpolation) {
+  EXPECT_EQ(repl().SubmitLine("const text = '''").status, SubmissionStatus::Incomplete);
+  EXPECT_EQ(repl().SubmitLine("  first").status, SubmissionStatus::Incomplete);
+  EXPECT_EQ(repl().SubmitLine("").status, SubmissionStatus::Incomplete);
+  EXPECT_EQ(repl().SubmitLine("  ${").status, SubmissionStatus::Incomplete);
+  EXPECT_EQ(repl().SubmitLine("40 + 2").status, SubmissionStatus::Incomplete);
+  EXPECT_EQ(repl().SubmitLine("}").status, SubmissionStatus::Incomplete);
+  EXPECT_TRUE(repl().source().empty());
+  EXPECT_EQ(repl().SubmitLine("''';").status, SubmissionStatus::Executed);
+  Execute("text");
+  EXPECT_EQ(output().str(), "\n  first\n\n  42\n\n");
+}
+
 TEST_F(DevelopmentReplTest, StructDeclarationsAndArrayValuesPersistAcrossSubmissions) {
   Execute("struct Position { x: int; y: int; }");
   Execute("let point = Position(x: 10, y: 20)");

@@ -1634,17 +1634,22 @@ func main(): int {
         library = self.directory / 'library 中😀.vela'
         library.write_text('export const value = 42;', encoding='utf-8', newline='\n')
         specifier = './libra\\u0072y 中😀'
-        source = f"// 中😀\nimport '{specifier}' as lib;\nfunc main(): string {{ return 'library 中😀'; }}"
-        for encoding in ('utf-8', 'utf-16'):
-            messages = self.session([self.open(source), request('textDocument/documentLink',
-                {'textDocument': {'uri': self.uri}}, 'links')], encoding)
-            links = self.reply(messages, 'links')['result']
-            self.assertEqual(len(links), 1)
-            self.assertEqual(links[0]['target'], library.as_uri())
-            units = len(specifier.encode('utf-8')) if encoding == 'utf-8' else len(specifier.encode('utf-16-le')) // 2
-            self.assertEqual(links[0]['range'], {'start': {'line': 1, 'character': 8},
-                                                'end': {'line': 1, 'character': 8 + units}})
-            self.assertTrue(links[0]['tooltip'])
+        for quote in ("'", "'''", '"""'):
+            source = (f"// 中😀\nimport {quote}{specifier}{quote} as lib;\n"
+                      "func main(): string { return 'library 中😀'; }")
+            start = len('import ') + len(quote)
+            for encoding in ('utf-8', 'utf-16'):
+                with self.subTest(quote=quote, encoding=encoding):
+                    messages = self.session([self.open(source), request('textDocument/documentLink',
+                        {'textDocument': {'uri': self.uri}}, 'links')], encoding)
+                    links = self.reply(messages, 'links')['result']
+                    self.assertEqual(len(links), 1)
+                    self.assertEqual(links[0]['target'], library.as_uri())
+                    units = (len(specifier.encode('utf-8')) if encoding == 'utf-8'
+                             else len(specifier.encode('utf-16-le')) // 2)
+                    self.assertEqual(links[0]['range'], {'start': {'line': 1, 'character': start},
+                                                        'end': {'line': 1, 'character': start + units}})
+                    self.assertTrue(links[0]['tooltip'])
 
     def test_document_links_track_unsaved_import_changes_and_do_not_link_missing_files(self) -> None:
         target = self.directory / 'library.vela'

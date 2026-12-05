@@ -870,9 +870,11 @@ std::vector<ImportLink> SemanticIndex::ImportLinks(PositionEncoding encoding) co
     if (target == import_targets_.end()) {
       continue;
     }
+    const auto delimiter_length = static_cast<std::size_t>(token.string_delimiter);
     result.push_back({
         .path = sources_[target->second].path,
-        .range = source.lines.RangeAt(source.text, token.offset + 1, token.length - 2, encoding),
+        .range = source.lines.RangeAt(source.text, token.offset + delimiter_length,
+                                      token.length - (2 * delimiter_length), encoding),
     });
   }
   return result;
