@@ -481,35 +481,26 @@ FixedValueChange StoreFixedValue(Isolate& isolate, HeapObject& cell, double next
 
 void PublishFixedValue(Isolate& isolate,
                        HeapObject& cell,
-                       ComputedState state,
                        double next,
                        const HeapObject* pull_consumer) noexcept {
-  auto& heap = isolate.heap();
   auto& context = isolate.reactivity();
   if (StoreFixedValue(isolate, cell, next) == FixedValueChange::Changed) {
     context.ComputedChanged(cell, pull_consumer);
   }
-  if (state.invalidation() != ReactiveInvalidation::Dormant) {
-    state.SetInvalidation(ReactiveInvalidation::Clean);
-    reactive_internal::StoreComputedState(heap, cell, state);
-  } else {
-    Store(heap, cell, CellField::ValidationData, EncodeCounter(context.validation_epoch()));
-  }
+  CompleteCacheValidation(isolate, cell);
 }
 
 void PublishFixedRead(Isolate& isolate,
                       HeapObject& cell,
-                      ComputedState state,
                       ReactiveDependency& record,
                       double next,
                       const HeapObject* pull_consumer) noexcept {
   record.version = record.source->stamp.version;
-  PublishFixedValue(isolate, cell, state, next, pull_consumer);
+  PublishFixedValue(isolate, cell, next, pull_consumer);
 }
 
 FixedReadRefresh RefreshGlobalSignalSum(NativeExecution& execution,
                                         HeapObject& cell,
-                                        ComputedState state,
                                         ReactiveDependency& record) noexcept {
   const auto* array = DecodePointer<const HeapObject>(Read(cell, CellField::GlobalSignalSumArray));
   if (array == nullptr || Heap::ArrayLength(*array) != 1) {
@@ -539,8 +530,7 @@ FixedReadRefresh RefreshGlobalSignalSum(NativeExecution& execution,
     return FixedReadRefresh::NeedsEvaluation;
   }
   auto& isolate = execution.isolate();
-  PublishFixedRead(isolate, cell, state, record, 0.0 + value.AsDouble(),
-                   isolate.reactivity().collector());
+  PublishFixedRead(isolate, cell, record, 0.0 + value.AsDouble(), isolate.reactivity().collector());
   return FixedReadRefresh::Ready;
 }
 
@@ -553,8 +543,7 @@ std::optional<double> ReadySumInput(ReactiveContext& context,
     return value.IsDouble() ? std::optional(value.AsDouble()) : std::nullopt;
   }
   const auto state = ReadComputedState(source);
-  if (!state.has_successful_cache() || state.HasFlag(ComputedState::Flag::Computing) ||
-      !HasCurrentCache(context, source, state)) {
+  if (!state.has_ready_cache() || !HasCurrentCache(context, source, state)) {
     return std::nullopt;
   }
   const auto cached = Read(source, CellField::Value);
@@ -600,7 +589,7 @@ FixedReadRefresh RefreshReaderSum(NativeExecution& execution,
     input->version = input->source->stamp.version;
   }
   const auto total = (0.0 + *left) + *right;
-  PublishFixedValue(isolate, cell, state, total, pull_consumer);
+  PublishFixedValue(isolate, cell, total, pull_consumer);
   return FixedReadRefresh::Ready;
 }
 
@@ -608,7 +597,6 @@ struct PreparedReaderInput final {
   double value = 0;
   HeapObject* cell = nullptr;
   ReactiveDependency* signal = nullptr;
-  ComputedState state;
 };
 
 std::optional<PreparedReaderInput> PrepareReaderInput(ReactiveContext& context,
@@ -617,7 +605,7 @@ std::optional<PreparedReaderInput> PrepareReaderInput(ReactiveContext& context,
   using Kind = NativeReactiveRead::Kind;
   auto& cell = *dependency.source->owner;
   const auto state = ReadComputedState(cell);
-  if (!state.has_successful_cache() || state.HasFlag(ComputedState::Flag::Computing)) {
+  if (!state.has_ready_cache()) {
     return std::nullopt;
   }
   if (HasCurrentCache(context, cell, state)) {
@@ -627,7 +615,6 @@ std::optional<PreparedReaderInput> PrepareReaderInput(ReactiveContext& context,
           .value = cached.AsDouble(),
           .cell = nullptr,
           .signal = nullptr,
-          .state = state,
       };
     }
     return std::nullopt;
@@ -642,7 +629,7 @@ std::optional<PreparedReaderInput> PrepareReaderInput(ReactiveContext& context,
   if (!value) {
     return std::nullopt;
   }
-  return PreparedReaderInput{.value = *value, .cell = &cell, .signal = signal, .state = state};
+  return PreparedReaderInput{.value = *value, .cell = &cell, .signal = signal};
 }
 
 [[clang::noinline]] FixedReadRefresh RefreshReaderReduction(
@@ -687,7 +674,7 @@ std::optional<PreparedReaderInput> PrepareReaderInput(ReactiveContext& context,
   for (std::size_t index = 0; index < dependencies.size(); ++index) {
     const auto& input = inputs[index];
     if (input.cell != nullptr) {
-      PublishFixedRead(isolate, *input.cell, input.state, *input.signal, input.value, &cell);
+      PublishFixedRead(isolate, *input.cell, *input.signal, input.value, &cell);
     }
     auto* record = dependencies[index];
     const auto version = record->source->stamp.version;
@@ -699,7 +686,7 @@ std::optional<PreparedReaderInput> PrepareReaderInput(ReactiveContext& context,
     total += input.value;
   }
   if (needs_evaluation) {
-    PublishFixedValue(isolate, cell, ReadComputedState(cell), total, pull_consumer);
+    PublishFixedValue(isolate, cell, total, pull_consumer);
   } else {
     CompleteCacheValidation(isolate, cell);
   }
@@ -743,8 +730,7 @@ FixedReadRefresh RefreshFixedRead(NativeExecution& execution,
   } else {
     const auto& owner = *source.owner;
     const auto upstream = ReadComputedState(owner);
-    if (!upstream.has_successful_cache() || upstream.HasFlag(ComputedState::Flag::Computing) ||
-        !HasCurrentCache(isolate.reactivity(), owner, upstream)) {
+    if (!upstream.has_ready_cache() || !HasCurrentCache(isolate.reactivity(), owner, upstream)) {
       return FixedReadRefresh::NeedsEvaluation;
     }
     if (read->kind == Kind::ComputedAdd) {
@@ -755,7 +741,7 @@ FixedReadRefresh RefreshFixedRead(NativeExecution& execution,
       next = value.AsDouble() + read->operand;
     }
   }
-  PublishFixedRead(isolate, cell, state, record, next, pull_consumer);
+  PublishFixedRead(isolate, cell, record, next, pull_consumer);
   return FixedReadRefresh::Ready;
 }
 
@@ -794,10 +780,10 @@ FixedReadRefresh RefreshFixedPair(NativeExecution& execution,
   }
   // 两层刷新都已证明不执行用户代码；一次控制检查后按依赖顺序发布各自结果。
   auto& isolate = execution.isolate();
-  PublishFixedRead(isolate, upstream, upstream_state, signal, *value, &cell);
+  PublishFixedRead(isolate, upstream, signal, *value, &cell);
   isolate.reactivity().RecordDependencyCheck();
   if (input.version != source.stamp.version) {
-    PublishFixedRead(isolate, cell, state, input, *value + second->operand, pull_consumer);
+    PublishFixedRead(isolate, cell, input, *value + second->operand, pull_consumer);
   } else {
     CompleteCacheValidation(isolate, cell);
   }
@@ -828,8 +814,7 @@ FixedReadRefresh RefreshAdditionSegment(Isolate& isolate,
     if (input.version != upstream.stamp.version) {
       const auto value =
           Read(*upstream.owner, CellField::Value).AsDouble() + node->fixed_read.operand;
-      PublishFixedRead(isolate, cell, ReadComputedState(cell), input, value,
-                       next == watch ? nullptr : consumer);
+      PublishFixedRead(isolate, cell, input, value, next == watch ? nullptr : consumer);
     }
     node = next;
   }
@@ -891,7 +876,7 @@ FixedReadRefresh CompleteValidationSegment(Isolate& isolate,
       if (!value) {
         return FixedReadRefresh::NeedsEvaluation;
       }
-      PublishFixedRead(isolate, head_cell, head_state, record, *value, endpoint.computation);
+      PublishFixedRead(isolate, head_cell, record, *value, endpoint.computation);
     }
     head.validation_next = &endpoint;
   }
@@ -906,7 +891,7 @@ FixedReadRefresh CompleteValidationSegment(Isolate& isolate,
     auto& cell = *endpoint.computation;
     const auto value = Read(head_cell, CellField::Value).AsDouble() + endpoint.fixed_read.operand;
     isolate.reactivity().RecordDependencyCheck();
-    PublishFixedRead(isolate, cell, ReadComputedState(cell), *edge.record, value, nullptr);
+    PublishFixedRead(isolate, cell, *edge.record, value, nullptr);
   }
   head.validation_next = nullptr;
   return FixedReadRefresh::Ready;
@@ -915,7 +900,7 @@ FixedReadRefresh CompleteValidationSegment(Isolate& isolate,
 FixedReadRefresh RefreshCountedWatch(Isolate& isolate, ReactiveObserver& watch) noexcept {
   auto& cell = *watch.computation;
   auto state = ReadComputedState(cell);
-  if (!state.has_successful_cache() || state.HasFlag(ComputedState::Flag::Computing)) {
+  if (!state.has_ready_cache()) {
     return FixedReadRefresh::NeedsEvaluation;
   }
   const auto invalidation = state.invalidation();
@@ -923,10 +908,9 @@ FixedReadRefresh RefreshCountedWatch(Isolate& isolate, ReactiveObserver& watch) 
     return FixedReadRefresh::Ready;
   }
   auto& input = *DependencyHead(cell);
-  auto& dependency = input;
   const auto version = input.source->stamp.version;
   auto& context = isolate.reactivity();
-  if (invalidation == ReactiveInvalidation::Dirty || dependency.version != version) {
+  if (invalidation == ReactiveInvalidation::Dirty || input.version != version) {
     auto* counter = watch.watch_counter->AsObjectOrNull();
     if (counter == nullptr) {
       return FixedReadRefresh::NeedsEvaluation;
@@ -938,7 +922,7 @@ FixedReadRefresh RefreshCountedWatch(Isolate& isolate, ReactiveObserver& watch) 
     // 已确认读取成功。只有整数溢出等错误走原 getter，保留其位置及读取顺序。
     isolate.heap().StoreField(*counter, watch.watch_counter_slot,
                               Value::Integer(value.AsInteger() + 1));
-    dependency.version = version;
+    input.version = version;
     context.RecordComputation();
   }
   if (invalidation == ReactiveInvalidation::Pending) {
@@ -1359,7 +1343,7 @@ std::optional<ExecutionStatus> ValidateSingleInput(NativeExecution& execution,
   isolate.reactivity().RecordDependencyCheck();
   if (record->version != source.stamp.version) {
     if (state.invalidation() == ReactiveInvalidation::Dormant &&
-        RefreshGlobalSignalSum(execution, cell, state, *record) == FixedReadRefresh::Ready) {
+        RefreshGlobalSignalSum(execution, cell, *record) == FixedReadRefresh::Ready) {
       return ExecutionStatus::Returned;
     }
     return EvaluateDirectComputed(execution, cell);
@@ -1763,8 +1747,7 @@ std::optional<Value> TryReadCachedComputed(NativeExecution& execution, HeapObjec
   auto& isolate = execution.isolate();
   auto& context = isolate.reactivity();
   const auto state = ReadComputedState(cell);
-  if (state.has_successful_cache() && !state.HasFlag(ComputedState::Flag::Computing) &&
-      HasCurrentCache(context, cell, state)) {
+  if (state.has_ready_cache() && HasCurrentCache(context, cell, state)) {
     auto* collector = context.collector();
     if (collector == nullptr) {
       return Read(cell, CellField::Value);
@@ -1810,8 +1793,7 @@ extern "C" std::uint8_t vela_native_v1_try_read_ordered_double(NativeExecution* 
     return 0;
   }
   const auto state = ReadComputedState(*cell);
-  if (!state.has_successful_cache() || state.HasFlag(ComputedState::Flag::Computing) ||
-      !Read(*cell, CellField::Value).IsDouble()) {
+  if (!state.has_ready_cache() || !Read(*cell, CellField::Value).IsDouble()) {
     return 0;
   }
   const auto* source = DecodePointer<ReactiveSourceRecord>(Read(*cell, CellField::SourceRecord));
@@ -1852,7 +1834,7 @@ FixedReadRefresh RefreshCountedWatchInput(Isolate& isolate,
   if (!value) {
     return FixedReadRefresh::NeedsEvaluation;
   }
-  PublishFixedRead(isolate, cell, state, dependency, *value, watch.computation);
+  PublishFixedRead(isolate, cell, dependency, *value, watch.computation);
   return FixedReadRefresh::Ready;
 }
 
@@ -1874,11 +1856,10 @@ bool TryRefreshWatchResult(Isolate& isolate, ReactiveObserver& watch) noexcept {
       return RefreshCountedWatch(isolate, watch) == FixedReadRefresh::Ready;
     }
     const auto state = ReadComputedState(cell);
-    return state.invalidation() == ReactiveInvalidation::Clean && state.has_successful_cache() &&
-           !state.HasFlag(ComputedState::Flag::Computing);
+    return state.invalidation() == ReactiveInvalidation::Clean && state.has_ready_cache();
   }
   const auto state = ReadComputedState(cell);
-  if (!state.has_successful_cache() || state.HasFlag(ComputedState::Flag::Computing)) {
+  if (!state.has_ready_cache()) {
     return false;
   }
   // 已有的前向记录保活唯一源和缓存；失败后重建读集的输入仍按完整路径处理。
@@ -1890,7 +1871,7 @@ bool TryRefreshWatchResult(Isolate& isolate, ReactiveObserver& watch) noexcept {
   const auto& source = *record->source;
   auto& input = *source.owner;
   const auto upstream = ReadComputedState(input);
-  if (!upstream.has_successful_cache() || upstream.HasFlag(ComputedState::Flag::Computing)) {
+  if (!upstream.has_ready_cache()) {
     return false;
   }
   const auto ready = HasCurrentCache(isolate.reactivity(), input, upstream);

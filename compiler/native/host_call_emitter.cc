@@ -575,32 +575,30 @@ llvm::BasicBlock* FunctionEmitter::EmitInlineImportCall(const ir::Instruction& i
   const auto parameters = arguments.subspan(1, callee.parameter_count);
   auto* called = EmitCheckedHostCall(builder_.CreateExtractValue(entries, 0), selected.function,
                                      parameters, arguments.back());
+  auto* checked_result = llvm::BasicBlock::Create(context, "call.import.result", body_);
   auto* returned = llvm::BasicBlock::Create(context, "call.import.returned", body_);
   auto* failed = llvm::BasicBlock::Create(context, "call.import.failed", body_);
-  builder_.CreateCondBr(
-      builder_.CreateICmpEQ(called, Status(builder_, ExecutionStatus::Returned)), returned, failed,
-      llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.CreateCondBr(builder_.CreateICmpEQ(called, Status(builder_, ExecutionStatus::Returned)),
+                        checked_result, failed,
+                        llvm::MDBuilder(context).createLikelyBranchWeights());
   builder_.SetInsertPoint(failed);
   // 错误在借用的导入帧仍可见时物化；随后交回调用者处理 catch/finally 和原有根。
-  auto failure = module_.getOrInsertFunction(runtime::kNativeFailureSymbol, builder_.getInt8Ty(),
-                                             builder_.getPtrTy(), builder_.getInt8Ty());
-  auto* propagated = builder_.CreateCall(failure, {body_->getArg(0), called});
+  auto* propagated = EmitFailure(called);
   if (host_trace_active_ == nullptr) {
     RestoreHostFrame();
   }
   Fail(propagated);
+  builder_.SetInsertPoint(checked_result);
+  StoreCallResult(instruction.dst, callee.return_type, arguments.back());
+  builder_.CreateBr(returned);
+  builder_.SetInsertPoint(direct);
+  auto* result = EmitDirectHostCall(callee, entries, arguments.subspan(1, callee.parameter_count));
+  Store(instruction.dst, result, callee.return_type);
+  builder_.CreateBr(returned);
   builder_.SetInsertPoint(returned);
   if (host_trace_active_ == nullptr) {
     RestoreHostFrame();
   }
-  StoreCallResult(instruction.dst, callee.return_type, arguments.back());
-  builder_.CreateBr(done);
-  builder_.SetInsertPoint(direct);
-  auto* result = EmitDirectHostCall(callee, entries, arguments.subspan(1, callee.parameter_count));
-  if (host_trace_active_ == nullptr) {
-    RestoreHostFrame();
-  }
-  Store(instruction.dst, result, callee.return_type);
   builder_.CreateBr(done);
   builder_.SetInsertPoint(complete);
   ReleaseBorrowedHostFrame();

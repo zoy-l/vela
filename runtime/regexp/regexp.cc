@@ -76,34 +76,33 @@ class Boundaries final {
     if (count_ == text_.size() || !points_.empty()) {
       return {};
     }
-    auto& storage = storage_.emplace(heap_, count_ + 1);
+    auto& storage = storage_.emplace(heap_, text_.size() + 1);
     if (!storage.IsAllocated()) {
       return std::unexpected(ExecutionStatus::OutOfMemory);
     }
     points_ = storage.values();
-    std::size_t index = 0;
-    // 输入已验证 UTF-8，每个非续字节就是一个码点边界；无需再次解码标量。
+    std::uint32_t index = 0;
+    // PCRE2 的偏移按码点边界返回。存每个字节之前的码点数，任意捕获可直接索引。
     for (std::size_t byte = 0; byte < text_.size(); ++byte) {
-      if (!IsContinuationByte(text_[byte])) {
-        points_[index++] = byte;
-      }
+      points_[byte] = index;
+      index += static_cast<std::uint32_t>(!IsContinuationByte(text_[byte]));
     }
-    points_[index] = text_.size();
+    points_.back() = index;
     return {};
   }
   [[nodiscard]] std::size_t Point(std::size_t byte) const noexcept {
     if (count_ == text_.size()) {
       return byte;
     }
-    return static_cast<std::size_t>(std::ranges::lower_bound(points_, byte) - points_.begin());
+    return points_[byte];
   }
 
  private:
   Heap& heap_;
   std::string_view text_;
   std::size_t count_;
-  std::optional<NativeBuffer<std::size_t>> storage_;
-  std::span<std::size_t> points_;
+  std::optional<NativeBuffer<std::uint32_t>> storage_;
+  std::span<std::uint32_t> points_;
 };
 
 Result Compile(std::span<const Value> arguments, Heap& heap) {
@@ -392,8 +391,9 @@ Result Group(RegExpMatchStorage& match, std::int64_t index, Heap& heap) {
   if (capture.byte_start == 0 && capture.byte_end == match.input->value().size()) {
     return Value::String(match.input);
   }
-  return Text(
-      heap, match.input->value().substr(capture.byte_start, capture.byte_end - capture.byte_start));
+  return Allocated(heap.AllocateString(
+      match.input->value().substr(capture.byte_start, capture.byte_end - capture.byte_start),
+      capture.end - capture.start));
 }
 
 struct Names final {

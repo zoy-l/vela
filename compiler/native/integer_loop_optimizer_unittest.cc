@@ -28,8 +28,8 @@
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/ValueSymbolTable.h>
 #include <llvm/IR/Verifier.h>
-#include <llvm/Support/Casting.h>
 #include <llvm/Support/AtomicOrdering.h>
+#include <llvm/Support/Casting.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -37,8 +37,8 @@
 #include "compiler/native/function_emitter.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/test_support/native_pass_test_support.h"
-#include "runtime/native/native_memory_layout.h"
 #include "runtime/native/native_control.h"
+#include "runtime/native/native_memory_layout.h"
 
 namespace vela::compiler::native {
 namespace {
@@ -97,8 +97,9 @@ declare i1 @guard(ptr, i1)
   }
   auto& guard = *module->getFunction("guard");
   const unsigned parameter = 0;
-  EmitBoundedLeafGuard({.leaf = &body, .leaf_guard = &guard, .inline_scalar = {}},
-                       std::span(&parameter, 1));
+  EmitBoundedLeafGuard(
+      {.leaf = &body, .leaf_guard = &guard, .computed_readers = {}, .inline_scalar = {}},
+      std::span(&parameter, 1));
   EXPECT_FALSE(llvm::verifyModule(*module));
   std::size_t loads = 0;
   for (const auto& instruction : llvm::instructions(guard)) {
@@ -284,7 +285,8 @@ failed:
   EXPECT_FALSE(checked->use_empty());
 }
 
-class BoundedPollOptimizerTest : public testing::TestWithParam<std::tuple<bool, bool, bool, bool>> {};
+class BoundedPollOptimizerTest : public testing::TestWithParam<std::tuple<bool, bool, bool, bool>> {
+};
 
 bool HasUnpolledArrayLoad(const llvm::Loop& loop) {
   bool has_array_load = false;
@@ -372,12 +374,12 @@ TEST_P(BoundedPollOptimizerTest, TracksReadyStateAfterBranchInversionAndRejectsO
     auto* requests = llvm::cast<llvm::LoadInst>(symbols.lookup("requests"));
     auto* pending = llvm::cast<llvm::ICmpInst>(symbols.lookup("pending"));
     llvm::IRBuilder<> builder(pending);
-    auto* address = builder.CreateConstGEP1_64(
-        builder.getInt8Ty(), requests->getPointerOperand(),
-        offsetof(runtime::NativeSafepointRequests, owner));
+    auto* address = builder.CreateConstGEP1_64(builder.getInt8Ty(), requests->getPointerOperand(),
+                                               offsetof(runtime::NativeSafepointRequests, owner));
     auto* local = builder.CreateLoad(builder.getInt8Ty(), address);
     local->setAtomic(llvm::AtomicOrdering::Monotonic);
-    local->setMetadata(kNativePollRequestMetadata, requests->getMetadata(kNativePollRequestMetadata));
+    local->setMetadata(kNativePollRequestMetadata,
+                       requests->getMetadata(kNativePollRequestMetadata));
     if (marked) {
       local->setMetadata(kNativePollReadyStateMetadata,
                          requests->getMetadata(kNativePollReadyStateMetadata));
@@ -412,10 +414,10 @@ TEST_P(BoundedPollOptimizerTest, TracksReadyStateAfterBranchInversionAndRejectsO
   EXPECT_EQ(bounded_loops != 0, marked && !observable);
 }
 
-INSTANTIATE_TEST_SUITE_P(PollProofs,
-                         BoundedPollOptimizerTest,
-                         testing::Combine(testing::Bool(), testing::Bool(), testing::Bool(),
-                                           testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(
+    PollProofs,
+    BoundedPollOptimizerTest,
+    testing::Combine(testing::Bool(), testing::Bool(), testing::Bool(), testing::Bool()));
 
 class BoundedPollExitTest : public testing::TestWithParam<void (*)(llvm::FunctionPassManager&)> {};
 

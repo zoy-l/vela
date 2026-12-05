@@ -63,5 +63,36 @@ export func unicode(value: int): int {
   }
 }
 
+TEST(PrivateAsciiStringTest, ParsesAndSlicesOnlyVerifiedFrameBytes) {
+  const auto prepared = ir::test::Prepare(R"(
+export func parse(value: int, radix: int): double {
+  const digits = '${value}';
+  return int.parse(digits, radix).toDouble() + double.parse('${digits}.25');
+}
+export func prefix(value: int): string {
+  const text = 'é';
+  const line = 'event_${value}:ok';
+  return line.slice(0, line.indexOf(':')) + text;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"parse", "prefix"}});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  const auto& functions = artifact->program.functions;
+  const auto parse = std::ranges::find(functions, "parse", &ir::Function::name);
+  const auto prefix = std::ranges::find(functions, "prefix", &ir::Function::name);
+  ASSERT_NE(parse, functions.end());
+  ASSERT_NE(prefix, functions.end());
+  EXPECT_EQ(
+      std::ranges::count(parse->instructions, Opcode::ParsePrivateAscii, &ir::Instruction::opcode),
+      2);
+  EXPECT_EQ(std::ranges::count(prefix->instructions, Opcode::FindPrivateAsciiByte,
+                               &ir::Instruction::opcode),
+            1);
+  EXPECT_EQ(
+      std::ranges::count(prefix->instructions, Opcode::SlicePrivateAscii, &ir::Instruction::opcode),
+      1);
+}
+
 }  // namespace
 }  // namespace vela::compiler::aot

@@ -1,5 +1,3 @@
-#include <absl/container/flat_hash_map.h>
-#include <absl/container/flat_hash_set.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -24,7 +22,6 @@
 #include "base/opcode.h"
 #include "base/reactivity.h"
 #include "compiler/frontend/typing/semantic_model.h"
-#include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
 #include "compiler/native/call_targets.h"
@@ -202,9 +199,14 @@ llvm::Value* FunctionEmitter::EmitScalarFieldCall(CallableTarget selected,
 }
 
 void FunctionEmitter::MarkClosedInvariantCall(llvm::CondBrInst& branch) const {
-  if (IsClosedLinkedProgram(program_.native_mode, placement_) && roots_.bounded_polls) {
+  if (program_.native_mode == NativeProgramMode::Closed && roots_.bounded_polls) {
     MarkInvariantCall(branch);
   }
+}
+
+void FunctionEmitter::CheckInlinedCallDepth() {
+  auto* depth = builder_.CreateAdd(entry_depth_, builder_.getInt64(1));
+  Check(HasStackBudget(depth), ExecutionStatus::StackOverflow);
 }
 
 std::optional<CallableTarget> FunctionEmitter::CallTarget(std::size_t index) const {
@@ -497,21 +499,14 @@ void FunctionEmitter::EmitForwardedComputedRead(const ir::Instruction& instructi
   auto* selected = builder_.CreateSwitch(function, call);
   builder_.SetInsertPoint(read);
   auto* slot = builder_.CreatePHI(builder_.getInt32Ty(), 0);
-  absl::flat_hash_map<std::uint32_t, llvm::BasicBlock*> slots;
-  for (std::size_t index = 0; index < generated_.size(); ++index) {
-    const auto fixed = generated_[index].computed_reader_slot;
-    if (!fixed) {
-      continue;
+  for (const auto& group : generated_[function_index_].computed_readers) {
+    auto* target = llvm::BasicBlock::Create(context, "forward.read.slot", body_);
+    builder_.SetInsertPoint(target);
+    builder_.CreateBr(read);
+    slot->addIncoming(builder_.getInt32(group.slot), target);
+    for (const auto index : group.functions) {
+      selected->addCase(builder_.getInt32(index), target);
     }
-    const auto [entry, inserted] = slots.try_emplace(*fixed, nullptr);
-    auto*& target = entry->second;
-    if (inserted) {
-      target = llvm::BasicBlock::Create(context, "forward.read.slot", body_);
-      builder_.SetInsertPoint(target);
-      builder_.CreateBr(read);
-      slot->addIncoming(builder_.getInt32(*fixed), target);
-    }
-    selected->addCase(builder_.getInt32(static_cast<std::uint32_t>(index)), target);
   }
   builder_.SetInsertPoint(read);
   // 调用域和编号已绑定捕获字段的类型，封闭映像的字段载荷可直接定址。
@@ -540,9 +535,7 @@ void FunctionEmitter::EmitForwardedComputedRead(const ir::Instruction& instructi
   EmitCall(instruction, {.function = instruction.index});
   const auto next = instruction_index_ + 1;
   if (!IsBoundaryPollRequired(next)) {
-    const auto previous = std::exchange(instruction_index_, next);
-    Poll();
-    instruction_index_ = previous;
+    PollAtNextInstruction();
   }
   builder_.CreateBr(done);
   builder_.SetInsertPoint(done);
@@ -613,37 +606,9 @@ llvm::CallInst* FunctionEmitter::CreateDirectCall(const ir::Instruction& instruc
 }
 
 std::span<const CallableTarget> FunctionEmitter::ClosedNullaryTargets(
-    const ir::Instruction& instruction) const {
-  if (!IsClosedLinkedProgram(program_.native_mode, placement_) || !roots_.bounded_polls ||
-      instruction.opcode != Opcode::CallIndirect ||
-      !ir::IsNullaryFunctionCall(source_, instruction) ||
-      !IsScalar(source_.value_types[instruction.dst])) {
-    return {};
-  }
-  const auto instruction_index =
-      static_cast<std::size_t>(&instruction - source_.instructions.data());
-  const auto [entry, inserted] = closed_nullary_targets_.try_emplace(instruction_index);
-  auto& targets = entry->second;
-  if (!inserted) {
-    return targets;
-  }
-  absl::flat_hash_set<std::uint32_t> selected;
-  for (const auto& type : program_.classes) {
-    const auto target = type.callable;
-    if (!target || target->mode != CallableMode::Closure) {
-      continue;
-    }
-    const auto index = target->function;
-    const auto& callee = program_.functions[index];
-    if (callee.parameter_count != 1 || callee.is_async || !callee.native_symbol.empty() ||
-        generated_[index].body == nullptr ||
-        !frontend::IsSameType(callee.return_type, source_.value_types[instruction.dst]) ||
-        !selected.insert(index).second) {
-      continue;
-    }
-    targets.push_back(*target);
-  }
-  return targets;
+    std::size_t instruction_index) const {
+  const auto found = closed_nullary_targets_.find(instruction_index);
+  return found == closed_nullary_targets_.end() ? std::span<const CallableTarget>{} : found->second;
 }
 
 void FunctionEmitter::EmitClosedNullaryCall(const ir::Instruction& instruction,
@@ -656,32 +621,31 @@ void FunctionEmitter::EmitClosedNullaryCall(const ir::Instruction& instruction,
   auto* function = CheckedCallableIndex(callable, fallback);
   constexpr auto kMaximumTypedClosureTargets = kMaximumInlineInstructions / 8;
   if (targets.size() > kMaximumTypedClosureTargets) {
-    // 大型候选集共用 typed 体入口，不复制每个候选的热/冷分支，也不往返擦除结果标签。
-    // 实例守卫保证函数编号属于本表；空槽仍使用原通用调用契约。
-    auto* pointer = builder_.getPtrTy();
-    std::vector<llvm::Constant*> entries(program_.functions.size(),
-                                       llvm::ConstantPointerNull::get(pointer));
-    for (const auto target : targets) {
-      entries[target.function] = generated_[target.function].body;
-    }
-    auto* table_type = llvm::ArrayType::get(pointer, entries.size());
-    auto* table = new llvm::GlobalVariable(
-        module_, table_type, true, llvm::GlobalValue::PrivateLinkage,
-        llvm::ConstantArray::get(table_type, entries), "closure.typed.entries");
-    table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-    auto* slot = builder_.CreateInBoundsGEP(
-        table_type, table, {builder_.getInt64(0), builder_.CreateZExt(function, builder_.getInt64Ty())});
-    auto* entry = builder_.CreateLoad(pointer, slot);
+    // 仅候选编号进入同一个 typed 调用块，避免按整个程序大小复制稀疏指针表。
+    auto* selected =
+        builder_.CreateSwitch(function, fallback, static_cast<unsigned>(targets.size()));
     auto* ready = llvm::BasicBlock::Create(context, "closure.typed", body_);
-    builder_.CreateCondBr(builder_.CreateIsNotNull(entry), ready, fallback);
+    builder_.SetInsertPoint(ready);
+    auto* entry = builder_.CreatePHI(builder_.getPtrTy(), static_cast<unsigned>(targets.size()));
+    for (const auto target : targets) {
+      auto* branch = llvm::BasicBlock::Create(context, "closure.select", body_);
+      selected->addCase(builder_.getInt32(target.function), branch);
+      builder_.SetInsertPoint(branch);
+      builder_.CreateBr(ready);
+      entry->addIncoming(generated_[target.function].body, branch);
+    }
     builder_.SetInsertPoint(ready);
     PrepareObservableCall();
-    auto* signature = generated_[targets.front().function].body->getFunctionType();
-    CheckStatus(builder_.CreateCall(signature, entry, {body_->getArg(0), callable, result_}));
-    StoreCallResult(instruction.dst, source_.value_types[instruction.dst], result_);
+    const auto target = targets.front();
+    const auto arguments = CallArguments(instruction, target, nullptr);
+    auto* signature = generated_[target.function].body->getFunctionType();
+    CheckStatus(builder_.CreateCall(signature, entry, arguments));
+    StoreCallResult(instruction.dst, program_.functions[target.function].return_type,
+                    arguments.back());
     builder_.CreateBr(done);
   } else {
-    auto* selected = builder_.CreateSwitch(function, fallback, static_cast<unsigned>(targets.size()));
+    auto* selected =
+        builder_.CreateSwitch(function, fallback, static_cast<unsigned>(targets.size()));
     for (const auto target : targets) {
       auto* branch = llvm::BasicBlock::Create(context, "closure.typed", body_);
       selected->addCase(builder_.getInt32(target.function), branch);
@@ -695,8 +659,9 @@ void FunctionEmitter::EmitClosedNullaryCall(const ir::Instruction& instruction,
   }
   builder_.SetInsertPoint(fallback);
   PrepareObservableCall();
-  auto helper = module_.getOrInsertFunction(runtime::kNativeCallNullarySymbol, builder_.getInt8Ty(),
-                                            builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
+  auto helper =
+      module_.getOrInsertFunction(runtime::kNativeCallNullarySymbol, builder_.getInt8Ty(),
+                                  builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
   CompleteCall(builder_.CreateCall(helper, {body_->getArg(0), callable, result_}), instruction.dst);
   builder_.CreateBr(done);
   builder_.SetInsertPoint(done);
@@ -717,13 +682,16 @@ llvm::Value* FunctionEmitter::EmitBodyCall(const ir::Instruction& instruction,
         parameters.push_back(argument->getType());
       }
       auto* type = llvm::FunctionType::get(builder_.getInt8Ty(), parameters, false);
-      const auto name = target.body->getName().str() + ".borrowed.update." + std::to_string(*update);
+      const auto name =
+          target.body->getName().str() + ".borrowed.update." + std::to_string(*update);
       auto* body = llvm::cast<llvm::Function>(module_.getOrInsertFunction(name, type).getCallee());
       body->setMetadata(
           kBorrowedUpdateTargetMetadata,
           llvm::MDNode::get(module_.getContext(),
-                            {llvm::ConstantAsMetadata::get(builder_.getInt32(selected.function)),
-                             llvm::ConstantAsMetadata::get(builder_.getInt32(*update)),}));
+                            {
+                                llvm::ConstantAsMetadata::get(builder_.getInt32(selected.function)),
+                                llvm::ConstantAsMetadata::get(builder_.getInt32(*update)),
+                            }));
       return builder_.CreateCall(body, arguments);
     }
   }

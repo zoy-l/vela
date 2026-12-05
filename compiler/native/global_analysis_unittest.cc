@@ -1,5 +1,4 @@
 #include "compiler/native/global_analysis.h"
-#include "compiler/native/compile_options.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -30,7 +29,7 @@ export func calculate(depth: int): int { split(depth); return low + high + untou
   const auto& program = prepared.program;
   const auto split = std::ranges::find(program.functions, "split", &ir::Function::name);
   ASSERT_NE(split, program.functions.end());
-  const auto facts = AnalyzeGlobalAccess(program, NativeCodePlacement::Linked);
+  const auto facts = AnalyzeGlobalAccess(program);
   const auto index = static_cast<std::size_t>(split - program.functions.begin());
   const auto& initialized = facts.initialized_on_return[index];
   ASSERT_EQ(initialized.size(), 2U);
@@ -69,7 +68,7 @@ export func calculate(count: int, choose: bool): int {
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   const auto& program = prepared.program;
-  const auto facts = AnalyzeGlobalAccess(program, NativeCodePlacement::Linked);
+  const auto facts = AnalyzeGlobalAccess(program);
   for (const auto& function : program.functions) {
     if (function.name == "partial" || function.name == "loop" || function.name == "recursive") {
       const auto index = static_cast<std::size_t>(&function - program.functions.data());
@@ -90,7 +89,7 @@ export func calculate(depth: int): int { return first(depth) + second(depth) + i
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   const auto& program = prepared.program;
-  const auto facts = AnalyzeGlobalAccess(program, NativeCodePlacement::Linked);
+  const auto facts = AnalyzeGlobalAccess(program);
   for (std::size_t index = 0; index < program.functions.size(); ++index) {
     const auto& function = program.functions[index];
     const auto& initialized = facts.initialized_on_return[index];

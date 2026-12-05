@@ -25,6 +25,7 @@
 #include "runtime/library/date.h"
 #include "runtime/library/numeric_parse.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_ascii_string.h"
 #include "runtime/native/native_async.h"
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_dispatch.h"
@@ -43,6 +44,7 @@
 #include "runtime/value/value_buffer.h"
 #include "runtime/value/value_io.h"
 #include "runtime/value/value_operations.h"
+#include "vela/types.h"
 
 namespace vela::runtime {
 using internal::StoreNativeResult;
@@ -54,6 +56,19 @@ std::uint8_t StoreObject(NativeValue* destination, HeapObject* object) noexcept 
     return ToNativeStatus(ExecutionStatus::OutOfMemory);
   }
   *destination = EncodeNativeValue(Value::Object(object));
+  return ToNativeStatus(ExecutionStatus::Returned);
+}
+
+template <class Key>
+std::uint8_t AddSetKey(NativeExecution& execution,
+                       HeapObject& set,
+                       Key key,
+                       std::uint8_t& inserted) noexcept {
+  const auto result = execution.isolate().heap().InsertSetKey(set, key);
+  if (!result) {
+    return ToNativeStatus(result.error());
+  }
+  inserted = static_cast<std::uint8_t>(*result == Insertion::Inserted);
   return ToNativeStatus(ExecutionStatus::Returned);
 }
 
@@ -291,6 +306,27 @@ extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
   return ToNativeStatus(inserted);
 }
 
+extern "C" std::uint8_t vela_native_v1_set_add(NativeExecution* execution,
+                                               HeapObject* set,
+                                               const NativeValue* key,
+                                               std::uint8_t* inserted) noexcept {
+  return AddSetKey(*execution, *set, DecodeNativeValue(*key), *inserted);
+}
+
+extern "C" std::uint8_t vela_native_v1_integer_set_add(NativeExecution* execution,
+                                                       HeapObject* set,
+                                                       std::int64_t key,
+                                                       std::uint8_t* inserted) noexcept {
+  return AddSetKey(*execution, *set, key, *inserted);
+}
+
+extern "C" std::uint8_t vela_native_v1_string_set_add(NativeExecution* execution,
+                                                      HeapObject* set,
+                                                      StringObject* key,
+                                                      std::uint8_t* inserted) noexcept {
+  return AddSetKey(*execution, *set, key, *inserted);
+}
+
 extern "C" std::uint8_t vela_native_v1_collection_has(const HeapObject* collection,
                                                       const NativeValue* key) noexcept {
   return Heap::HasTypedCollectionKey(*collection, DecodeNativeValue(*key)) ? 1 : 0;
@@ -307,6 +343,11 @@ extern "C" std::uint8_t vela_native_v1_integer_collection_has(const HeapObject* 
 
 extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* collection,
                                                              StringObject* key) noexcept {
+  return Heap::HasTypedCollectionKey(*collection, key) ? 1 : 0;
+}
+
+extern "C" std::uint8_t vela_native_v1_object_collection_has(const HeapObject* collection,
+                                                             HeapObject* key) noexcept {
   return Heap::HasTypedCollectionKey(*collection, key) ? 1 : 0;
 }
 
@@ -359,6 +400,13 @@ extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execut
                                                          NativeArrayLayoutIndex index) noexcept {
   const auto* layout = execution->instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
   return execution->isolate().heap().AllocateCodePoints(*layout, *string);
+}
+
+extern "C" HeapObject* vela_native_v1_string_graphemes(NativeExecution* execution,
+                                                       const StringObject* string,
+                                                       NativeArrayLayoutIndex index) {
+  const auto* layout = execution->instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
+  return execution->isolate().heap().AllocateGraphemes(*layout, *string);
 }
 
 extern "C" std::uint8_t vela_native_v1_string_slice_bytes(NativeExecution* execution,
@@ -420,11 +468,30 @@ extern "C" std::uint8_t vela_native_v1_numeric_parse(std::uint32_t operation,
                                                      NativeValue* result) {
   const auto builtin = static_cast<Builtin>(operation);
   // 生成代码已建立非空字符串契约；解析不分配，沿用语言库的语法、范围与 tryParse 规则。
-  const std::array values{
-      Value::String(source),
-      radix == nullptr ? Value::Null() : DecodeNativeValue(*radix),
-  };
-  return StoreNativeResult(result, ExecuteNumericParse(builtin, values));
+  return StoreNativeResult(
+      result, ExecuteNumericParse(builtin, source->value(),
+                                  radix == nullptr ? Value::Null() : DecodeNativeValue(*radix)));
+}
+
+extern "C" std::uint8_t vela_native_v1_ascii_parse(std::uint32_t operation,
+                                                   const NativeAsciiString* source,
+                                                   const NativeValue* radix,
+                                                   NativeValue* result) {
+  return StoreNativeResult(
+      result, ExecuteNumericParse(static_cast<Builtin>(operation), source->value(),
+                                  radix == nullptr ? Value::Null() : DecodeNativeValue(*radix)));
+}
+
+extern "C" std::int64_t vela_native_v1_ascii_find_byte(const NativeAsciiString* source,
+                                                       char needle) noexcept {
+  const auto found = source->value().find(needle);
+  return found == std::string_view::npos ? -1 : static_cast<std::int64_t>(found);
+}
+
+extern "C" StringObject* vela_native_v1_ascii_copy(NativeExecution* execution,
+                                                   const char* source,
+                                                   std::uint32_t length) noexcept {
+  return execution->isolate().heap().AllocateString({source, length}, length);
 }
 
 extern "C" HeapObject* vela_native_v1_integer_future(NativeExecution* execution,

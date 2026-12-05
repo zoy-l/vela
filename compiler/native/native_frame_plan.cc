@@ -47,6 +47,7 @@ std::size_t TemporaryArgumentCount(const ir::Function& source, const ir::Instruc
     case Opcode::NotEqualValue:
       return 2;
     case Opcode::SetField:
+    case Opcode::ParsePrivateAscii:
     case Opcode::SetIndex:
     case Opcode::Print:
     case Opcode::SetGlobal:

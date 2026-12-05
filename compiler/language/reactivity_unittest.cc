@@ -11,6 +11,28 @@
 namespace vela::compiler {
 namespace {
 
+TEST(ReactiveComputedTest, GlobalGettersKeepDynamicReturnChecksAndSignalListInference) {
+  runtime::Isolate isolate;
+  const auto compiled = test::CompileSource(R"(
+signal input: dynamic = 21;
+signal items = [1, 2];
+computed value: int = input;
+func length(values: Reactive.list<int>): int { return values.length; }
+func main(): int {
+  const original = value;
+  Reactive.update(() => { input = 'invalid'; });
+  let rejected = 0;
+  try { const ignored = value; } catch (error: Error) { rejected++; }
+  return original + length(items) + rejected + 18;
+}
+)",
+                                            isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  ASSERT_EQ(compiled.diagnostics.size(), 1U);
+  EXPECT_EQ(compiled.diagnostics.front().code, frontend::DiagnosticCode::ImplicitDynamicConversion);
+  test::ExpectInteger(*compiled.instance, 42);
+}
+
 TEST(ReactiveUpdateTest, NestedCallbacksRestoreUpdateDepthAfterCaughtFailure) {
   runtime::Isolate isolate;
   const auto instance = test::CompileSource(R"(

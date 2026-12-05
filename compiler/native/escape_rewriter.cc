@@ -3,7 +3,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -46,6 +48,10 @@ class ScalarRewriter final {
         original_(std::move(function_->instructions)),
         origins_(std::exchange(plan.origins, {})),
         targets_(original_.size() + 1) {
+    if (origins_.empty()) {
+      origins_.resize(original_.size());
+      std::ranges::iota(origins_, std::size_t{0});
+    }
     if (program_->native_mode == NativeProgramMode::Reloadable) {
       plan_->checkpoints.resize(original_.size());
     }
@@ -171,7 +177,7 @@ class ScalarRewriter final {
     auto& code = function_->instructions;
     const auto position = code.size();
     code.push_back(std::move(instruction));
-    plan_->origins.push_back(origins_.empty() ? position_ : origins_[position_]);
+    plan_->origins.push_back(origins_[position_]);
     plan_->borrowed_calls.emplace_back(std::nullopt);
     return position;
   }

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include <llvm/IR/Attributes.h>
@@ -31,6 +32,38 @@
 #include "runtime/native/native_symbols.h"
 
 namespace vela::compiler::native {
+namespace {
+
+struct CollectionKeySymbols final {
+  std::string_view generic;
+  std::string_view integer;
+  std::string_view string;
+};
+
+constexpr CollectionKeySymbols TypedKeySymbols(Builtin builtin) {
+  switch (builtin) {
+    case Builtin::SetAdd:
+      return {
+          .generic = runtime::kNativeSetAddSymbol,
+          .integer = runtime::kNativeIntegerSetAddSymbol,
+          .string = runtime::kNativeStringSetAddSymbol,
+      };
+    case Builtin::CollectionHas:
+      return {
+          .generic = runtime::kNativeCollectionHasSymbol,
+          .integer = runtime::kNativeIntegerCollectionHasSymbol,
+          .string = runtime::kNativeStringCollectionHasSymbol,
+      };
+    default:
+      return {
+          .generic = runtime::kNativeMapGetSymbol,
+          .integer = runtime::kNativeIntegerMapGetSymbol,
+          .string = runtime::kNativeStringMapGetSymbol,
+      };
+  }
+}
+
+}  // namespace
 
 CollectionStoragePlan PlanCollectionStorage(const ir::Function& function,
                                             std::span<const ir::Function> functions) {
@@ -238,7 +271,7 @@ void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, 
     EmitBorrowedCollectionBuiltin(instruction, builtin, map);
     return;
   }
-  if (builtin != Builtin::CollectionHas && !map_lookups_.empty() &&
+  if ((builtin == Builtin::MapSet || builtin == Builtin::MapGet) && !map_lookups_.empty() &&
       map_lookups_[instruction_index_] != nullptr) {
     EmitLocatedMapBuiltin(instruction, builtin, map);
     return;
@@ -255,23 +288,35 @@ void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, 
     return;
   }
   const auto membership = builtin == Builtin::CollectionHas;
+  const auto insertion = builtin == Builtin::SetAdd;
   const auto key_reg = instruction.lhs + 1;
   const auto& type = source_.value_types[key_reg];
   const auto scalar_key = !type.nullable && (type.kind == Kind::Int || type.kind == Kind::String);
-  auto symbol = membership ? runtime::kNativeCollectionHasSymbol : runtime::kNativeMapGetSymbol;
+  const auto symbols = TypedKeySymbols(builtin);
+  auto symbol = symbols.generic;
   llvm::Type* key_type = pointer;
   llvm::Value* key = nullptr;
   if (type.kind == Kind::Int && !type.nullable) {
-    symbol = membership ? runtime::kNativeIntegerCollectionHasSymbol
-                        : runtime::kNativeIntegerMapGetSymbol;
+    symbol = symbols.integer;
     key_type = builder_.getInt64Ty();
     key = Payload(key_reg);
   } else if (type.kind == Kind::String && !type.nullable) {
-    symbol =
-        membership ? runtime::kNativeStringCollectionHasSymbol : runtime::kNativeStringMapGetSymbol;
+    symbol = symbols.string;
+    key = Reference(key_reg);
+  } else if (membership && type.kind == Kind::Class && !type.nullable) {
+    symbol = runtime::kNativeObjectCollectionHasSymbol;
     key = Reference(key_reg);
   } else {
     key = Pack(Encode(key_reg), 0);
+  }
+  if (insertion) {
+    const auto add = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, pointer,
+                                                 key_type, pointer);
+    CheckStatus(builder_.CreateCall(add, {body_->getArg(0), map, key, result_}));
+    auto* inserted = builder_.CreateLoad(builder_.getInt8Ty(), result_);
+    Store(instruction.dst, builder_.CreateICmpNE(inserted, builder_.getInt8(0)),
+          {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    return;
   }
   if (membership) {
     auto has = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, key_type);

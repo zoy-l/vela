@@ -22,6 +22,9 @@
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_deoptimization.h"
 #include "runtime/native/native_dispatch.h"
+#include "runtime/native/native_json_materialization.h"
+#include "runtime/native/native_json_result.h"
+#include "runtime/native/native_json_view.h"
 #include "runtime/native/native_operations.h"
 #include "runtime/native/native_stack.h"
 #include "runtime/reactivity/native_computed.h"
@@ -121,10 +124,14 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeStringMapGetSymbol, &runtime::vela_native_v1_string_map_get);
   bind(runtime::kNativeStructMapGetSymbol, &runtime::vela_native_v1_struct_map_get);
   bind(runtime::kNativeMapSetSymbol, &runtime::vela_native_v11_map_set);
+  bind(runtime::kNativeSetAddSymbol, &runtime::vela_native_v1_set_add);
+  bind(runtime::kNativeIntegerSetAddSymbol, &runtime::vela_native_v1_integer_set_add);
+  bind(runtime::kNativeStringSetAddSymbol, &runtime::vela_native_v1_string_set_add);
   bind(runtime::kNativeCollectionHasSymbol, &runtime::vela_native_v1_collection_has);
   bind(runtime::kNativeCollectionSizeSymbol, &runtime::vela_native_v1_collection_size);
   bind(runtime::kNativeIntegerCollectionHasSymbol, &runtime::vela_native_v1_integer_collection_has);
   bind(runtime::kNativeStringCollectionHasSymbol, &runtime::vela_native_v1_string_collection_has);
+  bind(runtime::kNativeObjectCollectionHasSymbol, &runtime::vela_native_v1_object_collection_has);
   bind(runtime::kNativeStructCollectionHasSymbol, &runtime::vela_native_v1_struct_collection_has);
   bind(runtime::kNativeStoreFieldSymbol, &runtime::vela_native_v3_store_field);
   bind(runtime::kNativeStoreMaterializedFieldSymbol,
@@ -141,9 +148,21 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewCollectionSymbol, &runtime::vela_native_v1_new_collection);
   bind(runtime::kNativeWriteBarrierSymbol, &runtime::vela_native_v1_write_barrier);
   bind(runtime::kNativeBuiltinSymbol, &runtime::vela_native_v1_builtin);
+  bind(runtime::kNativeJsonParseSymbol, &runtime::vela_native_v1_json_view_parse);
+  bind(runtime::kNativeJsonReleaseSymbol, &runtime::vela_native_v1_json_view_release);
+  bind(runtime::kNativeJsonFieldSymbol, &runtime::vela_native_v1_json_view_field);
+  bind(runtime::kNativeJsonIndexSymbol, &runtime::vela_native_v1_json_view_index);
+  bind(runtime::kNativeJsonStringLengthSymbol, &runtime::vela_native_v1_json_view_string_length);
+  bind(runtime::kNativeJsonStringEqualSymbol, &runtime::vela_native_v1_json_view_string_equal);
+  bind(runtime::kNativeJSONArgumentStringSymbol, &runtime::vela_native_v1_json_argument_string);
+  bind(runtime::kNativeJSONResultParseSymbol, &runtime::vela_native_v1_json_result_parse);
+  bind(runtime::kNativeJSONResultWrongArmSymbol, &runtime::vela_native_v1_json_result_wrong_arm);
+  bind(runtime::kNativeJSONResultCompareSymbol, &runtime::vela_native_v1_json_result_compare);
+  bind(runtime::kNativeJSONResultReleaseSymbol, &runtime::vela_native_v1_json_result_release);
   bind(native::kDevelopmentBuiltinSymbol, &testing::vela_development_v1_builtin);
   bind(runtime::kNativeNumericParseSymbol, &runtime::vela_native_v1_numeric_parse);
   bind(runtime::kNativeStringCodePointsSymbol, &runtime::vela_native_v1_string_code_points);
+  bind(runtime::kNativeStringGraphemesSymbol, &runtime::vela_native_v1_string_graphemes);
   bind(runtime::kNativeStringByteOffsetSymbol, &runtime::vela_native_v1_string_byte_offset);
   bind(runtime::kNativeStringSliceBytesSymbol, &runtime::vela_native_v1_string_slice_bytes);
   bind(runtime::kNativeStringSliceSymbol, &runtime::vela_native_v1_string_slice);

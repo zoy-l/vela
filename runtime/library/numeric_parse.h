@@ -2,6 +2,7 @@
 
 #include <expected>
 #include <span>
+#include <string_view>
 
 #include "base/builtin.h"
 #include "base/execution_status.h"
@@ -12,5 +13,8 @@ namespace vela::runtime {
 [[nodiscard]] std::expected<Value, ExecutionStatus> ExecuteNumericParse(
     Builtin builtin,
     std::span<const Value> arguments);
+[[nodiscard]] std::expected<Value, ExecutionStatus> ExecuteNumericParse(Builtin builtin,
+                                                                        std::string_view text,
+                                                                        Value radix);
 
 }  // namespace vela::runtime

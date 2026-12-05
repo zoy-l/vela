@@ -85,8 +85,7 @@ std::expected<double, ExecutionStatus> ParseDouble(std::string_view source) {
   if (payload.empty() ||
       (!absl::ascii_isdigit(static_cast<std::uint8_t>(payload.front())) &&
        payload.front() != '.') ||
-      payload.starts_with("0x") || payload.starts_with("0X") ||
-      !absl::SimpleAtod(text, &result)) {
+      payload.starts_with("0x") || payload.starts_with("0X") || !absl::SimpleAtod(text, &result)) {
     return std::unexpected(ExecutionStatus::DoubleParseError);
   }
   return result;
@@ -100,9 +99,17 @@ std::expected<Value, ExecutionStatus> ExecuteNumericParse(Builtin builtin,
   if (!source.IsString()) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  const auto text = source.AsString()->value();
+  const auto radix = builtin == Builtin::IntParse || builtin == Builtin::IntTryParse
+                         ? arguments[1]
+                         : Value::Null();
+  return ExecuteNumericParse(builtin, source.AsString()->value(), radix);
+}
+
+std::expected<Value, ExecutionStatus> ExecuteNumericParse(Builtin builtin,
+                                                          std::string_view text,
+                                                          Value radix) {
   if (builtin == Builtin::IntParse || builtin == Builtin::IntTryParse) {
-    const auto result = ParseInt(text, arguments.subspan(1).front());
+    const auto result = ParseInt(text, radix);
     if (result) {
       return Value::Integer(*result);
     }

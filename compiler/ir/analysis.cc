@@ -150,9 +150,21 @@ bool IsNullaryDoubleParameterForwarder(const Function& function) {
       !std::ranges::all_of(call + 1, body.end(), is_move)) {
     return false;
   }
-  const auto flow = AnalyzeRegisterFlow(function, AnalyzeRegisterAccesses(function, {}));
-  return flow.origins[call->rhs] == 1 &&
-         flow.OriginDefinition(code.back().dst) == static_cast<std::size_t>(call - body.begin());
+  auto argument = call->rhs;
+  for (auto move = call; move != body.begin();) {
+    --move;
+    if (move->dst == argument) {
+      argument = move->lhs;
+    }
+  }
+  auto returned = code.back().dst;
+  for (auto move = body.end(); move != call + 1;) {
+    --move;
+    if (move->dst == returned) {
+      returned = move->lhs;
+    }
+  }
+  return argument == 1 && returned == call->dst;
 }
 
 std::uint32_t CallArgumentCount(const Instruction& instruction) {
@@ -171,6 +183,8 @@ std::uint32_t CallArgumentCount(const Instruction& instruction) {
       return static_cast<std::uint32_t>(AsyncArity(static_cast<AsyncOperation>(instruction.index)));
     case Opcode::StringInterpolate:
       return instruction.rhs;
+    case Opcode::SlicePrivateAscii:
+      return 3;
     default:
       return 0;
   }
@@ -194,6 +208,8 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
       return {.defines_value = true};
     case Opcode::Move:
     case Opcode::FormatPrivateAscii:
+    case Opcode::AppendPrivateAscii:
+    case Opcode::FindPrivateAsciiByte:
     case Opcode::LowerPrivateAscii:
     case Opcode::UpperPrivateAscii:
     case Opcode::PrivateAsciiLength:
@@ -271,6 +287,7 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
       [[fallthrough]];
     case Opcode::AsyncCall:
     case Opcode::StringInterpolate:
+    case Opcode::SlicePrivateAscii:
       return {.defines_value = true, .argument_count = CallArgumentCount(instruction)};
     case Opcode::AddInt:
     case Opcode::SubInt:
@@ -305,6 +322,7 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::GreaterEqualInt:
     case Opcode::StringConcat:
     case Opcode::AppendPrivateString:
+    case Opcode::ParsePrivateAscii:
     case Opcode::EqualPrivateAscii:
     case Opcode::NotEqualPrivateAscii:
     case Opcode::EqualString:
@@ -529,9 +547,9 @@ struct BlockTransfer final {
 };
 
 std::optional<ExceptionalTransfer> FindExceptionalTransfer(const Function& function,
-                                                            const FlowGraph& graph,
-                                                            const Instruction& instruction,
-                                                            const InstructionEffects& effects) {
+                                                           const FlowGraph& graph,
+                                                           const Instruction& instruction,
+                                                           const InstructionEffects& effects) {
   const auto exceptional = ExceptionalBlock(function, graph, instruction, effects);
   if (!exceptional) {
     return std::nullopt;
@@ -785,13 +803,17 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
   }
   switch (instruction.opcode) {
     case Opcode::FormatPrivateAscii:
+    case Opcode::AppendPrivateAscii:
     case Opcode::LowerPrivateAscii:
     case Opcode::UpperPrivateAscii:
       return {.reads_state = true, .writes_state = true};
     case Opcode::EqualPrivateAscii:
     case Opcode::NotEqualPrivateAscii:
     case Opcode::PrivateAsciiLength:
+    case Opcode::FindPrivateAsciiByte:
       return {.reads_state = true};
+    case Opcode::ParsePrivateAscii:
+      return {.may_fail = true, .may_allocate = true, .reads_state = true};
     case Opcode::LoadNull:
     case Opcode::LoadBool:
     case Opcode::LoadInt:
@@ -862,6 +884,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
     case Opcode::StringConcat:
     case Opcode::AppendPrivateString:
     case Opcode::StringInterpolate:
+    case Opcode::SlicePrivateAscii:
     case Opcode::NewArray:
     case Opcode::NewDynamicArray:
     case Opcode::NewCollection:
@@ -901,6 +924,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
         case Builtin::JsonPrivateRead:
         case Builtin::CollectionHas:
         case Builtin::ArrayIncludes:
+        case Builtin::ArrayFindInt:
         case Builtin::CollectionSize:
         case Builtin::StringLength:
         case Builtin::StringByteLength:

@@ -233,7 +233,7 @@ extern "C" std::uint8_t vela_native_v1_write_signal_field(NativeExecution* execu
     const auto previous = Heap::LoadField(*owner, physical);
     const bool changed = !IsSameReactiveValue(previous, input);
     // 即使响应式相等也写入真实载荷，保留 NaN 位模式和等值引用替换。
-    std::ignore = isolate.heap().SetField(*owner, physical, input);
+    isolate.heap().StoreField(*owner, physical, input);
     if (changed) {
       context.SourceChanged(*owner, {.value = declaration});
     }

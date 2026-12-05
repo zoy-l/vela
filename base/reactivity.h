@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 #include "base/builtin.h"
 #include "base/execution_status.h"
@@ -32,6 +34,9 @@ class ComputedState final {
   [[nodiscard]] constexpr bool has_cache() const noexcept { return (bits_ & kStatusMask) != 0; }
   [[nodiscard]] constexpr bool has_successful_cache() const noexcept {
     return (bits_ & kStatusMask) == kReturned;
+  }
+  [[nodiscard]] constexpr bool has_ready_cache() const noexcept {
+    return has_successful_cache() && !HasFlag(Flag::Computing);
   }
   // 仅已缓存状态可解码；空状态不伪装为 Returned。
   [[nodiscard]] constexpr ExecutionStatus status() const noexcept {
@@ -129,15 +134,9 @@ enum class ComputedStorageField : std::uint8_t {
 inline constexpr auto kComputedStorageFieldCount =
     static_cast<std::uint32_t>(ComputedStorageField::Count);
 
-inline constexpr std::array kComputedReferenceFields{
-    static_cast<std::uint32_t>(ComputedStorageField::Function),
-    static_cast<std::uint32_t>(ComputedStorageField::Value),
-    static_cast<std::uint32_t>(ComputedStorageField::Failure),
-    static_cast<std::uint32_t>(ComputedStorageField::DependencyIndex),
-    static_cast<std::uint32_t>(ComputedStorageField::BorrowedGetterState),
-};
+enum class ComputedStorageKind : std::uint8_t { Payload, Scalar, Reference };
 
-[[nodiscard]] constexpr bool IsComputedPayloadField(ComputedStorageField field) noexcept {
+[[nodiscard]] constexpr ComputedStorageKind ComputedFieldKind(ComputedStorageField field) noexcept {
   switch (field) {
     case ComputedStorageField::State:
     case ComputedStorageField::Observer:
@@ -150,12 +149,45 @@ inline constexpr std::array kComputedReferenceFields{
     case ComputedStorageField::BorrowedGetterFunction:
     case ComputedStorageField::GlobalSignalSumArray:
     case ComputedStorageField::GlobalSignalSumPlan:
-      return true;
-    default:
+      return ComputedStorageKind::Payload;
+    case ComputedStorageField::SuccessfulEpoch:
       // 成功世代的 Null 区分尚无成功读集，不能与首次成功的世代零混同。
-      return false;
+      return ComputedStorageKind::Scalar;
+    case ComputedStorageField::Function:
+    case ComputedStorageField::Value:
+    case ComputedStorageField::Failure:
+    case ComputedStorageField::DependencyIndex:
+    case ComputedStorageField::BorrowedGetterState:
+      return ComputedStorageKind::Reference;
+    case ComputedStorageField::Count:
+      std::unreachable();
   }
+  std::unreachable();
 }
+
+[[nodiscard]] constexpr bool IsComputedPayloadField(ComputedStorageField field) noexcept {
+  return ComputedFieldKind(field) == ComputedStorageKind::Payload;
+}
+
+inline constexpr auto kComputedReferenceFields = [] {
+  constexpr auto count = [] {
+    std::size_t references = 0;
+    for (std::uint32_t slot = 0; slot < kComputedStorageFieldCount; ++slot) {
+      references += ComputedFieldKind(static_cast<ComputedStorageField>(slot)) ==
+                    ComputedStorageKind::Reference;
+    }
+    return references;
+  }();
+  std::array<std::uint32_t, count> fields{};
+  std::size_t index = 0;
+  for (std::uint32_t slot = 0; slot < kComputedStorageFieldCount; ++slot) {
+    if (ComputedFieldKind(static_cast<ComputedStorageField>(slot)) ==
+        ComputedStorageKind::Reference) {
+      fields[index++] = slot;
+    }
+  }
+  return fields;
+}();
 
 enum class WatchStorageField : std::uint8_t {
   Computation,

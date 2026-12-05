@@ -1,4 +1,4 @@
-#include "compiler/aot/json_record_optimizer.h"
+#include "compiler/native/json_record_optimizer.h"
 
 #include <algorithm>
 #include <array>
@@ -12,13 +12,13 @@
 #include "base/builtin.h"
 #include "base/json_decode.h"
 #include "base/opcode.h"
-#include "compiler/aot/json_borrow_analysis.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
+#include "compiler/native/json_borrow_analysis.h"
 
-namespace vela::compiler::aot {
+namespace vela::compiler::native {
 namespace {
 
 using Read = JsonResultRead;
@@ -209,4 +209,4 @@ void BorrowPrivateJSONResults(ir::Program& program) {
   }
 }
 
-}  // namespace vela::compiler::aot
+}  // namespace vela::compiler::native

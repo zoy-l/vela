@@ -27,6 +27,7 @@ struct Interpolation final {
   Reg scalar;
   std::uint32_t literal;
   runtime::NativeAsciiAffix affix;
+  std::uint32_t suffix = 0;
 };
 
 struct StringSite final {
@@ -34,6 +35,8 @@ struct StringSite final {
   std::optional<Opcode> replacement;
   std::optional<Interpolation> interpolation;
   std::vector<std::size_t> related;
+  std::optional<std::uint32_t> literal;
+  std::size_t bytes = 0;
   State state = State::Candidate;
 };
 
@@ -45,6 +48,31 @@ bool IsCaseConversion(const ir::Instruction& instruction) {
 bool IsStringLength(const ir::Instruction& instruction) {
   return ir::IsBuiltinCall(instruction, Builtin::StringLength) ||
          ir::IsBuiltinCall(instruction, Builtin::StringByteLength);
+}
+
+bool IsStringSearchOrSlice(const ir::Instruction& instruction) {
+  return ir::IsBuiltinCall(instruction, Builtin::StringIndexOf) ||
+         ir::IsBuiltinCall(instruction, Builtin::StringSlice);
+}
+
+std::optional<Builtin> NumericParseCall(const ir::Instruction& instruction,
+                                        std::span<const ir::Function> functions) {
+  if (instruction.opcode != Opcode::Call) {
+    return std::nullopt;
+  }
+  const auto& target = functions[instruction.index];
+  const auto& code = target.instructions;
+  if (code.size() != 2 || code.front().opcode != Opcode::BuiltinCall || code.front().lhs != 0 ||
+      code.back().opcode != Opcode::Return || code.back().dst != code.front().dst) {
+    return std::nullopt;
+  }
+  const auto builtin = static_cast<Builtin>(code.front().index);
+  if ((builtin == Builtin::IntParse || builtin == Builtin::IntTryParse ||
+       builtin == Builtin::DoubleParse || builtin == Builtin::DoubleTryParse) &&
+      BuiltinArity(builtin) == target.parameter_count) {
+    return builtin;
+  }
+  return std::nullopt;
 }
 
 class PrivateAsciiStrings final {
@@ -79,7 +107,7 @@ class PrivateAsciiStrings final {
         Reject(other);
       }
     }
-    if (SelectCaseComponents()) {
+    if (SelectComponents()) {
       RewriteAccepted();
     }
   }
@@ -92,6 +120,23 @@ class PrivateAsciiStrings final {
 
   [[nodiscard]] std::optional<Interpolation> DescribeInterpolation(
       const ir::Instruction& instruction) const {
+    if (instruction.rhs == 3) {
+      const auto first = AsciiLiteral(instruction.lhs);
+      const auto scalar = instruction.lhs + 1;
+      const auto last = AsciiLiteral(instruction.lhs + 2);
+      const auto& type = function_->value_types[scalar];
+      if (first && last && type.kind == Kind::Int && !type.nullable &&
+          strings_[*first].size() + strings_[*last].size() <=
+              runtime::NativeAsciiString::kCapacity - runtime::NativeAsciiString::kIntegerBytes) {
+        return Interpolation{
+            .scalar = scalar,
+            .literal = *first,
+            .affix = runtime::NativeAsciiAffix::Both,
+            .suffix = *last,
+        };
+      }
+      return std::nullopt;
+    }
     if (instruction.rhs != 2) {
       return std::nullopt;
     }
@@ -123,8 +168,75 @@ class PrivateAsciiStrings final {
     };
   }
 
+  [[nodiscard]] std::optional<std::uint32_t> SearchByte(Reg reg) const {
+    const auto literal = AsciiLiteral(reg);
+    if (!literal || strings_[*literal].size() != 1) {
+      return std::nullopt;
+    }
+    return static_cast<std::uint8_t>(strings_[*literal].front());
+  }
+
+  [[nodiscard]] bool CanConsume(const ir::Instruction& instruction) const {
+    return NumericParseCall(instruction, functions_).has_value() ||
+           ir::IsBuiltinCall(instruction, Builtin::StringSlice) ||
+           (ir::IsBuiltinCall(instruction, Builtin::StringIndexOf) &&
+            SearchByte(instruction.lhs + 1).has_value());
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> AsciiLiteral(Reg reg) const {
+    const auto origin = flow_.values.OriginDefinition(reg);
+    if (!origin) {
+      return std::nullopt;
+    }
+    const auto& instruction = function_->instructions[*origin];
+    if (instruction.opcode != Opcode::LoadString) {
+      return std::nullopt;
+    }
+    const auto& text = strings_[instruction.index];
+    if (!std::ranges::all_of(
+            text, [](char byte) { return static_cast<std::uint8_t>(byte) < kContinuationTag; })) {
+      return std::nullopt;
+    }
+    return instruction.index;
+  }
+
+  void DescribeStringSite(std::size_t position) {
+    const auto& instruction = function_->instructions[position];
+    auto& site = sites_[position];
+    if (instruction.rhs == 1 && function_->value_types[instruction.lhs].kind == Kind::Int &&
+        !function_->value_types[instruction.lhs].nullable) {
+      site.interpolation = Interpolation{
+          .scalar = instruction.lhs,
+          .literal = 0,
+          .affix = runtime::NativeAsciiAffix::None,
+      };
+      site.bytes = runtime::NativeAsciiString::kIntegerBytes;
+      site.replacement = Opcode::FormatPrivateAscii;
+    } else if (site.interpolation = DescribeInterpolation(instruction); site.interpolation) {
+      site.bytes =
+          runtime::NativeAsciiString::kIntegerBytes + strings_[site.interpolation->literal].size();
+      if (site.interpolation->affix == runtime::NativeAsciiAffix::Both) {
+        site.bytes += strings_[site.interpolation->suffix].size();
+      }
+      site.replacement = Opcode::FormatPrivateAscii;
+    } else if (instruction.rhs == 2) {
+      const auto source = Site(instruction.lhs);
+      const auto literal = AsciiLiteral(instruction.lhs + 1);
+      if (!source || !literal) {
+        return;
+      }
+      const auto bytes = strings_[*literal].size();
+      if (bytes <= runtime::NativeAsciiString::kCapacity - sites_[*source].bytes) {
+        site.bytes = sites_[*source].bytes + bytes;
+        site.literal = literal;
+        site.replacement = Opcode::AppendPrivateAscii;
+        Join(*source, position);
+      }
+    }
+  }
+
   bool FindSites() {
-    bool case_conversion = false;
+    bool has_consumer = false;
     for (std::size_t position = 0; position < sites_.size(); ++position) {
       const auto& instruction = function_->instructions[position];
       const auto& access = flow_.accesses[position];
@@ -133,18 +245,19 @@ class PrivateAsciiStrings final {
       }
       auto& site = sites_[position];
       if (instruction.opcode == Opcode::StringInterpolate) {
-        site.interpolation = DescribeInterpolation(instruction);
-        if (site.interpolation) {
-          site.replacement = Opcode::FormatPrivateAscii;
-        }
-      } else if (IsCaseConversion(instruction) && Site(instruction.lhs)) {
+        DescribeStringSite(position);
+      } else if (const auto source = Site(instruction.lhs);
+                 IsCaseConversion(instruction) && source) {
+        site.bytes = sites_[*source].bytes;
         site.replacement = ir::IsBuiltinCall(instruction, Builtin::StringToLowerCase)
                                ? Opcode::LowerPrivateAscii
                                : Opcode::UpperPrivateAscii;
-        case_conversion = true;
+        has_consumer = true;
+      } else if (CanConsume(instruction) && Site(instruction.lhs)) {
+        has_consumer = true;
       }
     }
-    return case_conversion;
+    return has_consumer;
   }
 
   void CheckLifetimes() {
@@ -176,6 +289,10 @@ class PrivateAsciiStrings final {
       Join(producer, position);
       return;
     }
+    if (use.lhs == reg &&
+        (CanConsume(use) || sites_[position].replacement == Opcode::AppendPrivateAscii)) {
+      return;
+    }
     if (use.opcode == Opcode::EqualString || use.opcode == Opcode::NotEqualString) {
       const auto other = Site(use.lhs == reg ? use.rhs : use.lhs);
       if (other) {
@@ -201,7 +318,7 @@ class PrivateAsciiStrings final {
     }
   }
 
-  bool SelectCaseComponents() {
+  bool SelectComponents() {
     using State = StringSite::State;
     std::vector<std::size_t> selected;
     const auto select = [&](std::size_t position) {
@@ -215,6 +332,12 @@ class PrivateAsciiStrings final {
       const auto replacement = sites_[position].replacement;
       if (replacement == Opcode::UpperPrivateAscii || replacement == Opcode::LowerPrivateAscii) {
         select(position);
+      }
+      const auto& instruction = function_->instructions[position];
+      if (CanConsume(instruction)) {
+        if (const auto source = Site(instruction.lhs)) {
+          select(*source);
+        }
       }
     }
     std::size_t selected_index = 0;
@@ -252,14 +375,35 @@ class PrivateAsciiStrings final {
           instruction.lhs = format.scalar;
           instruction.index = format.literal;
           instruction.immediate = static_cast<std::int64_t>(format.affix);
+          instruction.rhs = format.suffix;
+        } else if (site.literal) {
+          instruction.index = *site.literal;
         }
       } else if (IsStringLength(instruction) && IsPrivate(instruction.lhs)) {
         instruction.opcode = Opcode::PrivateAsciiLength;
-      } else if (instruction.opcode == Opcode::EqualString && IsPrivate(instruction.lhs)) {
-        instruction.opcode = Opcode::EqualPrivateAscii;
-      } else if (instruction.opcode == Opcode::NotEqualString && IsPrivate(instruction.lhs)) {
-        instruction.opcode = Opcode::NotEqualPrivateAscii;
+      } else if (IsPrivate(instruction.lhs)) {
+        RewriteConsumer(instruction);
       }
+    }
+  }
+
+  void RewriteConsumer(ir::Instruction& instruction) const {
+    if (const auto builtin = NumericParseCall(instruction, functions_)) {
+      instruction.opcode = Opcode::ParsePrivateAscii;
+      instruction.immediate = instruction.index;
+      instruction.index = static_cast<std::uint32_t>(*builtin);
+      instruction.rhs = instruction.lhs + static_cast<Reg>(BuiltinArity(*builtin) - 1);
+    } else if (const auto byte = ir::IsBuiltinCall(instruction, Builtin::StringIndexOf)
+                                     ? SearchByte(instruction.lhs + 1)
+                                     : std::nullopt) {
+      instruction.opcode = Opcode::FindPrivateAsciiByte;
+      instruction.index = *byte;
+    } else if (ir::IsBuiltinCall(instruction, Builtin::StringSlice)) {
+      instruction.opcode = Opcode::SlicePrivateAscii;
+    } else if (instruction.opcode == Opcode::EqualString) {
+      instruction.opcode = Opcode::EqualPrivateAscii;
+    } else if (instruction.opcode == Opcode::NotEqualString) {
+      instruction.opcode = Opcode::NotEqualPrivateAscii;
     }
   }
 
@@ -276,7 +420,10 @@ class PrivateAsciiStrings final {
 void StorePrivateAsciiStringsInFrame(ir::Program& program) {
   for (auto& function : program.functions) {
     if (ir::CanAnalyzeSynchronousFunction(function) &&
-        std::ranges::any_of(function.instructions, IsCaseConversion)) {
+        std::ranges::any_of(function.instructions, [&](const auto& instruction) {
+          return IsCaseConversion(instruction) || IsStringSearchOrSlice(instruction) ||
+                 NumericParseCall(instruction, program.functions);
+        })) {
       PrivateAsciiStrings(function, program.functions, program.strings).Rewrite();
     }
   }

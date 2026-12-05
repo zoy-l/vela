@@ -15,6 +15,7 @@ struct FunctionDeclarations final {
   std::vector<GeneratedFunction> optimized;
   std::vector<GeneratedFunction> specialized;
   std::vector<std::optional<BorrowedLayout>> borrowable;
+  std::vector<ComputedReaderGroup> computed_readers;
 
   [[nodiscard]] bool HasRangeSpecialization(std::size_t index) const {
     return !specialized.empty() && specialized[index].body != optimized[index].body;

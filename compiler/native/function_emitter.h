@@ -48,6 +48,11 @@ namespace vela::compiler::native {
 inline constexpr std::uint32_t kRecursiveLeafDepth = 8;
 inline constexpr std::uint8_t kNativeLeafRetry = 255;
 
+struct ComputedReaderGroup final {
+  std::uint32_t slot;
+  std::vector<std::uint32_t> functions;
+};
+
 struct GeneratedFunction final {
   llvm::Function* body = nullptr;
   llvm::Function* entry = nullptr;
@@ -76,7 +81,7 @@ struct GeneratedFunction final {
   bool has_linear_async_plan = false;
   bool budgeted_recursion = false;
   bool can_inline_forwarded_computed_read = false;
-  std::optional<std::uint32_t> computed_reader_slot = std::nullopt;
+  std::span<const ComputedReaderGroup> computed_readers;
   runtime::NativeFunction::Intrinsic math_intrinsic = runtime::NativeFunction::Intrinsic::None;
   std::optional<runtime::NativeInlineScalarOperand> inline_scalar;
   std::optional<std::uint64_t> leaf_forwarding_position = std::nullopt;
@@ -184,6 +189,8 @@ struct CollectionStoragePlan final {
   bool has_result = false;
 };
 
+using NullaryCallTargets = absl::flat_hash_map<std::size_t, std::vector<CallableTarget>>;
+
 CollectionStoragePlan PlanCollectionStorage(const ir::Function& function,
                                             std::span<const ir::Function> functions);
 
@@ -195,6 +202,7 @@ struct FunctionEmissionFacts final {
   std::vector<std::optional<std::uint32_t>> field_accesses;
   std::vector<FieldKindWrite> field_kind_writes;
   std::vector<std::optional<CallableTarget>> direct_calls;
+  NullaryCallTargets closed_nullary_targets;
   std::vector<std::optional<std::uint32_t>> string_constants;
   std::vector<std::optional<reflection::Operation>> reflection_operations;
   CollectionStoragePlan collections;
@@ -231,6 +239,7 @@ class FunctionEmitter final {
         field_accesses_(facts.field_accesses),
         field_kind_writes_(facts.field_kind_writes),
         direct_calls_(facts.direct_calls),
+        closed_nullary_targets_(facts.closed_nullary_targets),
         generated_(generated),
         body_(generated[function_index].*EntryProperties(kind).body),
         kind_(kind),
@@ -272,6 +281,7 @@ class FunctionEmitter final {
     std::size_t count;
   };
   llvm::Value* EmitLeafFailure(LeafFailure failure);
+  llvm::Value* EmitFailure(llvm::Value* status);
   void CheckStatus(llvm::Value* status);
   void Fail(llvm::Value* status);
   void RecordHostFailure(Builder& builder, llvm::Value* count, std::uint64_t position);
@@ -315,6 +325,7 @@ class FunctionEmitter final {
                                    std::span<llvm::Value* const> arguments);
   void PrepareObservableCall();
   void PrepareCallCheckpoint();
+  void CheckInlinedCallDepth();
   void MarkClosedInvariantCall(llvm::CondBrInst& branch) const;
   llvm::Value* ControlState();
   llvm::Value* ProgramData();
@@ -359,6 +370,7 @@ class FunctionEmitter final {
   bool IsSynchronousTypedReturn(const ir::Instruction& instruction) const;
   void CacheRuntimeCalls();
   void PollAfterRuntimeCall();
+  void PollAtNextInstruction();
   [[nodiscard]] bool IsRecovering() const noexcept;
   [[nodiscard]] bool IsBorrowedEntry() const noexcept;
   [[nodiscard]] bool IsLeafFragment() const noexcept;
@@ -410,6 +422,7 @@ class FunctionEmitter final {
                                    const SourceType& type,
                                    ValueEquality equality = ValueEquality::Language);
   void EmitArrayIncludes(const ir::Instruction& instruction);
+  void EmitIntegerArraySearch(const ir::Instruction& instruction, Builtin builtin);
   struct ReceiverLayout final {
     llvm::Value* object;
     llvm::Value* expected;
@@ -487,6 +500,8 @@ class FunctionEmitter final {
   llvm::Value* ByteOrderSwap(ir::RegisterId order);
   void EmitStringCodePointAt(const ir::Instruction& instruction);
   void EmitStringLength(const ir::Instruction& instruction, Builtin builtin);
+  void EmitStringArray(const ir::Instruction& instruction, Builtin builtin);
+  void EmitNumericParse(const ir::Instruction& instruction, Builtin builtin);
   void EmitStringBoundary(const ir::Instruction& instruction);
   void EmitAppendCodePoint(const ir::Instruction& instruction);
   void EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin);
@@ -499,13 +514,19 @@ class FunctionEmitter final {
   std::expected<void, std::string> EmitBuiltin(const ir::Instruction& instruction);
   void EmitReactiveFieldRead(const ir::Instruction& instruction, Builtin builtin);
   void EmitReactiveFieldWrite(const ir::Instruction& instruction);
+  struct ReactiveFieldOperands final {
+    llvm::Value* owner;
+    llvm::Value* declaration;
+    llvm::Value* slot;
+  };
+  ReactiveFieldOperands LoadReactiveFieldOperands(const ir::Instruction& instruction);
   void EmitComputedRead(const ir::Instruction& instruction, llvm::Value* cell);
   void EmitTransientComputedCall(const ir::Instruction& instruction);
   void EmitTransientComputedCallback(const ir::Instruction& instruction, std::uint32_t callback);
   llvm::Value* CheckedCallableIndex(llvm::Value* callable, llvm::BasicBlock* general);
   void EmitClosedNullaryCall(const ir::Instruction& instruction,
                              std::span<const CallableTarget> targets);
-  std::span<const CallableTarget> ClosedNullaryTargets(const ir::Instruction& instruction) const;
+  std::span<const CallableTarget> ClosedNullaryTargets(std::size_t index) const;
   struct ReactiveReadEntries final {
     llvm::FunctionCallee read;
     llvm::FunctionCallee cached;
@@ -527,6 +548,7 @@ class FunctionEmitter final {
   void Unpack(ir::RegisterId reg);
   void UnpackFrom(ir::RegisterId reg, llvm::Value* address);
   void CompleteCall(llvm::Value* status, ir::RegisterId result);
+  void CompleteCall(llvm::Value* status, ir::RegisterId result, const SourceType& type);
   void EmitRuntimeBuiltin(const ir::Instruction& instruction);
   llvm::Value* EmitTypeTest(const ir::Instruction& instruction);
   void EmitReflectedField(const ir::Instruction& instruction, reflection::Operation operation);
@@ -601,7 +623,6 @@ class FunctionEmitter final {
   void EmitPrivateAscii(const ir::Instruction& instruction);
   std::size_t PlanJsonViewStorage();
   void InitializeJsonView();
-  void CheckInlinedJsonCallDepth();
   void EmitJsonViewParse(const ir::Instruction& instruction);
   void EmitJsonViewRead(const ir::Instruction& instruction);
   void EmitPrivateJSONResult(const ir::Instruction& instruction);
@@ -679,8 +700,8 @@ class FunctionEmitter final {
   const std::vector<std::optional<std::uint32_t>>& field_accesses_;
   const std::vector<FieldKindWrite>& field_kind_writes_;
   const std::vector<std::optional<CallableTarget>>& direct_calls_;
+  const NullaryCallTargets& closed_nullary_targets_;
   std::span<const GeneratedFunction> generated_;
-  mutable absl::flat_hash_map<std::size_t, std::vector<CallableTarget>> closed_nullary_targets_;
   llvm::Function* body_;
   NativeEntryKind kind_;
   NativeCodeTier tier_;

@@ -5,9 +5,9 @@
 #include <span>
 #include <string_view>
 
-#include <yyjson.h>
-
 #include "runtime/value/value.h"
+
+struct yyjson_val;
 
 namespace vela::runtime {
 

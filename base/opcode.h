@@ -93,6 +93,10 @@ enum class Opcode : std::uint8_t {
   // 仅由封闭 AOT 的逃逸计划发射。
   CheckTransientComputed,
   CallTransientComputed,
+  ParsePrivateAscii,
+  AppendPrivateAscii,
+  FindPrivateAsciiByte,
+  SlicePrivateAscii,
 };
 
 [[nodiscard]] constexpr bool IsJumpOpcode(Opcode opcode) noexcept {

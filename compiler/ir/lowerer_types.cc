@@ -65,8 +65,9 @@ void Lowerer::RecordBuiltinValueType(const Instruction& instruction) {
       builtin == Builtin::StringToLowerCase || builtin == Builtin::StringToUpperCase ||
       IsByteBuiltin(builtin) || IsRegExpBuiltin(builtin)) {
     RecordValueType(instruction.dst, frontend::BuiltinSignature(builtin).return_type);
-  } else if (builtin == Builtin::ArrayMutation || builtin == Builtin::ArrayPush ||
-             builtin == Builtin::ArrayPushMany || builtin == Builtin::ArrayUnshift) {
+  } else if (builtin == Builtin::ArrayFindInt || builtin == Builtin::ArrayMutation ||
+             builtin == Builtin::ArrayPush || builtin == Builtin::ArrayPushMany ||
+             builtin == Builtin::ArrayUnshift) {
     RecordValueType(instruction.dst, {.kind = Kind::Int, .name = frontend::kIntTypeName});
   } else if (builtin == Builtin::ArrayCheckMutation || builtin == Builtin::ArrayReserve ||
              builtin == Builtin::ArrayClear || builtin == Builtin::ReactiveWriteField ||

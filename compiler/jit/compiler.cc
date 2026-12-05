@@ -13,6 +13,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,10 +31,7 @@
 #include "compiler/development/development_files.h"
 #include "compiler/development/source_session.h"
 
-#include "compiler/native/field_access.h"
-#ifndef NDEBUG
 #include "base/native_program_mode.h"
-#endif
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/ir/ir.h"
 #include "compiler/jit/code_inputs.h"
@@ -45,14 +43,19 @@
 #include "compiler/jit/object_compilation.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/code_generator.h"
+#include "compiler/native/escape_analysis.h"
+#include "compiler/native/field_access.h"
+#include "compiler/native/json_record_optimizer.h"
+#include "compiler/native/native_call_optimizer.h"
 #include "compiler/native/native_image_data.h"
+#include "compiler/native/native_roots.h"
 #include "runtime/native/native_image.h"
 
 namespace vela::compiler::jit {
 class LocalCompiler final : public Compiler {
  public:
   explicit LocalCompiler(std::shared_ptr<CodeLinker> jit);
-  std::expected<CompiledImage, frontend::Diagnostics> Compile(const ir::Program& program,
+  std::expected<CompiledImage, frontend::Diagnostics> Compile(const ir::Program& source,
                                                               const CompileOptions& options,
                                                               CodeReuseCache* reuse) override;
   std::expected<CompiledImage, frontend::Diagnostics> Compile(
@@ -237,7 +240,7 @@ std::expected<std::unique_ptr<Compiler>, frontend::Diagnostics> Compiler::Create
 }
 
 std::expected<CompiledImage, frontend::Diagnostics> LocalCompiler::Compile(
-    const ir::Program& program,
+    const ir::Program& source,
     const CompileOptions& options,
     CodeReuseCache* reuse) {
   if (options.materialization == Materialization::OnDemand) {
@@ -252,6 +255,19 @@ std::expected<CompiledImage, frontend::Diagnostics> LocalCompiler::Compile(
   if (options.progress) {
     options.progress({.phase = native::NativeCompilePhase::Generation});
   }
+  std::optional<ir::Program> optimized;
+  if (source.native_mode == NativeProgramMode::Closed &&
+      options.optimization == NativeOptimization::Release &&
+      options.debugging == native::NativeDebugging::Safepoints) {
+    optimized.emplace(source);
+    native::DevirtualizeNativeCalls(*optimized, native::ClosedEntryVisibility::NamedFunctions);
+    if (options.escape == native::EscapeOptimization::Enabled) {
+      native::PackPrivateJsonRecords(*optimized);
+      native::BorrowPrivateJsonReads(*optimized);
+      native::BorrowPrivateJSONResults(*optimized);
+    }
+  }
+  const auto& program = optimized ? *optimized : source;
   const auto batch = next_module_.fetch_add(1);
   std::unique_lock<std::mutex> reuse_lock;
   CodeReusePlan reuse_plan;

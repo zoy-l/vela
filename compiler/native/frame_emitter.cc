@@ -41,10 +41,11 @@ namespace vela::compiler::native {
 std::size_t FunctionEmitter::PlanAuxiliaryStorage() {
   if (!auxiliary_bytes_) {
     const auto array_bytes = PlanFixedArrayStorage();
-    auxiliary_bytes_ = array_bytes + (placement_ == NativeCodePlacement::Linked
-                                          ? PlanStringViewStorage() + collection_storage_.bytes +
-                                                PlanJsonViewStorage() + PlanPrivateAsciiStorage()
-                                          : 0);
+    auxiliary_bytes_ =
+        array_bytes + PlanJsonViewStorage() +
+        (placement_ == NativeCodePlacement::Linked
+             ? PlanStringViewStorage() + collection_storage_.bytes + PlanPrivateAsciiStorage()
+             : 0);
   }
   return *auxiliary_bytes_;
 }

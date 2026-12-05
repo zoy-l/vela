@@ -1,7 +1,7 @@
 #include "compiler/native/escape_analysis.h"
 #include "compiler/ir/ir.h"
-#include "compiler/native/escape_dataflow.h"
 #include "compiler/native/call_targets.h"
+#include "compiler/native/escape_dataflow.h"
 
 #include <algorithm>
 #include <bit>
@@ -745,7 +745,9 @@ std::optional<ComputedGetterStore> FindComputedGetterStore(
 void BorrowComputedGetters(EscapePlan& plan,
                            const ir::Program& program,
                            const FieldTargets& fields,
-                           std::span<const std::optional<BorrowedLayout>> borrowed) {
+                           std::span<const std::optional<BorrowedLayout>> borrowed,
+                           std::vector<ir::RegisterAccess>& accesses,
+                           std::optional<ir::FlowGraph>& graph) {
   if (borrowed.empty()) {
     return;
   }
@@ -756,11 +758,12 @@ void BorrowComputedGetters(EscapePlan& plan,
       })) {
     return;
   }
-  const auto accesses = ir::AnalyzeRegisterAccesses(source, program.functions);
+  accesses = ir::AnalyzeRegisterAccesses(source, program.functions);
   const auto uses = ir::FindRegisterUses(source, accesses);
   const auto defs = ir::FindRegisterDefinitions(source, accesses);
   std::vector<ComputedGetterStore> stores;
-  for (const auto& block : ir::BuildFlowGraph(source).blocks) {
+  graph = ir::BuildFlowGraph(source);
+  for (const auto& block : graph->blocks) {
     for (auto index = block.begin; index < block.end; ++index) {
       if (auto store = FindComputedGetterStore(program, fields, source, uses, defs, borrowed, index,
                                                block.end)) {
@@ -771,6 +774,8 @@ void BorrowComputedGetters(EscapePlan& plan,
   if (stores.empty()) {
     return;
   }
+  accesses.clear();
+  graph.reset();
   auto& code = plan.function.Rewrite().instructions;
   for (const auto& store : stores) {
     const auto& capture = code[store.allocation + 1];
@@ -814,13 +819,15 @@ EscapePlan PlanEscapes(const ir::Program& program,
                        std::span<const std::optional<BorrowedLayout>> borrowable,
                        NativeCodePlacement placement) {
   EscapePlan plan(program.functions.at(function_index));
+  std::vector<ir::RegisterAccess> accesses;
+  std::optional<ir::FlowGraph> cached_graph;
   if (optimization == EscapeOptimization::Enabled &&
       program.native_mode == NativeProgramMode::Closed) {
     plan.borrowable = borrowable;
     if (placement == NativeCodePlacement::Linked) {
       LowerTransientComputedReads(plan, program, fields);
     }
-    BorrowComputedGetters(plan, program, fields, borrowable);
+    BorrowComputedGetters(plan, program, fields, borrowable, accesses, cached_graph);
   }
   const auto& function = plan.function.get();
   std::vector<std::optional<std::size_t>> allocations(function.instructions.size());
@@ -835,7 +842,7 @@ EscapePlan PlanEscapes(const ir::Program& program,
     preserve();
     return plan;
   }
-  const auto graph = ir::BuildFlowGraph(function);
+  const auto graph = cached_graph ? std::move(*cached_graph) : ir::BuildFlowGraph(function);
   const auto state_cells = static_cast<std::uint64_t>(state_size) * graph.blocks.size();
   if (state_cells > kMaximumStateCells) {
     for (auto& allocation : plan.allocations) {
@@ -844,7 +851,9 @@ EscapePlan PlanEscapes(const ir::Program& program,
     preserve();
     return plan;
   }
-  const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+  if (accesses.empty()) {
+    accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+  }
   const auto live = LiveBefore(function, graph, accesses);
   std::vector<BlockState> states;
   auto eligible = EligibleCount(plan);

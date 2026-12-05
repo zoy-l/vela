@@ -1,7 +1,5 @@
 #include "runtime/native/host_builtin.h"
 
-#include <array>
-#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -60,32 +58,17 @@ Result<void> UnicodeArray(HandleScope& scope,
     return std::unexpected(Error::FromStatus(type.error()));
   }
   const runtime::RootRange type_root(heap, std::span(&*type, 1));
-  if (builtin == Builtin::StringCodePoints) {
-    if (!text.IsString()) {
-      return std::unexpected(Error::FromStatus(ExecutionStatus::TypeError));
-    }
-    auto* points = heap.AllocateCodePoints(*type->array, *text.AsString());
-    if (points == nullptr) {
-      return std::unexpected(Error::FromStatus(ExecutionStatus::OutOfMemory));
-    }
-    StoreHostResult(heap, output, runtime::Value::Object(points));
-    return {};
+  if (!text.IsString()) {
+    return std::unexpected(Error::FromStatus(ExecutionStatus::TypeError));
   }
-  const auto length = runtime::ExecuteBuiltin(Builtin::StringGraphemeLength, std::span(&text, 1),
-                                               heap);
-  if (!length) {
-    return std::unexpected(Error::FromStatus(length.error()));
-  }
-  auto* array = heap.AllocateArray(*type->array, static_cast<std::size_t>(length->AsInteger()));
+  const auto& source = *text.AsString();
+  const auto& layout = *type->array;
+  auto* array = builtin == Builtin::StringCodePoints ? heap.AllocateCodePoints(layout, source)
+                                                     : heap.AllocateGraphemes(layout, source);
   if (array == nullptr) {
     return std::unexpected(Error::FromStatus(ExecutionStatus::OutOfMemory));
   }
-  // 字素填充会分配字符串；先把目标数组交给调用者已登记的结果根。
   StoreHostResult(heap, output, runtime::Value::Object(array));
-  const auto filled = runtime::ExecuteBuiltin(builtin, std::array{text, output}, heap);
-  if (!filled) {
-    return std::unexpected(Error::FromStatus(filled.error()));
-  }
   return {};
 }
 

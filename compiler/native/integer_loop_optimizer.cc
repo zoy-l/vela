@@ -298,6 +298,7 @@ struct BoundedRegion final {
   llvm::SmallVector<llvm::BasicBlock*, kInlinePollBlocks> blocks;
   llvm::SmallVector<const llvm::StoreInst*, kInlinePollBlocks> stores;
   llvm::SmallVector<const llvm::CallBase*, kInlinePollBlocks> writing_calls;
+  llvm::SmallVector<const llvm::IntrinsicInst*, kInlinePollBlocks> checked_additions;
   llvm::DenseMap<const llvm::Value*, llvm::Value*> projections;
   std::uint64_t instructions = 0;
   bool has_other_writes = false;
@@ -372,11 +373,18 @@ BoundedRegion FindBoundedRegion(const llvm::Loop& loop,
     // 只累计无请求路径可执行的块；冷恢复、物化和错误处理不消耗免轮询工作预算。
     region.instructions += block->size();
     region.blocks.push_back(block);
-    if (std::ranges::any_of(*block, [](const auto& instruction) {
-          const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-          return call != nullptr && !llvm::isa<llvm::IntrinsicInst>(call);
-        })) {
-      return {};
+    for (const auto& instruction : *block) {
+      const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr) {
+        continue;
+      }
+      const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
+      if (intrinsic == nullptr) {
+        return {};
+      }
+      if (intrinsic->getIntrinsicID() == llvm::Intrinsic::sadd_with_overflow) {
+        region.checked_additions.push_back(intrinsic);
+      }
     }
     auto* branch = llvm::dyn_cast<llvm::CondBrInst>(block->getTerminator());
     if (branch == nullptr) {
@@ -1290,39 +1298,33 @@ bool CanMovePolls(const llvm::Loop& loop, const BoundedRegion& region) {
 bool HasArrayReductionCandidate(const llvm::Loop& loop, const BoundedRegion& region) {
   // 捕获变量在存储提升前还没有累加 PHI；先按逐项受查加法预留试算预算，
   // 后续归约阶段再证明完整形状，不能因生产阶段的物理表示不同而漏掉预算。
-  return std::ranges::any_of(region.blocks, [&loop](const auto* block) {
-    return std::ranges::any_of(*block, [&loop](const auto& instruction) {
-      const auto* call = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
-      if (call == nullptr || call->getIntrinsicID() != llvm::Intrinsic::sadd_with_overflow) {
-        return false;
+  return std::ranges::any_of(region.checked_additions, [&loop](const auto* call) {
+    const auto arguments = call->args();
+    const auto has_element = std::ranges::any_of(arguments, [](const auto& argument) {
+      const llvm::Value* term = argument.get();
+      if (const auto* reversed = llvm::dyn_cast<llvm::IntrinsicInst>(term);
+          reversed != nullptr && reversed->getIntrinsicID() == llvm::Intrinsic::bswap) {
+        term = reversed->getArgOperand(0);
       }
-      const auto arguments = call->args();
-      const auto has_element = std::ranges::any_of(arguments, [](const auto& argument) {
-        const llvm::Value* term = argument.get();
-        if (const auto* reversed = llvm::dyn_cast<llvm::IntrinsicInst>(term);
-            reversed != nullptr && reversed->getIntrinsicID() == llvm::Intrinsic::bswap) {
-          term = reversed->getArgOperand(0);
-        }
-        const auto* element = llvm::dyn_cast<llvm::LoadInst>(term);
-        return element != nullptr && element->isSimple() &&
-               HasStorageTag(*element, MemoryRegion::Elements);
-      });
-      const auto has_accumulator = std::ranges::any_of(arguments, [&loop](const auto& argument) {
-        const llvm::Value* value = argument.get();
-        if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value)) {
-          return phi->getParent() == loop.getHeader();
-        }
-        if (const auto* payload = llvm::dyn_cast<llvm::ExtractValueInst>(value);
-            payload != nullptr && payload->getNumIndices() == 1 &&
-            payload->getIndices().front() == 0) {
-          value = payload->getAggregateOperand();
-        }
-        const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
-        return load != nullptr && load->isSimple() &&
-               HasStorageTag(*load, MemoryRegion::CaptureCellPayloads);
-      });
-      return has_element && has_accumulator;
+      const auto* element = llvm::dyn_cast<llvm::LoadInst>(term);
+      return element != nullptr && element->isSimple() &&
+             HasStorageTag(*element, MemoryRegion::Elements);
     });
+    const auto has_accumulator = std::ranges::any_of(arguments, [&loop](const auto& argument) {
+      const llvm::Value* value = argument.get();
+      if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+        return phi->getParent() == loop.getHeader();
+      }
+      if (const auto* payload = llvm::dyn_cast<llvm::ExtractValueInst>(value);
+          payload != nullptr && payload->getNumIndices() == 1 &&
+          payload->getIndices().front() == 0) {
+        value = payload->getAggregateOperand();
+      }
+      const auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+      return load != nullptr && load->isSimple() &&
+             HasStorageTag(*load, MemoryRegion::CaptureCellPayloads);
+    });
+    return has_element && has_accumulator;
   });
 }
 

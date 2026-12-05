@@ -84,12 +84,12 @@ bool FunctionEmitter::CanInlineReactiveRead(const ir::Instruction& instruction) 
     return false;
   }
   const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
-  return storage != nullptr && storage->kind == ir::Class::Kind::Instance;
+  return storage != nullptr && storage->kind == ir::Class::Kind::Instance && !storage->callable;
 }
 
 bool FunctionEmitter::HasInlineRuntimePath(std::size_t index) const {
   const auto& instruction = source_.instructions.at(index);
-  if (!ClosedNullaryTargets(instruction).empty() || CanInlineReactiveRead(instruction) ||
+  if (!ClosedNullaryTargets(index).empty() || CanInlineReactiveRead(instruction) ||
       CanInlineForwardedComputedRead(instruction)) {
     return true;
   }
@@ -126,6 +126,7 @@ bool FunctionEmitter::HasInlineRuntimePath(std::size_t index) const {
   }
   return (instruction.opcode == Opcode::GetField && instruction.field_declaration.has_value()) ||
          instruction.opcode == Opcode::AppendPrivateString ||
+         instruction.opcode == Opcode::ParsePrivateAscii ||
          ir::IsBuiltinCall(instruction, Builtin::ArrayPush) ||
          (ir::IsBuiltinCall(instruction, Builtin::ArrayPop) && CanInlineArrayPop(instruction)) ||
          (placement_ == NativeCodePlacement::Linked &&
@@ -421,10 +422,19 @@ void FunctionEmitter::PollAfterRuntimeCall() {
     return;
   }
   // 结果已经写回；使用下一条指令的活动值和恢复位置，避免发布后重放本次操作。
-  const auto previous = instruction_index_;
-  instruction_index_ = next;
+  PollAtNextInstruction();
+}
+
+void FunctionEmitter::PollAtNextInstruction() {
+  const auto previous = std::exchange(instruction_index_, instruction_index_ + 1);
   Poll();
   instruction_index_ = previous;
+}
+
+llvm::Value* FunctionEmitter::EmitFailure(llvm::Value* status) {
+  auto failure = module_.getOrInsertFunction(runtime::kNativeFailureSymbol, builder_.getInt8Ty(),
+                                             builder_.getPtrTy(), builder_.getInt8Ty());
+  return builder_.CreateCall(failure, {body_->getArg(0), status});
 }
 
 void FunctionEmitter::CheckReference(llvm::Value* reference) {
@@ -496,9 +506,7 @@ void FunctionEmitter::Fail(llvm::Value* status) {
     StoreRoots(instruction_index_);
     handler = source_.instructions.at(instruction_index_).handler;
   }
-  auto failure = module_.getOrInsertFunction(runtime::kNativeFailureSymbol, builder_.getInt8Ty(),
-                                             builder_.getPtrTy(), builder_.getInt8Ty());
-  auto* propagated = builder_.CreateCall(failure, {body_->getArg(0), status});
+  auto* propagated = EmitFailure(status);
   if (handler) {
     auto pending = module_.getOrInsertFunction(runtime::kNativeHasExceptionSymbol,
                                                builder_.getInt8Ty(), builder_.getPtrTy());
@@ -754,8 +762,7 @@ const NativeFrameLayout& FunctionEmitter::PlanFrame() {
     }
     const auto entry = target ? SelectCallEntry(*target, index).entry : CallEntry::Body;
     if (entry == CallEntry::Leaf || entry == CallEntry::BorrowedLeaf ||
-        entry == CallEntry::ScalarField ||
-        !ClosedNullaryTargets(source_.instructions[index]).empty() ||
+        entry == CallEntry::ScalarField || !ClosedNullaryTargets(index).empty() ||
         (member != nullptr && member->kind == reflection::MemberKind::Method &&
          generated_[member->target].leaf != nullptr)) {
       requirements.leaf_calls = true;
@@ -1042,7 +1049,7 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   auto& context = module_.getContext();
   if (roots_.bounded_polls && ir::CanAnalyzeSynchronousFunction(source_)) {
     body_->addFnAttr(kNativeArrayReductionCandidateAttribute);
-    if (IsClosedLinkedProgram(program_.native_mode, placement_)) {
+    if (program_.native_mode == NativeProgramMode::Closed) {
       body_->addFnAttr(kNativeReadOnlyRootsAttribute);
     }
   }
@@ -1165,7 +1172,7 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
     requirements.values = required;
   }
   return PlanNativeRoots(function, program.functions, program.native_mode, debugging, requirements,
-                         readonly_globals, &field_targets);
+                         readonly_globals, &field_targets, NativeCallableOwnership::CallerRooted);
 }
 
 void PlanConstantOperands(const ir::Function& function,
@@ -1208,11 +1215,31 @@ std::vector<std::optional<CallableTarget>> ProjectCallTargets(
   return targets;
 }
 
+NullaryCallTargets FindClosedNullaryTargets(const ir::Function& function,
+                                            const NativeCallPlan& calls,
+                                            std::span<const GeneratedFunction> generated) {
+  NullaryCallTargets result;
+  for (std::size_t index = 0; index < function.instructions.size(); ++index) {
+    const auto& instruction = function.instructions[index];
+    if (!ir::IsNullaryFunctionCall(function, instruction)) {
+      continue;
+    }
+    auto& targets = result[index];
+    for (const auto target : calls.NullaryTargets(function.value_types[instruction.dst])) {
+      if (generated[target.function].body != nullptr) {
+        targets.push_back(target);
+      }
+    }
+  }
+  return result;
+}
+
 FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
                                         const NativeCallPlan& calls,
                                         const FieldTargets& field_targets,
                                         ArrayEmissionFacts array_access,
                                         const GlobalAccessFacts& global_access,
+                                        std::span<const GeneratedFunction> generated,
                                         std::size_t function_index,
                                         const EscapePlan& escape,
                                         const NativeRootPlan& roots,
@@ -1227,6 +1254,7 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       .field_accesses = {},
       .field_kind_writes = FindFieldKindWrites(function, program, field_targets, roots.safepoints),
       .direct_calls = {},
+      .closed_nullary_targets = {},
       .string_constants = {},
       .reflection_operations = {},
       .collections = {},
@@ -1239,6 +1267,7 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
   };
   PlanConstantOperands(function, program.functions, facts);
   if (roots.bounded_polls && IsClosedLinkedProgram(program.native_mode, placement)) {
+    facts.closed_nullary_targets = FindClosedNullaryTargets(function, calls, generated);
     facts.collections = PlanCollectionStorage(function, program.functions);
   }
   for (const auto& suspended : roots.suspended) {
@@ -1246,7 +1275,7 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
   }
   const auto& canonical = program.functions.at(function_index);
   if (roots.bounded_polls) {
-    if (IsClosedLinkedProgram(program.native_mode, placement) && !canonical.is_async) {
+    if (program.native_mode == NativeProgramMode::Closed && !canonical.is_async) {
       // 同步帧内的存储描述随引用一起传播；挂起帧仍只保存语言层寄存器。
       facts.arrays = array_access;
     } else {
@@ -1377,7 +1406,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
   const auto& roots = analysis.roots;
   const auto& function = generated[function_index];
   const auto facts = PlanEmissionFacts(program, calls, field_targets, array_access, global_access,
-                                       function_index, escape, roots, tier, placement);
+                                       generated, function_index, escape, roots, tier, placement);
   FunctionEmitter initial(module, program, calls, image, function_index, escape, generated, roots,
                           facts, NativeEntryKind::Initial, tier);
   if (std::ranges::any_of(escape.allocations, &AllocationSite::stack_record)) {
@@ -1478,8 +1507,8 @@ std::expected<NativeFunctionMetrics, std::string> EmitBorrowedFunction(
       {.values = {}, .safepoints = {}, .materialized = {}, .uniform_values = plan.borrowed_fields},
       global_access.readonly_slots);
   const auto facts =
-      PlanEmissionFacts(program, calls, field_targets, array_access, global_access, function_index,
-                        plan, roots, NativeCodeTier::Baseline, placement);
+      PlanEmissionFacts(program, calls, field_targets, array_access, global_access, generated,
+                        function_index, plan, roots, NativeCodeTier::Baseline, placement);
   FunctionEmitter borrowed(module, program, calls, image, function_index, plan, generated, roots,
                            facts, NativeEntryKind::Borrowed, NativeCodeTier::Baseline);
   if (const auto emitted = borrowed.Emit(); !emitted) {

@@ -70,7 +70,8 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
                                                    std::span<const ir::RegisterAccess> accesses,
                                                    std::span<const std::uint8_t> readonly_globals,
                                                    std::span<const ir::RegisterId> materialized,
-                                                   const FieldTargets* fields) {
+                                                   const FieldTargets* fields,
+                                                   NativeCallableOwnership callable) {
   const auto count = function.register_count;
   std::vector<std::uint8_t> rooted(count);
   if (function.is_async) {
@@ -84,8 +85,8 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
     defined[reg] = 1;
   }
   const auto& signature = function.signature;
-  if (fields != nullptr && signature && signature->hidden_parameters == 1 &&
-      !signature->receiver &&
+  if (callable == NativeCallableOwnership::CallerRooted && signature &&
+      signature->hidden_parameters == 1 && !signature->receiver &&
       function.value_types.front().kind == frontend::TypeDescriptor::Kind::Function) {
     // 普通闭包入口由调用方保活 callable；它的不可变字段链覆盖本次同步调用。
     rooted[0] = 1;
@@ -380,7 +381,8 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
                                NativeDebugging debugging,
                                NativeRecoveryRequirements recovery,
                                std::span<const std::uint8_t> readonly_globals,
-                               const FieldTargets* fields) {
+                               const FieldTargets* fields,
+                               NativeCallableOwnership callable) {
   std::vector<ir::RegisterAccess> accesses;
   std::vector<ir::InstructionEffects> effects;
   const auto needs_function_analysis =
@@ -404,9 +406,10 @@ NativeRootPlan PlanNativeRoots(const ir::Function& function,
   if (mode != NativeProgramMode::Closed || debugging != NativeDebugging::Safepoints) {
     readonly_globals = {};
     fields = nullptr;
+    callable = NativeCallableOwnership::Unknown;
   }
-  const auto instance_roots =
-      FindInstanceRootedValues(function, accesses, readonly_globals, recovery.materialized, fields);
+  const auto instance_roots = FindInstanceRootedValues(function, accesses, readonly_globals,
+                                                       recovery.materialized, fields, callable);
   const auto required = recovery.values;
   const auto blocks = ir::AnalyzeBlockLiveness(function, graph, accesses, effects, required,
                                                recovery.uniform_values);

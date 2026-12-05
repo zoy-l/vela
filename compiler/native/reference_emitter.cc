@@ -137,6 +137,13 @@ void FunctionEmitter::CompleteCall(llvm::Value* status, ir::RegisterId result) {
   }
 }
 
+void FunctionEmitter::CompleteCall(llvm::Value* status,
+                                   ir::RegisterId result,
+                                   const SourceType& type) {
+  CheckStatus(status);
+  StoreCallResult(result, type, result_);
+}
+
 void FunctionEmitter::StoreRoots(std::size_t index) {
   if (deferred_roots_) {
     return;
@@ -440,7 +447,7 @@ void FunctionEmitter::EmitComputedRead(const ir::Instruction& instruction, llvm:
   auto read =
       module_.getOrInsertFunction(runtime::kNativeReadComputedSymbol, builder_.getInt8Ty(),
                                   builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
-  if (program_.native_mode != NativeProgramMode::Closed) {
+  if (!CanInlineReactiveRead(instruction)) {
     CompleteCall(builder_.CreateCall(read, {body_->getArg(0), cell, result_}), instruction.dst);
     return;
   }
@@ -490,8 +497,7 @@ void FunctionEmitter::EmitTransientComputedCall(const ir::Instruction& instructi
                                             status_type, pointer, pointer, pointer, word, pointer);
     status = builder_.CreateCall(read, {execution, fields, variant, depth, result_});
   }
-  CheckStatus(status);
-  StoreCallResult(instruction.dst, program_.functions[target].return_type, result_);
+  CompleteCall(status, instruction.dst, program_.functions[target].return_type);
 }
 
 void FunctionEmitter::EmitTransientComputedCallback(const ir::Instruction& instruction,
@@ -500,8 +506,7 @@ void FunctionEmitter::EmitTransientComputedCallback(const ir::Instruction& instr
   auto* depth = builder_.CreateAdd(entry_depth_, builder_.getInt64(1));
   auto* status = builder_.CreateCall(generated_[callback].borrowed,
                                      {body_->getArg(0), body_->getArg(1), depth, result_});
-  CheckStatus(status);
-  StoreCallResult(instruction.dst, program_.functions[callback].return_type, result_);
+  CompleteCall(status, instruction.dst, program_.functions[callback].return_type);
 }
 
 void FunctionEmitter::EmitCachedReactiveRead(const ir::Instruction& instruction,
@@ -527,12 +532,19 @@ void FunctionEmitter::EmitCachedReactiveRead(const ir::Instruction& instruction,
   builder_.SetInsertPoint(done);
 }
 
-void FunctionEmitter::EmitReactiveFieldRead(const ir::Instruction& instruction, Builtin builtin) {
+FunctionEmitter::ReactiveFieldOperands FunctionEmitter::LoadReactiveFieldOperands(
+    const ir::Instruction& instruction) {
   auto* owner = CheckedReference(instruction.lhs);
-  const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
-  if (builtin == Builtin::ReactiveReadComputedField &&
-      program_.native_mode == NativeProgramMode::Closed && storage != nullptr &&
-      storage->kind == ir::Class::Kind::Instance) {
+  return {
+      .owner = owner,
+      .declaration = Payload(instruction.lhs + 1),
+      .slot = builder_.CreateTrunc(Payload(instruction.lhs + 2), builder_.getInt32Ty()),
+  };
+}
+
+void FunctionEmitter::EmitReactiveFieldRead(const ir::Instruction& instruction, Builtin builtin) {
+  const auto [owner, declaration, slot] = LoadReactiveFieldOperands(instruction);
+  if (builtin == Builtin::ReactiveReadComputedField && CanInlineReactiveRead(instruction)) {
     // 固定布局的 computed 字段只存放私有计算单元；直接取槽后进入同一个响应式读契约。
     auto* fields = ByteAddress(owner, runtime::NativeMemoryLayout::kInlineObjectFields);
     auto* cell = LoadMemory(
@@ -548,13 +560,10 @@ void FunctionEmitter::EmitReactiveFieldRead(const ir::Instruction& instruction, 
   auto read = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
                                           builder_.getPtrTy(), builder_.getInt64Ty(),
                                           builder_.getInt32Ty(), builder_.getPtrTy());
-  auto* slot = builder_.CreateTrunc(Payload(instruction.lhs + 2), builder_.getInt32Ty());
   const std::array<llvm::Value*, 5> arguments{
-      body_->getArg(0), owner, Payload(instruction.lhs + 1), slot, result_,
+      body_->getArg(0), owner, declaration, slot, result_,
   };
-  if (builtin == Builtin::ReactiveReadField && program_.native_mode == NativeProgramMode::Closed &&
-      storage != nullptr && storage->kind == ir::Class::Kind::Instance &&
-      source_.value_types.at(instruction.dst).value_layout == nullptr) {
+  if (builtin == Builtin::ReactiveReadField && CanInlineReactiveRead(instruction)) {
     // 固定脚本字段的标量/引用载荷已在构造时写入；只有新增或重排依赖需要完整运行时边界。
     AssumeInlineObjectStorage(builder_, owner);
     auto cached = module_.getOrInsertFunction(
@@ -567,9 +576,7 @@ void FunctionEmitter::EmitReactiveFieldRead(const ir::Instruction& instruction, 
 }
 
 void FunctionEmitter::EmitReactiveFieldWrite(const ir::Instruction& instruction) {
-  auto* owner = CheckedReference(instruction.lhs);
-  auto* declaration = Payload(instruction.lhs + 1);
-  auto* slot = builder_.CreateTrunc(Payload(instruction.lhs + 2), builder_.getInt32Ty());
+  const auto [owner, declaration, slot] = LoadReactiveFieldOperands(instruction);
   const auto value_reg = instruction.lhs + 3;
   const auto& type = source_.value_types.at(value_reg);
   const auto* storage = field_targets_.FindClass(source_.value_types.at(instruction.lhs));
@@ -632,6 +639,32 @@ void FunctionEmitter::EmitStringLength(const ir::Instruction& instruction, Built
         {.kind = Kind::Int, .name = frontend::kIntTypeName});
 }
 
+void FunctionEmitter::EmitStringArray(const ir::Instruction& instruction, Builtin builtin) {
+  auto* string = CheckedReference(instruction.lhs);
+  auto* index = builder_.CreateTrunc(Payload(instruction.lhs + 1), builder_.getInt32Ty());
+  auto* pointer = builder_.getPtrTy();
+  const auto symbol = builtin == Builtin::StringCodePoints ? runtime::kNativeStringCodePointsSymbol
+                                                           : runtime::kNativeStringGraphemesSymbol;
+  auto allocate = module_.getOrInsertFunction(symbol, pointer, pointer, pointer, index->getType());
+  MarkHeapAllocation(*llvm::cast<llvm::Function>(allocate.getCallee()));
+  auto* array = builder_.CreateCall(allocate, {body_->getArg(0), string, index});
+  Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
+  Store(instruction.dst, array, source_.value_types.at(instruction.dst));
+}
+
+void FunctionEmitter::EmitNumericParse(const ir::Instruction& instruction, Builtin builtin) {
+  auto* source = CheckedReference(instruction.lhs);
+  auto* radix = builtin == Builtin::IntParse || builtin == Builtin::IntTryParse
+                    ? Pack(Encode(instruction.lhs + 1), 0)
+                    : llvm::ConstantPointerNull::get(builder_.getPtrTy());
+  auto* pointer = builder_.getPtrTy();
+  auto parse = module_.getOrInsertFunction(runtime::kNativeNumericParseSymbol, builder_.getInt8Ty(),
+                                           builder_.getInt32Ty(), pointer, pointer, pointer);
+  CompleteCall(
+      builder_.CreateCall(parse, {builder_.getInt32(instruction.index), source, radix, result_}),
+      instruction.dst);
+}
+
 std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruction& instruction) {
   const auto builtin = static_cast<Builtin>(instruction.index);
   if (builtin == Builtin::ReactiveUpdate && escape_.update_callback) {
@@ -685,18 +718,10 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::StringIsCodePointBoundary:
       EmitStringBoundary(instruction);
       return {};
-    case Builtin::StringCodePoints: {
-      auto* string = CheckedReference(instruction.lhs);
-      auto* index = builder_.CreateTrunc(Payload(instruction.lhs + 1), builder_.getInt32Ty());
-      auto* pointer = builder_.getPtrTy();
-      auto allocate = module_.getOrInsertFunction(runtime::kNativeStringCodePointsSymbol, pointer,
-                                                  pointer, pointer, index->getType());
-      MarkHeapAllocation(*llvm::cast<llvm::Function>(allocate.getCallee()));
-      auto* array = builder_.CreateCall(allocate, {body_->getArg(0), string, index});
-      Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
-      Store(instruction.dst, array, {.kind = Kind::Array, .name = frontend::kIntArrayTypeName});
+    case Builtin::StringCodePoints:
+    case Builtin::StringGraphemes:
+      EmitStringArray(instruction, builtin);
       return {};
-    }
     case Builtin::StringByteOffsetAt: {
       auto* string = CheckedReference(instruction.lhs);
       auto* index = Payload(instruction.lhs + 1);
@@ -798,21 +823,11 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::IntParse:
     case Builtin::IntTryParse:
     case Builtin::DoubleParse:
-    case Builtin::DoubleTryParse: {
-      auto* source = CheckedReference(instruction.lhs);
-      auto* radix = builtin == Builtin::IntParse || builtin == Builtin::IntTryParse
-                        ? Pack(Encode(instruction.lhs + 1), 0)
-                        : llvm::ConstantPointerNull::get(builder_.getPtrTy());
-      auto parse = module_.getOrInsertFunction(
-          runtime::kNativeNumericParseSymbol, builder_.getInt8Ty(), builder_.getInt32Ty(),
-          builder_.getPtrTy(), builder_.getPtrTy(), builder_.getPtrTy());
-      CompleteCall(builder_.CreateCall(
-                       parse, {builder_.getInt32(instruction.index), source, radix, result_}),
-                   instruction.dst);
+    case Builtin::DoubleTryParse:
+      EmitNumericParse(instruction, builtin);
       return {};
-    }
     case Builtin::JsonStringifyIntegerRecords:
-      CheckInlinedJsonCallDepth();
+      CheckInlinedCallDepth();
       EmitRuntimeBuiltin(instruction);
       return {};
     case Builtin::JsonPrivateParse:
@@ -840,6 +855,9 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
         return {};
       }
       break;
+    case Builtin::ArrayFindInt:
+      EmitIntegerArraySearch(instruction, builtin);
+      return {};
     case Builtin::ArrayPop:
       if (CanInlineArrayPop(instruction)) {
         EmitArrayBuiltin(instruction, builtin);
@@ -855,6 +873,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
       return {};
     case Builtin::MapGet:
     case Builtin::MapSet:
+    case Builtin::SetAdd:
     case Builtin::CollectionHas:
     case Builtin::CollectionSize:
       EmitCollectionBuiltin(instruction, builtin);
@@ -1052,7 +1071,7 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
         return {};
       }
       const auto count = instruction.index;
-      if (const auto targets = ClosedNullaryTargets(instruction); !targets.empty()) {
+      if (const auto targets = ClosedNullaryTargets(instruction_index_); !targets.empty()) {
         EmitClosedNullaryCall(instruction, targets);
         return {};
       }
@@ -1150,7 +1169,7 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
         const auto target = static_cast<std::uint32_t>(instruction.immediate - 1);
         auto bind = module_.getOrInsertFunction(runtime::kNativeBindBorrowedComputedSymbol,
                                                 builder_.getVoidTy(), pointer, pointer, pointer,
-                                                pointer, word);
+                                                pointer, builder_.getInt32Ty());
         builder_.CreateCall(bind, {
                                       context,
                                       Reference(instruction.dst),
@@ -1194,6 +1213,10 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
       EmitPrivateStringAppend(instruction);
       return {};
     case Opcode::FormatPrivateAscii:
+    case Opcode::AppendPrivateAscii:
+    case Opcode::ParsePrivateAscii:
+    case Opcode::FindPrivateAsciiByte:
+    case Opcode::SlicePrivateAscii:
     case Opcode::LowerPrivateAscii:
     case Opcode::UpperPrivateAscii:
     case Opcode::EqualPrivateAscii:

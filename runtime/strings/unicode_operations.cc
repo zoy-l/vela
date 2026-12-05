@@ -13,8 +13,12 @@
 #include "base/builtin.h"
 #include "base/execution_status.h"
 #include "base/utf8.h"
+#include "runtime/heap/array_storage.h"
+#include "runtime/heap/element_storage.h"
 #include "runtime/heap/heap.h"
+#include "runtime/heap/native_buffer.h"
 #include "runtime/strings/string.h"
+#include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
 
@@ -23,35 +27,35 @@ namespace {
 
 using Result = std::expected<Value, ExecutionStatus>;
 enum class GraphemeStep : std::uint8_t { Continue, Stop };
-using GraphemeResult = std::expected<GraphemeStep, ExecutionStatus>;
+struct GraphemeBoundary final {
+  std::uint32_t byte;
+  std::uint32_t point;
+};
 
 template <typename Visitor>
-std::expected<std::size_t, ExecutionStatus> WalkGraphemes(std::string_view text,
-                                                          const Visitor& visitor) {
+std::size_t WalkGraphemes(std::string_view text, const Visitor& visitor) {
   std::size_t offset = 0;
   std::size_t count = 0;
+  std::uint32_t points = 0;
   utf8proc_int32_t previous = 0;
   utf8proc_int32_t state = 0;
   while (offset < text.size()) {
     const auto decoded = DecodeUtf8Prefix(text.substr(offset));
     const auto point = static_cast<utf8proc_int32_t>(decoded.value);
     if (offset != 0 && utf8proc_grapheme_break_stateful(previous, point, &state)) {
-      const auto delivered = visitor(count++, offset);
-      if (!delivered) {
-        return std::unexpected(delivered.error());
-      }
-      if (*delivered == GraphemeStep::Stop) {
+      const auto delivered = visitor(
+          count++, GraphemeBoundary{.byte = static_cast<std::uint32_t>(offset), .point = points});
+      if (delivered == GraphemeStep::Stop) {
         return count;
       }
     }
     previous = point;
     offset += decoded.width;
+    ++points;
   }
   if (!text.empty()) {
-    const auto delivered = visitor(count++, text.size());
-    if (!delivered) {
-      return std::unexpected(delivered.error());
-    }
+    visitor(count++,
+            GraphemeBoundary{.byte = static_cast<std::uint32_t>(text.size()), .point = points});
   }
   return count;
 }
@@ -70,20 +74,16 @@ Result GraphemeSlice(std::string_view text, std::span<const Value> arguments, He
   std::optional<std::size_t> first = start == 0 ? std::optional<std::size_t>(0) : std::nullopt;
   std::optional<std::size_t> last = end == 0 ? std::optional<std::size_t>(0) : std::nullopt;
   if (end != 0) {
-    const auto count =
-        WalkGraphemes(text, [&](std::size_t index, std::size_t finish) -> GraphemeResult {
-          const auto boundary = index + 1;
-          if (std::cmp_equal(boundary, start)) {
-            first = finish;
-          }
-          if (std::cmp_equal(boundary, end)) {
-            last = finish;
-          }
-          return last ? GraphemeStep::Stop : GraphemeStep::Continue;
-        });
-    if (!count) {
-      return std::unexpected(count.error());
-    }
+    WalkGraphemes(text, [&](std::size_t index, GraphemeBoundary finish) {
+      const auto boundary = index + 1;
+      if (std::cmp_equal(boundary, start)) {
+        first = finish.byte;
+      }
+      if (std::cmp_equal(boundary, end)) {
+        last = finish.byte;
+      }
+      return last ? GraphemeStep::Stop : GraphemeStep::Continue;
+    });
   }
   if (!first || !last) {
     return std::unexpected(ExecutionStatus::IndexOutOfBounds);
@@ -93,22 +93,39 @@ Result GraphemeSlice(std::string_view text, std::span<const Value> arguments, He
 
 }  // namespace
 
-std::expected<void, ExecutionStatus> FillGraphemeBoundaries(std::string_view text,
-                                                            std::span<std::size_t> boundaries) {
-  const auto count = WalkGraphemes(text, [&](std::size_t index, std::size_t end) -> GraphemeResult {
-    if (index == boundaries.size()) {
-      return std::unexpected(ExecutionStatus::TypeError);
-    }
-    boundaries[index] = end;
+HeapObject* Heap::AllocateGraphemes(const ArrayLayout& layout, const StringObject& string) {
+  constexpr std::size_t kInlineBoundaries = 64;
+  // 每个字素至少包含一个码点；一次遍历同时得到分段数、字节索引和码点索引。
+  NativeBuffer<GraphemeBoundary, kInlineBoundaries> storage(*this, string.length());
+  if (!storage.IsAllocated()) {
+    return nullptr;
+  }
+  const auto bounds = storage.values();
+  const auto text = string.value();
+  const auto count = WalkGraphemes(text, [&](std::size_t index, GraphemeBoundary end) {
+    bounds[index] = end;
     return GraphemeStep::Continue;
   });
-  if (!count) {
-    return std::unexpected(count.error());
+  auto* array = AllocateArray(layout, count);
+  if (array == nullptr) {
+    return nullptr;
   }
-  if (*count != boundaries.size()) {
-    return std::unexpected(ExecutionStatus::TypeError);
+  const auto output = Value::Object(array);
+  const RootRange root(*this, &output, 1, std::nullopt);
+  const auto slots = ElementSlots<StringObject*>(internal::ArrayBytes(*array, layout));
+  GraphemeBoundary begin{.byte = 0, .point = 0};
+  for (std::size_t index = 0; index < count; ++index) {
+    const auto end = bounds[index];
+    auto* segment =
+        AllocateString(text.substr(begin.byte, end.byte - begin.byte), end.point - begin.point);
+    if (segment == nullptr) {
+      return nullptr;
+    }
+    slots[index] = segment;
+    WriteBarrier(*array, Value::String(segment));
+    begin = end;
   }
-  return {};
+  return array;
 }
 
 Result ExecuteUnicodeBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& heap) {
@@ -118,20 +135,11 @@ Result ExecuteUnicodeBuiltin(Builtin builtin, std::span<const Value> arguments, 
   }
   const auto text = receiver.AsString()->value();
   if (builtin == Builtin::StringGraphemeLength) {
-    const auto count = WalkGraphemes(
-        text, [](std::size_t, std::size_t) -> GraphemeResult { return GraphemeStep::Continue; });
-    return count ? Result(Value::Integer(static_cast<std::int64_t>(*count)))
-                 : Result(std::unexpected(count.error()));
+    const auto count =
+        WalkGraphemes(text, [](std::size_t, GraphemeBoundary) { return GraphemeStep::Continue; });
+    return Value::Integer(static_cast<std::int64_t>(count));
   }
-  if (builtin == Builtin::StringGraphemeSlice) {
-    return GraphemeSlice(text, arguments, heap);
-  }
-  const auto target = arguments[1];
-  auto* object = target.AsObjectOrNull();
-  if (object == nullptr) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  return heap.FillGraphemes(*object, text).transform([target] { return target; });
+  return GraphemeSlice(text, arguments, heap);
 }
 
 }  // namespace vela::runtime

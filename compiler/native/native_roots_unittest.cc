@@ -1,5 +1,4 @@
 #include "compiler/native/native_roots.h"
-#include "compiler/native/compile_options.h"
 
 #include <algorithm>
 #include <array>
@@ -19,8 +18,8 @@
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/register_set.h"
-#include "compiler/native/global_analysis.h"
 #include "compiler/native/field_access.h"
+#include "compiler/native/global_analysis.h"
 #include "compiler/native/native_values.h"
 #include "compiler/native/struct_values.h"
 #include "compiler/test_support/preparation_test_support.h"
@@ -346,7 +345,7 @@ export func run(count: int): void {
   const auto& functions = program.functions;
   const auto found = std::ranges::find(functions, "run", &ir::Function::name);
   ASSERT_NE(found, functions.end());
-  const auto globals = AnalyzeGlobalAccess(program, NativeCodePlacement::Linked);
+  const auto globals = AnalyzeGlobalAccess(program);
   ASSERT_FALSE(globals.readonly_slots.empty());
   for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
     for (const auto debugging : {
@@ -389,7 +388,7 @@ export async func suspended(): Future<void> {
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   const auto& program = prepared.program;
   const auto& functions = program.functions;
-  const auto globals = AnalyzeGlobalAccess(program, NativeCodePlacement::Linked);
+  const auto globals = AnalyzeGlobalAccess(program);
   for (const auto* name : {"mixed", "field", "suspended"}) {
     const auto found = std::ranges::find(functions, name, &ir::Function::name);
     ASSERT_NE(found, functions.end());
@@ -419,7 +418,7 @@ export func read(): void { const saved = held; consume(saved); }
   const auto& functions = program.functions;
   const auto found = std::ranges::find(functions, "read", &ir::Function::name);
   ASSERT_NE(found, functions.end());
-  const auto globals = AnalyzeGlobalAccess(program, NativeCodePlacement::Linked);
+  const auto globals = AnalyzeGlobalAccess(program);
   const auto plan = PlanNativeRoots(*found, functions, NativeProgramMode::Closed,
                                     NativeDebugging::Safepoints, {}, globals.readonly_slots);
   EXPECT_GT(plan.count, 0U);
@@ -453,17 +452,18 @@ func variableReader(value: Box): () => int {
     SCOPED_TRACE(name);
     const auto factory = std::ranges::find(functions, name, &ir::Function::name);
     ASSERT_NE(factory, functions.end());
-    const auto allocation = std::ranges::find_if(factory->instructions, [&](const auto& instruction) {
-      return instruction.opcode == Opcode::NewInstance &&
-             program.classes[instruction.index].callable.has_value();
-    });
+    const auto allocation =
+        std::ranges::find_if(factory->instructions, [&](const auto& instruction) {
+          return instruction.opcode == Opcode::NewInstance &&
+                 program.classes[instruction.index].callable.has_value();
+        });
     ASSERT_NE(allocation, factory->instructions.end());
     const auto& target = program.classes[allocation->index].callable;
     ASSERT_TRUE(target);
     const auto& closure = functions[target->function];
     for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
-      const auto plan = PlanNativeRoots(closure, functions, mode, NativeDebugging::Safepoints,
-                                        {}, {}, &fields);
+      const auto plan = PlanNativeRoots(closure, functions, mode, NativeDebugging::Safepoints, {},
+                                        {}, &fields, NativeCallableOwnership::CallerRooted);
       if (mode == NativeProgramMode::Closed && std::string_view(name) == "fixedReader") {
         EXPECT_EQ(plan.count, 0U);
       } else {

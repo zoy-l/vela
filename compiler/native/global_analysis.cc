@@ -1,5 +1,4 @@
 #include "compiler/native/global_analysis.h"
-#include "compiler/native/compile_options.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +9,7 @@
 #include <llvm/ADT/BitVector.h>
 
 #include "base/declaration.h"
+#include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
 #include "compiler/ir/analysis.h"
@@ -144,8 +144,8 @@ void AccountReflectedGlobalWrites(const ir::Program& program,
 
 }  // namespace
 
-GlobalAccessFacts AnalyzeGlobalAccess(const ir::Program& program, NativeCodePlacement placement) {
-  if (!IsClosedLinkedProgram(program.native_mode, placement)) {
+GlobalAccessFacts AnalyzeGlobalAccess(const ir::Program& program) {
+  if (program.native_mode == NativeProgramMode::Reloadable) {
     return {};
   }
   const auto count = static_cast<unsigned>(program.global_initializers.size());

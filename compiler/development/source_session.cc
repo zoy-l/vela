@@ -1,6 +1,7 @@
 #include "compiler/development/source_session.h"
 #include "compiler/development/reflection_changes.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -155,6 +156,10 @@ std::expected<void, SourceCandidateError> CheckGlobalReactivity(
     const ir::Program& previous,
     const ir::Program& current,
     const frontend::DeclarationIds& identities) {
+  if (std::ranges::none_of(previous.global_flags, IsReactiveGlobal) &&
+      std::ranges::none_of(current.global_flags, IsReactiveGlobal)) {
+    return {};
+  }
   absl::flat_hash_map<DeclarationId, std::uint32_t> previous_flags;
   previous_flags.reserve(previous.global_declarations.size());
   for (std::size_t index = 0; index < previous.global_declarations.size(); ++index) {

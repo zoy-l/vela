@@ -4,12 +4,17 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <tuple>
 #include <vector>
+
+#include <absl/container/flat_hash_map.h>
 
 #include <llvm/ADT/STLFunctionalExtras.h>
 
 #include "base/callable.h"
 #include "base/native_program_mode.h"
+#include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/native_roots.h"
 
@@ -29,6 +34,10 @@ struct NativeCallPlan final {
   std::vector<std::vector<std::size_t>> slot_calls;
   std::vector<std::vector<std::size_t>> dependencies;
   std::vector<std::vector<std::optional<CallableTarget>>> direct_calls;
+  using ScalarResult = std::tuple<frontend::TypeDescriptor::Kind, std::string_view, bool>;
+  absl::flat_hash_map<ScalarResult, std::vector<CallableTarget>> nullary_targets;
+  [[nodiscard]] std::span<const CallableTarget> NullaryTargets(
+      const frontend::TypeDescriptor& type) const;
   [[nodiscard]] bool IsEntrySlotRequired(CallEdge edge) const;
 };
 

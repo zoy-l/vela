@@ -121,7 +121,13 @@ class ReactiveSources final {
     OwnerPage* page = nullptr;
     std::uint32_t next_free = 0;
   };
+  struct OwnerLocation final {
+    OwnerPage* page;
+    std::uint32_t slot;
+    [[nodiscard]] Owner& owner() const noexcept { return page->owners[slot]; }
+  };
   [[nodiscard]] static bool CanObserve(const HeapObject& owner) noexcept;
+  [[nodiscard]] OwnerLocation LocateOwner(std::uint32_t handle) const noexcept;
   [[nodiscard]] Owner* FindOwner(std::uint32_t handle) const noexcept;
   [[nodiscard]] static ReactiveSourceRecord* FindField(Owner& record,
                                                        DeclarationId declaration) noexcept;

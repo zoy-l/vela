@@ -352,6 +352,32 @@ void RemoveSlottedVirtualCalls(NativeCallPlan& plan,
   }
 }
 
+void IndexNullaryTargets(NativeCallPlan& plan,
+                         const ir::Program& program,
+                         NativeDebugging debugging) {
+  if (program.native_mode != NativeProgramMode::Closed ||
+      debugging != NativeDebugging::Safepoints) {
+    return;
+  }
+  const auto& functions = program.functions;
+  std::vector<std::uint8_t> selected(functions.size());
+  for (const auto& owner : program.classes) {
+    const auto target = owner.callable;
+    if (!target || target->mode != CallableMode::Closure) {
+      continue;
+    }
+    const auto index = target->function;
+    const auto& function = functions[index];
+    const auto& result = function.return_type;
+    if (selected[index] != 0 || function.parameter_count != 1 || function.is_async ||
+        !function.native_symbol.empty() || !IsScalar(result)) {
+      continue;
+    }
+    selected[index] = 1;
+    plan.nullary_targets[{result.kind, result.name, result.nullable}].push_back(*target);
+  }
+}
+
 }  // namespace
 
 void ForEachDirectCallee(const ir::Function& function,
@@ -378,14 +404,26 @@ bool NativeCallPlan::IsEntrySlotRequired(CallEdge edge) const {
   return std::ranges::binary_search(slot_calls.at(edge.caller), edge.callee);
 }
 
+std::span<const CallableTarget> NativeCallPlan::NullaryTargets(
+    const frontend::TypeDescriptor& type) const {
+  const auto found = nullary_targets.find({type.kind, type.name, type.nullable});
+  return found == nullary_targets.end() ? std::span<const CallableTarget>{} : found->second;
+}
+
 NativeCallPlan PlanNativeCalls(const ir::Program& program,
                                NativeCodeTier tier,
                                NativeDebugging debugging) {
   const auto& functions = program.functions;
   const auto count = functions.size();
-  NativeCallPlan plan{.slot_calls = {}, .dependencies = {}, .direct_calls = {}};
+  NativeCallPlan plan{
+      .slot_calls = {},
+      .dependencies = {},
+      .direct_calls = {},
+      .nullary_targets = {},
+  };
   plan.slot_calls.resize(count);
   plan.direct_calls.resize(count);
+  IndexNullaryTargets(plan, program, debugging);
   const auto reloadable = program.native_mode == NativeProgramMode::Reloadable;
   const auto unique =
       !reloadable ? FindUniqueVirtualTargets(program) : std::vector<std::optional<std::uint32_t>>{};
@@ -496,6 +534,28 @@ bool CanUseScalarFieldBody(const ir::Function& function,
 
 namespace {
 
+bool IsScalarFieldValue(const SourceType& type) {
+  return IsScalar(type) ||
+         (type.value_layout != nullptr && std::ranges::all_of(type.value_layout->slots, IsScalar));
+}
+
+bool IsScalarFieldAccess(const ir::Instruction& instruction,
+                         std::span<const SourceType> types,
+                         const ir::RegisterFlow& flow,
+                         NativeProgramMode mode) {
+  const auto reading = instruction.opcode == Opcode::GetField;
+  const auto value = reading ? instruction.dst : instruction.lhs;
+  const auto receiver = reading ? instruction.lhs : instruction.dst;
+  if (!IsScalarFieldValue(types[value])) {
+    return false;
+  }
+  if (instruction.inline_value) {
+    return IsScalarFieldValue(types[receiver]);
+  }
+  return instruction.field_declaration.has_value() == (mode == NativeProgramMode::Reloadable) &&
+         flow.origins[receiver] == 0;
+}
+
 bool HasScalarFieldBody(const ir::Function& function, NativeProgramMode mode) {
   if (!function.signature || function.signature->hidden_parameters != 1 ||
       !function.signature->receiver || function.value_types[0].kind != Kind::Class ||
@@ -520,14 +580,10 @@ bool HasScalarFieldBody(const ir::Function& function, NativeProgramMode mode) {
       continue;
     }
     if (instruction.opcode == Opcode::GetField || instruction.opcode == Opcode::SetField) {
-      const auto reading = instruction.opcode == Opcode::GetField;
-      const auto value = reading ? instruction.dst : instruction.lhs;
-      const auto receiver = reading ? instruction.lhs : instruction.dst;
-      if (instruction.field_declaration.has_value() != (mode == NativeProgramMode::Reloadable) ||
-          !IsScalar(function.value_types[value]) || flow.origins[receiver] != 0) {
+      if (!IsScalarFieldAccess(instruction, function.value_types, flow, mode)) {
         return false;
       }
-      fields = true;
+      fields |= !instruction.inline_value;
       continue;
     }
     const auto effects = ir::AnalyzeEffects(function, instruction);
@@ -536,7 +592,7 @@ bool HasScalarFieldBody(const ir::Function& function, NativeProgramMode mode) {
       return false;
     }
   }
-  // 仅接收者的标量字段允许副作用；封闭布局与可重载布局各自由对应入口建立访问契约。
+  // 只访问接收者字段及纯标量的内联值；两种布局各自由对应入口建立访问契约。
   return fields;
 }
 

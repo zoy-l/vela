@@ -892,6 +892,58 @@ export func main(): int { return total(Base()) == 10 && total(Child()) == 14 ? 4
   EXPECT_EQ(result.value.AsInteger(), 42);
 }
 
+TEST(JitCompilerTest, ClosedDynamicCallsKeepArgumentEvaluationOrder) {
+  const auto compiler = Compiler::Create();
+  ASSERT_TRUE(compiler);
+  const auto compiled = CompileSource(**compiler, R"(
+class Counter {
+  run(left: int, right: int): int { return left * 10 + right; }
+}
+let current = 4;
+func next(): int { current = 2; return current; }
+func main(): int {
+  const receiver: dynamic = Counter();
+  return receiver.run(current, next()) as int;
+}
+)");
+  ASSERT_TRUE(compiled.Succeeded()) << DiagnosticsText(compiled.diagnostics);
+  runtime::Isolate isolate(1);
+  const auto instance = runtime::NativeInstance::Instantiate(isolate, compiled.code.image);
+  ASSERT_TRUE(instance);
+  const auto main = (*instance)->FindFunction("main");
+  ASSERT_TRUE(main);
+  const auto result = runtime::ExecuteNativeFunction(**instance, *main);
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_EQ(result.value.AsInteger(), 42);
+}
+
+TEST(JitCompilerTest, ClosedNamedEntryClosureArgumentsRemainUnrestricted) {
+  const auto compiler = Compiler::Create();
+  ASSERT_TRUE(compiler);
+  const auto compiled = CompileSource(**compiler, R"(
+func wrap(read: () => int): () => int { return () => read(); }
+func alternate(): () => int { return () => 42; }
+func main(): int { return wrap(() => 1)(); }
+)");
+  ASSERT_TRUE(compiled.Succeeded()) << DiagnosticsText(compiled.diagnostics);
+  runtime::Isolate isolate(1);
+  const auto instance = runtime::NativeInstance::Instantiate(isolate, compiled.code.image);
+  ASSERT_TRUE(instance);
+  const auto alternate = (*instance)->FindFunction("alternate");
+  const auto wrap = (*instance)->FindFunction("wrap");
+  ASSERT_TRUE(alternate);
+  ASSERT_TRUE(wrap);
+  const auto selected = runtime::ExecuteNativeFunction(**instance, *alternate);
+  ASSERT_TRUE(selected.Succeeded());
+  const auto input = std::array{selected.value};
+  const runtime::RootRange root(isolate.heap(), input.data(), input.size(), std::nullopt);
+  const auto wrapped = runtime::ExecuteNativeFunction(**instance, *wrap, input);
+  ASSERT_TRUE(wrapped.Succeeded());
+  const auto result = runtime::ExecuteNativeCallable(**instance, wrapped.value);
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_EQ(result.value.AsInteger(), 42);
+}
+
 TEST(JitCompilerTest, WarmGlobalBindingsStopUsingSlotsWhenTheDispatchCloses) {
   for (const auto tier : {NativeCodeTier::Baseline, NativeCodeTier::Optimized}) {
     auto compiler = Compiler::Create();

@@ -12,6 +12,8 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/PassManager.h>
 
+#include "base/execution_limits.h"
+
 namespace llvm {
 class BasicBlock;
 class CondBrInst;
@@ -35,7 +37,6 @@ inline constexpr std::string_view kNativePollReadyStateMetadata = "vela.poll.rea
 inline constexpr std::string_view kNativePollRequestMetadata = "vela.poll.request";
 // 标记完整慢路中的操作或入口分支；有界克隆只沿其外侧的守卫成功边执行。
 inline constexpr std::string_view kNativeGuardFailureMetadata = "vela.guard.failure";
-inline constexpr std::uint64_t kNativeMaximumUnpolledIterations = 1024;
 inline constexpr std::uint64_t kNativeMaximumUnpolledInstructions = 131072;
 
 constexpr std::uint64_t NativePollBudget(std::uint64_t instructions) {

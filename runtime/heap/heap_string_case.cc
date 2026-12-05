@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include <utf8proc.h>
 
@@ -68,31 +69,54 @@ bool HasFollowingCased(std::string_view remaining) {
   return false;
 }
 
+bool HasPrecedingCased(std::string_view text) {
+  while (!text.empty()) {
+    auto lead = text.size() - 1;
+    while (IsContinuationByte(text[lead])) {
+      --lead;
+    }
+    const auto point = static_cast<std::int32_t>(DecodeUtf8Prefix(text.substr(lead)).value);
+    if (!IsCaseIgnorable(point)) {
+      return IsCased(point);
+    }
+    text.remove_suffix(text.size() - lead);
+  }
+  return false;
+}
+
 template <typename Visitor>
 void WalkCase(std::string_view text, StringCase conversion, const Visitor& visitor) {
-  bool preceding_cased = false;
+  const auto whole = text;
+  const auto lower = conversion == StringCase::Lower;
+  constexpr auto mappings = std::span(internal::kFullCaseMappings);
+  static_assert(mappings.front().point >= static_cast<std::int32_t>(kContinuationTag));
   while (!text.empty()) {
+    const auto offset = whole.size() - text.size();
     const auto point = NextPoint(text);
+    if (std::cmp_less(point, kContinuationTag)) {
+      const auto first = lower ? 'A' : 'a';
+      const auto mapped = IsAsciiCaseInput(static_cast<char>(point), first)
+                              ? point + (lower ? 'a' - 'A' : 'A' - 'a')
+                              : point;
+      visitor(point, std::span(&mapped, 1));
+      continue;
+    }
     std::array<std::int32_t, 1> simple{
-        conversion == StringCase::Lower ? utf8proc_tolower(point) : utf8proc_toupper(point),
+        lower ? utf8proc_tolower(point) : utf8proc_toupper(point),
     };
     std::span<const std::int32_t> mapping = simple;
-    const auto mappings = std::span(internal::kFullCaseMappings);
     const auto full = std::ranges::lower_bound(mappings, point, {}, &internal::CaseMapping::point);
     if (full != mappings.end() && full->point == point) {
-      mapping = conversion == StringCase::Lower ? std::span(full->lower).first(full->lower_size)
-                                                : std::span(full->upper).first(full->upper_size);
+      mapping = lower ? std::span(full->lower).first(full->lower_size)
+                      : std::span(full->upper).first(full->upper_size);
     }
-    // Σ 自身非 Case_Ignorable，相邻 Σ 的前视区间不重叠，整串仍为线性扫描。
-    if (conversion == StringCase::Lower && point == kCapitalSigma && preceding_cased &&
+    // 只有 Σ 查询上下文。Σ 自身非 Case_Ignorable，各方向的查询区间不会跨过相邻 Σ。
+    if (lower && point == kCapitalSigma && HasPrecedingCased(whole.substr(0, offset)) &&
         !HasFollowingCased(text)) {
       simple.front() = kFinalSigma;
       mapping = simple;
     }
     visitor(point, mapping);
-    if (conversion == StringCase::Lower && !IsCaseIgnorable(point)) {
-      preceding_cased = IsCased(point);
-    }
   }
 }
 

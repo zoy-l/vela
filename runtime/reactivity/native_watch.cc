@@ -519,15 +519,13 @@ ReactiveGraph::ReadyWave ReactiveGraph::ConfirmReadyWave() noexcept {
     }
     auto& cell = *node->computation;
     auto watch = reactive_internal::ReadComputedState(cell);
-    if (!watch.has_successful_cache() || watch.HasFlag(ComputedState::Flag::Computing) ||
-        watch.HasFlag(ComputedState::Flag::ValidationSegment)) {
+    if (!watch.has_ready_cache() || watch.HasFlag(ComputedState::Flag::ValidationSegment)) {
       return ReadyWave::NeedsPreparation;
     }
     auto& record = *reactive_internal::DependencyHead(cell);
     const auto& source = *record.source;
     const auto upstream = reactive_internal::ReadComputedState(*source.owner);
-    if (!upstream.has_successful_cache() || upstream.HasFlag(ComputedState::Flag::Computing) ||
-        upstream.invalidation() != ReactiveInvalidation::Clean ||
+    if (!upstream.has_ready_cache() || upstream.invalidation() != ReactiveInvalidation::Clean ||
         upstream.HasFlag(ComputedState::Flag::ValidationSegment)) {
       return ReadyWave::NeedsPreparation;
     }
@@ -540,7 +538,12 @@ ReactiveGraph::ReadyWave ReactiveGraph::ConfirmReadyWave() noexcept {
     suspended_ = true;
     return ReadyWave::Confirmed;
   }
-  pending_ = nullptr;
+  CompleteReadyWave();
+  return ReadyWave::Confirmed;
+}
+
+void ReactiveGraph::CompleteReadyWave() noexcept {
+  auto* first = std::exchange(pending_, nullptr);
   pending_tail_ = &pending_;
   for (auto* node = first; node != nullptr;) {
     auto* next = std::exchange(node->pending_next, nullptr);
@@ -551,7 +554,6 @@ ReactiveGraph::ReadyWave ReactiveGraph::ConfirmReadyWave() noexcept {
     ReleaseRetained(*node);
     node = next;
   }
-  return ReadyWave::Confirmed;
 }
 
 void ReactiveGraph::DeliverWave() {
@@ -575,13 +577,7 @@ void ReactiveGraph::DeliverWave() {
       }
       // 已交付基准仍匹配当前缓存。没有追加候选时直接消费本次排队的根。
       if (node->pending_next == nullptr) {
-        auto& candidate = node->delivery();
-        candidate.prepared_status = ExecutionStatus::Returned;
-        candidate.blocked_status = ExecutionStatus::Returned;
-        pending_ = nullptr;
-        pending_tail_ = &pending_;
-        node->pending_previous = nullptr;
-        ReleaseRetained(*node);
+        CompleteReadyWave();
         return;
       }
     }

@@ -1,5 +1,4 @@
 #include "compiler/aot/native_reflection_optimizer.h"
-#include "compiler/native/compile_options.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -272,7 +271,7 @@ void BindNativeReflectedMembers(ir::Program& program) {
   if (program.native_mode != NativeProgramMode::Closed || program.reflection_members.empty()) {
     return;
   }
-  const auto globals = native::AnalyzeGlobalAccess(program, NativeCodePlacement::Linked);
+  const auto globals = native::AnalyzeGlobalAccess(program);
   ReflectionBindings(program, globals.readonly_slots).Bind();
 }
 

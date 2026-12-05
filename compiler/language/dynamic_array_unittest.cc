@@ -179,6 +179,24 @@ func main(): int {
   test::ExpectRestoredAnswer(kSource);
 }
 
+TEST(ArraySearchTest, IntegerSearchFindsFirstMatchAcrossVectorBlocksAndPreservesEmptyResults) {
+  test::ExpectRunAnswer(R"(
+func main(): int {
+  const values: int[] = [];
+  for (let i = 0; i < 1031; i++) { values.push(i); }
+  values.push(1025);
+  const empty: int[] = [];
+  return values.findIndex(value => 1025 == value) == 1025 &&
+         values.find(value => value == 1030) == 1030 &&
+         !values.some(value => value == 2000) && values.every(value => value != 2000) &&
+         values.includes(1025, -1) && !values.includes(1024, 1025) &&
+         empty.find(value => value == 0) == null &&
+         empty.findIndex(value => value == 0) == -1 &&
+         !empty.some(value => value == 0) && empty.every(value => value != 0) ? 42 : 0;
+}
+)");
+}
+
 TEST(ArraySearchTest, RejectsInvalidPredicatesArgumentsAndNonnullableFindResults) {
   const auto invalid = std::to_array<std::string_view>({
       "const a = [1]; a.filter(value => value);",

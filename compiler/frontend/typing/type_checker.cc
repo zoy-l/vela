@@ -893,7 +893,7 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
     if (reactivity != Reactivity::None || type.kind != Type::Kind::Function || assigned) {
       captured_mutables_.insert(binding_id);
     }
-    if (reactivity == Reactivity::None && assigned) {
+    if (assigned) {
       unstable_captures_.insert(binding_id);
     }
   }

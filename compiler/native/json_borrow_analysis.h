@@ -13,7 +13,7 @@
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 
-namespace vela::compiler::aot {
+namespace vela::compiler::native {
 
 enum class JsonParseSelection : std::uint8_t { FirstBorrowable, Unique };
 
@@ -100,4 +100,4 @@ inline std::optional<JsonComparison> DecodeJsonComparison(const ir::Function& fu
   };
 }
 
-}  // namespace vela::compiler::aot
+}  // namespace vela::compiler::native

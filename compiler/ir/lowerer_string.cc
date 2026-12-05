@@ -47,8 +47,6 @@ Lowerer::LoweredValue Lowerer::LowerStringInterpolation(const frontend::Expressi
 
 std::optional<Builtin> Lowerer::SnapshotCountBuiltin(Builtin builtin) {
   switch (builtin) {
-    case Builtin::StringGraphemes:
-      return Builtin::StringGraphemeLength;
     case Builtin::CollectionKeys:
     case Builtin::CollectionValues:
       return Builtin::CollectionSize;

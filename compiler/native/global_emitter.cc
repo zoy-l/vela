@@ -282,7 +282,7 @@ void FunctionEmitter::EmitGlobalLoad(const ir::Instruction& instruction) {
   builder_.SetInsertPoint(loaded);
   builder_.CreateStore(builder_.getTrue(), known_ready);
   if (cached != nullptr) {
-    // 闭合 AOT 的无赋值槽只缓存第一次成功读取；初始化失败与其对象内容均不缓存。
+    // 闭合程序的无赋值槽只缓存第一次成功读取；初始化失败与其对象内容均不缓存。
     builder_.CreateStore(Encode(instruction.dst), cached_value->second);
     builder_.CreateBr(complete);
     builder_.SetInsertPoint(cached);

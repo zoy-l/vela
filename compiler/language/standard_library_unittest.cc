@@ -205,8 +205,8 @@ TEST(StandardLibraryTest, MapAllocatesOnlyOneResultArray) {
   const auto before = heap.object_count();
   const auto result = test::Execute(*compiled.instance, "main");
   ASSERT_TRUE(result.Succeeded());
-  // 原始数组、回调闭包和最终结果数组；循环不创建中间数组。
-  EXPECT_EQ(heap.object_count(), before + 3);
+  // 闭合 JIT 直接绑定回调；堆上只留下输入数组和结果数组。
+  EXPECT_EQ(heap.object_count(), before + 2);
 }
 
 TEST(StandardLibraryTest, StreamedDoubleReductionsMatchMaterializedFloatingPointResults) {

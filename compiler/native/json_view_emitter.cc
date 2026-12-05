@@ -84,7 +84,7 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
   const auto builtin = static_cast<Builtin>(instruction.index);
   auto* pointer = builder_.getPtrTy();
   if (builtin == Builtin::JsonPrivateSafeParse) {
-    CheckInlinedJsonCallDepth();
+    CheckInlinedCallDepth();
     const auto& plans = program_.json_decode_plans;
     auto plan = static_cast<std::uint32_t>(instruction.immediate);
     while (plans[plan].kind == JSONDecodeKind::Nullable) {
@@ -177,14 +177,8 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
         {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
 }
 
-void FunctionEmitter::CheckInlinedJsonCallDepth() {
-  // JSON 常规包装和动态 Map.get 均需要调用者在已占用一帧时仍能进入被调函数。
-  auto* depth = builder_.CreateAdd(entry_depth_, builder_.getInt64(1));
-  Check(HasStackBudget(depth), ExecutionStatus::StackOverflow);
-}
-
 void FunctionEmitter::EmitJsonViewParse(const ir::Instruction& instruction) {
-  CheckInlinedJsonCallDepth();
+  CheckInlinedCallDepth();
   auto* pointer = builder_.getPtrTy();
   const auto parse =
       module_.getOrInsertFunction(runtime::kNativeJsonParseSymbol, builder_.getInt8Ty(), pointer,
@@ -308,7 +302,7 @@ void FunctionEmitter::EmitJsonViewRead(const ir::Instruction& instruction) {
           builder_.CreatePtrToInt(EmitJsonIndex(instruction, {.address = node, .tag = tag}), word);
       break;
     case JsonReadOperation::Field: {
-      CheckInlinedJsonCallDepth();
+      CheckInlinedCallDepth();
       const auto get =
           module_.getOrInsertFunction(runtime::kNativeJsonFieldSymbol, pointer, pointer, pointer);
       result = builder_.CreatePtrToInt(builder_.CreateCall(get, {node, Reference(other)}), word);

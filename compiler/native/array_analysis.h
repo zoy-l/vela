@@ -51,8 +51,8 @@ struct ClosedArrayAccessFacts final {
   std::vector<ArrayAccessFacts> functions;
 };
 
-// 调用方统一选定模式；只有封闭链接程序可请求固定存储或跨函数范围证明。
-enum class ArrayAnalysisMode : std::uint8_t { Elements, FixedStorage, Ranges };
+// 闭合 JIT 的内部命名入口也可由受信任的宿主调用，必须保留完整参数域。
+enum class ArrayAnalysisMode : std::uint8_t { Elements, FixedStorage, Ranges, NamedEntryRanges };
 
 struct ProgramArrayAccessFacts final {
   std::vector<ArrayAccessFacts> generic;

@@ -18,9 +18,7 @@
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/mutable_string_storage.h"
-#include "runtime/heap/native_buffer.h"
 #include "runtime/strings/string.h"
-#include "runtime/strings/unicode_operations.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_io.h"
@@ -298,35 +296,6 @@ std::expected<std::span<StringObject* const>, ArrayAccessError> Heap::StringElem
   }
   const void* storage = internal::ArrayBuffer(array).data;
   return std::span(static_cast<StringObject* const*>(storage), array.length);
-}
-
-std::expected<void, ExecutionStatus> Heap::FillGraphemes(HeapObject& array, std::string_view text) {
-  const auto strings = StringElements(array);
-  if (!strings) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  constexpr std::size_t kInlineBoundaries = 64;
-  NativeBuffer<std::size_t, kInlineBoundaries> storage(*this, strings->size());
-  if (!storage.IsAllocated()) {
-    return std::unexpected(ExecutionStatus::OutOfMemory);
-  }
-  const auto boundaries = storage.values();
-  if (const auto filled = FillGraphemeBoundaries(text, boundaries); !filled) {
-    return filled;
-  }
-  auto slots = ElementSlots<StringObject*>(internal::ArrayBytes(array, *array.array_layout()));
-  std::size_t begin = 0;
-  for (const auto end : boundaries) {
-    auto* segment = AllocateString(text.substr(begin, end - begin));
-    if (segment == nullptr) {
-      return std::unexpected(ExecutionStatus::OutOfMemory);
-    }
-    slots.front() = segment;
-    WriteBarrier(array, Value::String(segment));
-    slots = slots.subspan(1);
-    begin = end;
-  }
-  return {};
 }
 
 std::expected<StringObject*, StringJoinError> Heap::JoinValues(

@@ -395,9 +395,10 @@ Class Lowerer::BuildClass(const frontend::Class& source_class,
   for (const auto& name : class_info.field_order) {
     const auto identity = declarations.fields.at(name);
     const auto& field = class_info.fields.at(name);
-    output_class.field_types.push_back(
-        field.declaration->reactivity == frontend::Reactivity::Computed ? ComputedStorageType()
-                                                                        : field.type);
+    output_class.field_types.push_back(field.declaration->reactivity ==
+                                               frontend::Reactivity::Computed
+                                           ? CaptureCellType(frontend::Reactivity::Computed)
+                                           : field.type);
     const auto initializer = field_initializers_.find(identity);
     output_class.fields.push_back({
         .declaration = identity,
@@ -536,11 +537,7 @@ void Lowerer::LowerCaptures(const frontend::Function& source,
   std::uint32_t offset = 0;
   for (const auto& capture : lambda.captures) {
     const auto reg = AllocateRegister(source.location);
-    RecordValueType(reg,
-                    capture.UsesCell()
-                        ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Class,
-                                                   .name = CaptureCellName(capture.reactivity),}
-                        : capture.type);
+    RecordValueType(reg, capture.UsesCell() ? CaptureCellType(capture.reactivity) : capture.type);
     Emit({
         .opcode = Opcode::GetField,
         .dst = reg,
@@ -1847,11 +1844,11 @@ void Lowerer::Emit(Instruction instruction, FieldWrite write) {
                     instruction.location);
     return;
   }
-  const bool initializes_inline_field = instruction.opcode == Opcode::SetField &&
+  const bool initializes_closed_field = instruction.opcode == Opcode::SetField &&
                                         write == FieldWrite::Initialization &&
                                         native_mode_ == NativeProgramMode::Closed;
   if (const auto field = ReactiveFieldFor(instruction);
-      field && !initializes_inline_field &&
+      field && !initializes_closed_field &&
       (field->kind == frontend::Reactivity::Signal || instruction.opcode == Opcode::GetField)) {
     EmitReactiveField(instruction, *field, write);
     return;
@@ -1949,15 +1946,12 @@ void Lowerer::DeclareLocal(std::string_view name,
         .index = class_ids_.at(CaptureCellName(reactivity)),
         .location = location,
     });
-    const auto slot = reactivity == frontend::Reactivity::Computed
-                          ? static_cast<std::uint32_t>(ComputedStorageField::Function)
-                          : 0U;
     Emit(
         {
             .opcode = Opcode::SetField,
             .dst = boxed,
             .lhs = reg,
-            .index = slot,
+            .index = CaptureCellPayloadField(reactivity),
             .location = location,
         },
         FieldWrite::Initialization);
@@ -2126,10 +2120,7 @@ Lowerer::MutationTarget Lowerer::LowerGlobalMutationTarget(const frontend::Globa
   if (declaration.reactivity != frontend::Reactivity::None) {
     const auto cell =
         EmitTemporary({.opcode = Opcode::GetGlobal, .index = slot, .location = location});
-    const frontend::TypeDescriptor type{
-        .kind = frontend::TypeDescriptor::Kind::Class,
-        .name = CaptureCellName(declaration.reactivity),
-    };
+    const auto type = CaptureCellType(declaration.reactivity);
     RecordValueType(cell, type);
     target.kind = MutationTarget::Kind::Field;
     target.receiver = {.reg = cell, .type = type};
@@ -2148,10 +2139,7 @@ Lowerer::MutationTarget Lowerer::LowerMutationTarget(const frontend::Expression&
       destination.kind = local->cell ? MutationTarget::Kind::Field : MutationTarget::Kind::Local;
       destination.receiver = {
           .reg = local->reg,
-          .type = local->cell
-                      ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Class,
-                                                 .name = CaptureCellName(local->reactivity),}
-                      : local->type,
+          .type = local->cell ? CaptureCellType(local->reactivity) : local->type,
       };
       destination.value = ReadLocal(*local, target.location);
     } else {

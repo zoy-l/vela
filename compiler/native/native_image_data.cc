@@ -815,11 +815,9 @@ bool IsForwardedComputedGetter(const ir::Program& program,
 class NativeImageBuilder final {
  public:
   explicit NativeImageBuilder(const ir::Program& program)
-      : program_(&program), data_(std::make_shared<NativeImageData>()) {
-    fields_.classes.reserve(program.classes.size());
-    for (const auto& type : program.classes) {
-      fields_.classes.emplace(type.name, &type);
-    }
+      : program_(&program),
+        data_(std::make_shared<NativeImageData>()),
+        fields_(FindFieldTargets(program)) {
     for (const auto& declaration : program.declarations) {
       declarations_.emplace(declaration.identity, &declaration);
     }

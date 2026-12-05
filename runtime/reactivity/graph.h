@@ -189,6 +189,7 @@ class ReactiveGraph final {
   void DeliverWave();
   enum class ReadyWave : std::uint8_t { Confirmed, NeedsPreparation };
   [[nodiscard]] ReadyWave ConfirmReadyWave() noexcept;
+  void CompleteReadyWave() noexcept;
   [[nodiscard]] std::expected<ReactiveObserver*, ExecutionStatus> CreateObserver(
       HeapObject& computation,
       HeapObject* subscription);

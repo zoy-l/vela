@@ -6,19 +6,18 @@
 #include <optional>
 #include <span>
 
-#include "base/opcode.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 
-namespace vela::compiler::aot {
+namespace vela::ir {
 
 // 消费点完成改写后才能删除分配。调用者在同一候选中记录删除与改写，失败时丢弃候选。
 template <typename Remove, typename CheckWrite>
-bool CheckPrivateStorage(const ir::Function& function,
-                         const ir::FunctionFlow& flow,
+bool CheckPrivateStorage(const Function& function,
+                         const FunctionFlow& flow,
                          std::size_t definition,
-                         std::span<const ir::OriginUse> uses,
-                         ir::OriginUse consumer,
+                         std::span<const OriginUse> uses,
+                         OriginUse consumer,
                          const Remove& remove,
                          const CheckWrite& check_write) {
   const auto& blocks = flow.graph.instruction_blocks;
@@ -48,10 +47,10 @@ bool CheckPrivateStorage(const ir::Function& function,
   });
 }
 
-inline std::optional<std::int64_t> PrivateArraySlot(const ir::Function& function,
-                                                    const ir::RegisterFlow& flow,
-                                                    const ir::Instruction& store,
-                                                    ir::RegisterId used) {
+inline std::optional<std::int64_t> PrivateArraySlot(const Function& function,
+                                                    const RegisterFlow& flow,
+                                                    const Instruction& store,
+                                                    RegisterId used) {
   if (store.opcode != Opcode::SetIndex || store.dst != used) {
     return std::nullopt;
   }
@@ -62,4 +61,4 @@ inline std::optional<std::int64_t> PrivateArraySlot(const ir::Function& function
   return function.instructions[*position].immediate;
 }
 
-}  // namespace vela::compiler::aot
+}  // namespace vela::ir

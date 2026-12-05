@@ -302,6 +302,13 @@ class Heap final {
   // 扩容可能触发 GC；原生调用者须在调用期间保根 object、key 和 value。
   [[nodiscard]] std::expected<Insertion, ExecutionStatus>
   InsertCollection(HeapObject& object, Value key, Value value = Value::Null()) noexcept;
+  // Typed IR 已验证 Set 及其键；目标和引用键在扩容期间须保根。
+  [[nodiscard]] std::expected<Insertion, ExecutionStatus> InsertSetKey(HeapObject& object,
+                                                                       Value key) noexcept;
+  [[nodiscard]] std::expected<Insertion, ExecutionStatus> InsertSetKey(HeapObject& object,
+                                                                       std::int64_t key) noexcept;
+  [[nodiscard]] std::expected<Insertion, ExecutionStatus> InsertSetKey(HeapObject& object,
+                                                                       StringObject* key) noexcept;
   // Typed IR 已保证对象是 Map 且键和值符合其固定布局。写入仍可能因扩容失败，
   // object、key 和 value 的保根要求与 InsertCollection 相同；动态输入使用受查接口。
   [[nodiscard]] std::expected<void, ExecutionStatus> StoreMapValue(HeapObject& object,
@@ -322,6 +329,8 @@ class Heap final {
                                                   std::int64_t key) noexcept;
   [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
                                                   StringObject* key) noexcept;
+  [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
+                                                  HeapObject* key) noexcept;
   [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
                                                   const ClassLayout& type,
                                                   std::span<const Value> fields) noexcept;
@@ -389,9 +398,9 @@ class Heap final {
   // layout 必须是 int[]，分配期间由调用者保活输入字符串和布局。
   [[nodiscard]] HeapObject* AllocateCodePoints(const ArrayLayout& layout,
                                                const StringObject& string) noexcept;
-  // text 须为合法 UTF-8；输入及目标须保根，string 数组长度须等于 grapheme 数量。
-  [[nodiscard]] std::expected<void, ExecutionStatus> FillGraphemes(HeapObject& array,
-                                                                   std::string_view text);
+  // 输入和布局须保根，布局为 string[]；分配失败不会发布部分数组。
+  [[nodiscard]] HeapObject* AllocateGraphemes(const ArrayLayout& layout,
+                                              const StringObject& string);
   // parts 不含空指针；所有输入及 separator 的堆存储须保根，最终结果只分配一次。
   [[nodiscard]] StringObject* JoinStrings(std::span<StringObject* const> parts,
                                           std::string_view separator = {}) noexcept;
@@ -716,6 +725,10 @@ class Heap final {
   void ReleaseCollection(HeapObject& object) noexcept;
   std::expected<void, ExecutionStatus> GrowCollection(HeapObject& object) noexcept;
   void StoreCollectionEntry(HeapObject& object, std::uint32_t entry, Value value) noexcept;
+  template <class Key>
+  std::expected<Insertion, ExecutionStatus> InsertTypedSetKey(HeapObject& object,
+                                                              Key key,
+                                                              Value stored) noexcept;
   std::expected<Insertion, ExecutionStatus> InsertCollectionHashed(HeapObject& object,
                                                                    Value key,
                                                                    std::size_t hash,

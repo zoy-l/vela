@@ -1,5 +1,5 @@
 #include "compiler/aot/reachability.h"
-#include "compiler/aot/native_call_optimizer.h"
+#include "compiler/native/native_call_optimizer.h"
 
 #include <algorithm>
 #include <array>
@@ -117,7 +117,7 @@ export func main(): int {
   }
   EXPECT_FALSE(std::ranges::any_of(
       program.functions, [](const auto& function) { return function.name == "Base.unused"; }));
-  DevirtualizeNativeCalls(program);
+  native::DevirtualizeNativeCalls(program, native::ClosedEntryVisibility::Exports);
   const auto polymorphic = std::ranges::find(program.functions, "polymorphic", &ir::Function::name);
   ASSERT_NE(polymorphic, program.functions.end());
   EXPECT_TRUE(std::ranges::any_of(polymorphic->instructions, [](const auto& instruction) {

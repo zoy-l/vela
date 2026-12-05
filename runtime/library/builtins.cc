@@ -110,9 +110,10 @@ Result Slice(Builtin builtin,
                                             static_cast<std::size_t>(end - start)));
 }
 
-std::expected<std::int64_t, ExecutionStatus> Find(std::string_view text_view,
+std::expected<std::int64_t, ExecutionStatus> Find(const StringObject& source,
                                                   std::string_view part_view,
                                                   Heap& heap) {
+  const auto text_view = source.value();
   if (part_view.empty()) {
     return 0;
   }
@@ -121,9 +122,11 @@ std::expected<std::int64_t, ExecutionStatus> Find(std::string_view text_view,
   }
   if (part_view.size() == 1) {
     const auto found = text_view.find(part_view.front());
-    return found == std::string_view::npos
-               ? -1
-               : static_cast<std::int64_t>(Utf8Length(text_view.substr(0, found)));
+    if (found == std::string_view::npos) {
+      return -1;
+    }
+    return static_cast<std::int64_t>(
+        text_view.size() == source.length() ? found : Utf8Length(text_view.substr(0, found)));
   }
   const auto text = std::span(text_view);
   const auto part = std::span(part_view);
@@ -218,7 +221,6 @@ Result ExecuteBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& h
     case Builtin::SetIntersection:
     case Builtin::SetDifference:
       return ExecuteCollectionBuiltin(builtin, arguments, heap);
-    case Builtin::StringGraphemes:
     case Builtin::StringGraphemeLength:
     case Builtin::StringGraphemeSlice:
       return ExecuteUnicodeBuiltin(builtin, arguments, heap);
@@ -251,7 +253,7 @@ Result ExecuteBuiltin(Builtin builtin, std::span<const Value> arguments, Heap& h
   if (builtin == Builtin::StringEndsWith) {
     return Value::Boolean(text.ends_with(part));
   }
-  const auto found = Find(text, part, heap);
+  const auto found = Find(string, part, heap);
   if (!found) {
     return std::unexpected(found.error());
   }

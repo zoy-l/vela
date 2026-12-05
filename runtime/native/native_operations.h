@@ -70,6 +70,9 @@ extern "C" HeapObject* vela_native_v1_integer_future(NativeExecution* execution,
 extern "C" HeapObject* vela_native_v1_string_code_points(NativeExecution* execution,
                                                          const StringObject* string,
                                                          NativeArrayLayoutIndex index) noexcept;
+extern "C" HeapObject* vela_native_v1_string_graphemes(NativeExecution* execution,
+                                                       const StringObject* string,
+                                                       NativeArrayLayoutIndex index);
 // 生成代码已验证 index <= length；结果始终为合法字节边界，不分配或触发 GC。
 extern "C" std::int64_t vela_native_v1_string_byte_offset(StringObject* string,
                                                           std::uint32_t index) noexcept;
@@ -123,6 +126,18 @@ extern "C" std::uint8_t vela_native_v11_map_set(NativeExecution* execution,
                                                 HeapObject* map,
                                                 const NativeValue* key,
                                                 const NativeValue* value) noexcept;
+extern "C" std::uint8_t vela_native_v1_set_add(NativeExecution* execution,
+                                               HeapObject* set,
+                                               const NativeValue* key,
+                                               std::uint8_t* inserted) noexcept;
+extern "C" std::uint8_t vela_native_v1_integer_set_add(NativeExecution* execution,
+                                                       HeapObject* set,
+                                                       std::int64_t key,
+                                                       std::uint8_t* inserted) noexcept;
+extern "C" std::uint8_t vela_native_v1_string_set_add(NativeExecution* execution,
+                                                      HeapObject* set,
+                                                      StringObject* key,
+                                                      std::uint8_t* inserted) noexcept;
 extern "C" std::uint8_t vela_native_v1_collection_has(const HeapObject* collection,
                                                       const NativeValue* key) noexcept;
 // Typed IR 保证非空集合；只读取长度，不分配或修改集合。
@@ -131,6 +146,8 @@ extern "C" std::uint8_t vela_native_v1_integer_collection_has(const HeapObject* 
                                                               std::int64_t key) noexcept;
 extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* collection,
                                                              StringObject* key) noexcept;
+extern "C" std::uint8_t vela_native_v1_object_collection_has(const HeapObject* collection,
+                                                             HeapObject* key) noexcept;
 extern "C" std::uint8_t vela_native_v1_struct_collection_has(const NativeProgramState* program,
                                                              const HeapObject* collection,
                                                              std::uint32_t type,

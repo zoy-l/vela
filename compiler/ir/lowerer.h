@@ -136,7 +136,8 @@ class Lowerer final {
   void LowerFieldDefaultInitializers(const frontend::Class& owner);
   void LowerComputedFieldInitializer(const frontend::Class& owner, const frontend::Field& field);
   LoweredValue LowerComputedCell(const frontend::Expression& initializer);
-  [[nodiscard]] static frontend::TypeDescriptor ComputedStorageType();
+  [[nodiscard]] static frontend::TypeDescriptor CaptureCellType(frontend::Reactivity reactivity);
+  [[nodiscard]] static std::uint32_t CaptureCellPayloadField(frontend::Reactivity reactivity);
   [[nodiscard]] Function PrepareFunction(const frontend::Function& source,
                                          const frontend::FunctionDescriptor& function_info,
                                          const frontend::Class* owner,
@@ -486,6 +487,11 @@ class Lowerer final {
     const frontend::FunctionDescriptor* signature = nullptr;
     std::optional<RegisterId> validation_plan = std::nullopt;
   };
+  LoweredValue LowerIntArraySearch(const ArrayAlgorithmRegisters& inputs,
+                                   ArrayAlgorithm algorithm,
+                                   const frontend::TypeDescriptor& result_type,
+                                   std::int64_t needle,
+                                   frontend::SourceLocation location);
   LoweredValue LowerArrayTraversal(const ArrayAlgorithmRegisters& inputs,
                                    ArrayAlgorithm algorithm,
                                    const frontend::TypeDescriptor& receiver_type,

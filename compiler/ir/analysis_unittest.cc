@@ -20,6 +20,35 @@
 namespace vela::ir {
 namespace {
 
+TEST(AnalysisTest, NullaryDoubleForwardersTrackMoveSnapshotsAcrossParameterWrites) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  Function function;
+  function.parameter_count = 2;
+  function.register_count = 5;
+  function.return_type = {.kind = Kind::Double, .name = "double"};
+  function.signature.emplace().hidden_parameters = 1;
+  function.value_types = {
+      {.kind = Kind::Function, .name = "() => double"},
+      {.kind = Kind::Function, .name = "() => double"},
+      {.kind = Kind::Function, .name = "() => double"},
+      function.return_type,
+      function.return_type,
+  };
+  function.instructions = {
+      {.opcode = Opcode::Move, .dst = 2, .lhs = 1, .location = {}},
+      {.opcode = Opcode::Move, .dst = 1, .lhs = 0, .location = {}},
+      {.opcode = Opcode::CallIndirect, .dst = 3, .rhs = 2, .location = {}},
+      {.opcode = Opcode::Move, .dst = 4, .lhs = 3, .location = {}},
+      {.opcode = Opcode::Return, .dst = 4, .location = {}},
+  };
+  EXPECT_TRUE(IsNullaryDoubleParameterForwarder(function));
+  function.instructions.front().lhs = 0;
+  EXPECT_FALSE(IsNullaryDoubleParameterForwarder(function));
+  function.instructions.front().lhs = 1;
+  function.instructions[3] = function.instructions[2];
+  EXPECT_FALSE(IsNullaryDoubleParameterForwarder(function));
+}
+
 TEST(AnalysisTest, ArrayClearMutatesWithoutCollectingOnSuccess) {
   const Function function;
   const Instruction instruction{

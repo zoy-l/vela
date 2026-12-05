@@ -40,13 +40,13 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/TargetParser/Triple.h>
 
 #include "base/builtin.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
-#include "compiler/aot/native_call_optimizer.h"
 #include "compiler/aot/native_reflection_optimizer.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_loader.h"
@@ -61,6 +61,7 @@
 #include "compiler/native/field_access.h"
 #include "compiler/native/integer_loop_optimizer.h"
 #include "compiler/native/memory_regions.h"
+#include "compiler/native/native_call_optimizer.h"
 #include "compiler/native/native_roots.h"
 #include "compiler/native/runtime_helper_inliner.h"
 #include "compiler/test_support/native_pass_test_support.h"
@@ -387,7 +388,7 @@ export func calculate(initial: int): int {
 }
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
-  DevirtualizeNativeCalls(prepared.program);
+  native::DevirtualizeNativeCalls(prepared.program, native::ClosedEntryVisibility::Exports);
   const auto& program = prepared.program;
   const auto& functions = program.functions;
   const auto caller = std::ranges::find(functions, "calculate", &ir::Function::name);
@@ -443,7 +444,7 @@ export func replace(values: string[]): string {
 }
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
-  DevirtualizeNativeCalls(prepared.program);
+  native::DevirtualizeNativeCalls(prepared.program, native::ClosedEntryVisibility::Exports);
   const auto generated = GenerateForTest(prepared.program, "captured_stores",
                                          NativeCodePlacement::Linked, NativeCodeTier::Baseline);
   ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
@@ -494,7 +495,7 @@ export func run(): int {
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   auto& program = prepared.program;
-  DevirtualizeNativeCalls(program);
+  native::DevirtualizeNativeCalls(program, native::ClosedEntryVisibility::Exports);
   const auto& functions = program.functions;
   const auto caller = std::ranges::find(functions, "run", &ir::Function::name);
   ASSERT_NE(caller, functions.end());
@@ -533,7 +534,7 @@ export func wrongType(): dynamic {
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   auto& program = prepared.program;
-  DevirtualizeNativeCalls(program);
+  native::DevirtualizeNativeCalls(program, native::ClosedEntryVisibility::Exports);
   const auto& functions = program.functions;
   for (const auto* const name : {"unknown", "named", "wrongType"}) {
     const auto caller = std::ranges::find(functions, name, &ir::Function::name);
@@ -563,7 +564,7 @@ export func unbound(method: MethodInfo<Counter>, object: Counter, value: int): d
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   auto& program = prepared.program;
-  DevirtualizeNativeCalls(program);
+  native::DevirtualizeNativeCalls(program, native::ClosedEntryVisibility::Exports);
   BindNativeReflectedMembers(program);
   const auto generated = GenerateForTest(program, "reflected_results", NativeCodePlacement::Linked);
   ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
@@ -1020,7 +1021,7 @@ export func replaced(select: bool): void {
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   auto& program = prepared.program;
-  DevirtualizeNativeCalls(program);
+  native::DevirtualizeNativeCalls(program, native::ClosedEntryVisibility::Exports);
   const auto calls = native::PlanNativeCalls(program, NativeCodeTier::Baseline);
   std::optional<std::size_t> wrapper_index;
   std::optional<std::size_t> callback_index;
@@ -1061,8 +1062,7 @@ export func replaced(select: bool): void {
                                    NativeCodeTier::Baseline);
   ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
   const auto original = "update_closures_body_" + std::to_string(*wrapper_index);
-  const auto specialized =
-      original + ".borrowed.update." + std::to_string(*callback_index);
+  const auto specialized = original + ".borrowed.update." + std::to_string(*callback_index);
   auto& module = *generated->module;
   const auto* body = module.getFunction(specialized);
   const auto* grow = module.getFunction(specialized + ".grow");
@@ -1157,7 +1157,7 @@ export func main(): double {
 }
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
-  DevirtualizeNativeCalls(prepared.program);
+  native::DevirtualizeNativeCalls(prepared.program, native::ClosedEntryVisibility::Exports);
   for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
     const auto generated = GenerateForTest(prepared.program, "forwarded_reads", placement);
     ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
@@ -1166,10 +1166,42 @@ export func main(): double {
     if (placement == NativeCodePlacement::Linked) {
       ASSERT_NE(read, nullptr);
       EXPECT_FALSE(read->use_empty());
+      const auto* bind =
+          generated->module->getFunction(std::string(runtime::kNativeBindBorrowedComputedSymbol));
+      ASSERT_NE(bind, nullptr);
+      EXPECT_TRUE(bind->getFunctionType()->getParamType(4)->isIntegerTy(32));
     } else {
       EXPECT_EQ(read, nullptr);
     }
   }
+  const auto compiled = Compile(prepared.program, {.exports = {"main"}, .preserve_ir = true});
+  ASSERT_TRUE(compiled) << frontend::DiagnosticsText(compiled.error());
+  EXPECT_FALSE(compiled->llvm_ir.contains("declare void @vela_native_v1_bind_borrowed_computed"));
+}
+
+TEST(NativeCompilerTest, LargeClosedNullaryCallsUseTypedArgumentsWithoutSparseTables) {
+  std::string source = "const readers: (() => double)[] = [";
+  constexpr std::size_t kTargets = 12;
+  for (std::size_t index = 0; index < kTargets; ++index) {
+    if (index != 0) {
+      source += ", ";
+    }
+    source += "() => " + std::to_string(index) + ".0";
+  }
+  source += "]; export func main(index: int): double { return readers[index](); }";
+  const auto prepared = Prepare(source);
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto generated =
+      GenerateForTest(prepared.program, "large_nullary", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  EXPECT_FALSE(llvm::verifyModule(*generated->module));
+  EXPECT_EQ(generated->module->getNamedGlobal("closure.typed.entries"), nullptr);
+  std::size_t selected = 0;
+  for (const auto& function : *generated->module) {
+    selected += static_cast<std::size_t>(std::ranges::count_if(
+        function, [](const auto& block) { return block.getName().starts_with("closure.select"); }));
+  }
+  EXPECT_GE(selected, kTargets);
 }
 
 TEST(NativeCompilerTest, ClosureParameterOriginsRequireOneInternalImmutableSource) {
@@ -1177,11 +1209,13 @@ TEST(NativeCompilerTest, ClosureParameterOriginsRequireOneInternalImmutableSourc
            std::pair{R"(
 func wrap(reader: () => int): () => int { return () => reader(); }
 export func main(): int { return wrap(() => 42)(); }
-)", 0U},
+)",
+                     0U},
            std::pair{R"(
 func wrap(reader: () => int): () => int { return () => reader(); }
 export func main(reader: () => int): int { return wrap(reader)(); }
-)", 1U},
+)",
+                     1U},
            std::pair{R"(
 func wrap(reader: () => int): () => int { return () => reader(); }
 export func main(): int {
@@ -1189,7 +1223,8 @@ export func main(): int {
   const second = wrap(() => 22);
   return first() + second();
 }
-)", 1U},
+)",
+                     1U},
            std::pair{R"(
 func wrap(reader: () => int): () => int {
   const read = () => reader();
@@ -1197,7 +1232,8 @@ func wrap(reader: () => int): () => int {
   return read;
 }
 export func main(): int { return wrap(() => 1)(); }
-)", 1U},
+)",
+                     1U},
        }) {
     SCOPED_TRACE(source);
     const auto prepared = Prepare(source);
@@ -2386,6 +2422,10 @@ export func hasInt(set: Set<int>, key: int): bool { return set.has(key); }
 export func hasString(set: Set<string>, key: string): bool { return set.has(key); }
 export func hasObject(set: Set<ObjectKey>, key: ObjectKey): bool { return set.has(key); }
 export func hasStruct(set: Set<ValueKey>, key: ValueKey): bool { return set.has(key); }
+export func hasDynamic(set: Set<dynamic>, key: dynamic): bool { return set.has(key); }
+export func addInt(set: Set<int>, key: int): bool { return set.add(key); }
+export func addString(set: Set<string>, key: string): bool { return set.add(key); }
+export func addDynamic(set: Set<dynamic>, key: dynamic): bool { return set.add(key); }
 export func getInt(map: Map<int, int>, key: int): int? { return map.get(key); }
 export func getString(map: Map<string, string>, key: string): string? { return map.get(key); }
 export func setInt(map: Map<int, int>, key: int, value: int): void { map.set(key, value); }
@@ -2401,6 +2441,10 @@ export func size(set: Set<int>): int { return set.size; }
                                                               "hasString",
                                                               "hasObject",
                                                               "hasStruct",
+                                                              "hasDynamic",
+                                                              "addInt",
+                                                              "addString",
+                                                              "addDynamic",
                                                               "getInt",
                                                               "getString",
                                                               "setInt",
@@ -2418,7 +2462,11 @@ export func size(set: Set<int>): int { return set.size; }
              runtime::kNativeCollectionHasSymbol,
              runtime::kNativeIntegerCollectionHasSymbol,
              runtime::kNativeStringCollectionHasSymbol,
+             runtime::kNativeObjectCollectionHasSymbol,
              runtime::kNativeStructCollectionHasSymbol,
+             runtime::kNativeIntegerSetAddSymbol,
+             runtime::kNativeStringSetAddSymbol,
+             runtime::kNativeSetAddSymbol,
              runtime::kNativeIntegerMapGetSymbol,
              runtime::kNativeStringMapGetSymbol,
              runtime::kNativeMapSetSymbol,

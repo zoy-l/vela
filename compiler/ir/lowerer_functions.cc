@@ -106,11 +106,8 @@ ClassId Lowerer::CallableClass(std::uint32_t function_id,
     }
   }
   for (const auto& capture : captures) {
-    layout.field_types.push_back(
-        capture.UsesCell()
-            ? frontend::TypeDescriptor{.kind = frontend::TypeDescriptor::Kind::Class,
-                                       .name = CaptureCellName(capture.reactivity),}
-            : capture.type);
+    layout.field_types.push_back(capture.UsesCell() ? CaptureCellType(capture.reactivity)
+                                                    : capture.type);
     if ((mode == CallableMode::BoundMethod || mode == CallableMode::VirtualMethod) &&
         capture.type.value_layout != nullptr) {
       layout.field_types.back() = {

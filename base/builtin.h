@@ -208,6 +208,7 @@ enum class Builtin : std::uint8_t {
   JsonPrivateSafeParse,
   JsonPrivateResultRead,
   JsonPrivateErrorCompare,
+  ArrayFindInt,
   Count,
 };
 
@@ -224,8 +225,9 @@ enum class Builtin : std::uint8_t {
 }
 
 [[nodiscard]] constexpr bool HasBuiltinResultArrayLayout(Builtin builtin) noexcept {
-  return builtin == Builtin::StringCodePoints || builtin == Builtin::RegExpAllMatches ||
-         builtin == Builtin::RegExpMatchGroupNames || builtin == Builtin::RegExpMatchGroups;
+  return builtin == Builtin::StringCodePoints || builtin == Builtin::StringGraphemes ||
+         builtin == Builtin::RegExpAllMatches || builtin == Builtin::RegExpMatchGroupNames ||
+         builtin == Builtin::RegExpMatchGroups;
 }
 
 [[nodiscard]] constexpr std::size_t BuiltinArity(Builtin builtin) noexcept {
@@ -401,6 +403,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::ReactiveListSlice:
       return 3;
     case Builtin::ArrayFill:
+    case Builtin::ArrayFindInt:
     case Builtin::ReactiveWriteField:
     case Builtin::ReactiveInitializeField:
     case Builtin::StringReplaceBytes:

@@ -236,6 +236,7 @@ std::optional<ArrayAccess> ClassifyArrayAccess(const ir::Instruction& instructio
           return ArrayAccess{.reg = instruction.lhs, .use = ArrayAccessUse::Elements};
         case Builtin::ArraySlice:
         case Builtin::ArrayIncludes:
+        case Builtin::ArrayFindInt:
           return ArrayAccess{.reg = instruction.lhs, .use = ArrayAccessUse::FixedStorage};
         default:
           return std::nullopt;
@@ -560,13 +561,15 @@ std::vector<ArrayAccessFacts> PackArrayAccessFacts(ArrayDomainFacts domain) {
   return facts;
 }
 
-std::vector<std::uint8_t> FindClosedRangeRoots(const ir::Program& program) {
+std::vector<std::uint8_t> FindClosedRangeRoots(const ir::Program& program, ArrayAnalysisMode mode) {
   std::vector<std::uint8_t> roots(program.functions.size());
   for (std::size_t index = 0; index < roots.size(); ++index) {
     const auto& function = program.functions[index];
-    roots[index] =
-        static_cast<std::uint8_t>(function.is_exported || function.parameter_count == 0 ||
-                                  !ir::CanAnalyzeSynchronousFunction(function));
+    const auto named_entry = mode == ArrayAnalysisMode::NamedEntryRanges &&
+                             (!function.signature || function.signature->hidden_parameters == 0);
+    roots[index] = static_cast<std::uint8_t>(named_entry || function.is_exported ||
+                                             function.parameter_count == 0 ||
+                                             !ir::CanAnalyzeSynchronousFunction(function));
   }
   const auto expose = [&](std::uint32_t target) { roots[target] = 1; };
   // callable、接口、构造器及属性入口可绕开直接调用边，因此参数必须保留完整类型域。
@@ -634,10 +637,10 @@ ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program, ArrayAnal
           FindReservedArrayPushes(program.functions[index], accesses[index]);
     }
   }
-  if (mode != ArrayAnalysisMode::Ranges) {
+  if (mode != ArrayAnalysisMode::Ranges && mode != ArrayAnalysisMode::NamedEntryRanges) {
     return result;
   }
-  auto roots = FindClosedRangeRoots(program);
+  auto roots = FindClosedRangeRoots(program, mode);
   IntegerRangeAnalysis range_analysis(program, roots, accesses);
   auto integers = range_analysis.Run();
   auto direct =

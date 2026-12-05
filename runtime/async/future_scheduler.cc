@@ -475,7 +475,7 @@ void FutureScheduler::ExecuteAction(const std::optional<ExecutionContext>& conte
 
 bool FutureScheduler::HasReactiveWork() const noexcept {
   const auto* graph = reactivity_ == nullptr ? nullptr : reactivity_->graph();
-  return graph != nullptr && graph->HasQueuedWork() && graph->HasPending();
+  return graph != nullptr && graph->HasPending();
 }
 
 FutureScheduler::MicrotaskKind FutureScheduler::NextMicrotask() const noexcept {
@@ -529,9 +529,6 @@ void FutureScheduler::DrainMicrotasks(const std::function<bool()>& pending, Micr
         ExecuteManagedMicrotask(*std::exchange(first_managed_microtask_, nullptr));
         break;
       case MicrotaskKind::Inline: {
-        if (!first_microtask_) {
-          std::unreachable();
-        }
         auto action = std::move(*first_microtask_);
         first_microtask_.reset();
         ExecuteTask({.context = {}, .run = {}, .action = std::move(action)});

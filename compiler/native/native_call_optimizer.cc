@@ -1,10 +1,11 @@
-#include "compiler/aot/native_call_optimizer.h"
+#include "compiler/native/native_call_optimizer.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -19,15 +20,15 @@
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
-#include "compiler/aot/private_storage.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
 #include "compiler/ir/optimizer.h"
+#include "compiler/ir/private_storage.h"
 #include "compiler/native/call_targets.h"
 
-namespace vela::compiler::aot {
+namespace vela::compiler::native {
 namespace {
 
 using TypeKind = frontend::TypeDescriptor::Kind;
@@ -86,14 +87,14 @@ std::optional<PrivateCallStorage> CollectPrivateCallStorage(
       .stores = std::vector<std::size_t>(count, kMissingStore),
       .removed = {},
   };
-  const auto accepted = CheckPrivateStorage(
+  const auto accepted = ir::CheckPrivateStorage(
       function, flow, *definition, uses[*definition], consumer,
       [&](std::size_t index) { storage.removed.push_back(index); },
       [&](const ir::Instruction& instruction, ir::OriginUse use) {
         if (kind != DynamicStorageKind::Array) {
           return false;
         }
-        const auto slot = PrivateArraySlot(function, flow.values, instruction, use.reg);
+        const auto slot = ir::PrivateArraySlot(function, flow.values, instruction, use.reg);
         if (!slot || *slot < 0 || std::cmp_greater_equal(*slot, count) ||
             flow.values.OriginDefinition(instruction.rhs) == definition) {
           return false;
@@ -303,7 +304,7 @@ ir::ClassId ReturnedClosure(const ir::Program& program,
 
 class ClosureOrigins final {
  public:
-  explicit ClosureOrigins(const ir::Program& program)
+  ClosureOrigins(const ir::Program& program, ClosedEntryVisibility visibility)
       : program_(&program),
         results_(program.functions.size(), kNoClass),
         receivers_(program.functions.size(), kNoClass),
@@ -314,7 +315,7 @@ class ClosureOrigins final {
       results_[index] = ReturnedClosure(program, program.functions[index], flows[index]);
     }
     FindReceivers();
-    FindParameters(flows);
+    FindParameters(flows, visibility);
     for (std::size_t index = 0; index < program.functions.size(); ++index) {
       FindCaptures(index, flows[index]);
       flows[index].reset();
@@ -420,7 +421,7 @@ class ClosureOrigins final {
     return true;
   }
 
-  void InitializeParameters() {
+  void InitializeParameters(ClosedEntryVisibility visibility) {
     const auto& functions = program_->functions;
     for (std::size_t index = 0; index < functions.size(); ++index) {
       parameters_[index].resize(functions[index].parameter_count);
@@ -431,19 +432,19 @@ class ClosureOrigins final {
       }
     };
     for (std::size_t index = 0; index < functions.size(); ++index) {
-      if (functions[index].is_exported) {
+      const auto& function = functions[index];
+      if (function.is_exported ||
+          (visibility == ClosedEntryVisibility::NamedFunctions &&
+           (!function.signature || function.signature->hidden_parameters == 0))) {
         external(index);
       }
     }
     for (const auto& type : program_->classes) {
-      if (type.callable && type.callable->mode != CallableMode::VirtualMethod) {
-        external(type.callable->function);
-      }
-      for (const auto target : type.dispatch_targets) {
-        if (target != kInvalidFunctionTarget) {
+      ir::ForEachClassFunction(type, [&](std::uint32_t target, ir::ClassFunctionKind kind) {
+        if (kind == ir::ClassFunctionKind::Entry || kind == ir::ClassFunctionKind::VirtualEntry) {
           external(target);
         }
-      }
+      });
     }
     for (const auto& member : program_->reflection_members) {
       if (reflection::IsCallable(member.kind) && member.target != kInvalidFunctionTarget &&
@@ -460,23 +461,29 @@ class ClosureOrigins final {
     const auto& caller = functions[caller_index];
     const auto& callee = functions[call.index];
     auto& origins = parameters_[call.index];
+    auto parameters =
+        std::views::iota(std::size_t{0}, static_cast<std::size_t>(callee.parameter_count)) |
+        std::views::filter([&](std::size_t parameter) {
+          const auto& type = callee.value_types[parameter];
+          return origins[parameter].state != CaptureState::Unknown &&
+                 type.kind == TypeKind::Function && !type.nullable;
+        });
+    if (parameters.begin() == parameters.end()) {
+      return false;
+    }
+    const auto& values = CachedRegisterFlow(*program_, caller, flow);
     bool changed = false;
-    for (std::size_t parameter = 0; parameter < callee.parameter_count; ++parameter) {
-      const auto& type = callee.value_types[parameter];
+    for (const auto parameter : parameters) {
       auto& target = origins[parameter];
-      if (target.state == CaptureState::Unknown || type.kind != TypeKind::Function ||
-          type.nullable) {
-        continue;
-      }
-      const auto& values = CachedRegisterFlow(*program_, caller, flow);
       const auto argument = call.lhs + static_cast<ir::RegisterId>(parameter);
       changed |= MergeOrigin(target, ValueOrigin(caller_index, values, argument));
     }
     return changed;
   }
 
-  void FindParameters(std::span<std::optional<ir::RegisterFlow>> flows) {
-    InitializeParameters();
+  void FindParameters(std::span<std::optional<ir::RegisterFlow>> flows,
+                      ClosedEntryVisibility visibility) {
+    InitializeParameters(visibility);
     const auto& functions = program_->functions;
     // 仅直接调用链传递创建于当前实例的闭包。未知入口不收窄；工作队列在来源变化时推进。
     std::vector<std::size_t> work;
@@ -633,11 +640,11 @@ void BindClosureArguments(ir::Function& function,
 
 }  // namespace
 
-void DevirtualizeNativeCalls(ir::Program& program) {
+void DevirtualizeNativeCalls(ir::Program& program, ClosedEntryVisibility visibility) {
   if (program.native_mode != NativeProgramMode::Closed) {
     return;
   }
-  const auto unique = native::FindUniqueVirtualTargets(program);
+  const auto unique = FindUniqueVirtualTargets(program);
   for (auto& member : program.reflection_members) {
     if ((member.flags & reflection::kVirtual) != 0) {
       if (const auto target = unique[member.target]) {
@@ -646,14 +653,14 @@ void DevirtualizeNativeCalls(ir::Program& program) {
       }
     }
   }
-  const auto closures = ClosureOrigins(program);
+  const auto closures = ClosureOrigins(program, visibility);
   const auto dynamic_methods = IndexDynamicMethods(program);
   for (std::size_t function_index = 0; function_index < program.functions.size();
        ++function_index) {
     auto& function = program.functions[function_index];
     DevirtualizeDynamicMethodCalls(function, program, dynamic_methods);
     DevirtualizeInstanceCalls(function, program, unique);
-    const auto targets = native::FindDirectCalls(
+    const auto targets = FindDirectCalls(
         function, program, [&](const ir::Instruction& source, const ir::RegisterFlow& flow) {
           return closures.Resolve(function_index, source, flow);
         });
@@ -678,4 +685,4 @@ void DevirtualizeNativeCalls(ir::Program& program) {
   }
 }
 
-}  // namespace vela::compiler::aot
+}  // namespace vela::compiler::native

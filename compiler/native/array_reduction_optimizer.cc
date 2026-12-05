@@ -290,20 +290,21 @@ bool CanCommitReductionStore(const llvm::StoreInst* store, const ArrayReduction&
   if (store == nullptr || !store->isSimple() || !loop.isLoopInvariant(store->getPointerOperand())) {
     return false;
   }
-  const auto* constant = llvm::dyn_cast<llvm::Constant>(store->getValueOperand());
+  const auto* value = store->getValueOperand();
+  const auto* constant = llvm::dyn_cast<llvm::Constant>(value);
   const auto clear = constant != nullptr && constant->isNullValue() &&
                      store->getMetadata(kNativeRootClearMetadata) != nullptr &&
                      HasStorageTag(*store, MemoryRegion::Roots);
-  const auto field = store->getValueOperand() == reduction.element &&
-                     HasStorageTag(*store, MemoryRegion::FieldPayloads);
+  const auto field =
+      value == reduction.element && HasStorageTag(*store, MemoryRegion::FieldPayloads);
   const auto kind = constant != nullptr && HasStorageTag(*store, MemoryRegion::FieldKinds);
   const auto capture = HasStorageTag(*store, MemoryRegion::CaptureCellPayloads) &&
-                       (constant != nullptr || store->getValueOperand() == reduction.sum.value);
+                       (constant != nullptr || value == reduction.sum.value);
   // 整数归约提交原来的末项或捕获累加值及其标签；失败的试算不写捕获槽，
   // 原受查循环重建已完成的写入前缀。成功片段没有用户调用、GC 或轮询。
-  const auto state = loop.isLoopInvariant(store->getValueOperand()) &&
-                     (HasStorageTag(*store, MemoryRegion::Execution) ||
-                      HasStorageTag(*store, MemoryRegion::Roots));
+  const auto state =
+      loop.isLoopInvariant(value) && (HasStorageTag(*store, MemoryRegion::Execution) ||
+                                      HasStorageTag(*store, MemoryRegion::Roots));
   return clear || field || kind || capture || state;
 }
 

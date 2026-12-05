@@ -109,8 +109,14 @@ void Lowerer::LowerFieldDefaultInitializers(const frontend::Class& owner) {
   }
 }
 
-frontend::TypeDescriptor Lowerer::ComputedStorageType() {
-  return {.kind = frontend::TypeDescriptor::Kind::Class, .name = kComputedCellName};
+frontend::TypeDescriptor Lowerer::CaptureCellType(frontend::Reactivity reactivity) {
+  return {.kind = frontend::TypeDescriptor::Kind::Class, .name = CaptureCellName(reactivity)};
+}
+
+std::uint32_t Lowerer::CaptureCellPayloadField(frontend::Reactivity reactivity) {
+  return reactivity == frontend::Reactivity::Computed
+             ? static_cast<std::uint32_t>(ComputedStorageField::Function)
+             : 0U;
 }
 
 Lowerer::LoweredValue Lowerer::LowerComputedCell(const frontend::Expression& initializer) {
@@ -127,11 +133,11 @@ Lowerer::LoweredValue Lowerer::LowerComputedCell(const frontend::Expression& ini
           .opcode = Opcode::SetField,
           .dst = cell,
           .lhs = function.reg,
-          .index = static_cast<std::uint32_t>(ComputedStorageField::Function),
+          .index = CaptureCellPayloadField(frontend::Reactivity::Computed),
           .location = initializer.location,
       },
       FieldWrite::Initialization);
-  return {.reg = cell, .type = ComputedStorageType()};
+  return {.reg = cell, .type = CaptureCellType(frontend::Reactivity::Computed)};
 }
 
 void Lowerer::LowerComputedFieldInitializer(const frontend::Class& owner,
@@ -141,7 +147,7 @@ void Lowerer::LowerComputedFieldInitializer(const frontend::Class& owner,
   function.name = InitializerKey(InitializerKind::InstanceField,
                                  QualifiedMemberKey({.owner = owner.name, .name = field.name}));
   function.location = field.location;
-  function.return_type = ComputedStorageType();
+  function.return_type = CaptureCellType(frontend::Reactivity::Computed);
   function.parameter_count = 1;
   auto& signature = function.signature.emplace();
   signature.hidden_parameters = 1;
@@ -274,7 +280,7 @@ void Lowerer::LowerDefaultFieldInitializer(const frontend::ClassDescriptor& owne
         },
         FieldWrite::Initialization);
     RecordValueType(value, field.reactivity == frontend::Reactivity::Computed
-                               ? ComputedStorageType()
+                               ? CaptureCellType(frontend::Reactivity::Computed)
                                : descriptor.type);
     return;
   }

@@ -383,8 +383,12 @@ such as `DateParts`. Object layouts do not duplicate those tables. Getter and se
 implementation ownership remain independent when accessors are inherited or merged.
 
 Closed JIT and AOT share the proof of a unique selector implementation; AOT can narrow the receiver
-set through reachability before applying it. Optimized reloadable loops may select a scalar
-receiver-field body from the static class's selector table. Its canonical-layout and initialization
+set through reachability before applying it. Release closed JIT and AOT also bind dynamic calls
+on a proven concrete receiver with exact positional arguments and rewrite proven closure calls.
+The receiver and arguments retain their original evaluation order. JIT entry points callable by
+name keep unrestricted parameters, including private functions available to trusted hosts.
+Optimized reloadable loops may select a receiver-field body from the static class's selector
+table when its fields are scalars or inline structs with scalar leaves. Its canonical-layout and initialization
 guards recover at the original virtual call before any method effects. The selected body participates
 in code lifetime, invalidation dependencies and reuse fingerprints, including after escape rewriting;
 baseline recovery retains the original selector lookup against the current publication.
@@ -670,15 +674,17 @@ After general optimization, innermost counted loops with an invariant indirect c
 partially unroll within a constant iteration bound and an instruction budget that includes remainder
 copies. Each call retains its argument, error, frame and observation contracts.
 
-Closed linked AOT may specialize direct-call bodies using integer ranges, array aliases and all
+Closed Release code may specialize direct-call bodies using integer ranges, array aliases and all
 element writes. Control-flow constraints and source-constant widening establish a fixed point across
 loops and recursive calls before code generation removes proven redundant bounds or overflow checks.
-Exported, callable, interface, constructor and property entries contribute unrestricted parameters;
-arrays published through globals or unknown uses do not acquire stronger element assumptions.
+Exported, callable, interface, constructor and property entries contribute unrestricted parameters.
+Closed JIT also treats each host-callable named entry as unrestricted. Arrays published through
+globals or unknown uses retain their ordinary element domain.
 Specialized bodies remain outside the NativeImage entry table. Trusted host calls to internal
 functions retain the generic body and its full type-domain checks. Range proofs preserve access and
-failure order, logical frames, roots and physical stack budgets; they do not enlarge parameter-array
-caches or apply to dynamic JIT code.
+failure order, logical frames, roots and physical stack budgets. Parameter-array caches use the
+generic frame budget. Closed code also reuses global-initialization facts across known calls and
+loads mutable slot values from their owning instance.
 
 Release closed linked AOT may pack an unexposed global object array into contiguous scalar records
 after proving that array and element identities never escape. Each record retains its logical
@@ -795,6 +801,14 @@ throughout the loop. The first nonempty append allocates owned storage. Generate
 bytes and lengths in place when that storage has room. Growth retains both operands across GC and
 reports allocation failure at the original append instruction.
 
+The same AOT frame plan can keep bounded ASCII interpolation bytes private. Producers have a
+proven maximum size and each value dies before its slot can be reused. A supported consumer reads
+the bytes in place for comparison, length, a constant ASCII byte search or a numeric parse. Slicing
+checks the original indices and allocates only its result. Numeric parsing uses the shared language
+parser and preserves the standard wrapper's stack budget and failure frame. Closed Release JIT and
+AOT can also pack private JSON records and borrow the parsed document or the result and its
+diagnostics in frame-owned storage. The generated frame releases that storage on exit.
+
 Initialization depth is owned by `NativeControlState`; generated construction boundaries and runtime
 scopes update that same counter, including failure cleanup, so publication cannot expose partial
 construction.
@@ -815,7 +829,12 @@ copies entries toward its beginning before rebuilding links and buckets, and ret
 mutation contract. Snapshot arrays own independent storage; different destination layouts retain
 their element conversion and validation.
 
-Linked Release AOT imports selected integer/string Map reads, typed Map writes, collection sizes,
+Typed Set insertion reuses the ordered table insertion and failure paths. Integer and string keys
+can enter with their native representation. Typed membership compares ordinary object keys by
+identity and uses value semantics for structs, enums and reflection handles. Borrowed struct
+queries inspect the stored field buffer without materializing a key.
+
+Linked Release AOT imports selected integer/string Map reads, typed Map and Set writes, collection sizes,
 Map/Set membership queries, nullary callable dispatch, array slices, frame-owned array release,
 reactive reads, signal writes and fixed update closures from the same runtime C++ sources.
 `runtime:runtime_helpers_bitcode` derives their bitcode from the
@@ -931,6 +950,17 @@ type, including dynamic dispatch; find retains the element read before the callb
 its nullable refined type. Both check structural mutation after every callback and before any
 short-circuit return. Includes scans the existing element representation without allocation,
 using language equality with NaN matching NaN.
+
+For closed code with safepoint-only observation, non-null integer equality predicates with constant
+keys can scan directly. Each bounded segment enters the original callback once to check stack depth,
+control requests and structural mutation. The rest of that segment searches blocks of integer
+elements and returns the first matching index. Empty input calls no predicate.
+
+String grapheme snapshots segment the rooted input once and retain both byte and code-point
+boundaries until the result array is populated. Each segment is an owned immutable string.
+Unicode lowercase checks the adjacent cased context only for capital sigma, skipping ignorable
+code points in both directions. Regular expression captures use a temporary byte-to-code-point
+index for non-ASCII input and reuse capture lengths when allocating group strings.
 
 ## Assertion boundaries and cleanup
 

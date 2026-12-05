@@ -403,6 +403,7 @@ export func decode(source: string): int {
   const auto entry = function.value();
   auto& heap = isolate.heap();
   for (const auto* const source : {R"({"name":"Vela"})", R"({"name":false})", "{"}) {
+    SCOPED_TRACE(source);
     const auto input_storage =
         runtime::HostRoot::Create(isolate, runtime::Value::String(heap.AllocateString(source)));
     ASSERT_TRUE(input_storage);
@@ -414,8 +415,11 @@ export func decode(source: string): int {
     heap.ResetAllocationStatistics();
     const auto measured = runtime::ExecuteNativeFunction(*compiled.instance, entry, arguments);
     ASSERT_TRUE(measured.Succeeded()) << measured.message;
+    EXPECT_EQ(measured.value.AsInteger(), 42);
     const auto allocations = heap.allocation_statistics().count;
-    ASSERT_GT(allocations, 0U);
+    if (std::string_view(source) == R"({"name":"Vela"})") {
+      ASSERT_GT(allocations, 0U);
+    }
     heap.FinishCollection();
     heap.Collect();
     for (std::uint64_t allowance = 0; allowance < allocations; ++allowance) {

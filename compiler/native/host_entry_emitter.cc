@@ -652,6 +652,7 @@ void FinalizeHostEntries(llvm::Module& module,
     GeneratedFunction guard{
         .leaf = function.host_leaf,
         .leaf_guard = function.host_guard,
+        .computed_readers = {},
         .inline_scalar = {},
     };
     EmitBoundedLeafGuard(guard, arrays);

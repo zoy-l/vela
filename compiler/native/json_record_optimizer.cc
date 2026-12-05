@@ -1,4 +1,4 @@
-#include "compiler/aot/json_record_optimizer.h"
+#include "compiler/native/json_record_optimizer.h"
 
 #include <algorithm>
 #include <array>
@@ -17,15 +17,15 @@
 #include "base/json.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
-#include "compiler/aot/private_storage.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
+#include "compiler/ir/private_storage.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_io.h"
 
-namespace vela::compiler::aot {
+namespace vela::compiler::native {
 
 bool IsJsonWrapperCall(const ir::Program& program,
                        const ir::Instruction& instruction,
@@ -152,7 +152,7 @@ class RecordAnalysis final {
     record.output() += kind == Kind::Map ? '{' : '[';
     absl::flat_hash_set<std::string_view> keys;
     std::int64_t count = 0;
-    const auto accepted = CheckPrivateStorage(
+    const auto accepted = ir::CheckPrivateStorage(
         *function_, flow_, origin, uses_[origin], consumer,
         [&](std::size_t index) { record.removed[index] = 1; },
         [&](const ir::Instruction& instruction, ir::OriginUse use) {
@@ -194,7 +194,7 @@ class RecordAnalysis final {
       record.output() += ':';
       return DescribeValue(record, {.instruction = use.instruction, .reg = instruction.lhs + 2});
     }
-    return PrivateArraySlot(*function_, flow_.values, instruction, use.reg) == ordinal &&
+    return ir::PrivateArraySlot(*function_, flow_.values, instruction, use.reg) == ordinal &&
            DescribeValue(record, {.instruction = use.instruction, .reg = instruction.rhs});
   }
 
@@ -350,4 +350,4 @@ void PackPrivateJsonRecords(ir::Program& program) {
   }
 }
 
-}  // namespace vela::compiler::aot
+}  // namespace vela::compiler::native

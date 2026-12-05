@@ -61,7 +61,6 @@ std::expected<void, ExecutionStatus> ReactiveSubscribers::Grow(Heap& heap) noexc
   const auto current = values();
   const auto destination = std::span(prepared, capacity);
   std::ranges::uninitialized_copy(current, destination);
-  std::ranges::uninitialized_value_construct(destination.subspan(current.size()));
   heap.FreeNative(data_);
   data_ = prepared;
   capacity_ = capacity;
@@ -128,13 +127,14 @@ bool ReactiveSources::CanObserve(const HeapObject& owner) noexcept {
          (owner.kind == ObjectKind::Instance && owner.layout->callable() == nullptr);
 }
 
-ReactiveSources::Owner* ReactiveSources::FindOwner(std::uint32_t handle) const noexcept {
-  if (handle == 0) {
-    return nullptr;
-  }
+ReactiveSources::OwnerLocation ReactiveSources::LocateOwner(std::uint32_t handle) const noexcept {
   const auto index = handle - 1;
   auto& page = *std::span(pages_, used_pages_)[index / kOwnersPerPage].page;
-  return &page.owners[index % kOwnersPerPage];
+  return {.page = &page, .slot = index % kOwnersPerPage};
+}
+
+ReactiveSources::Owner* ReactiveSources::FindOwner(std::uint32_t handle) const noexcept {
+  return handle == 0 ? nullptr : &LocateOwner(handle).owner();
 }
 
 std::expected<void, ExecutionStatus> ReactiveSources::GrowDirectory() noexcept {
@@ -361,12 +361,11 @@ void ReactiveSources::Forget(const HeapObject& owner) noexcept {
   if (!CanObserve(owner) || owner.length == 0) {
     return;
   }
-  const auto index = owner.length - 1;
-  const auto slot = index % kOwnersPerPage;
-  auto& page = *std::span(pages_, used_pages_)[index / kOwnersPerPage].page;
-  auto& record = page.owners[slot];
+  const auto location = LocateOwner(owner.length);
+  auto& page = *location.page;
+  auto& record = location.owner();
   ReleaseRecords(record);
-  record.next_free = std::exchange(page.free_slot, slot);
+  record.next_free = std::exchange(page.free_slot, location.slot);
   const auto previous_live = page.live--;
   if (page.live == 0) {
     ReleasePage(page);

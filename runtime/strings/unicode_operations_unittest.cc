@@ -19,29 +19,31 @@
 namespace vela::runtime {
 namespace {
 
-class UnicodeDestinationTest : public testing::TestWithParam<std::uint32_t> {};
-
-TEST_P(UnicodeDestinationTest, RejectsWrongLengthBeforeChangingAnyElement) {
+TEST(UnicodeOperationsTest, GraphemeSnapshotsAreIndependentAndRetainCodePointLengths) {
   Isolate isolate(1);
   auto& heap = isolate.heap();
-  std::array<Value, 2> arguments;
-  RootRange roots(heap, arguments.data(), arguments.size());
-  arguments.front() = Value::String(heap.AllocateString("aé"));
-  const auto length = GetParam();
+  std::array<Value, 3> values;
+  RootRange roots(heap, values.data(), values.size());
+  auto* source = heap.AllocateString("á👩‍💻");
+  ASSERT_NE(source, nullptr);
+  values[0] = Value::String(source);
   const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::String}});
-  auto* array = heap.AllocateArray(*layout, length);
-  ASSERT_NE(array, nullptr);
-  arguments.back() = Value::Object(array);
-  EXPECT_EQ(ExecuteUnicodeBuiltin(Builtin::StringGraphemes, arguments, heap),
-            std::unexpected(ExecutionStatus::TypeError));
-  const auto first = heap.GetElement(*array, 0);
-  ASSERT_TRUE(first);
-  EXPECT_TRUE(first->IsNull());
+  auto* first = heap.AllocateGraphemes(*layout, *source);
+  ASSERT_NE(first, nullptr);
+  values[1] = Value::Object(first);
+  auto* second = heap.AllocateGraphemes(*layout, *source);
+  ASSERT_NE(second, nullptr);
+  values[2] = Value::Object(second);
+  ASSERT_TRUE(Heap::ClearArray(*first));
+  heap.Collect();
+  EXPECT_EQ(heap.ArrayLength(*second), 2U);
+  const auto clusters = Heap::StringElements(*second);
+  ASSERT_TRUE(clusters);
+  EXPECT_EQ((*clusters)[0]->value(), "á");
+  EXPECT_EQ((*clusters)[0]->length(), 2U);
+  EXPECT_EQ((*clusters)[1]->value(), "👩‍💻");
+  EXPECT_EQ((*clusters)[1]->length(), 3U);
 }
-
-INSTANTIATE_TEST_SUITE_P(ShortAndLong,
-                         UnicodeDestinationTest,
-                         testing::Values(std::uint32_t{1}, std::uint32_t{3}));
 
 TEST(UnicodeOperationsTest, CodePointSnapshotsPublishIndependentCertifiedArrays) {
   Isolate isolate(1);
@@ -105,12 +107,13 @@ TEST(UnicodeOperationsTest, LongGraphemeFillKeepsEverySegmentAliveAcrossCollecti
   const std::string source(80, 'x');
   std::array<Value, 2> arguments;
   RootRange roots(heap, arguments.data(), arguments.size());
-  arguments.front() = Value::String(heap.AllocateString(source));
+  auto* text = heap.AllocateString(source);
+  ASSERT_NE(text, nullptr);
+  arguments.front() = Value::String(text);
   const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::String}});
-  auto* array = heap.AllocateArray(*layout, static_cast<std::uint32_t>(source.size()));
+  auto* array = heap.AllocateGraphemes(*layout, *text);
   ASSERT_NE(array, nullptr);
   arguments.back() = Value::Object(array);
-  ASSERT_TRUE(ExecuteUnicodeBuiltin(Builtin::StringGraphemes, arguments, heap));
   heap.Collect();
   const auto joined = heap.JoinArray(*array, "");
   ASSERT_TRUE(joined);

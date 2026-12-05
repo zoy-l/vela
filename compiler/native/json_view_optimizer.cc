@@ -1,4 +1,4 @@
-#include "compiler/aot/json_record_optimizer.h"
+#include "compiler/native/json_record_optimizer.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,14 +13,14 @@
 #include "base/json_decode.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
-#include "compiler/aot/json_borrow_analysis.h"
-#include "compiler/aot/private_storage.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
+#include "compiler/ir/private_storage.h"
+#include "compiler/native/json_borrow_analysis.h"
 
-namespace vela::compiler::aot {
+namespace vela::compiler::native {
 namespace {
 
 using Kind = frontend::TypeDescriptor::Kind;
@@ -289,11 +289,11 @@ class JsonReads final {
       return std::nullopt;
     }
     std::optional<Reg> value;
-    const auto accepted = CheckPrivateStorage(
+    const auto accepted = ir::CheckPrivateStorage(
         *function_, flow_, *origin, uses_[*origin], {.instruction = call, .reg = argument},
         [&](std::size_t index) { removed_[index] = true; },
         [&](const ir::Instruction& instruction, ir::OriginUse use) {
-          if (value || PrivateArraySlot(*function_, flow_.values, instruction, use.reg) != 0) {
+          if (value || ir::PrivateArraySlot(*function_, flow_.values, instruction, use.reg) != 0) {
             return false;
           }
           value = instruction.rhs;
@@ -368,4 +368,4 @@ void BorrowPrivateJsonReads(ir::Program& program) {
   }
 }
 
-}  // namespace vela::compiler::aot
+}  // namespace vela::compiler::native

@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <absl/container/flat_hash_map.h>
+
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
@@ -29,8 +31,8 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
-#include <llvm/IR/Module.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -506,13 +508,13 @@ bool CanUseScalarCaptureLeaf(const ir::Function& function, NativeDebugging debug
     if (instruction.opcode == Opcode::GetField) {
       const auto& result = function.value_types[instruction.dst];
       const auto& receiver = function.value_types[instruction.lhs];
-      const auto capture = instruction.lhs == 0 &&
-                           (IsScalar(result) || (IsReferenceKind(result.kind) &&
-                                                  result.value_layout == nullptr));
-      const auto cell = IsCaptureCell(receiver) && instruction.index == 0 && IsScalar(result);
-      const auto scalar_field = receiver.kind == Kind::Class && receiver.value_layout == nullptr &&
-                                IsScalar(result);
-      return !instruction.field_declaration && (capture || cell || scalar_field);
+      const auto scalar = IsScalar(result);
+      const auto capture =
+          instruction.lhs == 0 &&
+          (scalar || (IsReferenceKind(result.kind) && result.value_layout == nullptr));
+      const auto scalar_field =
+          receiver.kind == Kind::Class && receiver.value_layout == nullptr && scalar;
+      return !instruction.field_declaration && (capture || scalar_field);
     }
     if (instruction.opcode == Opcode::SetField) {
       return !instruction.field_declaration && instruction.index == 0 &&
@@ -1052,6 +1054,7 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
             IsClosedLinkedProgram(program.native_mode, placement) &&
             debugging == NativeDebugging::Safepoints &&
             ir::IsNullaryDoubleParameterForwarder(function),
+        .computed_readers = {},
         .math_intrinsic = FindMathIntrinsic(function, program.layouts),
         .inline_scalar = operand,
     };
@@ -1414,7 +1417,7 @@ void BindComputedReaders(const ir::Program& program,
                          const runtime::NativeImage& image,
                          FunctionDeclarations& declarations) {
   const auto functions = image.functions.values();
-  bool has_computed_readers = false;
+  absl::flat_hash_map<std::uint32_t, std::size_t> slots;
   for (std::size_t index = 0; index < functions.size(); ++index) {
     const auto* read = functions[index].reactive_read;
     if (read == nullptr || read->kind != runtime::NativeReactiveRead::Kind::ComputedField) {
@@ -1427,15 +1430,19 @@ void BindComputedReaders(const ir::Program& program,
     }
     const auto* owner = fields.FindClass(function.value_types[function.instructions.front().dst]);
     if (owner != nullptr && owner->kind == ir::Class::Kind::Instance && !owner->callable) {
-      declarations.baseline[index].computed_reader_slot = read->slot;
-      declarations.optimized[index].computed_reader_slot = read->slot;
-      has_computed_readers = true;
+      auto& groups = declarations.computed_readers;
+      const auto [entry, inserted] = slots.try_emplace(read->slot, groups.size());
+      if (inserted) {
+        groups.push_back({.slot = read->slot, .functions = {}});
+      }
+      groups[entry->second].functions.push_back(static_cast<std::uint32_t>(index));
     }
   }
   // 在同一描述绑定边界收齐程序级事实，所有调用点和入口变体直接消费完整资格。
   for (auto* generated : {&declarations.baseline, &declarations.optimized}) {
     for (auto& function : *generated) {
-      function.can_inline_forwarded_computed_read &= has_computed_readers;
+      function.computed_readers = declarations.computed_readers;
+      function.can_inline_forwarded_computed_read &= !function.computed_readers.empty();
     }
   }
 }
@@ -1668,12 +1675,18 @@ std::expected<NativeModule, frontend::Diagnostics> GenerateBaselineFunction(
 
 static ArrayAnalysisMode SelectArrayAnalysisMode(NativeProgramMode mode,
                                                  NativeCodePlacement placement,
-                                                 NativeDebugging debugging) {
-  if (!IsClosedLinkedProgram(mode, placement)) {
+                                                 NativeDebugging debugging,
+                                                 NativeOptimization optimization) {
+  if (mode == NativeProgramMode::Reloadable) {
     return ArrayAnalysisMode::Elements;
   }
-  return debugging == NativeDebugging::Safepoints ? ArrayAnalysisMode::Ranges
-                                                  : ArrayAnalysisMode::FixedStorage;
+  if (placement == NativeCodePlacement::Linked) {
+    return debugging == NativeDebugging::Safepoints ? ArrayAnalysisMode::Ranges
+                                                    : ArrayAnalysisMode::FixedStorage;
+  }
+  return optimization == NativeOptimization::Release && debugging == NativeDebugging::Safepoints
+             ? ArrayAnalysisMode::NamedEntryRanges
+             : ArrayAnalysisMode::Elements;
 }
 
 static void PrepareTransientComputedVariant(EscapePlan& plan, std::uint32_t callback) {
@@ -1782,7 +1795,8 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   if (!declarations) {
     return std::unexpected(declarations.error());
   }
-  const auto array_mode = SelectArrayAnalysisMode(program.native_mode, placement, debugging);
+  const auto array_mode =
+      SelectArrayAnalysisMode(program.native_mode, placement, debugging, optimization);
   // 在逃逸改写前分析一次规范程序，同一调用域的所有入口共享不可变事实。
   const auto array_access = AnalyzeArrayAccess(program, array_mode);
   const auto& closed_access = array_access.closed;
@@ -1810,7 +1824,7 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   }
   auto* image = *emitted_image;
   std::vector<NativeFunctionMetrics> metrics;
-  const auto global_access = AnalyzeGlobalAccess(program, placement);
+  const auto global_access = AnalyzeGlobalAccess(program);
   for (std::size_t index = 0; index < program.functions.size(); ++index) {
     if (!reused.empty() && reused[index] != 0) {
       metrics.emplace_back();
