@@ -138,7 +138,7 @@ class ScalarRewriter final {
         checkpoint.required.push_back(reg);
       }
     }
-    const auto reachable = Reachable(*plan_, values, objects) & virtual_allocations_;
+    const auto reachable = Reachable(*plan_, values, {.roots = objects}) & virtual_allocations_;
     ForEachAllocation(reachable, [&](std::size_t node, const AllocationSite& allocation) {
       const auto& type = program_->classes.at(allocation.type);
       EscapeObjectSnapshot snapshot{.allocation = node, .fields = {}};
@@ -196,7 +196,8 @@ class ScalarRewriter final {
     Patch(missing, function_->instructions.size());
     // 临时引用只在完整填充后提交；OOM 的异常后继仍保有原来的字段状态。
     const auto to_materialize =
-        Reachable(*plan_, values, root_bit, materialized) & virtual_allocations_;
+        Reachable(*plan_, values, {.roots = root_bit, .materialized = materialized}) &
+        virtual_allocations_;
     const auto group_start = function_->instructions.size();
     std::vector<ir::RegisterId> temporaries(plan_->allocations.size());
     ForEachAllocation(to_materialize, [&](std::size_t node, AllocationSite& allocation) {

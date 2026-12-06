@@ -13,6 +13,7 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Casting.h>
+#include <llvm/Support/ErrorHandling.h>
 #include <array>
 #include <bit>
 #include <climits>
@@ -57,8 +58,11 @@ void AssumeInlineObjectStorage(Builder& builder, llvm::Value* object) {
 
 std::size_t FunctionEmitter::ConstantSlot(const ir::Instruction& instruction) const {
   if (instruction.opcode == Opcode::LoadConstantReader) {
-    return program_.strings.size() +
-           program_.layouts.classes.at(instruction.index).shared_reader_slot.value();
+    const auto slot = program_.layouts.classes.at(instruction.index).shared_reader_slot;
+    if (!slot) {
+      llvm_unreachable("LoadConstantReader requires a shared reader slot");
+    }
+    return program_.strings.size() + *slot;
   }
   return instruction.index;
 }

@@ -29,10 +29,13 @@ compact empty blocks, a space after type/named-argument colons,
 spaces around binary operators and no spaces inside generic delimiters.
 Top-level declarations are separated by a blank line; consecutive imports stay
 together, and existing blank lines inside blocks are capped at one.
-Groups use a 100-column target with continuation lines at comma boundaries.
+Groups use a 100-column target and can break at commas. Long logical expressions
+break after `&&` and `||`. A call can keep a trailing block callback, array or map
+attached when the opening line fits and the preceding arguments stay on one line.
+Calls with multiple callbacks list each argument on its own line. A numeric array
+can stay compact on its own argument line.
 Multiline parameter, argument, array, map, enum and match lists have trailing commas.
-This is deterministic layout, not a maximum-width
-guarantee for indivisible tokens or long expressions.
+Indivisible tokens and expressions without a supported break can exceed the target.
 
 Comments remain in source order, including trailing line comments and comments
 inside interpolations. Formatting uses single quotes for ordinary literals,

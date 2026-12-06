@@ -84,6 +84,8 @@ enum class SemanticTokenKind : std::uint8_t {
   Parameter,
   Keyword,
   Property,
+  Function,
+  Method,
 };
 inline constexpr auto kSemanticTokenTypes = std::to_array<std::string_view>({
     "class",
@@ -97,6 +99,8 @@ inline constexpr auto kSemanticTokenTypes = std::to_array<std::string_view>({
     "parameter",
     "keyword",
     "property",
+    "function",
+    "method",
 });
 inline constexpr auto kSemanticTokenModifiers =
     std::to_array<std::string_view>({"declaration", "defaultLibrary", "readonly"});

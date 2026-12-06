@@ -28,11 +28,14 @@ struct BlockState final {
 std::uint64_t MayHeap(const State& state);
 std::uint64_t MustHeap(const State& state);
 bool IsVirtual(const EscapePlan& plan, std::size_t object);
+
+struct ReachabilityQuery final {
+  std::uint64_t roots = 0;
+  std::uint64_t materialized = 0;
+};
+
 // roots 与 materialized 必须互斥。跳过已物化的子对象，保留非虚拟分配作为叶节点。
-std::uint64_t Reachable(const EscapePlan& plan,
-                        const State& state,
-                        std::uint64_t roots,
-                        std::uint64_t materialized = 0);
+std::uint64_t Reachable(const EscapePlan& plan, const State& state, ReachabilityQuery query);
 std::optional<std::size_t> Object(const Provenance& value);
 std::optional<std::size_t> ScalarObject(const EscapePlan& plan, const Provenance& value);
 struct VirtualFieldAccess final {

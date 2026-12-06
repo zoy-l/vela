@@ -110,7 +110,8 @@ void AppendProgram(Program& destination, Program source) {
   std::ranges::move(source.reflection, std::back_inserter(destination.reflection));
 }
 
-ParseResult Parser::Parse() {
+ParseResult Parser::Parse(std::vector<LogicalExpressionSpan>* logical_expressions) {
+  logical_expressions_ = logical_expressions;
   Program program;
   while (!IsAtEnd()) {
     ParseDeclaration(program);
@@ -693,6 +694,7 @@ std::unique_ptr<Expression> Parser::ParseConditional() {
 
 namespace {
 
+constexpr std::uint8_t kLowestBinaryPrecedence = 1;
 constexpr std::uint8_t kEqualityPrecedence = 6;
 constexpr std::uint8_t kShiftPrecedence = 8;
 constexpr std::uint8_t kBitAndPrecedence = 5;
@@ -703,7 +705,7 @@ std::uint8_t BinaryPrecedence(TokenKind kind) {
   switch (kind) {
     case TokenKind::OrOr:
     case TokenKind::QuestionQuestion:
-      return 1;
+      return kLowestBinaryPrecedence;
     case TokenKind::AndAnd:
       return 2;
     case TokenKind::Pipe:
@@ -733,7 +735,27 @@ std::uint8_t BinaryPrecedence(TokenKind kind) {
 
 }  // namespace
 
-std::unique_ptr<Expression> Parser::ParseBinary(std::uint8_t minimum_precedence) {
+std::unique_ptr<Expression> Parser::ParseBinary() {
+  if (logical_expressions_ == nullptr) {
+    return ParseBinary(kLowestBinaryPrecedence);
+  }
+  const auto begin = Peek().offset;
+  // 括号、实参和 lambda 体内的表达式各自记录，本层只收集当前二元表达式的运算符。
+  std::vector<std::size_t> operators;
+  auto expression = ParseBinary(kLowestBinaryPrecedence, &operators);
+  if (expression && !operators.empty()) {
+    const auto& last = Previous();
+    logical_expressions_->push_back({
+        .begin = begin,
+        .end = last.offset + last.length,
+        .operators = std::move(operators),
+    });
+  }
+  return expression;
+}
+
+std::unique_ptr<Expression> Parser::ParseBinary(std::uint8_t minimum_precedence,
+                                                std::vector<std::size_t>* logical_operators) {
   // is/as 只出现在关系式的首个移位表达式后；保留这一语法边界，
   // 避免把 a < b is T 或 a is T + b 接纳为新的表达式形式。
   const bool below_relational = minimum_precedence < kShiftPrecedence;
@@ -746,9 +768,14 @@ std::unique_ptr<Expression> Parser::ParseBinary(std::uint8_t minimum_precedence)
     if (precedence < minimum_precedence || (below_relational && precedence > kEqualityPrecedence)) {
       return expression;
     }
-    const auto operation = Advance().kind;
-    const auto location = Previous().location;
-    auto right = ParseBinary(precedence + 1);
+    const auto& token = Advance();
+    const auto operation = token.kind;
+    const auto location = token.location;
+    if (logical_operators != nullptr &&
+        (operation == TokenKind::AndAnd || operation == TokenKind::OrOr)) {
+      logical_operators->push_back(token.offset);
+    }
+    auto right = ParseBinary(precedence + 1, logical_operators);
     if (!right) {
       return nullptr;
     }
@@ -1163,6 +1190,7 @@ std::unique_ptr<Expression> Parser::ParseLambda(LambdaParameters parameters) {
     return nullptr;
   }
   if (Check(TokenKind::LeftBrace)) {
+    tokens_[current_].role = TokenRole::LambdaBodyStart;
     function->body = ParseBlock(BlockKind::Lambda);
   } else {
     auto value = ParseExpression();
@@ -1216,6 +1244,7 @@ std::vector<CallArgument> Parser::ParseArguments() {
   AnnotatePrevious(TokenRole::ArgumentDelimiter);
   std::vector<CallArgument> arguments;
   while (!Check(TokenKind::RightParen) && !IsAtEnd()) {
+    const auto argument_begin = current_;
     CallArgument argument;
     argument.location = Peek().location;
     if (Check(TokenKind::Identifier) && tokens_[current_ + 1].kind == TokenKind::Colon) {
@@ -1226,6 +1255,8 @@ std::vector<CallArgument> Parser::ParseArguments() {
     if (!argument.value) {
       return {};
     }
+    tokens_[argument_begin].starts_lambda_argument =
+        argument.value->kind == Expression::Kind::Lambda;
     arguments.push_back(std::move(argument));
     if (!Match(TokenKind::Comma)) {
       break;

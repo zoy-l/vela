@@ -25,6 +25,8 @@
         "variable.readonly": ["variable.other.constant.vela"],
         "parameter": ["variable.parameter.vela"],
         "keyword": ["storage.type.vela"],
+        "function": ["entity.name.function.vela"],
+        "method": ["entity.name.function.vela"],
         "property": ["variable.other.property.vela"],
         "property.readonly": ["variable.other.constant.vela"]
       }

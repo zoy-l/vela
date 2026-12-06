@@ -126,6 +126,7 @@ enum class TokenRole : std::uint8_t {
   ArrayDelimiter,
   EnumDelimiter,
   MatchDelimiter,
+  LambdaBodyStart,
   ReactiveDeclaration,
 };
 
@@ -185,6 +186,8 @@ struct Token final {
   TokenKind kind = TokenKind::EndOfFile;
   TokenRole role = TokenRole::Ordinary;
   StringDelimiter string_delimiter = StringDelimiter::None;
+  // 解析器在 lambda 实参的首个 token 上记录，具名实参从名称开始。
+  bool starts_lambda_argument = false;
   // 类型解析消费的 '>' 前缀长度；保留原始复合 token，供格式化拆分其后的 '='。
   std::size_t type_closing_length = 0;
 };

@@ -95,7 +95,13 @@ async function checkTypeHighlighting(document, source) {
     ["value is payload?", "payload", "entity.name.type", "class"],
     ["value is payload?", "?", "keyword.operator.type.nullable"],
     ["value as payload;", "payload", "entity.name.type", "class"],
+    ["createEffect(flag", "createEffect", "entity.name.function", "function"],
+    ["createEffect<bool>(", "createEffect", "entity.name.function", "function"],
+    ["createEffect<bool>(", "bool", "support.type.primitive", "type"],
+    ["createEffect<\n", "createEffect", null, "function"],
+    ["lib.identity<lib.remote>(", "identity", "entity.name.function", "function"],
     ["lib.identity<lib.remote>", "remote", "entity.name.type", "class"],
+    [".apply<bool>(", "apply", "entity.name.function", "method"],
     ["catch (error: lib.remote)", "remote", "entity.name.type", "class"],
     ["consume(value: fallback)", "fallback", "variable.other.readwrite"],
     ["'fallback': fallback", "fallback", "variable.other.readwrite"],
@@ -107,10 +113,12 @@ async function checkTypeHighlighting(document, source) {
     const offset = start + context.lastIndexOf(spelling);
     const token = syntaxAt.get(offset - document.positionAt(offset).line);
     assert.equal(token?.c, spelling, context);
-    assert.ok(token.t.split(" ").includes(scope + ".vela"), context + ": " + token.t);
-    if (scope.startsWith("entity.name.type") || scope.startsWith("support.type")) {
-      for (const theme of ["dark_modern", "light_modern", "dark_plus", "light_plus"]) {
-        assert.ok(token.r[theme] && !token.r[theme].startsWith("default:"), context + " in " + theme);
+    if (scope) {
+      assert.ok(token.t.split(" ").includes(scope + ".vela"), context + ": " + token.t);
+      if (scope.startsWith("entity.name.") || scope.startsWith("support.type")) {
+        for (const theme of ["dark_modern", "light_modern", "dark_plus", "light_plus"]) {
+          assert.ok(token.r[theme] && !token.r[theme].startsWith("default:"), context + " in " + theme);
+        }
       }
     }
     if (kind) {
@@ -393,6 +401,8 @@ async function runEditorTests() {
       "  read(): payload { return payload(); }",
       "  measure(): int { return 1; }",
       "}",
+      "class applicator { apply<T>(value: T): T { return value; } }",
+      "func createEffect<T>(value: T, effect: (T) => void): void { effect(value); }",
       "func consume(value: payload): payload { return value; }",
       "func choose(value: dynamic, flag: bool, fallback: payload, count: int, other: int): payload {",
       "  const variable:",
@@ -402,6 +412,12 @@ async function runEditorTests() {
       "    lib.remote;",
       "  const nullable = value is payload?;",
       "  const cast = value as payload;",
+      "  createEffect(flag, (enabled: bool) => { print(enabled); });",
+      "  createEffect<bool>(flag, (enabled: bool) => { print(enabled); });",
+      "  createEffect<",
+      "    bool",
+      "  >(flag, (enabled: bool) => { print(enabled); });",
+      "  print(applicator().apply<bool>(flag));",
       "  const explicit = lib.identity<lib.remote>(value as lib.remote);",
       "  const chosen = flag ? variable : fallback;",
       "  const mapped = {'fallback': fallback};",
@@ -413,7 +429,7 @@ async function runEditorTests() {
     ].join("\n");
     const typeDocument = await openTemporary(typeUri, typeText);
     await checkTypeHighlighting(typeDocument, typeText);
-    console.log("PASS: type annotations, type tests, casts and generic arguments use the editor's type colors");
+    console.log("PASS: types, functions and methods keep their colors at explicit generic calls");
 
     const enumUri = vscode.Uri.file(path.join(directory, "enum-highlighting.vela"));
     const enumText = "enum Palette { light, dark }\n" +

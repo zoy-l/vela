@@ -32,6 +32,10 @@ std::optional<SemanticTokenKind> TokenKindFor(CompletionKind kind) {
       return SemanticTokenKind::Variable;
     case CompletionKind::Field:
       return SemanticTokenKind::Property;
+    case CompletionKind::Function:
+      return SemanticTokenKind::Function;
+    case CompletionKind::Method:
+      return SemanticTokenKind::Method;
     default:
       return std::nullopt;
   }

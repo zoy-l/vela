@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <array>
 #include <string_view>
 #include <tuple>
 
 #include "gtest/gtest.h"
 
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/frontend/modules/source_loader.h"
 #include "compiler/test_support/checker_test_support.h"
 
 namespace vela::frontend {
@@ -33,6 +35,34 @@ func main(): void {
 }
 )");
   EXPECT_TRUE(result.Succeeded()) << DiagnosticsText(result.diagnostics);
+}
+
+TEST(GenericArgumentInferenceTest, AcceptsImportedEnumMembersInGenericClass) {
+  const auto sources = std::to_array<SourceInput>({
+      {
+          .path = "main.vela",
+          .text = R"(
+import 'binding';
+class ListNode<T> {
+  value: T;
+  mount(): T { return bind<T>(this.value, Invalidation.layout); }
+}
+func main(): int { return ListNode<int>(value: 42).mount(); }
+)",
+      },
+      {
+          .path = "binding.vela",
+          .text = R"(
+export enum Invalidation { paint, layout }
+export func bind<T>(value: T, invalidation: Invalidation): T {
+  if (invalidation == Invalidation.layout) { return value; }
+  throw Error(message: 'unexpected invalidation');
+}
+)",
+      },
+  });
+  const auto result = CheckTestModules(sources, "main.vela");
+  EXPECT_TRUE(result.diagnostics.empty()) << DiagnosticsText(result.diagnostics);
 }
 
 TEST_P(BoundedInferenceTest, UsesTheSameRelationsForEvidenceBoundsAndFinalBindings) {

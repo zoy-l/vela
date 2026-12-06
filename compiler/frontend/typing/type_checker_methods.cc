@@ -210,18 +210,19 @@ void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
     return;
   }
   const auto& member = expression.kind == Expression::Kind::Call ? *expression.callee : expression;
+  const auto* receiver = member.object.get();
+  // 枚举类型名由枚举成员解析处理，预检查只处理值接收者。
   if (member.kind != Expression::Kind::Member || StaticOwner(member) != nullptr ||
-      (member.object->kind == Expression::Kind::Name && member.object->text == kSuperName) ||
-      prepared_expressions_.contains(member.object.get()) ||
-      !CanCheckExpression(*member.object, nullptr)) {
+      ResolveUnqualifiedEnumMember(member) ||
+      (receiver->kind == Expression::Kind::Name && receiver->text == kSuperName) ||
+      prepared_expressions_.contains(receiver) || !CanCheckExpression(*receiver, nullptr)) {
     return;
   }
-  const auto& receiver = *member.object;
-  if (receiver.kind == Expression::Kind::Name && LookupLocal(receiver.text) == nullptr &&
-      (receiver.text == kFutureTypeName || receiver.text == kTimerTypeName)) {
+  if (receiver->kind == Expression::Kind::Name && LookupLocal(receiver->text) == nullptr &&
+      (receiver->text == kFutureTypeName || receiver->text == kTimerTypeName)) {
     return;
   }
-  PrepareInferenceExpression(*member.object);
+  PrepareInferenceExpression(*receiver);
 }
 
 TypeChecker::Type TypeChecker::PrepareInferenceExpression(const Expression& expression) {

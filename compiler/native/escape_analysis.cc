@@ -47,12 +47,9 @@ bool IsVirtual(const EscapePlan& plan, std::size_t object) {
   return plan.allocations.at(object).can_scalar_replace;
 }
 
-std::uint64_t Reachable(const EscapePlan& plan,
-                        const State& state,
-                        std::uint64_t roots,
-                        std::uint64_t materialized) {
-  auto reached = roots;
-  auto pending = roots;
+std::uint64_t Reachable(const EscapePlan& plan, const State& state, ReachabilityQuery query) {
+  auto reached = query.roots;
+  auto pending = reached;
   while (pending != 0) {
     const auto object = static_cast<std::size_t>(std::countr_zero(pending));
     pending &= pending - 1;
@@ -63,7 +60,7 @@ std::uint64_t Reachable(const EscapePlan& plan,
     const auto count = allocation.fields.size();
     for (std::size_t field = 0; field < count; ++field) {
       const auto children =
-          state.at(allocation.state_offset + field).objects & ~(reached | materialized);
+          state.at(allocation.state_offset + field).objects & ~(reached | query.materialized);
       pending |= children;
       reached |= children;
     }
@@ -72,7 +69,7 @@ std::uint64_t Reachable(const EscapePlan& plan,
 }
 
 void Publish(const EscapePlan& plan, State& state, std::uint64_t roots) {
-  const auto objects = Reachable(plan, state, roots);
+  const auto objects = Reachable(plan, state, {.roots = roots});
   state.at(state.size() - 2).objects |= objects;
   state.back().objects |= objects;
 }
@@ -403,7 +400,7 @@ State BeforeFailure(const EscapePlan& plan,
                    [&](ir::RegisterId reg) { published |= values.at(reg).objects; });
     // 物化可能先失败，也可能调用已进入并修改对象后才抛错。
     // 异常合流必须保留这两种表示，不能假定失败意味着尚未物化。
-    exceptional.at(exceptional.size() - 2).objects |= Reachable(plan, values, published);
+    exceptional.at(exceptional.size() - 2).objects |= Reachable(plan, values, {.roots = published});
   }
   InvalidateBorrowedFields(plan, operands.borrowed, exceptional);
   return exceptional;
@@ -501,7 +498,7 @@ void CheckMaterialization(EscapePlan& plan, std::size_t root, const State& value
     return;
   }
   const auto maybe_materialized = MayHeap(values);
-  auto pending = Reachable(plan, values, root_bit, materialized);
+  auto pending = Reachable(plan, values, {.roots = root_bit, .materialized = materialized});
   while (pending != 0) {
     const auto node = static_cast<std::size_t>(std::countr_zero(pending));
     pending &= pending - 1;
@@ -574,7 +571,7 @@ void InspectLifetime(EscapePlan& plan,
   }
   if (allocation && *allocation < kMaximumObjects) {
     const auto object = std::uint64_t{1} << *allocation;
-    if ((Reachable(plan, values, live_objects) & object) != 0) {
+    if ((Reachable(plan, values, {.roots = live_objects}) & object) != 0) {
       Exclude(plan, object);
     }
   }

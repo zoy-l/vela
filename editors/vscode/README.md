@@ -66,7 +66,8 @@ the same documentation appears in completion details.
 Type names use the active theme's type colors in member and parameter annotations,
 return types, inheritance clauses, generic arguments, and after `is` and `as`.
 The language server distinguishes classes, interfaces, enums, enum members, aliases and type
-parameters, including imported names and constructor calls.
+parameters, including imported names and constructor calls. Functions and methods use the theme's
+function colors, including calls with explicit type arguments.
 
 Unused parameter and import warnings fade their source ranges in the editor and match CLI
 checking. See [unused warning semantics](../../docs/en/source_tooling.md#unused-warnings).

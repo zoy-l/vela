@@ -22,6 +22,12 @@ struct ParseResult final {
   Diagnostics diagnostics;
 };
 
+struct LogicalExpressionSpan final {
+  std::size_t begin;
+  std::size_t end;
+  std::vector<std::size_t> operators;
+};
+
 struct SourceSnapshot final {
   std::string text;
   SourceLines lines;
@@ -53,7 +59,8 @@ class Parser final {
   explicit Parser(std::span<Token> tokens, SyntaxContext context = SyntaxContext::Source)
       : tokens_(tokens), context_(context) {}
 
-  [[nodiscard]] ParseResult Parse();
+  // 可选输出为逻辑表达式的源码字节区间 [begin, end) 及其 &&、|| 的位置。
+  [[nodiscard]] ParseResult Parse(std::vector<LogicalExpressionSpan>* logical_expressions = nullptr);
   [[nodiscard]] std::expected<TypeName, Diagnostics> ParseTypeExpression();
 
  private:
@@ -150,7 +157,9 @@ class Parser final {
   std::unique_ptr<Expression> ParseExpression();
   std::unique_ptr<Expression> ParseAssignment();
   std::unique_ptr<Expression> ParseConditional();
-  std::unique_ptr<Expression> ParseBinary(std::uint8_t minimum_precedence = 1);
+  std::unique_ptr<Expression> ParseBinary();
+  std::unique_ptr<Expression> ParseBinary(std::uint8_t minimum_precedence,
+                                          std::vector<std::size_t>* logical_operators = nullptr);
   std::unique_ptr<Expression> ParseRelational();
   std::unique_ptr<Expression> ParseUnary();
   std::unique_ptr<Expression> ParsePostfix();
@@ -182,6 +191,7 @@ class Parser final {
   std::optional<Token> remainder_;
   std::optional<Token> previous_split_;
   std::vector<std::size_t> type_application_ends_;
+  std::vector<LogicalExpressionSpan>* logical_expressions_ = nullptr;
   Diagnostics diagnostics_;
   std::size_t type_parse_depth_ = 0;
   std::size_t last_type_depth_ = 0;

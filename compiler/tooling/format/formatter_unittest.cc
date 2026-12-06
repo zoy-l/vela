@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -302,6 +303,238 @@ TEST(FormatterTest, IncludesCallPrefixAndIndentationWhenBreakingAtOneHundredColu
             "func main(): void {\n  const result = longFunctionName(\n"
             "    firstLongArgumentName,\n    secondLongArgumentName,\n"
             "    thirdLongArgumentName,\n  );\n}\n");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, KeepsSingleBlockLambdaAttachedToCall) {
+  const auto result = FormatSource(R"(func render(): Node {
+  return uiNode(
+    (context, parent) => {
+      const widget = mountWidget(context, parent);
+      bindWidget(widget, currentRenderSettings);
+      return widget;
+    },
+  );
+}
+)");
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func render(): Node {
+  return uiNode((context, parent) => {
+    const widget = mountWidget(context, parent);
+    bindWidget(widget, currentRenderSettings);
+    return widget;
+  });
+}
+)");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, KeepsTheTestDescriptionAndCallbackOnOneLine) {
+  constexpr std::string_view kSource = R"(func main(): void {
+  test(
+    'Oklch mix preserves hue, alpha, and achromatic rules',
+    () => {
+      expect(mixed.hue, closeTo(expectedHue, tolerance));
+      expect(mixed.alpha, closeTo(expectedAlpha, tolerance));
+    },
+  );
+}
+)";
+  const auto result = FormatSource(kSource);
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func main(): void {
+  test('Oklch mix preserves hue, alpha, and achromatic rules', () => {
+    expect(mixed.hue, closeTo(expectedHue, tolerance));
+    expect(mixed.alpha, closeTo(expectedAlpha, tolerance));
+  });
+}
+)");
+  ExpectSameTokens(frontend::Lexer(kSource).Tokenize(), frontend::Lexer(*result).Tokenize());
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, WrapsMultipleCallbacksAndKeepsASingleEdgeCallbackAttached) {
+  const auto result = FormatSource(
+      "func main():void{prepare(()=>{start();},mode);"
+      "register(mode,flag,callback:async()=>{await start();},);"
+      "compose(()=>{},()=>0);"
+      "registry.add(test('sample',()=>{check();}));}");
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func main(): void {
+  prepare(() => {
+    start();
+  }, mode);
+  register(mode, flag, callback: async () => {
+    await start();
+  });
+  compose(
+    () => {},
+    () => 0,
+  );
+  registry.add(
+    test('sample', () => {
+      check();
+    }),
+  );
+}
+)");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, ExpandsTrailingCollectionArgumentsWithinTheCall) {
+  const auto result = FormatSource(
+      "func main():void{configure(mode,{selectedForegroundForCurrentTheme:currentColor,"
+      "selectedBackgroundForCurrentTheme:currentBackground,"
+      "availableWidthForCurrentViewport:width});"
+      "configure(mode,[selectedForegroundForCurrentTheme,selectedBackgroundForCurrentTheme,"
+      "availableWidthForCurrentViewport]);"
+      "MixExample(first:0xff0000ff,second:0x0000ffff,amount:0.5,"
+      "expected:[0.38857290,-0.38857284,0.38857285,1.0]);}");
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func main(): void {
+  configure(mode, {
+    selectedForegroundForCurrentTheme: currentColor,
+    selectedBackgroundForCurrentTheme: currentBackground,
+    availableWidthForCurrentViewport: width,
+  });
+  configure(mode, [
+    selectedForegroundForCurrentTheme,
+    selectedBackgroundForCurrentTheme,
+    availableWidthForCurrentViewport,
+  ]);
+  MixExample(
+    first: 0xff0000ff,
+    second: 0x0000ffff,
+    amount: 0.5,
+    expected: [0.38857290, -0.38857284, 0.38857285, 1.0],
+  );
+}
+)");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, PreservesCallbackCommentsAtTheirArgumentAndBody) {
+  const auto result = FormatSource(
+      "func main():void{test('one',/* callback */()=>{ /* setup */ check(); });"
+      "test('two', // title\n()=>{check();});}");
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func main(): void {
+  test(
+    'one',
+    /* callback */ () => {
+      /* setup */ check();
+    },
+  );
+  test(
+    'two', // title
+    () => {
+      check();
+    },
+  );
+}
+)");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, MeasuresTheFormattedCallHeaderAtOneHundredColumns) {
+  const std::string fitting(100 - std::string_view("  register('', () => {").size(), 'a');
+  const auto result =
+      FormatSource("func main():void{register('" + fitting + "',()=>{check();},);register('" +
+                   fitting + "b',()=>{check();},);}");
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  const auto compact = "  register('" + fitting + "', () => {\n    check();\n  });\n";
+  const auto expanded =
+      "  register(\n    '" + fitting + "b',\n    () => {\n      check();\n    },\n  );\n";
+  EXPECT_EQ(*result, "func main(): void {\n" + compact + expanded + "}\n");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, BreaksCallWhenItsLambdaHeaderExceedsThePrintWidth) {
+  const auto result = FormatSource(
+      "func render():Node{return renderWidgetWithApplicationSettingsAndDefaultConfiguration("
+      "(renderingContext,currentParent)=>{return mount(renderingContext,currentParent);});}");
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func render(): Node {
+  return renderWidgetWithApplicationSettingsAndDefaultConfiguration(
+    (renderingContext, currentParent) => {
+      return mount(renderingContext, currentParent);
+    },
+  );
+}
+)");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, BreaksLongIfConditionsAfterLogicalOperators) {
+  constexpr std::string_view kSource =
+      "func drawing():Drawing?{if(this.background==null&&this.backdrop==null&&"
+      "this.borderWidth.horizontal==0.0&&this.borderWidth.vertical==0.0&&"
+      "this.ringWidth==0.0&&this.shadows.length==0){return null;}return Drawing();}";
+  const auto result = FormatSource(kSource);
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func drawing(): Drawing? {
+  if (
+    this.background == null &&
+    this.backdrop == null &&
+    this.borderWidth.horizontal == 0.0 &&
+    this.borderWidth.vertical == 0.0 &&
+    this.ringWidth == 0.0 &&
+    this.shadows.length == 0
+  ) {
+    return null;
+  }
+  return Drawing();
+}
+)");
+  ExpectSameTokens(frontend::Lexer(kSource).Tokenize(), frontend::Lexer(*result).Tokenize());
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, WrapsLogicalInitializersAndReturnsWithContinuationIndentation) {
+  constexpr std::string_view kSource =
+      "func shouldDraw():bool{"
+      "const visible=hasBackgroundForCurrentTheme()||hasBackdropForCurrentTheme()||"
+      "(showOutline&&outlineHasNonZeroWidth())||hasVisibleShadowsInCurrentTheme();"
+      "return visible&&opacityExceedsDrawingThreshold()&&hasRoomInCurrentViewport()&&"
+      "shouldPaintInCurrentRenderPass();}";
+  const auto result = FormatSource(kSource);
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func shouldDraw(): bool {
+  const visible =
+    hasBackgroundForCurrentTheme() ||
+    hasBackdropForCurrentTheme() ||
+    (showOutline && outlineHasNonZeroWidth()) ||
+    hasVisibleShadowsInCurrentTheme();
+  return visible &&
+    opacityExceedsDrawingThreshold() &&
+    hasRoomInCurrentViewport() &&
+    shouldPaintInCurrentRenderPass();
+}
+)");
+  ExpectSameTokens(frontend::Lexer(kSource).Tokenize(), frontend::Lexer(*result).Tokenize());
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, KeepsCommentsWithLogicalOperatorsAndWrapsBeforeTheNextOperand) {
+  constexpr std::string_view kSource =
+      "func drawing():bool{return allowsPaintingInCurrentViewport()&& /* reason */ "
+      "hasVisibleShadowsForCurrentTheme()&& // ready\nbackground!=null;}";
+  const auto result = FormatSource(kSource);
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, R"(func drawing(): bool {
+  return allowsPaintingInCurrentViewport() && /* reason */
+    hasVisibleShadowsForCurrentTheme() && // ready
+    background != null;
+}
+)");
+  ExpectIdempotent(*result);
+}
+
+TEST(FormatterTest, WrapsFirstLogicalOperandWhenItOverflowsAfterReturn) {
+  const std::string operand(95, 'a');
+  const auto result = FormatSource("func drawing():bool{return " + operand + "&&visible;}");
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_EQ(*result, "func drawing(): bool {\n  return\n    " + operand + " &&\n    visible;\n}\n");
   ExpectIdempotent(*result);
 }
 

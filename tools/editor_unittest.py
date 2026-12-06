@@ -48,6 +48,8 @@ class EditorPackagingTest(unittest.TestCase):
                 self.assertEqual(scopes['language'], 'vela')
                 self.assertIn('class', scopes['scopes'])
                 self.assertEqual(scopes['scopes']['keyword'], ['storage.type.vela'])
+                self.assertEqual(scopes['scopes']['function'], ['entity.name.function.vela'])
+                self.assertEqual(scopes['scopes']['method'], ['entity.name.function.vela'])
                 self.assertEqual(scopes['scopes']['property'], ['variable.other.property.vela'])
                 self.assertEqual(scopes['scopes']['property.readonly'], ['variable.other.constant.vela'])
                 self.assertIn(f'extension/{package["main"].removeprefix("./")}', archive.namelist())
