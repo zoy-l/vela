@@ -285,10 +285,11 @@ async function runEditorTests() {
       "  const label = 'signal computed';",
       "  signal value = 1;",
       "  signal values: Reactive.list<int> = [1, 2];",
+      "  const read: Reactive.read<int> = values.length;",
       "  computed result = value * 2;",
       "  computed sum: int {",
       "    const signal = result;",
-      "    return signal + values[0];",
+      "    return signal + values[0] + read;",
       "  }",
       "  const signal = Model();",
       "  const computed = signal.total;",
@@ -307,20 +308,29 @@ async function runEditorTests() {
     assert.deepEqual(reactiveDeclarations.map(token => token.c),
       ["signal", "computed", "computed", "signal", "signal", "computed", "computed"],
       "only declaration keywords may receive storage colors, excluding identifiers, comments and strings");
-    const reactiveBuiltins = reactiveSyntax.filter(token => ["Reactive", "WatchSubscription"].includes(token.c)
-      && token.t.split(" ").includes("support.type.vela"));
-    assert.deepEqual(reactiveBuiltins.map(token => token.c), ["WatchSubscription", "Reactive", "Reactive"]);
-    for (const token of [...reactiveDeclarations, ...reactiveBuiltins]) {
+    const reactiveGlobals = reactiveSyntax.filter(token => token.c === "Reactive"
+      && token.t.split(" ").includes("support.variable.vela"));
+    assert.equal(reactiveGlobals.length, 4, "Reactive must use the global API scope in expressions and types");
+    const reactiveTypes = reactiveSyntax.filter(token => token.t.split(" ").includes("support.type.vela"));
+    assert.deepEqual(reactiveTypes.map(token => token.c), ["list", "read", "WatchSubscription"]);
+    for (const token of [...reactiveDeclarations, ...reactiveGlobals, ...reactiveTypes]) {
       for (const theme of ["dark_modern", "light_modern", "dark_plus", "light_plus"]) {
         assert.ok(token.r[theme] && !token.r[theme].startsWith("default:"),
           `${token.c} must have a syntax color in ${theme}`);
       }
+    }
+    for (const token of reactiveGlobals) {
+      assert.notEqual(token.r.dark_modern, reactiveTypes.at(-1).r.dark_modern,
+        "Dark Modern must distinguish the global Reactive API from the WatchSubscription class");
     }
     assert.equal(reactiveSyntax.filter(token => token.c === "return"
       && token.t.split(" ").includes("keyword.control.vela")).length, 3,
       "computed blocks and subsequent statements must retain expression scopes");
     const reactiveTokens = await readSemanticTokens(reactiveDocument);
     assert.ok(reactiveTokens.every(token => token.kind), "every server token must have a negotiated legend entry");
+    assert.deepEqual(reactiveTokens.filter(token => token.spelling === "Reactive")
+      .map(({ kind, modifiers }) => [kind, modifiers]), Array.from({ length: 4 }, () =>
+        ["variable", ["defaultLibrary"]]));
     assert.deepEqual(reactiveTokens.filter(token => token.kind === "keyword").map(token => token.spelling),
       reactiveDeclarations.map(token => token.c));
     for (const [needle, shift, spelling, kind, modifiers] of [

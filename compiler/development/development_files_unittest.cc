@@ -20,6 +20,7 @@
 #include "compiler/development/development_session.h"
 #include "compiler/development/source_session.h"
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/frontend/modules/source_loader.h"
 #include "compiler/repl/repl_source.h"
 
 namespace vela::compiler {
@@ -161,13 +162,15 @@ TEST_F(DevelopmentFilesTest, ANewMissingImportIsWatchedUntilItsFileAppears) {
   ASSERT_TRUE(candidate) << frontend::DiagnosticsText(candidate.error().diagnostics);
 }
 
-TEST_F(DevelopmentFilesTest, ANewImportDirectoryIsWatchedAfterTheDirectoryAppears) {
+TEST_F(DevelopmentFilesTest, ANewMappedImportIsWatchedBeforeItsDirectoryExists) {
   Write("main.vela", "export func read(): int { return 42; }");
-  LocalDevelopmentFiles files(Path("main.vela"));
-  SourceSession sources(files.entry());
+  const frontend::ModulePaths imports{{"components/", Path("nested")}};
+  LocalDevelopmentFiles files(Path("main.vela"), imports);
+  SourceSession sources(
+      {.entry = files.entry(), .diagnostics = {}, .reflection = {}, .imports = imports});
   ASSERT_NO_FATAL_FAILURE(WatchAcceptedSources(files, sources));
   Write("main.vela",
-        "import 'nested/library.vela' as lib; export func read(): int { return lib.answer(); }");
+        "import 'components/library' as lib; export func read(): int { return lib.answer(); }");
   EXPECT_FALSE(AwaitChange(files));
   MakeDirectory("nested");
   EXPECT_FALSE(AwaitChange(files));

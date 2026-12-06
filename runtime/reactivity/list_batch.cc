@@ -141,6 +141,10 @@ std::uint32_t ReactiveListOperationView::length() const noexcept {
   return payload == nullptr ? 0 : *Heap::ArrayLength(*payload);
 }
 
+Value ReactiveListOperationView::payload() const noexcept {
+  return operation_->payload;
+}
+
 std::expected<Value, ExecutionStatus> ReactiveListOperationView::Get(std::uint32_t index) const {
   if (index >= length()) {
     return std::unexpected(ExecutionStatus::IndexOutOfBounds);
@@ -293,6 +297,10 @@ void ReactiveListSubscription::Dispose() noexcept {
   Prune(heap, list);
   std::destroy_at(&consumer);
   heap.FreeNative(&consumer);
+}
+
+void ReactiveListSubscription::ReleaseRoots() noexcept {
+  consumer_->roots.Detach();
 }
 
 ReactiveListJournal::~ReactiveListJournal() {
@@ -463,6 +471,22 @@ void ReactiveListJournal::Seal() noexcept {
       storage.first = &batch;
     }
     storage.last = &batch;
+    // 封口后的日志归列表所有；宿主消费者保根列表，脚本消费者由订阅字段保活。
+    batch.roots.Detach();
+    batch.payloads.Detach();
+  }
+}
+
+void ReactiveListJournal::Trace(Heap& heap,
+                                const reactive_internal::ListStorage& storage) noexcept {
+  for (auto* batch = storage.first; batch != nullptr; batch = batch->next) {
+    heap.MarkValue(batch->retained[1]);
+    for (const auto& operation : std::span(batch->operations, batch->count)) {
+      heap.MarkValue(operation.payload);
+    }
+  }
+  for (auto* consumer = storage.subscriptions; consumer != nullptr; consumer = consumer->next) {
+    heap.MarkValue(consumer->retained[1]);
   }
 }
 

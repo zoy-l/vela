@@ -1,4 +1,5 @@
 #include "compiler/frontend/syntax/ast.h"
+#include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/tooling/semantic/semantic_index.h"
 
 #include <cstddef>
@@ -63,6 +64,18 @@ std::string SemanticIndex::HoverSignature(const Completion& completion,
   return signature;
 }
 
+const frontend::FunctionDescriptor* SemanticIndex::FindHoverMethodParameters(
+    Key key,
+    const frontend::Expression* expression) const {
+  if (expression != nullptr) {
+    if (const auto* signature = FindMemberValueParameters(*expression)) {
+      return signature;
+    }
+  }
+  const auto call = calls_.find(key);
+  return call == calls_.end() ? nullptr : FindCallParameters(key, call->second);
+}
+
 std::optional<Hover> SemanticIndex::FindHover(std::size_t offset, PositionEncoding encoding) const {
   const auto* token = QueryToken(offset);
   if (token == nullptr) {
@@ -72,7 +85,8 @@ std::optional<Hover> SemanticIndex::FindHover(std::size_t offset, PositionEncodi
   std::string owner;
   auto role = Symbol::Role::Ordinary;
   auto reactivity = frontend::Reactivity::None;
-  const auto symbol = references_.find(Key{0, token->offset});
+  const Key key{0, token->offset};
+  const auto symbol = references_.find(key);
   if (symbol != references_.end()) {
     const auto& reference = symbol->second;
     const auto& declaration = symbols_[reference.symbol];
@@ -81,13 +95,8 @@ std::optional<Hover> SemanticIndex::FindHover(std::size_t offset, PositionEncodi
     role = declaration.role;
     reactivity = declaration.reactivity;
     const auto kind = completion.kind;
-    if (kind == CompletionKind::Method && calls_.contains(Key{0, token->offset})) {
-      if (const auto* const signature = FindCallParameters(token->offset)) {
-        completion.detail = DisplaySignature(*signature);
-      }
-    }
-    if (kind == CompletionKind::Method && reference.expression != nullptr) {
-      if (const auto* const signature = FindMemberValueParameters(*reference.expression)) {
+    if (kind == CompletionKind::Method) {
+      if (const auto* signature = FindHoverMethodParameters(key, reference.expression)) {
         completion.detail = DisplaySignature(*signature);
       }
     }
@@ -105,7 +114,7 @@ std::optional<Hover> SemanticIndex::FindHover(std::size_t offset, PositionEncodi
   } else {
     return std::nullopt;
   }
-  if (const auto receiver = receivers_.find(Key{0, token->offset}); receiver != receivers_.end()) {
+  if (const auto receiver = receivers_.find(key); receiver != receivers_.end()) {
     owner = DisplayType(receiver->second.type);
   }
   const auto& source = sources_.front();

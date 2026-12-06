@@ -153,9 +153,11 @@ class ProjectConfigurationFileTest : public test::DirectoryTest {
 
 TEST(ProjectConfigurationTest, ResolvesModulePathsAgainstTheConfigurationFile) {
   const auto config = ParseProjectConfiguration(
-      "project/vela.json", R"({"imports":{"ui":"generated/ui.vela","tools":"../tools/api.vela"}})");
+      "project/vela.json",
+      R"({"imports":{"ui/":"engine/ui","ui/native":"generated/ui.vela","tools":"../tools/api.vela"}})");
   ASSERT_TRUE(config) << config.error().message;
-  EXPECT_EQ(config->imports.at("ui"), "project/generated/ui.vela");
+  EXPECT_EQ(config->imports.at("ui/"), "project/engine/ui");
+  EXPECT_EQ(config->imports.at("ui/native"), "project/generated/ui.vela");
   EXPECT_EQ(config->imports.at("tools"), "tools/api.vela");
   for (const auto* source : {
            R"({"imports":null})",

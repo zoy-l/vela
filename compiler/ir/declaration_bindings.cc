@@ -214,16 +214,18 @@ DeclarationId DeclarationBinder::Method(DeclarationId owner,
                                         DeclarationKind kind,
                                         const frontend::Function& method,
                                         DeclarationId definition) {
-  const auto& name = frontend::ReflectedMethodName(method);
+  const auto& name = method.binding_name();
+  const auto& application = method.application;
   const auto source =
       definition == DeclarationId{} ? DeclarationId{} : Member(definition, kind, name);
   const auto declaration = Member(owner, kind, name, source);
-  if (!method.application) {
+  if (!application) {
     return declaration;
   }
   std::vector<frontend::TypeIdentity> arguments;
-  arguments.reserve(method.application->arguments.size());
-  for (const auto& argument : method.application->arguments) {
+  const auto& type_arguments = application->arguments;
+  arguments.reserve(type_arguments.size());
+  for (const auto& argument : type_arguments) {
     arguments.push_back(Type(argument));
   }
   return identities_->Get(

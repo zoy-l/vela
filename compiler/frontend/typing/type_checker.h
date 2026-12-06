@@ -78,6 +78,17 @@ class TypeChecker final : private InferenceTypeRelations {
     std::size_t scope = 0;
     Reactivity reactivity = Reactivity::None;
   };
+  struct ValueBinding final {
+    const LocalBinding* local = nullptr;
+    const GlobalDescriptor* global = nullptr;
+
+    [[nodiscard]] const Type* declared_type() const noexcept {
+      if (local != nullptr) {
+        return &local->type;
+      }
+      return global == nullptr ? nullptr : &global->type;
+    }
+  };
   using TypeRefinements = absl::flat_hash_map<std::uint32_t, std::optional<Type>>;
   struct ConditionRefinements final {
     TypeRefinements when_true;
@@ -223,6 +234,64 @@ class TypeChecker final : private InferenceTypeRelations {
   void NormalizeInferenceSignature(InferenceSignature& source);
   enum class CheckStatus : std::uint8_t { Succeeded, Failed };
   enum class MethodAccess : std::uint8_t { Instance, Interface, Static, Super };
+  using OverloadSet = std::span<const Function* const>;
+  struct InferenceMember final {
+    const Function* declaration = nullptr;
+    OverloadSet overloads;
+  };
+  struct OverloadSelection final {
+    const Function* declaration = nullptr;
+    bool ambiguous = false;
+  };
+  struct BoundOverload final {
+    const Function* declaration;
+    const InferenceSignature* signature;
+    std::vector<std::size_t> named_slots;
+
+    [[nodiscard]] const TypeName& InputAt(std::size_t index) const {
+      const auto& parameters = signature->parameters;
+      const auto positional = parameters.size() - named_slots.size();
+      return parameters[index < positional ? index : named_slots[index - positional]].type;
+    }
+  };
+  enum class OverloadContext : std::uint8_t { Independent, Reader, Callback };
+  void RegisterStaticOverload(const ClassInfo& owner, const Function& declaration);
+  [[nodiscard]] OverloadSet StaticOverloads(std::string_view owner, std::string_view name) const;
+  [[nodiscard]] static OverloadSelection SelectOverload(OverloadSet overloads,
+                                                        std::size_t type_argument_count);
+  [[nodiscard]] bool CanCheckMemberValue(const Expression& member, const Type* expected);
+  [[nodiscard]] static std::optional<std::size_t> OverloadArity(OverloadSet overloads,
+                                                                std::size_t type_argument_count);
+  [[nodiscard]] static bool AcceptsLambdaArity(const Function& lambda, std::size_t count);
+  [[nodiscard]] static bool AcceptsDeclaredCallbackArity(const FunctionInfo& declaration,
+                                                         std::size_t count);
+  [[nodiscard]] const FunctionInfo* FindFunction(std::string_view name) const;
+  [[nodiscard]] const FunctionInfo* DeclaredCallback(const Expression& expression) const;
+  [[nodiscard]] Type CallbackTypeForArity(const FunctionInfo& declaration, std::size_t count);
+  [[nodiscard]] bool AcceptsOverloadCallback(const Expression& expression, std::size_t count);
+  std::optional<BoundOverload> BindOverloadCall(const Function& declaration,
+                                                const Expression& call);
+  [[nodiscard]] static OverloadContext ClassifyOverloadInput(const TypeName& pattern,
+                                                             const Expression& expression,
+                                                             const FunctionInfo* declared);
+  [[nodiscard]] TypeName DescribeCallbackInput(const Expression& expression,
+                                               const FunctionInfo* declared,
+                                               std::size_t count);
+  [[nodiscard]] bool MatchesOverloadEvidence(const BoundOverload& candidate,
+                                             const Expression& call);
+  CheckStatus FilterOverloadCall(std::vector<const Function*>& candidates, const Expression& call);
+  CheckStatus FilterOverloadArguments(std::vector<BoundOverload>& candidates,
+                                      const Expression& call);
+  void FilterOverloadValue(std::vector<const Function*>& candidates, const Type& expected);
+  Type CheckStaticOverload(const ClassInfo& owner,
+                           OverloadSet overloads,
+                           const Expression& member,
+                           const Expression* call,
+                           const Type* expected);
+  std::optional<Type> CheckStaticMethod(const ClassInfo& owner,
+                                        const Expression& member,
+                                        const Expression* call,
+                                        const Type* expected);
   std::optional<Type> CheckDeclaredMethod(
       const absl::flat_hash_map<std::string, MethodTemplate>& templates,
       const absl::node_hash_map<std::string, FunctionInfo>& methods,
@@ -253,8 +322,7 @@ class TypeChecker final : private InferenceTypeRelations {
                                                                SourceLocation location);
   std::optional<std::vector<Type>> ApplyMethod(const MethodTemplate& method,
                                                std::span<const TypeName> arguments,
-                                               SourceLocation location,
-                                               std::string_view count_error);
+                                               SourceLocation location);
   void RegisterMethodApplications();
   void QueueMethodBinding(const ClassInfo& owner,
                           const std::string& contract,
@@ -312,13 +380,15 @@ class TypeChecker final : private InferenceTypeRelations {
                                                           const Expression& callee,
                                                           const Type* expected);
   enum class CallbackArity : std::uint8_t { Exact, Prefix };
+  enum class InferenceCallbacks : std::uint8_t { Exact, Prefix, AdaptDeclaredArity };
   enum class CallbackPresence : std::uint8_t { Required, Optional };
   enum class CallbackParameters : std::uint8_t { Assignable, ExceptionFilter };
-  std::optional<InferredCall> InferInvocation(const InferenceSignature& source,
-                                              const Expression& expression,
-                                              const Type* expected,
-                                              std::span<const TypeName> explicit_arguments = {},
-                                              CallbackArity arity = CallbackArity::Exact);
+  std::optional<InferredCall> InferInvocation(
+      const InferenceSignature& source,
+      const Expression& expression,
+      const Type* expected,
+      std::span<const TypeName> explicit_arguments = {},
+      InferenceCallbacks callbacks = InferenceCallbacks::Exact);
   std::optional<TypeInference> CreateInference(const InferenceSignature& source,
                                                SourceLocation location,
                                                const Type* expected,
@@ -338,12 +408,15 @@ class TypeChecker final : private InferenceTypeRelations {
       std::span<const Expression* const> expressions,
       std::span<const TypeName> patterns,
       TypeInference& inference,
-      CallbackArity arity);
+      InferenceCallbacks callbacks);
   Type CheckInferenceArgument(const Expression& expression,
                               const TypeName& pattern,
                               const Type& context,
                               TypeInference& inference,
-                              CallbackArity arity);
+                              InferenceCallbacks callbacks);
+  Type InferContextualCallback(const Expression& expression,
+                               const TypeName& pattern,
+                               TypeInference& inference);
   Type InferConstruction(const Expression& expression,
                          const Type* expected,
                          std::string_view name,
@@ -355,9 +428,10 @@ class TypeChecker final : private InferenceTypeRelations {
   [[nodiscard]] static bool HasReactiveReadPattern(const TypeName& pattern,
                                                    const TypeInference* inference);
   bool CanInferInvocation(const Expression& expression, const Type* expected);
-  const MethodTemplate* InferenceMethod(const Expression& member);
+  [[nodiscard]] InferenceMember InferenceMethod(const Expression& member);
   [[nodiscard]] Type InferenceReceiver(const Expression& expression);
   void PrepareInferenceReceiver(const Expression& expression);
+  void PrepareInferenceMemberReceiver(const Expression& expression);
   Type PrepareInferenceExpression(const Expression& expression);
   [[nodiscard]] std::optional<std::size_t> CallbackParameterCount(const Expression& expression);
   Type CheckCallback(const Expression& expression,
@@ -685,6 +759,7 @@ class TypeChecker final : private InferenceTypeRelations {
   Type LookupName(const Expression& expression, const Type* expected);
   std::optional<Type> ResolveConstructibleAlias(std::string_view name, SourceLocation location);
   [[nodiscard]] const LocalBinding* LookupLocal(std::string_view name) const;
+  [[nodiscard]] ValueBinding LookupValueBinding(std::string_view name) const;
   void BeginScope();
   void EndScope();
   const LocalBinding* DeclareLocal(std::string_view name,
@@ -950,6 +1025,9 @@ class TypeChecker final : private InferenceTypeRelations {
   // 模板声明在检查期间地址稳定；构造签名保留调用位置，按表达式缓存。
   // 推断可递归登记其它签名，节点容器保持正在使用的签名引用有效。
   absl::node_hash_map<const Function*, InferenceSignature> function_inference_signatures_;
+  // 仅在检查期间借用标准声明，具体方法发布后不再访问候选表。
+  absl::flat_hash_map<std::pair<std::string_view, std::string_view>, std::vector<const Function*>>
+      static_overloads_;
   absl::node_hash_map<const Expression*, InferenceSignature> constructor_inference_signatures_;
   NodeFacts facts_;
   // 只缓存已完成类型检查的节点；推断期间可能只记录节点类型而未检查整棵表达式。

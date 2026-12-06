@@ -133,8 +133,8 @@ TypeChecker::Type TypeChecker::CheckArrayAlgorithm(const Expression& expression,
         {.type = variable, .name = "initialValue", .location = expression.location});
   }
   const bool selects = algorithm == ArrayAlgorithm::Filter || algorithm == ArrayAlgorithm::Find;
-  auto inferred =
-      InferInvocation(source, expression, selects ? nullptr : expected, {}, CallbackArity::Prefix);
+  auto inferred = InferInvocation(source, expression, selects ? nullptr : expected, {},
+                                  InferenceCallbacks::Prefix);
   if (!inferred) {
     return InvalidType();
   }

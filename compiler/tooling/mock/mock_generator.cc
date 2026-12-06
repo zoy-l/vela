@@ -308,7 +308,7 @@ frontend::TypeName MockGenerator::Expand(const frontend::TypeName& type) const {
 std::string MockGenerator::PublicName(const std::string& name, SourceLocation location) {
   const auto origin = program_->origins.find(name);
   if (origin == program_->origins.end() ||
-      origin->second.module_uri.starts_with(frontend::kStandardSourcePrefix)) {
+      frontend::IsStandardSourcePath(origin->second.module_uri)) {
     return name;
   }
   if (!exported_.contains(name)) {
@@ -375,7 +375,7 @@ std::optional<frontend::TypeName> MockGenerator::FindTypeName(const frontend::Ty
       result.kind == frontend::TypeName::Kind::Generic) {
     const auto declaration = program_->origins.find(result.name);
     if (declaration != program_->origins.end() &&
-        !declaration->second.module_uri.starts_with(frontend::kStandardSourcePrefix) &&
+        !frontend::IsStandardSourcePath(declaration->second.module_uri) &&
         !exported_.contains(result.name)) {
       return std::nullopt;
     }

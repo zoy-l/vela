@@ -111,11 +111,12 @@ bool TypeChecker::IsMutableStructPlace(const Expression& expression) const {
     if (expression.text == kReceiverName) {
       return true;
     }
-    if (const auto* local = LookupLocal(expression.text)) {
+    const auto binding = LookupValueBinding(expression.text);
+    if (const auto* local = binding.local) {
       return local->kind == BindingKind::Mutable;
     }
-    const auto global = globals_.find(expression.text);
-    return global != globals_.end() && global->second.declaration->binding == BindingKind::Mutable;
+    const auto* global = binding.global;
+    return global != nullptr && global->declaration->binding == BindingKind::Mutable;
   }
   if (expression.kind == Expression::Kind::Index) {
     const auto* receiver = facts_.FindValueType(*expression.object);

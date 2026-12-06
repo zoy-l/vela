@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -84,13 +85,33 @@ TEST_F(SourceCaptureTest, BindingManifestReportsJsonParseFailure) {
   EXPECT_NE(result.error().find("at byte "), std::string::npos);
 }
 
-TEST_F(SourceCaptureTest, ExplicitImportsResolveIdenticallyInDiskAndCapturedMemoryGraphs) {
+TEST(SourceImportPathTest, ExactAliasesAndLongestDirectoryPrefixesTakePrecedence) {
+  const std::filesystem::path project("project");
+  const auto entry = project / "src/main.vela";
+  const ModulePaths imports{
+      {"ui/", PathText(project / "engine/ui")},
+      {"ui/widgets/", PathText(project / "widgets")},
+      {"ui/widgets/native", PathText(project / "generated.vela")},
+  };
+  EXPECT_EQ(ResolveImportPath(entry, "ui/widgets/native", imports), project / "generated.vela");
+  EXPECT_EQ(ResolveImportPath(entry, "ui/widgets/button", imports),
+            project / "widgets/button.vela");
+  EXPECT_EQ(ResolveImportPath(entry, "ui/widgets_extra/icon.vela", imports),
+            project / "engine/ui/widgets_extra/icon.vela");
+  EXPECT_EQ(ResolveImportPath(entry, "local/button", imports), project / "src/local/button.vela");
+  EXPECT_FALSE(ResolveImportPath(entry, "ui/widgets/", imports));
+  EXPECT_FALSE(ResolveImportPath(entry, "ui/widgets/../native", imports));
+}
+
+TEST_F(SourceCaptureTest, MappedImportsResolveIdenticallyInDiskAndCapturedMemoryGraphs) {
   ASSERT_NO_FATAL_FAILURE(
-      Write("main.vela", "import 'ui'; export func read(): int { return answer(); }"));
+      Write("main.vela",
+            "import 'ui/native' as exact; import 'ui/generated' as mapped; "
+            "export func read(): int { return exact.answer() + mapped.answer(); }"));
   ASSERT_NO_FATAL_FAILURE(Write("generated.vela", "export func answer(): int { return 42; }"));
   const auto entry = PathText(directory() / "main.vela");
   const auto dependency = PathText(directory() / "generated.vela");
-  const ModulePaths imports{{"ui", dependency}};
+  const ModulePaths imports{{"ui/", PathText(directory())}, {"ui/native", dependency}};
   const auto disk = LoadProgram(entry, {}, SourceLoadMode::Compilation, {}, imports);
   ASSERT_FALSE(HasErrors(disk.diagnostics)) << DiagnosticsText(disk.diagnostics);
   ModuleCache cache;
@@ -105,8 +126,6 @@ TEST_F(SourceCaptureTest, ExplicitImportsResolveIdenticallyInDiskAndCapturedMemo
   };
   const auto loaded = LoadSources(memory, entry, {}, imports);
   EXPECT_FALSE(HasErrors(loaded.diagnostics)) << DiagnosticsText(loaded.diagnostics);
-  EXPECT_EQ(ResolveImportPath(directory() / "nested/main.vela", "ui", imports),
-            directory() / "generated.vela");
 }
 
 TEST_F(SourceCaptureTest, AcceptedGeneratedDependenciesRetainTheirVerifiedSnapshot) {

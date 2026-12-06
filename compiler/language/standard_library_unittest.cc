@@ -25,6 +25,40 @@ namespace {
 
 class StandardLibraryExecutionTest : public testing::TestWithParam<std::string_view> {};
 
+TEST(StandardLibraryTest, CallsBothNumericOverloadsWithNamedArgumentsAndFunctionValues) {
+  test::ExpectRunAnswer(R"(
+func main(): int {
+  const intMin: (int, int) => int = Math.min;
+  const doubleMin: (double, double) => double = Math.min;
+  const numbers = [-20, -22].map(Math.abs);
+  if (intMin(22, 20) != 20 || doubleMin(22.0, 20.0) != 20.0 ||
+      Math.max(right: 22, left: 20) != 22 || Math.clamp(10, upper: 42, lower: 42) != 42 ||
+      numbers[0] + numbers[1] != 42) { return 0; }
+  let caught = 0;
+  try { Math.abs(-9223372036854775808); }
+  catch (error: Error) { if (error.code == 'IntegerOverflow') { caught += 20; } }
+  try { Math.clamp(0, 2, 1); } catch (error: Error) { caught += 22; }
+  return caught;
+})");
+}
+
+TEST(StandardLibraryTest, RejectsMixedSignaturesAndUserDeclaredOverloads) {
+  for (const auto* source : {
+           "func main(): int { return Math.min(1, 2.0); }",
+           "func main(): double { return Math.min(1.0, 2); }",
+           "func main(): void { const minimum = Math.min; }",
+           "func main(): void { const minimum: (string, string) => string = Math.min; }",
+           "func value(x: int): int { return x; } func value(x: double): double { return x; }",
+           R"(class User {
+  static value(x: int): int { return x; }
+  static value(x: double): double { return x; }
+})",
+       }) {
+    SCOPED_TRACE(source);
+    test::ExpectRejectedCheck(source);
+  }
+}
+
 TEST_P(StandardLibraryExecutionTest, UsesRealModuleCompilerAndVmPaths) {
   test::ExpectRunAnswer(GetParam());
 }

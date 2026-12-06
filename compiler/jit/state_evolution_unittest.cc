@@ -1268,6 +1268,29 @@ TEST_P(JitStateTest, RetainedOldCallersUseCurrentGenericBodiesWithoutNewSourceRe
   ASSERT_TRUE(test::ReturnsInteger(reader->Invoke({}), 102));
 }
 
+TEST_P(JitStateTest, RestoresBothStaticWatchSpecializationsForRetainedCallers) {
+  auto update = Update(R"(
+signal rows = [20];
+export func observe(): int {
+  const list: (Reactive.read<Reactive.list<int>>, (ListBatch<int>) => void) => WatchSubscription =
+      Reactive.watch<int>;
+  const value: (Reactive.read<int>, (int, int) => void) => WatchSubscription = Reactive.watch<int>;
+  list(rows, batch => {});
+  value(22, (current, previous) => {});
+  return 42;
+}
+)");
+  ASSERT_TRUE(update) << update.error();
+  const auto observer = Entry("observe").Capture();
+  ASSERT_TRUE(observer);
+  update = Update(R"(
+signal rows = [20];
+export func observe(): int { Reactive.update(() => {}); return 0; }
+)");
+  ASSERT_TRUE(update) << update.error();
+  EXPECT_TRUE(test::ReturnsInteger(observer->Invoke({}), 42));
+}
+
 TEST_P(JitStateTest, LiveGenericObjectsAndEmptyTypedContainersRetainCurrentLayouts) {
   const std::string initial =
       "class Box<T> { value: int = 40; read(): int { return this.value; } } ";

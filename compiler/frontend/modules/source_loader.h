@@ -2,6 +2,7 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -28,6 +29,7 @@ struct SourceInput final {
 // 编辑器消费生产 parser 保留的完整声明，同时保留诊断；编译入口始终拒绝语法错误。
 enum class SourceLoadMode : std::uint8_t { Compilation, Editor, Completion };
 
+// 以 / 结尾的键映射到目录，其余键精确映射到源文件。
 using ModulePaths = absl::flat_hash_map<std::string, std::string>;
 
 // 会话拥有的已接纳模块快照；调用方在编译成功后才提交工作副本。
@@ -73,9 +75,10 @@ struct CapturedSources final {
                                           const SourceProgressCallback& progress = {});
 
 // 无扩展名的导入直接映射到 .vela 文件，不探测无后缀文件或目录入口。
-[[nodiscard]] std::filesystem::path ResolveImportPath(const std::filesystem::path& importer,
-                                                      std::filesystem::path imported,
-                                                      const ModulePaths& imports = {});
+[[nodiscard]] std::expected<std::filesystem::path, std::string> ResolveImportPath(
+    const std::filesystem::path& importer,
+    std::string_view imported,
+    const ModulePaths& imports);
 
 // 路径使用 UTF-8；覆盖内容只在加载期间借用，可用于编辑器未保存的模块。
 [[nodiscard]] ParseResult LoadProgram(std::string_view path,

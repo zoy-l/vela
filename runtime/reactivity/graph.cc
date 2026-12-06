@@ -333,7 +333,8 @@ std::optional<BoundReaderSum> BindReaderSum(const HeapObject& closure,
 
 bool CanJoinValidationSegment(const ReactiveObserver& observer) noexcept {
   const auto state = reactive_internal::ReadComputedState(*observer.computation);
-  return !state.HasFlag(ComputedState::Flag::ValidationSegment) && observer.dependency_count == 1 &&
+  return !state.HasFlag(ComputedState::Flag::ValidationSegment) &&
+         !state.HasFlag(ComputedState::Flag::ListWatch) && observer.dependency_count == 1 &&
          state.has_successful_cache() && state.invalidation() == ReactiveInvalidation::Clean &&
          !state.HasFlag(ComputedState::Flag::Computing);
 }
@@ -416,6 +417,10 @@ void ReactiveObserver::BindRead() noexcept {
     return;
   }
   evaluate = *resolved;
+  // 列表观察每波均须经过完整读取与批次准备。
+  if (reactive_internal::ReadComputedState(*computation).HasFlag(ComputedState::Flag::ListWatch)) {
+    return;
+  }
   const auto* plan = evaluate.function->reactive_read;
   const auto* closure = BoundReadClosure(read, *environment);
   if (plan == nullptr || closure == nullptr) {
@@ -439,7 +444,8 @@ ReactiveGraph::~ReactiveGraph() {
 
 std::expected<ReactiveObserver*, ExecutionStatus> ReactiveGraph::CreateObserver(
     HeapObject& computation,
-    HeapObject* subscription) {
+    HeapObject* subscription,
+    std::optional<ReactiveListWatchLayouts> list) {
   auto& heap = isolate_->heap();
   const auto* closure = Read(computation, CellField::Function).AsObject();
   ReactiveObserver prepared(computation, subscription);
@@ -459,7 +465,9 @@ std::expected<ReactiveObserver*, ExecutionStatus> ReactiveGraph::CreateObserver(
                          : std::nullopt;
   const auto sum_bytes = bound_sum ? sizeof(BoundReaderSum) : 0;
   const auto computed_bytes = bound ? sizeof(BoundReaderReduction) : sum_bytes;
-  const auto extra = subscription != nullptr ? sizeof(ReactiveWatchDelivery) : computed_bytes;
+  const auto list_bytes = list ? sizeof(ReactiveListWatch) : 0;
+  const auto extra =
+      subscription != nullptr ? sizeof(ReactiveWatchDelivery) + list_bytes : computed_bytes;
   auto* memory = heap.AllocateNative(sizeof(ReactiveObserver) + extra);
   if (memory == nullptr) {
     return std::unexpected(ExecutionStatus::OutOfMemory);
@@ -468,8 +476,12 @@ std::expected<ReactiveObserver*, ExecutionStatus> ReactiveGraph::CreateObserver(
   if (subscription != nullptr) {
     static_assert(alignof(ReactiveObserver) >= alignof(ReactiveWatchDelivery));
     auto& scheduler = isolate_->scheduler();
-    std::construct_at(StorageAfter<ReactiveWatchDelivery>(*node), scheduler.context(),
-                      scheduler.run_);
+    auto* delivery = std::construct_at(StorageAfter<ReactiveWatchDelivery>(*node),
+                                       scheduler.context(), scheduler.run_);
+    if (list) {
+      static_assert(alignof(ReactiveWatchDelivery) >= alignof(ReactiveListWatch));
+      delivery->list = std::construct_at(StorageAfter<ReactiveListWatch>(*delivery), *list);
+    }
     ++watch_count_;
   }
   if (bound_sum) {
@@ -563,11 +575,13 @@ std::expected<void, ExecutionStatus> ReactiveGraph::PrepareEdges(
   return {};
 }
 
-std::expected<void, ExecutionStatus> ReactiveGraph::ActivateWatch(HeapObject& computation,
-                                                                  HeapObject& subscription) {
+std::expected<void, ExecutionStatus> ReactiveGraph::ActivateWatch(
+    HeapObject& computation,
+    HeapObject& subscription,
+    std::optional<ReactiveListWatchLayouts> list) {
   ++active_preparations_;
   ++activation_;
-  const auto created = CreateObserver(computation, &subscription);
+  const auto created = CreateObserver(computation, &subscription, list);
   if (!created) {
     --active_preparations_;
     Reconcile();
@@ -588,6 +602,9 @@ std::expected<void, ExecutionStatus> ReactiveGraph::ActivateWatch(HeapObject& co
     if (!owned) {
       Dispose(subscription);
       return owned;
+    }
+    if (list) {
+      Queue(**created);
     }
   }
   return prepared;
@@ -695,13 +712,18 @@ void ReactiveGraph::ReleaseObserver(ReactiveObserver& node) noexcept {
   state.SetInvalidation(ReactiveInvalidation::Dormant);
   state.ClearFlag(ComputedState::Flag::Binding);
   state.ClearFlag(ComputedState::Flag::Watch);
+  state.ClearFlag(ComputedState::Flag::ListWatch);
   reactive_internal::StoreComputedState(heap, cell, state);
   Store(heap, cell, CellField::Observer, Value::Null());
   if (node.binding != nullptr) {
     RetireBinding(*node.binding);
   }
   if (is_watch) {
-    std::destroy_at(&node.delivery());
+    auto& delivery = node.delivery();
+    if (delivery.list != nullptr) {
+      std::destroy_at(delivery.list);
+    }
+    std::destroy_at(&delivery);
     --watch_count_;
   }
   std::destroy_at(&node);
@@ -1223,6 +1245,9 @@ void ReactiveGraph::DetachSubscription(ReactiveObserver& node) noexcept {
   auto& subscription = *node.subscription;
   node.subscription = nullptr;
   ScheduleReconciliation(node);
+  if (auto* list = node.delivery().list; list != nullptr) {
+    list->subscription.reset();
+  }
   if (node.binding != nullptr) {
     node.binding->active = false;
     node.binding->effect_pending = false;

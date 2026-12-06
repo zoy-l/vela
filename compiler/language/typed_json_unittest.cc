@@ -25,6 +25,22 @@ namespace {
 
 class TypedJSONProgramTest : public testing::TestWithParam<std::string_view> {};
 
+TEST(TypedJSONExecutionTest, ExplicitTypeArgumentSelectsTypedParseForCallsAndFunctionValues) {
+  test::ExpectRunAnswer(R"(
+class Row { value: int; }
+func main(): int {
+  const parse = JSON.parse;
+  const typed = JSON.parse<Row>;
+  const source = '{"value":20}';
+  const raw = parse(source);
+  const result = typed('{"value":22}');
+  const direct = JSON.parse<Row>(source);
+  if (raw is Row || direct.value != 20) { return 0; }
+  return (raw.get('value') as int) + result.value;
+}
+)");
+}
+
 TEST(TypedJSONExecutionTest, PrivateResultsPreserveDiagnosticsConstructorsAndWrongArmErrors) {
   test::ExpectReleasedAnswer(R"(
 let calls = 0;

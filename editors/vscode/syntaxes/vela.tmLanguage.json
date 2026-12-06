@@ -208,6 +208,8 @@
     "type": {
       "patterns": [
         { "include": "#comments" },
+        { "include": "#global-api" },
+        { "name": "support.type.vela", "match": "(?<=\\bReactive\\.)(?:list|read|scope)\\b" },
         { "name": "entity.name.namespace.vela", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*\\.)" },
         { "include": "#builtin-types" },
         { "name": "entity.name.type.vela", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b" },
@@ -307,7 +309,7 @@
           "patterns": [{ "include": "#expression" }]
         },
         { "include": "#builtin-types" },
-        { "name": "support.variable.vela", "match": "\\bperformance\\b" },
+        { "include": "#global-api" },
         { "name": "constant.language.vela", "match": "\\b(?:true|false|null)\\b" },
         { "include": "#number" },
         { "include": "#identifier" },
@@ -326,8 +328,12 @@
     "builtin-types": {
       "patterns": [
         { "name": "support.type.primitive.vela", "match": "\\b(?:dynamic|int|double|bool|string|void)\\b" },
-        { "name": "support.type.vela", "match": "\\b(?:String|ByteArray|ByteData|RegExp|RegExpMatch|Endian|Set|Map|Future|Completer|Timer|CancellationToken|Reactive|WatchSubscription|Math|Random|Date|DateParts|Error|TimeoutException|JSON|JSONParseResult|JSONParseError)\\b" }
+        { "name": "support.type.vela", "match": "\\b(?:String|ByteArray|ByteData|RegExp|RegExpMatch|Endian|Set|Map|Future|Completer|Timer|CancellationToken|WatchSubscription|ListBatch|ListOperation|ListOperationKind|DateParts|Error|TimeoutException|JSONParseResult|JSONParseError)\\b" }
       ]
+    },
+    "global-api": {
+      "name": "support.variable.vela",
+      "match": "(?<![.#])\\b(?:Reactive|Math|JSON|Random|Date|performance)(?=\\s*\\.)"
     },
     "modifiers": {
       "name": "storage.modifier.vela",

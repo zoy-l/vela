@@ -57,17 +57,35 @@ Module-level `signal` and `computed` sharing, initialization and update rules ar
 [Reactive state](../zh-CN/reactivity.md).
 
 `CompileModules` and `CheckModules` accept named `SourceInput` entries and an
-entry path. Relative imports resolve only among the supplied inputs. They do
-not silently read the disk. `CheckFile` accepts content overlays for unsaved
-editor buffers while retaining the file-backed dependency graph.
+entry path. Imports resolve only among the supplied inputs. `CheckFile` accepts
+content overlays for unsaved editor buffers while retaining the file-backed dependency graph.
 
-Use source files as compiler entry points. Import paths resolve relative to the
-importing file. An extensionless specifier such as `import 'math';` resolves
-directly to `math.vela`; an explicit extension remains valid. Resolution does not
-probe an extensionless file or an `index.vela` directory entry. The loader,
-compilation cache, editor navigation and import links share the same resolution.
-Standard objects such as `Math` and `Error` are available without
-imports; `std:` imports are no longer supported.
+Use source files as compiler entry points. Relative imports use the importing
+file's directory unless a project alias applies. An extensionless specifier
+such as `import 'math';` resolves directly to `math.vela`. An explicit extension
+is also valid. To import an `index.vela` file, include `index` in the specifier.
+The loader, compilation cache, editor navigation and import links share the same resolution.
+Standard objects such as `Math` and `Error` are available without imports.
+The `std:` prefix has been removed.
+
+Declare project-wide aliases in the `imports` object of `vela.json`.
+
+```json
+{
+  "imports": {
+    "ui/": "engine/ui/",
+    "ui/native": "generated/native_ui.vela"
+  }
+}
+```
+
+A key ending in `/` maps a prefix to a directory. `import 'ui/base/button';`
+loads `engine/ui/base/button.vela` relative to `vela.json`. An exact alias names a
+source file and takes precedence over directory prefixes, so `import 'ui/native';`
+loads `generated/native_ui.vela`. When multiple prefixes match, the longest one
+selects the directory. The remaining path must name a file within that directory.
+The compiler resolves imports as it follows the dependency graph. Adding a file
+under a mapped directory requires only an import where the file is used.
 
 `import 'sdk:test';` loads the testing library from immutable source embedded in
 the distribution. SDK modules follow ordinary export, privacy and prefix rules.

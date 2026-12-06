@@ -12,6 +12,7 @@
 
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
+#include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_inference.h"
 #include "compiler/frontend/typing/type_names.h"
 
@@ -195,6 +196,9 @@ bool TypeChecker::CanInferGenericInvocation(const Expression& expression,
 }
 
 bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* expected) {
+  if (prepared_expressions_.contains(&expression)) {
+    return true;
+  }
   if (expected != nullptr && expected->kind == Type::Kind::ReactiveRead &&
       expression.kind != Expression::Kind::Conditional &&
       expression.kind != Expression::Kind::Match) {
@@ -247,8 +251,7 @@ bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* e
              !expression.type_arguments.empty() ||
              (expected != nullptr && expected->kind == Type::Kind::Function);
     case Expression::Kind::Member:
-      return !expression.type_arguments.empty() || InferenceMethod(expression) == nullptr ||
-             (expected != nullptr && expected->kind == Type::Kind::Function);
+      return CanCheckMemberValue(expression, expected);
     case Expression::Kind::Call:
       return CanInferInvocation(expression, expected);
     default:
@@ -417,15 +420,21 @@ TypeChecker::Type TypeChecker::CheckInferenceArgument(const Expression& expressi
                                                       const TypeName& pattern,
                                                       const Type& context,
                                                       TypeInference& inference,
-                                                      CallbackArity arity) {
-  const auto* expected = IsValid(context) ? &context : nullptr;
+                                                      InferenceCallbacks callbacks) {
+  const auto arity =
+      callbacks == InferenceCallbacks::Prefix ? CallbackArity::Prefix : CallbackArity::Exact;
+  const auto parameter_type =
+      !IsValid(context) && callbacks == InferenceCallbacks::AdaptDeclaredArity
+          ? InferContextualCallback(expression, pattern, inference)
+          : context;
+  const auto* expected = IsValid(parameter_type) ? &parameter_type : nullptr;
   Type actual;
   if (expected == nullptr && IsReactiveReadPattern(pattern)) {
     actual = CheckReactiveRead(expression, {});
-  } else if (context.kind == Type::Kind::Function) {
+  } else if (expected != nullptr && expected->kind == Type::Kind::Function) {
     actual =
-        CheckCallback(expression, function_types_.at(NonNullable(context).name), arity,
-                      context.nullable ? CallbackPresence::Optional : CallbackPresence::Required);
+        CheckCallback(expression, function_types_.at(NonNullableTypeName(*expected)), arity,
+                      expected->nullable ? CallbackPresence::Optional : CallbackPresence::Required);
   } else {
     actual = expected == nullptr && pattern.kind != TypeName::Kind::Parameter
                  ? CheckValueExpression(expression)
@@ -448,6 +457,24 @@ TypeChecker::Type TypeChecker::CheckInferenceArgument(const Expression& expressi
                           ? TypeInference::Evidence::Callback
                           : TypeInference::Evidence::Argument);
   return actual;
+}
+
+TypeChecker::Type TypeChecker::InferContextualCallback(const Expression& expression,
+                                                       const TypeName& pattern,
+                                                       TypeInference& inference) {
+  if (pattern.kind != TypeName::Kind::Function) {
+    return InvalidType();
+  }
+  const auto count = pattern.arguments.size() - 1;
+  const auto* declared = DeclaredCallback(expression);
+  if (declared == nullptr || count >= declared->parameters.size() ||
+      !AcceptsDeclaredCallbackArity(*declared, count)) {
+    return InvalidType();
+  }
+  // 具名实参可能先于载荷出现。已声明回调的可见签名可先约束载荷类型。
+  const auto callback = CallbackTypeForArity(*declared, count);
+  inference.Constrain(pattern, DescribeType(callback), TypeInference::Evidence::Argument);
+  return ResolveInferenceContext(pattern, inference);
 }
 
 bool TypeChecker::IsReactiveReadPattern(const TypeName& pattern) {
@@ -478,7 +505,7 @@ std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArgumen
     std::span<const Expression* const> expressions,
     std::span<const TypeName> patterns,
     TypeInference& inference,
-    CallbackArity arity) {
+    InferenceCallbacks callbacks) {
   std::vector<std::optional<Type>> result(expressions.size());
   std::vector<Refinements> snapshots(expressions.size());
   for (std::size_t index = 0; index < expressions.size(); ++index) {
@@ -497,7 +524,7 @@ std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArgumen
     refinements_.Apply(effects);
     if (ready) {
       const auto context = ResolveInferenceContext(pattern, inference);
-      result.at(index) = CheckInferenceArgument(expression, pattern, context, inference, arity);
+      result.at(index) = CheckInferenceArgument(expression, pattern, context, inference, callbacks);
     } else {
       // 延迟的是静态类型求解，不是源码中的效果；后续实参不能沿用已失效的收窄。
       InvalidateAssignments(expression);
@@ -518,7 +545,7 @@ std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArgumen
       }
       auto current = std::move(refinements_);
       refinements_ = std::move(snapshots.at(index));
-      result.at(index) = CheckInferenceArgument(expression, pattern, context, inference, arity);
+      result.at(index) = CheckInferenceArgument(expression, pattern, context, inference, callbacks);
       refinements_ = std::move(current);
       progress = true;
     }
@@ -531,7 +558,7 @@ std::optional<TypeChecker::InferredCall> TypeChecker::InferInvocation(
     const Expression& expression,
     const Type* expected,
     std::span<const TypeName> explicit_arguments,
-    CallbackArity arity) {
+    InferenceCallbacks callbacks) {
   auto created = CreateInference(source, expression.location, expected, explicit_arguments);
   if (!created) {
     return std::nullopt;
@@ -558,7 +585,7 @@ std::optional<TypeChecker::InferredCall> TypeChecker::InferInvocation(
       ++positional;
     }
   }
-  result.arguments = CheckInferenceArguments(arguments, patterns, inference, arity);
+  result.arguments = CheckInferenceArguments(arguments, patterns, inference, callbacks);
   const auto remaining =
       std::ranges::count_if(result.arguments, [](const auto& type) { return !type; });
   const auto solution = inference.Solve();
@@ -607,8 +634,15 @@ TypeChecker::Type TypeChecker::InferConstruction(const Expression& expression,
 
 const TypeChecker::InferenceSignature* TypeChecker::GenericSignature(const Expression& callee) {
   if (callee.kind == Expression::Kind::Member) {
-    const auto* method = InferenceMethod(callee);
-    return method == nullptr ? nullptr : &FunctionInferenceSignature(*method->declaration);
+    const auto source = InferenceMethod(callee);
+    // 上下文探测只读声明。需根据实参消歧的调用由静态调用检查完成绑定。
+    const auto* method =
+        source.overloads.empty()
+            ? source.declaration
+            : SelectOverload(source.overloads, callee.type_arguments.size()).declaration;
+    return method == nullptr || method->type_parameters.empty()
+               ? nullptr
+               : &FunctionInferenceSignature(*method);
   }
   if (callee.kind != Expression::Kind::Name || LookupLocal(callee.text) != nullptr) {
     return nullptr;

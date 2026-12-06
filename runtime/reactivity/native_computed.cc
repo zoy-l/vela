@@ -1091,6 +1091,26 @@ ExecutionStatus InvokeComputedRead(NativeExecution& execution, HeapObject& cell,
   return status;
 }
 
+ExecutionStatus ObserveComputedList(NativeExecution& execution,
+                                    const HeapObject& cell,
+                                    ComputedState state,
+                                    Value value) {
+  const auto* observer = ComputationObserver(cell);
+  const auto* binding = observer == nullptr ? nullptr : observer->binding;
+  if (!state.HasFlag(ComputedState::Flag::ListWatch) &&
+      (value.IsNull() || binding == nullptr || !binding->list_commit)) {
+    return ExecutionStatus::Returned;
+  }
+  auto& isolate = execution.isolate();
+  const NativeRootScope retained(isolate.heap(), std::span(&value, 1));
+  auto* list = value.AsObjectOrNull();
+  if (list == nullptr) {
+    return ExecutionStatus::TypeError;
+  }
+  const auto observed = ReactiveList::Observe(isolate, *list);
+  return observed ? ExecutionStatus::Returned : observed.error();
+}
+
 ExecutionStatus EvaluateComputed(NativeExecution& execution,
                                  HeapObject& cell,
                                  const HeapObject* pull_consumer) {
@@ -1111,23 +1131,9 @@ ExecutionStatus EvaluateComputed(NativeExecution& execution,
     const ReactiveComputationScope collecting(context, cell);
     context.RecordComputation();
     const auto invoked = InvokeComputedRead(execution, cell, evaluated_value);
-    if (invoked != ExecutionStatus::Returned) {
-      return invoked;
-    }
-    const auto* observer = ComputationObserver(cell);
-    const auto* binding = observer == nullptr ? nullptr : observer->binding;
-    if (!evaluated_value.IsNull() && binding != nullptr && binding->list_commit) {
-      const NativeRootScope retained(heap, std::span(&evaluated_value, 1));
-      auto* list = evaluated_value.AsObjectOrNull();
-      if (list == nullptr) {
-        return ExecutionStatus::TypeError;
-      }
-      const auto observed = ReactiveList::Observe(isolate, *list);
-      if (!observed) {
-        return observed.error();
-      }
-    }
-    return ExecutionStatus::Returned;
+    return invoked == ExecutionStatus::Returned
+               ? ObserveComputedList(execution, cell, old_state, evaluated_value)
+               : invoked;
   }();
   if (IsUncacheableReactiveFailure(status)) {
     ClearComputedCache(heap, cell);

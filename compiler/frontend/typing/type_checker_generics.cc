@@ -432,10 +432,11 @@ void TypeChecker::CheckDefinitions(Program& program) {
         (origin != program.origins.end() && !origin->second.arguments.empty())) {
       continue;
     }
+    const auto& descriptor = info->second;
     for (const auto& method : owner.method_templates) {
       ValidateTypeParameters(method.type_parameters);
       specializer_->SetExpansionOwner(owner.name);
-      CheckTemplateFunction(method, &info->second);
+      CheckTemplateFunction(method, &descriptor);
     }
   }
   for (const auto& interface : program.interfaces) {

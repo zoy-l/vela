@@ -81,7 +81,8 @@ Reactive.list 内容观察、监听、脚本作用域、宿主交付和 JIT/AOT/
 
 `signal`、`computed` 作为声明位置的上下文关键字。二者替代局部声明的 `let`/`const`，
 作为实例成员修饰符时替代对应存储标记，不能相互组合。模块级响应式声明遵循普通模块绑定的作用域和导出规则。
-公开观察入口为 `Reactive.watch`，订阅句柄为 `WatchSubscription`。watcher 指内部观察节点。
+公开观察入口为 `Reactive.watch`，两种签名都返回 `WatchSubscription`。
+watcher 指内部观察节点。
 本方案不同时提供 `[Reactive]`、`Reactive(initial)` 或 `Signal<T>` 隐式解包等声明路径。
 
 声明对外仍具有 `T` 类型，不生成用户可见的 `.value`，也不引入 `Signal<T> -> T` 的隐式转换。
@@ -651,10 +652,12 @@ computed 缓存求值失败，输入变化后可以重试；读取会传播原�
 ```vela
 Reactive.update(work: () => void): void
 Reactive.watch<T>(read: Reactive.read<T>, onChanged: (T, T) => void): WatchSubscription
+Reactive.watch<T>(read: Reactive.read<Reactive.list<T>>, onChanged: (ListBatch<T>) => void): WatchSubscription
 WatchSubscription.dispose(): void
 ```
 
-watch 接收只读句柄，注册时同步读取并建立基准。首次成功不调用 onChanged，首次失败抛给注册者。
+双参数回调选择值观察签名。它接收只读句柄，注册时同步读取并建立基准。首次成功不调用 onChanged，
+首次失败抛给注册者。对列表读取结果，它观察引用替换。
 普通值表达式在句柄形参处延迟到读取时求值。已有句柄沿用其身份和载荷协变规则。
 [脚本读取规则](zh-CN/reactivity.md#只读响应式输入)
 后续失效只排队，在检查点按以下阶段处理：
@@ -680,6 +683,47 @@ dispose 幂等，解除依赖并取消尚未执行的通知；不能撤销已经
 
 宿主的文字、进度值和列表绑定可以直接拥有读订阅；持久化、音效等变化后动作使用 watch。
 本设计不规定 UI 的 build API。只要宿主以收集作用域求值，里面的响应式写入都受第 3 节约束。
+
+### 7.4 列表批次
+
+`Reactive.watch` 的单参数回调签名接收 `ListBatch<T>`，订阅读句柄返回的列表身份和内容版本。
+元素类型由 `read` 推导。零参数回调报签名不匹配。将 `Reactive.watch` 保存为函数值时，声明具体的函数类型。
+注册时同步执行只读求值，读取失败抛给注册者。初次挂载在调度检查点准备当前完整序列，
+通过 `isInitial == true` 的单条 `replaceAll` 操作交付。注册到首次检查点之间的写入包含在该初始序列中。
+
+```vela
+signal rows = [1, 2];
+const subscription = Reactive.watch(rows, batch => {
+  for (let index = 0; index < batch.operationCount; index++) {
+    const operation = batch.operation(index);
+    for (let item = 0; item < operation.length; item++) {
+      print(operation.get(item));
+    }
+  }
+});
+```
+
+`ListBatch<T>` 提供只读属性 `batch`、`startVersion`、`endVersion`、`startLength`、`endLength`、
+`isInitial`、`operationCount`，以及 `operation(index): ListOperation<T>`。
+`ListOperation<T>` 提供只读属性 `kind`、`index`、`removed`、`length`，以及 `get(index): T`。
+`ListOperationKind` 的值为 `splice` 和 `replaceAll`。操作索引与载荷索引越界沿用数组的错误契约。
+
+列表内容更新按第 6 节的封口批次顺序交付，一次检查点可以交付多个批次。
+批次先在只读准备阶段转为托管对象并保根，再确认日志游标。
+同波所有观察者的批次准备完成后才执行用户回调，回调内的 update 进入下一波。
+准备分配失败保留已准备的批次和未确认日志，后续显式 pump 恢复交付。
+读取失败保留已订阅列表的日志进度，读函数恢复成功后继续消费。
+回调开始即消费对应批次，回调抛错沿用未处理错误通道，后续批次继续交付。
+
+批次和操作可由脚本长期保存，其历史载荷在日志确认后继续由托管引用保活。
+公开访问器只暴露单项读取，struct 仍返回独立值副本，引用元素保留引用语义。
+局部增量准备只创建批次和操作包装，复用已保留的历史插入载荷。
+初次挂载与整表覆盖的载荷成本遵循第 6 节的快照规则。
+
+读句柄换绑到另一列表时，释放旧列表游标，在检查点对新列表建立初始全量批次。
+保持同一列表身份的 replaceAll 交付普通变化批次。
+`dispose()`、脚本作用域关闭和所属运行结束均取消尚未开始的批次回调，并释放日志引用。
+已无外部引用的订阅与列表引用环由 GC 回收。
 
 ## 8. 生命周期、错误和宿主边界
 

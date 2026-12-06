@@ -634,9 +634,8 @@ TypeChecker::Type TypeChecker::CheckNamedCall(const Expression& expression, cons
   if (class_info != classes_.end()) {
     return CheckClassConstruction(class_info->second, expression);
   }
-  const auto function = functions_.find(callee.text);
-  if (function != functions_.end()) {
-    return CheckFunctionCall(function->second, expression);
+  if (const auto* function = FindFunction(callee.text)) {
+    return CheckFunctionCall(*function, expression);
   }
 
   AddDiagnostic(expression.location, "expression is not callable");
@@ -735,9 +734,7 @@ TypeChecker::Type TypeChecker::CheckMethodReceiver(const Expression& expression,
 TypeChecker::Type TypeChecker::CheckStaticCall(const Expression& expression,
                                                const ClassInfo& owner,
                                                const Type* expected) {
-  if (const auto method =
-          CheckDeclaredMethod(owner.method_templates, owner.methods, *expression.callee,
-                              &expression, expected, MethodAccess::Static)) {
+  if (const auto method = CheckStaticMethod(owner, *expression.callee, &expression, expected)) {
     return *method;
   }
   return CheckIndirectCall(expression, CheckExpression(*expression.callee, nullptr));
@@ -870,8 +867,8 @@ TypeChecker::Type TypeChecker::CheckFunctionCall(
 }
 
 TypeChecker::Type TypeChecker::LookupName(const Expression& expression, const Type* expected) {
-  const auto* local = LookupLocal(expression.text);
-  if (local != nullptr) {
+  const auto binding = LookupValueBinding(expression.text);
+  if (const auto* local = binding.local) {
     CaptureLocal(expression, *local);
     const auto* refined = refinements_.Find(local->id);
     const auto type = refined == nullptr ? local->type : *refined;
@@ -881,7 +878,7 @@ TypeChecker::Type TypeChecker::LookupName(const Expression& expression, const Ty
     }
     return type;
   }
-  if (globals_.contains(expression.text)) {
+  if (binding.global != nullptr) {
     return ResolveGlobal(expression.text);
   }
   if (specializer_->FunctionTemplate(expression.text) != nullptr ||
@@ -889,8 +886,8 @@ TypeChecker::Type TypeChecker::LookupName(const Expression& expression, const Ty
       specializer_->AliasTemplate(expression.text) != nullptr) {
     return InstantiateGeneric(expression, nullptr, expected);
   }
-  if (const auto function = functions_.find(expression.text); function != functions_.end()) {
-    return FunctionValueType(function->second, expected);
+  if (const auto* function = FindFunction(expression.text)) {
+    return FunctionValueType(*function, expected);
   }
   auto name = std::string_view(expression.text);
   if (const auto alias_type = ResolveConstructibleAlias(name, expression.location)) {
@@ -927,6 +924,19 @@ const TypeChecker::LocalBinding* TypeChecker::LookupLocal(std::string_view name)
     }
   }
   return nullptr;
+}
+
+TypeChecker::ValueBinding TypeChecker::LookupValueBinding(std::string_view name) const {
+  if (const auto* local = LookupLocal(name)) {
+    return {.local = local};
+  }
+  const auto global = globals_.find(name);
+  return {.global = global == globals_.end() ? nullptr : &global->second};
+}
+
+const TypeChecker::FunctionInfo* TypeChecker::FindFunction(std::string_view name) const {
+  const auto found = functions_.find(name);
+  return found == functions_.end() ? nullptr : &found->second;
 }
 
 void TypeChecker::BeginScope() {
@@ -1542,7 +1552,8 @@ TypeChecker::Type TypeChecker::CheckBinaryTypes(const Expression& expression,
   if (right.kind == Type::Kind::Never) {
     return right;
   }
-  if (expression.operation == TokenKind::EqualEqual || expression.operation == TokenKind::BangEqual) {
+  if (expression.operation == TokenKind::EqualEqual ||
+      expression.operation == TokenKind::BangEqual) {
     return CheckEqualityTypes(expression, left, right);
   }
   if (left.kind == Type::Kind::Parameter || right.kind == Type::Kind::Parameter) {
@@ -1692,12 +1703,13 @@ std::optional<TypeChecker::LocalBinding> TypeChecker::CheckAssignedBinding(
   if (target.kind != Expression::Kind::Name) {
     return std::nullopt;
   }
-  const auto* local = LookupLocal(target.text);
+  const auto binding = LookupValueBinding(target.text);
+  const auto* local = binding.local;
   if (local == nullptr) {
-    const auto global = globals_.find(target.text);
-    if (global == globals_.end()) {
+    const auto* global = binding.global;
+    if (global == nullptr) {
       AddDiagnostic(target.location, "cannot assign to an immutable global binding");
-    } else if (global->second.declaration->binding == BindingKind::Constant) {
+    } else if (global->declaration->binding == BindingKind::Constant) {
       AddDiagnostic(target.location, "cannot assign to const binding '" + target.text + "'");
     }
     return std::nullopt;
@@ -1804,8 +1816,7 @@ void TypeChecker::CheckMemberAssignment(const Expression& member, MemberWrite mo
     }
     const auto source_id = owner.declaration->location.source_id;
     read_only = read_only || owner.methods.contains(found->second.member) ||
-                (source_id < sources_.size() &&
-                 sources_[source_id].path.starts_with(kStandardSourcePrefix));
+                (source_id < sources_.size() && IsStandardSourcePath(sources_[source_id].path));
   } else {
     const auto private_owner = IsPrivateName(member.text) ? facts_.private_members.find(&member)
                                                           : facts_.private_members.end();

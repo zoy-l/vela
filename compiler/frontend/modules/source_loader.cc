@@ -78,7 +78,7 @@ Diagnostics RegisterOverlays(std::span<const SourceInput> inputs,
   for (const auto& input : inputs) {
     std::string message;
     auto kind = DiagnosticKind::Source;
-    if (input.path.starts_with(kStandardSourcePrefix) || input.path.starts_with(kSdkSourcePrefix)) {
+    if (IsStandardSourcePath(input.path) || input.path.starts_with(kSdkSourcePrefix)) {
       message = "embedded sources cannot be overridden";
     } else if (const auto path = normalize(Utf8Path(input.path)); !path) {
       message = path.error();
@@ -119,18 +119,19 @@ std::expected<std::string, std::string> ReadSourceText(const std::filesystem::pa
   return source;
 }
 
-std::expected<std::filesystem::path, std::string> DiskImportPath(
-    const std::filesystem::path& importer,
-    std::string_view imported,
-    const ModulePaths& imports) {
-  if (const auto found = imports.find(imported); found != imports.end()) {
-    return Utf8Path(found->second);
+ModulePaths::const_iterator FindImportPrefix(std::string_view imported,
+                                             const ModulePaths& imports) {
+  for (auto end = imported.size(); end != 0;) {
+    const auto slash = imported.rfind('/', end - 1);
+    if (slash == std::string_view::npos) {
+      break;
+    }
+    if (const auto found = imports.find(imported.substr(0, slash + 1)); found != imports.end()) {
+      return found;
+    }
+    end = slash;
   }
-  const auto path = Utf8Path(imported);
-  if (imported.contains(':') && !path.is_absolute()) {
-    return std::unexpected("unsupported module import scheme");
-  }
-  return ResolveImportPath(importer, path);
+  return imports.end();
 }
 
 std::expected<ResolvedPath, std::string> ResolveFilePath(const std::filesystem::path& path,
@@ -399,7 +400,7 @@ std::vector<std::uint32_t> SourceLoader::LoadImports(std::size_t index,
         dependencies.push_back(*dependency);
       }
     } else {
-      const auto imported_path = DiskImportPath(importer, imported.path, cache_->imports);
+      const auto imported_path = ResolveImportPath(importer, imported.path, cache_->imports);
       if (!imported_path) {
         Error(location, path, imported_path.error());
         break;
@@ -485,7 +486,7 @@ ModuleGraph SourceLoader::Run(std::span<const std::string> roots) {
 
 ModuleGraph SourceLoader::FinishGraph() {
   for (const auto& selection : reflection_) {
-    if (selection.module.starts_with(kStandardSourcePrefix)) {
+    if (IsStandardSourcePath(selection.module)) {
       graph_.standard_reflection.push_back(selection);
       continue;
     }
@@ -612,7 +613,7 @@ void BindReflectionSources(Program& program) {
 }  // namespace
 
 bool IsFileModule(std::string_view module) {
-  return !module.starts_with(kSdkSourcePrefix) && !module.starts_with(kStandardSourcePrefix);
+  return !module.starts_with(kSdkSourcePrefix) && !IsStandardSourcePath(module);
 }
 
 CapturedSources CaptureSourceFiles(std::span<const std::string> roots,
@@ -660,16 +661,30 @@ ParseResult BindModuleGraph(ModuleGraph graph,
   return result;
 }
 
-std::filesystem::path ResolveImportPath(const std::filesystem::path& importer,
-                                        std::filesystem::path imported,
-                                        const ModulePaths& imports) {
-  if (const auto found = imports.find(PathText(imported)); found != imports.end()) {
+std::expected<std::filesystem::path, std::string> ResolveImportPath(
+    const std::filesystem::path& importer,
+    std::string_view imported,
+    const ModulePaths& imports) {
+  if (const auto found = imports.find(imported);
+      found != imports.end() && !imported.ends_with('/')) {
     return Utf8Path(found->second);
   }
-  if (!imported.has_extension()) {
-    imported.replace_extension(".vela");
+  const auto prefix = FindImportPrefix(imported, imports);
+  const bool mapped = prefix != imports.end();
+  auto path = Utf8Path(mapped ? imported.substr(prefix->first.size()) : imported);
+  if (mapped) {
+    path = path.lexically_normal();
+    if (!path.has_filename() || path.has_root_path() || *path.begin() == ".." || path == ".") {
+      return std::unexpected("directory import must name a file within the mapped directory");
+    }
+  } else if (imported.contains(':') && !path.is_absolute()) {
+    return std::unexpected("unsupported module import scheme");
   }
-  return (importer.parent_path() / imported).lexically_normal();
+  if (!path.has_extension()) {
+    path.replace_extension(".vela");
+  }
+  const auto directory = mapped ? Utf8Path(prefix->second) : importer.parent_path();
+  return (directory / path).lexically_normal();
 }
 
 ParseResult LoadProgram(std::string_view path,

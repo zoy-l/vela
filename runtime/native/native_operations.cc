@@ -114,8 +114,17 @@ std::optional<std::expected<Value, ExecutionStatus>> ExecuteReactiveBuiltin(
   }
   switch (builtin) {
     case Builtin::ReactiveWatch:
+    case Builtin::ReactiveWatchList: {
+      std::optional<ReactiveListWatchLayouts> layouts;
+      if (builtin == Builtin::ReactiveWatchList) {
+        layouts = ReactiveListWatchLayouts{
+            .batch = static_cast<std::uint32_t>(decoded[3].AsInteger()),
+            .operation = static_cast<std::uint32_t>(decoded[4].AsInteger()),
+        };
+      }
       return CreateReactiveWatch(execution, decoded[0], decoded[1],
-                                 static_cast<std::uint32_t>(decoded[2].AsInteger()));
+                                 static_cast<std::uint32_t>(decoded[2].AsInteger()), layouts);
+    }
     case Builtin::ReactiveDispose:
       DisposeReactiveWatch(execution, *decoded[0].AsObject());
       return Value::Null();

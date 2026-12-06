@@ -1,5 +1,6 @@
 #include "compiler/frontend/typing/type_checker.h"
 
+#include <cstddef>
 #include <expected>
 #include <optional>
 #include <span>
@@ -24,7 +25,7 @@ using MemberKind = ReflectionMemberKind;
 bool IsReflectionNominal(const Program& program,
                          const TypeDescriptor& type,
                          std::string_view module) {
-  const auto standard_module = module.starts_with(kStandardSourcePrefix);
+  const auto standard_module = IsStandardSourcePath(module);
   const auto standard = standard_module && [&] {
     const auto origin = program.origins.find(std::string(type.name));
     return origin != program.origins.end() && origin->second.module_uri == module;
@@ -33,6 +34,24 @@ bool IsReflectionNominal(const Program& program,
          (standard || (!standard_module && (type.kind == TypeDescriptor::Kind::Class ||
                                             type.kind == TypeDescriptor::Kind::Interface ||
                                             type.kind == TypeDescriptor::Kind::Enum)));
+}
+
+std::expected<const Function*, std::string> FindReflectedOverload(
+    std::span<const Function* const> candidates,
+    std::size_t type_argument_count) {
+  const Function* selected = nullptr;
+  for (const auto* candidate : candidates) {
+    if (candidate->type_parameters.size() == type_argument_count) {
+      if (selected != nullptr) {
+        return std::unexpected("reflection selection is ambiguous for this overloaded method");
+      }
+      selected = candidate;
+    }
+  }
+  if (selected == nullptr) {
+    return std::unexpected("no reflected overload accepts this type argument count");
+  }
+  return selected;
 }
 
 }  // namespace
@@ -60,7 +79,7 @@ struct TypeChecker::ReflectionDeclarations final {
 
   void AddMethods(std::span<const Function> declarations) {
     for (const auto& method : declarations) {
-      if (!method.application) {
+      if (!method.application && !method.overload_name) {
         methods.emplace(std::pair(ReflectedMethodKind(method), method.name), &method);
       }
     }
@@ -91,7 +110,11 @@ std::expected<const Function*, std::string> TypeChecker::ReflectionDeclarations:
     case MemberKind::Method: {
       const auto found = methods.find({selection.kind, selection.name});
       if (found != methods.end()) {
-        return found->second;
+        const auto* declaration = found->second;
+        if (selection.type_arguments.size() != declaration->type_parameters.size()) {
+          return std::unexpected("reflection method type argument count does not match");
+        }
+        return declaration;
       }
       break;
     }
@@ -110,10 +133,8 @@ std::optional<ReflectionMemberBinding> TypeChecker::BindReflectionMethod(
       .name = selection.name,
       .type_arguments = {},
   };
-  const auto owner_name = std::string(owner.name);
-  auto arguments =
-      ApplyMethod({.owner = owner_name, .declaration = &declaration}, selection.type_arguments,
-                  selection.location, "reflection method type argument count does not match");
+  auto arguments = ApplyMethod({.owner = std::string(owner.name), .declaration = &declaration},
+                               selection.type_arguments, selection.location);
   if (!arguments) {
     return std::nullopt;
   }
@@ -126,21 +147,26 @@ void TypeChecker::BindReflectionMembers(ReflectionBinding& binding,
                                         const ReflectionDeclarations& declarations) {
   const auto& type = binding.type;
   for (const auto& member : members) {
-    if (type.kind == Type::Kind::Enum && member.kind == MemberKind::EnumMember &&
+    const auto kind = member.kind;
+    if (type.kind == Type::Kind::Enum && kind == MemberKind::EnumMember &&
         member.type_arguments.empty() &&
         enum_values_.contains(std::string(type.name) + '.' + member.name)) {
-      binding.members.push_back({.kind = member.kind, .name = member.name, .type_arguments = {}});
+      binding.members.push_back({.kind = kind, .name = member.name, .type_arguments = {}});
       continue;
     }
-    const auto declaration = declarations.Find(member);
+    const bool is_method = kind == MemberKind::Method;
+    const auto overloads = is_method ? StaticOverloads(type.name, member.name) : OverloadSet{};
+    const auto declaration = overloads.empty()
+                                 ? declarations.Find(member)
+                                 : FindReflectedOverload(overloads, member.type_arguments.size());
     if (!declaration) {
       AddDiagnostic(member.location, declaration.error());
-    } else if (member.kind == MemberKind::Method) {
+    } else if (is_method) {
       if (auto method = BindReflectionMethod(type, member, **declaration)) {
         binding.members.push_back(std::move(*method));
       }
     } else {
-      binding.members.push_back({.kind = member.kind, .name = member.name, .type_arguments = {}});
+      binding.members.push_back({.kind = kind, .name = member.name, .type_arguments = {}});
     }
   }
 }

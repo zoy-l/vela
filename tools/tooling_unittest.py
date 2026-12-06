@@ -499,14 +499,18 @@ func main(): int {
                                     ("root", "const root: dynamic")):
             self.assertIn(signature, self.reply(messages, identity)["result"]["contents"]["value"])
         self.assertIn("checked at runtime", self.reply(messages, "type")["result"]["contents"]["value"])
-        self.assertEqual({item["label"] for item in self.reply(messages, "members")["result"]},
-                         {"parse", "safeParse", "stringify"})
+        methods = self.reply(messages, "members")["result"]
+        self.assertEqual({item["label"] for item in methods}, {"parse", "safeParse", "stringify"})
+        parse = [item for item in methods if item["label"] == "parse"]
+        self.assertEqual(len(parse), 1)
+        self.assertIn("(source: string): dynamic", parse[0]["detail"])
+        self.assertIn("<T>(source: string): T", parse[0]["detail"])
         self.assertTrue({"JSON", "dynamic"} <= {
             item["label"] for item in self.reply(messages, "globals")["result"]})
         tokens = self.semantic_tokens(messages)
         line = source.splitlines()[1]
         self.assertIn((1, line.index("dynamic"), 7, "type", 2), tokens)
-        self.assertIn((1, line.index("JSON"), 4, "class", 2), tokens)
+        self.assertIn((1, line.index("JSON"), 4, "variable", 2), tokens)
 
     def test_typed_json_function_values_and_result_properties_keep_concrete_signatures(self) -> None:
         source = ("class User { name: string; }\n"
@@ -530,6 +534,51 @@ func main(): int {
         members = {item['label']: item for item in self.reply(messages, 'members')['result']}
         self.assertEqual(members['value']['kind'], 10)
         self.assertEqual(members['value']['detail'], 'User')
+
+    def test_standard_overloads_share_completion_and_show_the_chosen_signatures(self) -> None:
+        source = ("func main(): void {\n"
+                  "  const integer = Math.min(left: 20, right: 22);\n"
+                  "  const real = Math.min(20.0, 22.0);\n"
+                  "  const minimum: (int, int) => int = Math.min;\n"
+                  "  signal rows = [integer + minimum(22, 20)];\n"
+                  "  const list = Reactive.watch(read: rows, onChanged: batch => print(batch.endLength));\n"
+                  "  const value = Reactive.watch(rows, (next, previous) => print(next.length + previous.length));\n"
+                  "  print(real); list.dispose(); value.dispose(); Reactive.update(() => {});\n"
+                  "}")
+        integer = source.index("min(left:")
+        real = source.index("min(20.0")
+        list_watch = source.index("watch(read:")
+        value_watch = source.index("watch(rows")
+        messages = self.session([self.open(source),
+            self.symbol_query("hover", source, integer, "integer"),
+            self.symbol_query("hover", source, real, "real"),
+            self.symbol_query("hover", source, source.index("min;"), "value"),
+            self.symbol_query("hover", source, source.index("left:"), "label"),
+            self.symbol_query("hover", source, list_watch, "list-watch"),
+            self.symbol_query("hover", source, value_watch, "value-watch"),
+            self.symbol_query("completion", source, integer, "math-members"),
+            self.symbol_query("completion", source, source.index("right: 22") + 2, "math-arguments"),
+            self.symbol_query("completion", source, source.index("update("), "reactive-members")])
+        self.assertEqual(self.diagnostics(messages)[-1]["diagnostics"], [])
+        for key, signature in (("integer", "Math.min(left: int, right: int): int"),
+                               ("real", "Math.min(left: double, right: double): double"),
+                               ("value", "Math.min(left: int, right: int): int"),
+                               ("label", "(parameter) left: int"),
+                               ("list-watch", "(ListBatch<int>) => void"),
+                               ("value-watch", "(Reactive.list<int>, Reactive.list<int>) => void")):
+            self.assertIn(signature, self.reply(messages, key)["result"]["contents"]["value"])
+        for query, label, signatures in (
+            ("math-members", "min", ("(left: int, right: int)", "(left: double, right: double)")),
+            ("reactive-members", "watch", ("(ListBatch<T>) => void", "(T, T) => void")),
+        ):
+            members = self.reply(messages, query)["result"]
+            overload = [item for item in members if item["label"] == label]
+            self.assertEqual(len(overload), 1)
+            for signature in signatures:
+                self.assertEqual(overload[0]["detail"].count(signature), 1)
+        arguments = {item["label"]: item["detail"]
+                     for item in self.reply(messages, "math-arguments")["result"]}
+        self.assertEqual(arguments["right:"], "right: double | right: int")
 
     def test_dynamic_diagnostics_and_formatting_keep_explicit_type_boundaries(self) -> None:
         source = "func main():void{const values:dynamic[]=[1,true,null];const value:int=values[0];}"
@@ -852,10 +901,40 @@ func main(): int {
                 self.assertIn((3, 5, 6, 'type', 1), tokens)
                 line = source.splitlines()[4]
                 self.assertIn((4, line.index('Box<int>'), 3, 'class', 0), tokens)
-                self.assertIn((4, line.index('Math.PI'), 4, 'class', 2), tokens)
+                self.assertIn((4, line.index('Math.PI'), 4, 'variable', 2), tokens)
                 self.assertIn((4, line.index('const Box') + len('const '), 3, 'variable', 5), tokens)
                 self.assertIn((4, line.index('print(Box)') + len('print('), 3, 'variable', 4), tokens)
                 self.assertFalse(any(token[0] == 4 and token[1] == line.index("'Box'") + 1 for token in tokens))
+
+    def test_semantic_tokens_distinguish_reactive_namespace_types_and_local_shadowing(self) -> None:
+        source = ("class Counter {\n"
+                  "  #constructor() {}\n"
+                  "  static read(): int { return 42; }\n"
+                  "}\n"
+                  "func main(): void {\n"
+                  "  signal values: Reactive.list<int> = [1];\n"
+                  "  const read: Reactive.read<int> = values.length;\n"
+                  "  const scope: Reactive.scope<int> = Reactive.scope(() => read);\n"
+                  "  const subscription: WatchSubscription = Reactive.watch(read, (value, old) => print(value + old));\n"
+                  "  subscription.dispose(); scope.dispose();\n"
+                  "  print(Counter.read());\n"
+                  "  { const Reactive = 1; print(Reactive); }\n"
+                  "}")
+        messages = self.session([self.open(source), request("textDocument/semanticTokens/full",
+            {"textDocument": {"uri": self.uri}}, "tokens")])
+        self.assertEqual(self.diagnostics(messages)[-1]["diagnostics"], [])
+        tokens = self.semantic_tokens(messages)
+        lines = source.splitlines()
+        for line, marker in ((5, "Reactive.list"), (6, "Reactive.read"),
+                             (7, "Reactive.scope<"), (7, "Reactive.scope("),
+                             (8, "Reactive.watch")):
+            self.assertIn((line, lines[line].index(marker), len("Reactive"), "variable", 2), tokens)
+        for line, spelling in ((5, "list"), (6, "read")):
+            column = lines[line].index("." + spelling) + 1
+            self.assertIn((line, column, len(spelling), "type", 2), tokens)
+        self.assertIn((8, lines[8].index("WatchSubscription"), len("WatchSubscription"), "class", 2), tokens)
+        self.assertIn((10, lines[10].index("Counter"), len("Counter"), "class", 0), tokens)
+        self.assertIn((11, lines[11].rindex("Reactive"), len("Reactive"), "variable", 4), tokens)
 
     def test_semantic_tokens_distinguish_const_references_from_mutable_bindings(self) -> None:
         (self.directory / 'library.vela').write_text(
@@ -920,7 +999,8 @@ func main(): int {
                 offset = source.index('Item(value:')
                 column = len(source[:offset].encode('utf-8')) if encoding == 'utf-8' else len(source[:offset].encode('utf-16-le')) // 2
                 self.assertIn((0, column, 4, 'class', 0), self.semantic_tokens(messages, 'disk'))
-                self.assertFalse(any(token[1] == column for token in self.semantic_tokens(messages, 'overlay')))
+                self.assertEqual([token for token in self.semantic_tokens(messages, 'overlay')
+                                  if token[:2] == (0, column)], [(0, column, 4, 'function', 0)])
 
     def test_semantic_tokens_color_enum_members_without_reclassifying_instance_fields(self) -> None:
         (self.directory / "palette.vela").write_text(
@@ -1653,12 +1733,16 @@ func main(): int {
                     self.assertTrue(links[0]['tooltip'])
 
     def test_document_links_track_unsaved_import_changes_and_do_not_link_missing_files(self) -> None:
-        target = self.directory / 'library.vela'
-        source = "import 'library'; func main(): void {}"
+        (self.directory / 'vela.json').write_text(
+            json.dumps({'imports': {'ui/': 'components/'}}), encoding='utf-8')
+        components = self.directory / 'components'
+        components.mkdir()
+        target = components / 'library.vela'
+        source = "import 'ui/library'; func main(): void {}"
         query = lambda identity: request('textDocument/documentLink', {'textDocument': {'uri': self.uri}}, identity)
         messages = self.session([self.open(source), query('missing'),
             self.open('export const value = 42;', target.as_uri()), query('overlay'),
-            self.change([{'text': "import 'other'; func main(): void {}"}]), query('changed')])
+            self.change([{'text': "import 'ui/other'; func main(): void {}"}]), query('changed')])
         self.assertEqual(self.reply(messages, 'missing')['result'], [])
         self.assertEqual(self.reply(messages, 'overlay')['result'][0]['target'], target.as_uri())
         self.assertEqual(self.reply(messages, 'changed')['result'], [])

@@ -46,6 +46,9 @@ inline constexpr auto kReactiveListTypeName = BuiltinTypeName(LanguageTypeKind::
 inline constexpr auto kReactiveReadTypeName = BuiltinTypeName(LanguageTypeKind::ReactiveRead);
 inline constexpr std::string_view kReactiveScopeTypeName = "Reactive.scope";
 inline constexpr std::string_view kWatchSubscriptionTypeName = "WatchSubscription";
+inline constexpr std::string_view kListBatchTypeName = "ListBatch";
+inline constexpr std::string_view kListOperationTypeName = "ListOperation";
+inline constexpr std::string_view kListOperationKindTypeName = "ListOperationKind";
 inline constexpr std::string_view kPerformanceTypeName = "performance";
 inline constexpr std::string_view kSleepFunctionName = "sleep";
 

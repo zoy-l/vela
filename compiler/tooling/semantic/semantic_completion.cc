@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -227,23 +228,29 @@ std::vector<Completion> SemanticIndex::MemberCompletions(const Receiver& receive
     return result;
   }
   absl::flat_hash_set<std::string> visible;
+  absl::flat_hash_map<std::string, std::vector<std::size_t>> overloads;
   for (const auto owner : MemberOwners(receiver.type)) {
     const auto members = members_.find(owner);
     if (members == members_.end()) {
       continue;
     }
     for (const auto& [name, symbol_id] : members->second) {
-      if (!name.starts_with(prefix)) {
+      const auto& symbol = symbols_[symbol_id];
+      const auto& label = symbol.completion.label;
+      if (!label.starts_with(prefix)) {
         continue;
       }
-      const auto& symbol = symbols_[symbol_id];
       if (symbol.storage == receiver.storage &&
-          (symbol.visibility == frontend::Visibility::Public || receiver.context_class == owner) &&
-          visible.insert(symbol.completion.label).second) {
-        result.push_back(SpecializedCompletion(owner, symbol, name));
+          (symbol.visibility == frontend::Visibility::Public || receiver.context_class == owner)) {
+        if (symbol.is_overload) {
+          overloads[label].push_back(symbol_id);
+        } else if (visible.insert(label).second) {
+          result.push_back(SpecializedCompletion(owner, symbol, name));
+        }
       }
     }
   }
+  AddOverloadCompletions(result, std::move(overloads));
   if (receiver.storage == frontend::MemberStorage::Static) {
     AddAsyncCompletions(result, receiver.type, frontend::MemberStorage::Static, prefix);
   } else {
@@ -255,6 +262,25 @@ std::vector<Completion> SemanticIndex::MemberCompletions(const Receiver& receive
     }
   }
   return result;
+}
+
+void SemanticIndex::AddOverloadCompletions(
+    std::vector<Completion>& result,
+    absl::flat_hash_map<std::string, std::vector<std::size_t>> candidates_by_name) const {
+  for (auto& entry : candidates_by_name) {
+    auto& candidates = entry.second;
+    std::ranges::sort(candidates);
+    // 模板及其特化按声明位置共享符号，同一候选可由多个绑定名进入成员索引。
+    const auto unique = std::ranges::unique(candidates);
+    candidates.erase(unique.begin(), unique.end());
+    auto completion = symbols_[candidates.front()].completion;
+    for (const auto symbol : std::span(candidates).subspan(1)) {
+      const auto& candidate = symbols_[symbol].completion;
+      completion.detail += " | ";
+      completion.detail += candidate.detail;
+    }
+    result.push_back(std::move(completion));
+  }
 }
 
 void SemanticIndex::AddAsyncCompletions(std::vector<Completion>& result,

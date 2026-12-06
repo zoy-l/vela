@@ -71,7 +71,7 @@ void Parameters(std::ostream& output,
 }
 
 void Signature(std::ostream& output, const frontend::Function& function) {
-  output << function.name << FunctionSignature(function);
+  output << frontend::ReflectedMethodName(function) << FunctionSignature(function);
 }
 
 struct Declaration final {

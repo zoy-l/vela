@@ -47,6 +47,10 @@ for execution and validation.
   mechanisms; they must not introduce independent inference engines. Specialization owns canonical
   concrete declarations, while the semantic model supplies final signatures and call targets to
   backends and editor tooling. Inference variables never reach IR or runtime.
+- Standard static overload candidates retain their public spelling and a stable binding name.
+  The checker selects from argument types and callable signatures before contextual checking of
+  the selected declaration. Specialization, retained declarations, and Typed IR use the
+  selected binding name. Semantic tools present the public name and the selected signature.
 - Prefer O(1), O(log n), or O(n) algorithms and data structures. Use hashing, sorting, indexing, or
   bucketing for growing datasets; avoid unindexed nested scans.
 - New abstractions must serve a concrete responsibility: semantic conversion, ownership transfer,

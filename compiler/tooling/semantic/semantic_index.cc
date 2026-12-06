@@ -29,7 +29,6 @@
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/project/project_config.h"
 #include "compiler/tooling/documentation/documentation.h"
-#include "compiler/tooling/parameter_list.h"
 #include "compiler/tooling/semantic/semantic_syntax.h"
 #include "compiler/tooling/source_text.h"
 
@@ -383,15 +382,39 @@ void SemanticIndex::AddReference(SourceLocation location,
                           Reference{.symbol = found->second, .expression = expression});
 }
 
-SemanticIndex::Key SemanticIndex::TypeReferenceKey(const TypeName& type) const {
+std::optional<SemanticIndex::TypeReference> SemanticIndex::VisitNamedType(const TypeName& type) {
+  const auto name = std::string_view(type.name);
+  const auto found = names_.find(name);
+  const bool builtin =
+      name == frontend::kReactiveReadTypeName || name == frontend::kReactiveListTypeName;
+  const auto separator = name.find('.');
+  if (found == names_.end() && !builtin && separator == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const auto source_id = type.location.source_id;
+  const auto& tokens = sources_[source_id].tokens;
   auto token = TokenAt(type.location);
-  const auto& tokens = sources_[type.location.source_id].tokens;
+  const auto& first = tokens[token];
   // qualified type 的 location 指向导入前缀，定义属于最后一个标识符。
   while (token + 2 < tokens.size() && tokens[token + 1].kind == TokenKind::Dot &&
          tokens[token + 2].kind == TokenKind::Identifier) {
     token += 2;
   }
-  return {type.location.source_id, tokens[token].offset};
+  const Key key{source_id, tokens[token].offset};
+  std::optional<TypeReference> reference;
+  if (found != names_.end()) {
+    references_.try_emplace(key, Reference{.symbol = found->second});
+    reference = TypeReference{.key = key, .symbol = found->second};
+  } else if (builtin) {
+    builtin_types_.insert(key);
+  }
+  if (separator != std::string_view::npos && first.lexeme == name.substr(0, separator)) {
+    const auto owner = names_.find(first.lexeme);
+    if (owner != names_.end() && symbols_[owner->second].role == Symbol::Role::GlobalApi) {
+      references_.try_emplace(Key{source_id, first.offset}, Reference{.symbol = owner->second});
+    }
+  }
+  return reference;
 }
 
 std::optional<SemanticIndex::TypeReference> SemanticIndex::VisitType(const TypeName& type) {
@@ -401,13 +424,9 @@ std::optional<SemanticIndex::TypeReference> SemanticIndex::VisitType(const TypeN
         parameter != type_parameter_symbols_.end()) {
       references_.insert_or_assign(KeyAt(type.location), Reference{.symbol = parameter->second});
     }
-  }
-  if (type.kind == TypeName::Kind::Named || type.kind == TypeName::Kind::Generic) {
-    if (const auto found = names_.find(type.name); found != names_.end()) {
-      const auto key = TypeReferenceKey(type);
-      references_.try_emplace(key, Reference{.symbol = found->second});
-      reference = TypeReference{.key = key, .symbol = found->second};
-    }
+  } else if (type.kind == TypeName::Kind::Named || type.kind == TypeName::Kind::Generic ||
+             type.kind == TypeName::Kind::ReactiveList) {
+    reference = VisitNamedType(type);
   }
   for (const auto& argument : type.arguments) {
     VisitType(argument);
@@ -640,16 +659,17 @@ void SemanticIndex::IndexMemberExpression(const Expression& expression) {
     receiver.type.nullable = false;
   }
   const auto key = KeyAt(expression.location);
-  for (const auto owner : MemberOwners(receiver.type)) {
-    const auto found = members_.find(owner);
-    if (found != members_.end()) {
-      const auto member = found->second.find(expression.text);
-      if (member != found->second.end()) {
-        references_.insert_or_assign(
-            key, Reference{.symbol = member->second, .expression = &expression});
+  auto symbol = FindStaticMemberSymbol(expression);
+  if (!symbol) {
+    for (const auto owner : MemberOwners(receiver.type)) {
+      symbol = FindMemberSymbol({owner, expression.text});
+      if (symbol) {
         break;
       }
     }
+  }
+  if (symbol) {
+    references_.insert_or_assign(key, Reference{.symbol = *symbol, .expression = &expression});
   }
   if (expression.location.source_id == 0) {
     receivers_.insert_or_assign(key, std::move(receiver));
@@ -657,14 +677,21 @@ void SemanticIndex::IndexMemberExpression(const Expression& expression) {
 }
 
 void SemanticIndex::VisitCallArguments(const Expression& expression, const Scope& scope) {
-  const auto callee_key = expression.callee ? KeyAt(expression.callee->location) : Key{};
-  const auto target = expression.callee ? references_.find(callee_key) : references_.end();
+  const auto* callee = expression.callee.get();
+  const auto callee_key = callee != nullptr ? KeyAt(callee->location) : Key{};
+  auto symbol = FindStaticMemberSymbol(expression);
+  if (symbol) {
+    references_.insert_or_assign(callee_key, Reference{.symbol = *symbol, .expression = callee});
+  } else if (callee != nullptr) {
+    if (const auto target = references_.find(callee_key); target != references_.end()) {
+      symbol = target->second.symbol;
+    }
+  }
   if (phase_ != IndexPhase::SourceTypes && expression.kind == Expression::Kind::Call &&
       expression.location.source_id == 0) {
     calls_.insert_or_assign(callee_key, &expression);
   }
-  VisitArguments(expression.arguments, scope,
-                 target != references_.end() ? ParameterSymbols(target->second.symbol) : nullptr);
+  VisitArguments(expression.arguments, scope, symbol ? ParameterSymbols(*symbol) : nullptr);
 }
 
 const SemanticIndex::NamedSymbols* SemanticIndex::ParameterSymbols(std::size_t symbol) const {
@@ -831,7 +858,7 @@ void SemanticIndex::CollectImports() {
   for (const auto& [name, symbol] : names_) {
     const auto& declaration = symbols_[symbol];
     if (declaration.key.first == 0 ||
-        sources_[declaration.key.first].path.starts_with(frontend::kStandardSourcePrefix)) {
+        frontend::IsStandardSourcePath(sources_[declaration.key.first].path)) {
       visible_.push_back(symbol);
     }
     if (declaration.export_kind == frontend::ExportKind::Exported) {
@@ -912,7 +939,7 @@ std::optional<Definition> SemanticIndex::FindDefinition(std::size_t offset,
   const auto& token = *selected;
   if (const auto imported = import_targets_.find(token.offset); imported != import_targets_.end()) {
     const auto& source = sources_[imported->second];
-    if (source.path.starts_with(frontend::kStandardSourcePrefix)) {
+    if (frontend::IsStandardSourcePath(source.path)) {
       return std::nullopt;
     }
     return Definition{.path = source.path, .range = {}};
@@ -922,7 +949,7 @@ std::optional<Definition> SemanticIndex::FindDefinition(std::size_t offset,
     return std::nullopt;
   }
   const auto& symbol = symbols_[found->second.symbol];
-  if (sources_[symbol.key.first].path.starts_with(frontend::kStandardSourcePrefix)) {
+  if (frontend::IsStandardSourcePath(sources_[symbol.key.first].path)) {
     return std::nullopt;
   }
   return LocationFor(symbol.key, symbol.length, encoding);
@@ -945,48 +972,36 @@ Definition SemanticIndex::LocationFor(Key key,
 
 std::optional<Definition> SemanticIndex::DefinitionFor(const frontend::MemberReference& member,
                                                        PositionEncoding encoding) const {
-  const auto members = members_.find(member.owner);
+  const auto symbol = FindMemberSymbol({member.owner, member.member});
+  return symbol ? std::optional(DefinitionFor(*symbol, encoding)) : std::nullopt;
+}
+
+std::optional<std::size_t> SemanticIndex::FindMemberSymbol(
+    std::pair<std::string_view, std::string_view> member) const {
+  const auto& [owner, name] = member;
+  const auto members = members_.find(owner);
   if (members == members_.end()) {
     return std::nullopt;
   }
-  const auto symbol = members->second.find(member.member);
+  const auto symbol = members->second.find(name);
   if (symbol == members->second.end()) {
     return std::nullopt;
   }
-  return DefinitionFor(symbol->second, encoding);
+  return symbol->second;
+}
+
+std::optional<std::size_t> SemanticIndex::FindStaticMemberSymbol(
+    const frontend::Expression& expression) const {
+  const auto& members = FactsFor(expression).static_members;
+  const auto selected = members.find(&expression);
+  return selected == members.end()
+             ? std::nullopt
+             : FindMemberSymbol({selected->second.owner, selected->second.member});
 }
 
 std::string SemanticIndex::DocumentationAt(SourceLocation location) const {
   const auto& source = sources_[location.source_id];
   return DocumentationComment(source.text, source.comments, location);
-}
-
-std::vector<Completion> SemanticIndex::CompleteArguments(
-    const ArgumentCompletionQuery& query) const {
-  std::vector<Completion> result;
-  const auto* const signature = FindCallParameters(query.callee_offset);
-  if (signature == nullptr) {
-    return result;
-  }
-  const auto& parameters = signature->parameters;
-  for (std::size_t index = query.positional_arguments; index < parameters.size(); ++index) {
-    const auto& parameter = parameters.at(index);
-    if (parameter.rest || query.supplied_names.contains(parameter.name) ||
-        !parameter.name.starts_with(query.prefix)) {
-      continue;
-    }
-    auto detail = FormatParameter(
-        parameter.name, DisplayType(parameter.type),
-        {.default_value = signature->optional_parameters.contains(parameter.name) ? "…" : ""});
-    result.push_back({
-        .label = parameter.name + ':',
-        .detail = std::move(detail),
-        .kind = CompletionKind::Field,
-        .insert_text = parameter.name + (query.has_colon ? "" : ": "),
-        .documentation = {},
-    });
-  }
-  return result;
 }
 
 }  // namespace vela::tooling

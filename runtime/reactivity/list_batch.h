@@ -18,17 +18,19 @@ namespace reactive_internal {
 struct ListBatch;
 struct ListConsumer;
 struct ListOperation;
+struct ListStorage;
 }
 
 enum class ReactiveListOperationKind : std::uint8_t { Splice, ReplaceAll };
 
-// 只读载荷借用到订阅确认或销毁；struct 读取仍返回正常的独立值副本。
+// 只读包装借用载荷到订阅确认或销毁；struct 读取仍返回独立值副本。
 class ReactiveListOperationView final {
  public:
   [[nodiscard]] ReactiveListOperationKind kind() const noexcept;
   [[nodiscard]] std::uint32_t index() const noexcept;
   [[nodiscard]] std::uint32_t removed() const noexcept;
   [[nodiscard]] std::uint32_t length() const noexcept;
+  [[nodiscard]] Value payload() const noexcept;
   [[nodiscard]] std::expected<Value, ExecutionStatus> Get(std::uint32_t index) const;
 
  private:
@@ -82,6 +84,9 @@ class ReactiveListSubscription final {
   void Dispose() noexcept;
 
  private:
+  friend class ReactiveGraph;
+  // 托管观察者由自身字段保活源；列表负责追踪历史载荷，宿主根可在挂载前撤去。
+  void ReleaseRoots() noexcept;
   ReactiveListSubscription(Isolate& isolate, reactive_internal::ListConsumer& consumer)
       : isolate_(&isolate), consumer_(&consumer) {}
   Isolate* isolate_;
@@ -106,6 +111,7 @@ class ReactiveListJournal final {
   [[nodiscard]] std::expected<void, ExecutionStatus> PrepareSnapshot(HeapObject& list,
                                                                      std::uint32_t result_length);
   void Seal() noexcept;
+  static void Trace(Heap& heap, const reactive_internal::ListStorage& storage) noexcept;
 
  private:
   [[nodiscard]] std::expected<reactive_internal::ListBatch*, ExecutionStatus> Current(

@@ -12,7 +12,7 @@
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 
-#include "base/builtin.h"
+#include "base/declaration.h"
 
 #include "compiler/frontend/builtins/standard_environment.h"
 #include "compiler/frontend/syntax/ast.h"
@@ -68,6 +68,20 @@ CompletionKind MethodKind(const frontend::Function& method) {
 CompletionKind ClassKind(const frontend::Class& declaration) {
   return declaration.kind == frontend::Class::Kind::Value ? CompletionKind::Struct
                                                           : CompletionKind::Class;
+}
+
+bool IsStandardGlobalApi(const frontend::Class& declaration, std::string_view source_path) {
+  const auto* constructor = declaration.constructor.get();
+  if (!frontend::IsStandardSourcePath(source_path) || constructor == nullptr ||
+      constructor->visibility != Visibility::Private) {
+    return false;
+  }
+  const auto is_static = [](const auto& member) {
+    return member.storage == frontend::MemberStorage::Static;
+  };
+  return std::ranges::all_of(declaration.fields, is_static) &&
+         std::ranges::all_of(declaration.methods, is_static) &&
+         std::ranges::all_of(declaration.method_templates, is_static);
 }
 
 std::string_view ClassPrefix(const frontend::Class& declaration) {
@@ -292,9 +306,8 @@ void SemanticIndex::CollectClassFields(const frontend::Class& declaration,
 }
 
 void SemanticIndex::CollectClass(const frontend::Class& declaration) {
-  const auto kind = frontend::IsStandardTypeNamespace(program_, declaration)
-                        ? CompletionKind::Type
-                        : ClassKind(declaration);
+  const bool type_namespace = frontend::IsStandardTypeNamespace(program_, declaration);
+  const auto kind = type_namespace ? CompletionKind::Type : ClassKind(declaration);
   const auto* checked = model_.FindClassDescriptor(declaration);
   std::optional<std::string> detail;
   const auto class_detail = [&] -> std::string& {
@@ -304,13 +317,18 @@ void SemanticIndex::CollectClass(const frontend::Class& declaration) {
     return *detail;
   };
   const auto class_symbol = DeclareSymbol(declaration, kind, class_detail);
+  auto& symbol = symbols_[class_symbol];
+  if (!type_namespace &&
+      IsStandardGlobalApi(declaration, sources_[declaration.location.source_id].path)) {
+    symbol.role = Symbol::Role::GlobalApi;
+  }
   if (checked != nullptr) {
     const auto origin = program_.origins.find(declaration.name);
     if (!declaration.type_parameters.empty() ||
         (!checked->type.is_abstract &&
          (origin == program_.origins.end() || origin->second.arguments.empty()))) {
       // 初次声明先于类型检查；工厂只创建新符号，此处更新检查后才得到的继承签名。
-      symbols_[class_symbol].completion.detail = std::move(class_detail());
+      symbol.completion.detail = std::move(class_detail());
     }
   }
   CollectClassFields(declaration, checked, class_symbol);
@@ -319,12 +337,8 @@ void SemanticIndex::CollectClass(const frontend::Class& declaration) {
     for (const auto& method : methods) {
       const auto method_symbol = DeclareMember(declaration.name, method, MethodKind(method),
                                                [&] { return MethodDetail(method); });
+      symbols_[method_symbol].is_overload = method.overload_name.has_value();
       BindIntrinsicSignature(method_symbol, declaration, method);
-      if (method.intrinsic == Builtin::JsonTypedParse && !method.type_parameters.empty()) {
-        const auto plain =
-            std::ranges::find(declaration.methods, "parse", &frontend::Function::name);
-        symbols_[method_symbol].completion.detail = Signature(*plain) + " | " + Signature(method);
-      }
       CollectParameters(method_symbol, method);
     }
   }
@@ -353,7 +367,8 @@ void SemanticIndex::CollectInterface(const frontend::Interface& declaration) {
 void SemanticIndex::BindIntrinsicSignature(std::size_t symbol,
                                            const frontend::Class& owner,
                                            const frontend::Function& method) {
-  if (!method.intrinsic || !method.type_parameters.empty()) {
+  if (!method.intrinsic || !method.type_parameters.empty() ||
+      (method.overload_name && method.application)) {
     return;
   }
   if (const auto checked = model_.classes.find(owner.name); checked != model_.classes.end()) {

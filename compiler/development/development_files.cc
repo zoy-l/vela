@@ -53,8 +53,11 @@ void InsertDiskImports(const std::string& path,
                        absl::flat_hash_set<std::string>& paths) {
   const auto module = Utf8Path(path);
   for (const auto& imported : syntax.imports) {
-    if (!imported.path.starts_with(frontend::kSdkSourcePrefix)) {
-      paths.insert(PathText(frontend::ResolveImportPath(module, Utf8Path(imported.path), imports)));
+    if (imported.path.starts_with(frontend::kSdkSourcePrefix)) {
+      continue;
+    }
+    if (const auto resolved = frontend::ResolveImportPath(module, imported.path, imports)) {
+      paths.insert(PathText(*resolved));
     }
   }
 }

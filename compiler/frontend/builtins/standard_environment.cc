@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -45,7 +44,11 @@ constexpr auto kDeclarations = std::to_array<StandardDeclaration>({
         .source = R"(class Reactive {
   #constructor() {}
   static external func update(work: () => void): void;
+  /// Observes changes to the value returned by read.
   static external func watch<T>(read: Reactive.read<T>, onChanged: (T, T) => void): WatchSubscription;
+  /// Delivers the initial list snapshot and subsequent batches of list operations.
+  static external func watch<T>(read: Reactive.read<Reactive.list<T>>,
+                                onChanged: (ListBatch<T>) => void): WatchSubscription = 'watch$list';
   static external func scope<T>(fn: () => T): Reactive.scope<T>;
   static external func onDispose(action: () => void): void;
   static external func untrack<T>(fn: () => T): T;
@@ -54,13 +57,59 @@ constexpr auto kDeclarations = std::to_array<StandardDeclaration>({
     },
     {
         .name = kWatchSubscriptionTypeName,
-        .source = R"(class WatchSubscription {
+        .source = R"(export class WatchSubscription {
   #computation: dynamic = null;
   #callback: dynamic = null;
   #baseline: dynamic = null;
   #scopeEntry: dynamic = null;
+  #listProgram: dynamic = null;
+  #listBatches: dynamic = null;
   #constructor() {}
   dispose(): void;
+}
+)",
+    },
+    {
+        .name = kListOperationKindTypeName,
+        .source = "export enum ListOperationKind { splice, replaceAll }",
+    },
+    {
+        .name = kListOperationTypeName,
+        .source = R"(export class ListOperation<T> {
+  #replaceAll: bool = false;
+  #index: int = 0;
+  #removed: int = 0;
+  #values: T[] = [];
+  #constructor() {}
+  get kind(): ListOperationKind {
+    return this.#replaceAll ? ListOperationKind.replaceAll : ListOperationKind.splice;
+  }
+  get index(): int { return this.#index; }
+  get removed(): int { return this.#removed; }
+  get length(): int { return this.#values.length; }
+  get(index: int): T { return this.#values[index]; }
+}
+)",
+    },
+    {
+        .name = kListBatchTypeName,
+        .source = R"(export class ListBatch<T> {
+  #batch: int = 0;
+  #startVersion: int = 0;
+  #endVersion: int = 0;
+  #startLength: int = 0;
+  #endLength: int = 0;
+  #initial: bool = false;
+  #operations: ListOperation<T>[] = [];
+  #constructor() {}
+  get batch(): int { return this.#batch; }
+  get startVersion(): int { return this.#startVersion; }
+  get endVersion(): int { return this.#endVersion; }
+  get startLength(): int { return this.#startLength; }
+  get endLength(): int { return this.#endLength; }
+  get isInitial(): bool { return this.#initial; }
+  get operationCount(): int { return this.#operations.length; }
+  operation(index: int): ListOperation<T> { return this.#operations[index]; }
 }
 )",
     },
@@ -130,15 +179,23 @@ class Math {
   static external func trunc(value: double): double = 'Math.trunc';
   /// Returns the absolute value of value as double.
   static external func abs(value: double): double = 'Math.abs';
+  /// Returns the absolute value as int. The minimum int throws IntegerOverflow.
+  static external func abs(value: int): int = 'Math.abs$int';
   /// Returns left raised to the power right as double.
   static external func pow(left: double, right: double): double = 'Math.pow';
   /// Returns the smaller double. If exactly one argument is NaN, returns the other argument.
   static external func min(left: double, right: double): double = 'Math.min';
+  /// Returns the smaller int.
+  static external func min(left: int, right: int): int = 'Math.min$int';
   /// Returns the larger double. If exactly one argument is NaN, returns the other argument.
   static external func max(left: double, right: double): double = 'Math.max';
+  /// Returns the larger int.
+  static external func max(left: int, right: int): int = 'Math.max$int';
   /// Restricts value to the closed interval [lower, upper] and returns double.
   /// Bounds must not be NaN and must satisfy lower <= upper; otherwise throws Error.
   static external func clamp(value: double, lower: double, upper: double): double = 'Math.clamp';
+  /// Restricts value to the closed integer interval. Unordered bounds throw Error.
+  static external func clamp(value: int, lower: int, upper: int): int = 'Math.clamp$int';
   /// Returns whether value is a finite double. NaN and positive or negative Infinity return false.
   static external func isFinite(value: double): bool = 'Math.isFinite';
   /// Returns whether value is NaN. Use this predicate instead of equality to detect NaN.
@@ -157,7 +214,7 @@ class JSON {
   /// Parses one complete JSON value. Invalid input throws JsonDecodeError with a byte offset.
   static external func parse(source: string): dynamic;
   /// Decodes the complete input through the target type's public constructor contract.
-  static external func parse<T>(source: string): T;
+  static external func parse<T>(source: string): T = 'parse$typed';
   /// Returns an immutable success or input-error result. User exceptions still propagate.
   static external func safeParse<T>(source: string): JSONParseResult<T>;
   /// Encodes compact JSON; objects use public toJson(). Cycles throw JsonEncodeError.
@@ -401,39 +458,57 @@ class TimeoutException {
     },
 });
 
-std::optional<Builtin> Intrinsic(std::string_view owner, const Function& declaration) {
-  if (owner == kJsonTypeName && declaration.name == "parse" &&
-      !declaration.type_parameters.empty()) {
-    return Builtin::JsonTypedParse;
-  }
-  static const absl::flat_hash_map<std::pair<std::string_view, std::string_view>, Builtin>
+struct IntrinsicBinding final {
+  Builtin builtin;
+  bool requires_explicit_type_arguments = false;
+};
+
+void BindIntrinsic(std::string_view owner, Function& method) {
+  static const absl::flat_hash_map<std::pair<std::string_view, std::string_view>, IntrinsicBinding>
       kIntrinsics = {
-          {{kReactiveTypeName, "update"}, Builtin::ReactiveUpdate},
-          {{kReactiveTypeName, "watch"}, Builtin::ReactiveWatch},
-          {{kReactiveTypeName, "scope"}, Builtin::ReactiveScope},
-          {{kReactiveTypeName, "onDispose"}, Builtin::ReactiveOnDispose},
-          {{kReactiveTypeName, "untrack"}, Builtin::ReactiveUntrack},
-          {{kWatchSubscriptionTypeName, "dispose"}, Builtin::ReactiveDispose},
-          {{kReactiveScopeTypeName, "value"}, Builtin::ReactiveScopeValue},
-          {{kReactiveScopeTypeName, "onDispose"}, Builtin::ReactiveScopeOnDispose},
-          {{kReactiveScopeTypeName, "dispose"}, Builtin::ReactiveScopeDispose},
-          {{kJsonTypeName, "parse"}, Builtin::JsonParse},
-          {{kJsonTypeName, "safeParse"}, Builtin::JsonSafeParse},
-          {{kJsonTypeName, "stringify"}, Builtin::JsonStringify},
-          {{kRegExpTypeName, "escape"}, Builtin::RegExpEscape},
-          {{kByteArrayTypeName, "from"}, Builtin::ByteArrayFrom},
-          {{kByteDataTypeName, "view"}, Builtin::ByteDataView},
-          {{kIntTypeName, "parse"}, Builtin::IntParse},
-          {{kIntTypeName, "tryParse"}, Builtin::IntTryParse},
-          {{kDoubleTypeName, "parse"}, Builtin::DoubleParse},
-          {{kDoubleTypeName, "tryParse"}, Builtin::DoubleTryParse},
-          {{kDateTypeName, "parse"}, Builtin::DateParse},
-          {{kDateTypeName, "toISOString"}, Builtin::DateToISOString},
-          {{kDateTypeName, "fromUTC"}, Builtin::DateFromUTC},
-          {{kDateTypeName, "toUTC"}, Builtin::DateToUTC},
+          {{kReactiveTypeName, "update"}, {.builtin = Builtin::ReactiveUpdate}},
+          {{kReactiveTypeName, "watch"}, {.builtin = Builtin::ReactiveWatch}},
+          {{kReactiveTypeName, "watch$list"}, {.builtin = Builtin::ReactiveWatchList}},
+          {{kReactiveTypeName, "scope"}, {.builtin = Builtin::ReactiveScope}},
+          {{kReactiveTypeName, "onDispose"}, {.builtin = Builtin::ReactiveOnDispose}},
+          {{kReactiveTypeName, "untrack"}, {.builtin = Builtin::ReactiveUntrack}},
+          {{kWatchSubscriptionTypeName, "dispose"}, {.builtin = Builtin::ReactiveDispose}},
+          {{kReactiveScopeTypeName, "value"}, {.builtin = Builtin::ReactiveScopeValue}},
+          {{kReactiveScopeTypeName, "onDispose"}, {.builtin = Builtin::ReactiveScopeOnDispose}},
+          {{kReactiveScopeTypeName, "dispose"}, {.builtin = Builtin::ReactiveScopeDispose}},
+          {{kJsonTypeName, "parse"}, {.builtin = Builtin::JsonParse}},
+          {
+              {kJsonTypeName, "parse$typed"},
+              {
+                  .builtin = Builtin::JsonTypedParse,
+                  .requires_explicit_type_arguments = true,
+              },
+          },
+          {
+              {kJsonTypeName, "safeParse"},
+              {
+                  .builtin = Builtin::JsonSafeParse,
+                  .requires_explicit_type_arguments = true,
+              },
+          },
+          {{kJsonTypeName, "stringify"}, {.builtin = Builtin::JsonStringify}},
+          {{kRegExpTypeName, "escape"}, {.builtin = Builtin::RegExpEscape}},
+          {{kByteArrayTypeName, "from"}, {.builtin = Builtin::ByteArrayFrom}},
+          {{kByteDataTypeName, "view"}, {.builtin = Builtin::ByteDataView}},
+          {{kIntTypeName, "parse"}, {.builtin = Builtin::IntParse}},
+          {{kIntTypeName, "tryParse"}, {.builtin = Builtin::IntTryParse}},
+          {{kDoubleTypeName, "parse"}, {.builtin = Builtin::DoubleParse}},
+          {{kDoubleTypeName, "tryParse"}, {.builtin = Builtin::DoubleTryParse}},
+          {{kDateTypeName, "parse"}, {.builtin = Builtin::DateParse}},
+          {{kDateTypeName, "toISOString"}, {.builtin = Builtin::DateToISOString}},
+          {{kDateTypeName, "fromUTC"}, {.builtin = Builtin::DateFromUTC}},
+          {{kDateTypeName, "toUTC"}, {.builtin = Builtin::DateToUTC}},
   };
-  const auto found = kIntrinsics.find({owner, declaration.name});
-  return found == kIntrinsics.end() ? std::nullopt : std::optional(found->second);
+  const auto& key = method.native_symbol.empty() ? method.name : method.native_symbol;
+  if (const auto found = kIntrinsics.find({owner, key}); found != kIntrinsics.end()) {
+    method.intrinsic = found->second.builtin;
+    method.requires_explicit_type_arguments = found->second.requires_explicit_type_arguments;
+  }
 }
 
 void BindStandardClass(Class& declaration) {
@@ -444,9 +519,22 @@ void BindStandardClass(Class& declaration) {
       }
     }
   }
+  absl::flat_hash_map<std::string, std::size_t> static_bindings;
+  for (const auto& method : declaration.methods) {
+    if (method.storage == MemberStorage::Static && !method.native_symbol.empty()) {
+      ++static_bindings[method.name];
+    }
+  }
   for (auto& method : declaration.methods) {
     if (!method.intrinsic) {
-      method.intrinsic = Intrinsic(declaration.name, method);
+      BindIntrinsic(declaration.name, method);
+    }
+    if (const auto count = static_bindings.find(method.name);
+        method.storage == MemberStorage::Static && !method.native_symbol.empty() &&
+        count != static_bindings.end() && count->second > 1) {
+      // 绑定名随声明固定，源码排列和本次编译中的地址不参与身份。
+      method.overload_name = method.name;
+      method.name = '$' + method.native_symbol;
     }
     if (method.intrinsic) {
       method.native_symbol.clear();
@@ -528,8 +616,7 @@ bool IsStandardTypeNamespace(const Program& program, const Class& declaration) {
     return false;
   }
   const std::string_view path = program.sources[declaration.location.source_id].path;
-  return path.starts_with(kStandardSourcePrefix) &&
-         path.substr(kStandardSourcePrefix.size()) == name;
+  return IsStandardSourcePath(path) && path.substr(kStandardSourcePrefix.size()) == name;
 }
 
 Diagnostics AddStandardEnvironment(Program& program) {
@@ -554,6 +641,13 @@ Diagnostics AddStandardEnvironment(Program& program) {
   if (used.contains(kReactiveTypeName)) {
     used.insert(std::string(kWatchSubscriptionTypeName));
     used.insert(std::string(kReactiveScopeTypeName));
+    used.insert(std::string(kListBatchTypeName));
+  }
+  if (used.contains(kListBatchTypeName)) {
+    used.insert(std::string(kListOperationTypeName));
+  }
+  if (used.contains(kListOperationTypeName)) {
+    used.insert(std::string(kListOperationKindTypeName));
   }
   if (used.contains(kJsonTypeName) || used.contains(kJsonParseResultTypeName)) {
     used.insert(std::string(kJsonParseResultTypeName));

@@ -125,6 +125,38 @@ const 绑定限制引用重赋，列表内容仍通过 update 修改。
 复合操作在目标写入前准备 Snapshot，正常和异常封口均不额外分配。
 未观察列表维护版本而不累计历史载荷。[普通数组契约](arrays.md)
 
+### 订阅列表操作
+
+`Reactive.watch(rows, batch => …)` 订阅列表操作。读句柄类型为 `Reactive.read<Reactive.list<T>>`，
+回调接收 `ListBatch<T>`，元素类型由输入推导。已有读句柄可以直接传入。
+`Reactive.watch(rows, (current, previous) => …)` 观察同一个输入的引用换绑。零参数回调报签名不匹配。
+
+```vela
+signal rows = [1, 2];
+const subscription = Reactive.watch(rows, batch => {
+  for (let index = 0; index < batch.operationCount; index++) {
+    const operation = batch.operation(index);
+    print('${operation.kind} at ${operation.index}, removed ${operation.removed}');
+    for (let item = 0; item < operation.length; item++) {
+      print(operation.get(item));
+    }
+  }
+});
+```
+
+注册时同步读取，初次挂载在调度检查点交付 `isInitial` 为 true 的完整序列。
+初始批次含一条 `ListOperationKind.replaceAll` 操作。后续每个封口批次按顺序交付，
+`ListOperationKind.splice` 操作从 `index` 删除 `removed` 项，再插入 `get(0)` 到 `get(length - 1)` 的值。
+`replaceAll` 操作的载荷给出完整新序列。
+
+批次提供 `batch`、`startVersion`、`endVersion`、`startLength`、`endLength` 和 `operationCount`，
+通过 `operation(index)` 取得只读操作。脚本可以保存批次和操作，历史载荷在后续修改和 GC 后仍有效。
+struct 元素按值返回，引用元素保留引用语义。
+
+列表引用换绑时，以新列表的初始全量批次建立基准。回调中的 update 在下一波交付。
+`dispose()` 和所属作用域关闭取消尚未开始的回调，回调抛错交给调度拥有者，已执行批次消费一次。
+[列表订阅契约](../reactivity.md#74-列表批次)
+
 ## 宿主与生命周期
 
 ### 脚本作用域

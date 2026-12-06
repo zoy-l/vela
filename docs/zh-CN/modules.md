@@ -33,8 +33,21 @@ func main(): int {
 
 模块级 `signal` 和 `computed` 的共享、初始化与更新规则见 [响应式状态](reactivity.md)。
 
-`CompileModules` 与 `CheckModules` 接口接收命名的 `SourceInput` 条目与入口路径。相对导入仅在提供的输入集合中解析，不会静默读取磁盘文件。`CheckFile` 支持为未保存的编辑器缓冲区传入内存覆盖内容，同时完整保留基于文件系统的依赖图。
+`CompileModules` 与 `CheckModules` 接口接收命名的 `SourceInput` 条目与入口路径。导入仅在提供的输入集合中解析。`CheckFile` 支持为未保存的编辑器缓冲区传入内存覆盖内容，同时保留基于文件系统的依赖图。
 
-编译入口点使用源文件路径。导入路径相对于当前导入文件进行解析。不带扩展名的标识符（例如 `import 'math';`）直接解析为 `math.vela`；显式书写扩展名同样有效。解析过程不会探测同名无后缀文件或 `index.vela` 目录入口。模块加载器、编译缓存、编辑器跳转与导入链接均共享相同的路径解析逻辑。标准对象（如 `Math` 和 `Error`）无需导入即可全局使用；不再支持 `std:` 形式的导入前缀。
+编译入口点使用源文件路径。未命中项目别名的相对导入以当前文件所在目录为基准。不带扩展名的标识符（例如 `import 'math';`）直接解析为 `math.vela`。显式书写扩展名同样有效。导入 `index.vela` 时需在路径中写出 `index`。模块加载器、编译缓存、编辑器跳转与导入链接共享相同的路径解析逻辑。标准对象（如 `Math` 和 `Error`）无需导入即可全局使用。`std:` 形式的导入前缀已移除。
+
+在 `vela.json` 的 `imports` 对象中声明项目级别名。
+
+```json
+{
+  "imports": {
+    "ui/": "engine/ui/",
+    "ui/native": "generated/native_ui.vela"
+  }
+}
+```
+
+以 `/` 结尾的键将导入前缀映射到目录。`import 'ui/base/button';` 从 `vela.json` 所在目录解析为 `engine/ui/base/button.vela`。精确别名指向源文件，优先于目录前缀，所以 `import 'ui/native';` 加载 `generated/native_ui.vela`。多个前缀同时匹配时取最长前缀，剩余路径须指向该目录内的文件。编译器沿依赖图按需解析导入。在映射目录下新增文件时，只需在使用处编写 `import`。
 
 `import 'sdk:test';` 从发行版嵌入的不可变源码加载[测试库](testing.md)。SDK 模块沿用普通模块的导出、私有性和前缀规则，磁盘编译、内存编译、原生目标代码缓存与语言服务共享 `sdk:test` 身份；内存输入不能覆盖 SDK。未知 `sdk:` 模块直接报错，不作为文件路径解析。`builtin:` 仍仅用于标准环境内部声明。

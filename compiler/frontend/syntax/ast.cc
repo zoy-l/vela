@@ -136,7 +136,12 @@ ReflectionMemberKind ReflectedMethodKind(const Function& method) {
 }
 
 const std::string& ReflectedMethodName(const Function& method) {
-  return method.application ? method.application->name : method.name;
+  const auto& name = method.overload_name;
+  return name ? *name : method.binding_name();
+}
+
+const std::string& Function::binding_name() const noexcept {
+  return application ? application->name : name;
 }
 
 std::optional<std::int64_t> Expression::IntegerValue() const noexcept {

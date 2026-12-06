@@ -256,6 +256,8 @@ Function AstCloner::CloneFunction(const Function& source) {
   result.storage = source.storage;
   result.export_kind = source.export_kind;
   result.native_symbol = source.native_symbol;
+  result.overload_name = source.overload_name;
+  result.requires_explicit_type_arguments = source.requires_explicit_type_arguments;
   result.intrinsic = source.intrinsic;
   result.intrinsic_operation = source.intrinsic_operation;
   result.optional_parameters = source.optional_parameters;

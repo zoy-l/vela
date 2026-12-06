@@ -25,6 +25,25 @@
 #include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
+namespace {
+
+bool IsJsonDecode(const Function& declaration) {
+  return declaration.intrinsic == Builtin::JsonTypedParse ||
+         declaration.intrinsic == Builtin::JsonSafeParse;
+}
+
+}  // namespace
+
+std::optional<TypeChecker::Type> TypeChecker::CheckStaticMethod(const ClassInfo& owner,
+                                                                const Expression& member,
+                                                                const Expression* call,
+                                                                const Type* expected) {
+  if (const auto overloads = StaticOverloads(owner.type.name, member.text); !overloads.empty()) {
+    return CheckStaticOverload(owner, overloads, member, call, expected);
+  }
+  return CheckDeclaredMethod(owner.method_templates, owner.methods, member, call, expected,
+                             MethodAccess::Static);
+}
 
 std::optional<TypeChecker::Type> TypeChecker::CheckDeclaredMethod(
     const absl::flat_hash_map<std::string, MethodTemplate>& templates,
@@ -104,12 +123,10 @@ std::optional<TypeChecker::Type> TypeChecker::CheckMethodApplication(
     const Type* expected,
     MethodAccess access) {
   if (const auto method = methods.find(member.text); method != methods.end()) {
-    const auto intrinsic = method->second.declaration->intrinsic;
-    if (intrinsic == Builtin::JsonTypedParse && member.type_arguments.empty()) {
-      return std::nullopt;
-    }
-    if (intrinsic == Builtin::JsonSafeParse && member.type_arguments.empty()) {
-      AddDiagnostic(member.location, "JSON.safeParse requires an explicit target type argument");
+    if (method->second.declaration->requires_explicit_type_arguments &&
+        member.type_arguments.empty()) {
+      AddDiagnostic(member.location, method->second.owner + '.' + member.text +
+                                         " requires an explicit type argument");
       return InvalidType();
     }
     return CheckGenericMethod(method->second, member, call, expected, access);
@@ -121,30 +138,31 @@ std::optional<TypeChecker::Type> TypeChecker::CheckMethodApplication(
   return std::nullopt;
 }
 
-const MethodTemplate* TypeChecker::InferenceMethod(const Expression& member) {
-  const ClassInfo* owner = StaticOwner(member);
-  if (owner == nullptr && member.object->kind == Expression::Kind::Name &&
-      member.object->text == kSuperName) {
-    owner = owner_ != nullptr && owner_->base_class ? &classes_.at(*owner_->base_class) : nullptr;
-  }
-  if (owner != nullptr) {
-    const auto method = owner->method_templates.find(member.text);
-    if (method != owner->method_templates.end() &&
-        method->second.declaration->intrinsic == Builtin::JsonTypedParse &&
-        member.type_arguments.empty()) {
-      return nullptr;
+TypeChecker::InferenceMember TypeChecker::InferenceMethod(const Expression& member) {
+  const auto find_template = [&member](const auto& methods) {
+    const auto method = methods.find(member.text);
+    return method == methods.end() ? nullptr : method->second.declaration;
+  };
+  if (const auto* owner = StaticOwner(member)) {
+    if (const auto overloads = StaticOverloads(owner->type.name, member.text); !overloads.empty()) {
+      return {.declaration = nullptr, .overloads = overloads};
     }
-    return method == owner->method_templates.end() ? nullptr : &method->second;
+    return {.declaration = find_template(owner->method_templates), .overloads = {}};
   }
-  const auto receiver = NonNullable(InferenceReceiver(*member.object));
+  const auto& object = *member.object;
+  if (object.kind == Expression::Kind::Name && object.text == kSuperName && owner_ != nullptr &&
+      owner_->base_class) {
+    const auto& base = classes_.at(*owner_->base_class);
+    return {.declaration = find_template(base.method_templates), .overloads = {}};
+  }
+  const auto receiver = NonNullable(InferenceReceiver(object));
   if (receiver.kind == Type::Kind::Class || receiver.kind == Type::Kind::Interface) {
     const auto& methods = receiver.kind == Type::Kind::Class
                               ? classes_.at(receiver.name).method_templates
                               : interfaces_.at(receiver.name).method_templates;
-    const auto method = methods.find(member.text);
-    return method == methods.end() ? nullptr : &method->second;
+    return {.declaration = find_template(methods), .overloads = {}};
   }
-  return nullptr;
+  return {.declaration = nullptr, .overloads = {}};
 }
 
 TypeChecker::Type TypeChecker::InferenceReceiver(const Expression& expression) {
@@ -166,6 +184,9 @@ TypeChecker::Type TypeChecker::InferenceReceiver(const Expression& expression) {
 }
 
 void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
+  if (prepared_expressions_.contains(&expression)) {
+    return;
+  }
   if (expression.kind == Expression::Kind::Match) {
     if (!prepared_matches_.contains(&expression)) {
       static_cast<void>(CheckMatch(expression, nullptr, MatchPhase::Prepare));
@@ -209,6 +230,10 @@ void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
     refinements_.MergeAlternatives(true_facts, false_facts, {.first = true, .second = true});
     return;
   }
+  PrepareInferenceMemberReceiver(expression);
+}
+
+void TypeChecker::PrepareInferenceMemberReceiver(const Expression& expression) {
   const auto& member = expression.kind == Expression::Kind::Call ? *expression.callee : expression;
   const auto* receiver = member.object.get();
   // 枚举类型名由枚举成员解析处理，预检查只处理值接收者。
@@ -239,6 +264,14 @@ TypeChecker::Type TypeChecker::PrepareInferenceExpression(const Expression& expr
 std::optional<std::size_t> TypeChecker::CallbackParameterCount(const Expression& expression) {
   if (expression.kind == Expression::Kind::Lambda) {
     return expression.function->parameters.size();
+  }
+  if (expression.kind == Expression::Kind::Member) {
+    const auto source = InferenceMethod(expression);
+    if (!source.overloads.empty()) {
+      return OverloadArity(source.overloads, expression.type_arguments.size());
+    }
+    return source.declaration == nullptr ? std::nullopt
+                                         : std::optional(source.declaration->parameters.size());
   }
   if (const auto* signature = GenericSignature(expression)) {
     return signature->parameters.size();
@@ -311,7 +344,16 @@ std::expected<MemberReference, Diagnostic> TypeChecker::MaterializeMethod(
     return std::unexpected(created.error());
   }
   RegisterSpecializations();
-  return MemberReference{.owner = method.owner, .member = specializer_->method(*created).name};
+  const auto& name = specializer_->method(*created).name;
+  if (IsJsonDecode(*method.declaration)) {
+    json_decode_requests_.try_emplace(
+        method.owner + '.' + name,
+        JSONDecodeRequest{
+            .type = ResolveType(arguments.front(), VoidTypePolicy::Allowed),
+            .location = location,
+        });
+  }
+  return MemberReference{.owner = method.owner, .member = name};
 }
 
 TypeChecker::Type TypeChecker::CheckGenericMethod(const MethodTemplate& method,
@@ -330,7 +372,9 @@ TypeChecker::Type TypeChecker::CheckGenericMethod(const MethodTemplate& method,
   std::vector<TypeName> arguments;
   std::vector<std::optional<Type>> checked;
   if (call != nullptr) {
-    auto inferred = InferInvocation(source, *call, expected, member.type_arguments);
+    const auto callbacks = declaration.overload_name ? InferenceCallbacks::AdaptDeclaredArity
+                                                     : InferenceCallbacks::Exact;
+    auto inferred = InferInvocation(source, *call, expected, member.type_arguments, callbacks);
     if (!inferred) {
       return InvalidType();
     }
@@ -348,9 +392,7 @@ TypeChecker::Type TypeChecker::CheckGenericMethod(const MethodTemplate& method,
   signature.member_owner = method.owner;
   signature.storage = declaration.storage;
   signature.visibility = declaration.visibility;
-  const bool json_decode = declaration.intrinsic == Builtin::JsonTypedParse ||
-                           declaration.intrinsic == Builtin::JsonSafeParse;
-  if (json_decode && checking_definitions_ && !HasTypeParameters(arguments.front())) {
+  if (IsJsonDecode(declaration) && checking_definitions_ && !HasTypeParameters(arguments.front())) {
     const auto target = ResolveType(arguments.front(), VoidTypePolicy::Allowed);
     json_decode_requests_.try_emplace(
         "$definition.json." + std::string(target.name),
@@ -365,15 +407,10 @@ TypeChecker::Type TypeChecker::CheckGenericMethod(const MethodTemplate& method,
       AddDiagnostic(target.error().location, target.error().message);
       return InvalidType();
     }
-    if (json_decode) {
-      json_decode_requests_.try_emplace(
-          target->owner + '.' + target->member,
-          JSONDecodeRequest{
-              .type = ResolveType(arguments.front(), VoidTypePolicy::Allowed),
-              .location = member.location,
-          });
-    }
     RecordMethodReference(member, call, access, *target);
+  } else if (declaration.overload_name) {
+    RecordMethodReference(member, call, access,
+                          {.owner = method.owner, .member = declaration.name});
   }
   const auto function_type = FunctionValueType(signature, call == nullptr ? expected : nullptr);
   RecordExpressionType(member, function_type);
@@ -458,12 +495,10 @@ void TypeChecker::DrainMethodBindings() {
 std::optional<std::vector<TypeChecker::Type>> TypeChecker::ApplyMethod(
     const MethodTemplate& method,
     std::span<const TypeName> arguments,
-    SourceLocation location,
-    std::string_view count_error) {
+    SourceLocation location) {
   const auto& declaration = *method.declaration;
-  if (arguments.size() != declaration.type_parameters.size()) {
-    AddDiagnostic(location, std::string(count_error));
-    return std::nullopt;
+  if (declaration.type_parameters.empty()) {
+    return std::vector<Type>{};
   }
   BoundCheck check{
       .owner = method.owner + '.' + declaration.name,
@@ -473,9 +508,6 @@ std::optional<std::vector<TypeChecker::Type>> TypeChecker::ApplyMethod(
   };
   if (!CheckTypeArguments(check)) {
     return std::nullopt;
-  }
-  if (declaration.type_parameters.empty()) {
-    return std::move(check.arguments);
   }
   const auto target = MaterializeMethod(method, arguments, location);
   if (!target) {
@@ -511,9 +543,13 @@ void TypeChecker::RestoreMethodSpecializations(std::span<const GenericSpecializa
     if (method == templates->end()) {
       continue;
     }
-    static_cast<void>(
-        ApplyMethod(method->second, application.arguments, {},
-                    "retained generic method argument count does not match type parameter count"));
+    const auto& arguments = application.arguments;
+    if (arguments.size() != method->second.declaration->type_parameters.size()) {
+      AddDiagnostic({},
+                    "retained generic method argument count does not match type parameter count");
+      continue;
+    }
+    static_cast<void>(ApplyMethod(method->second, arguments, {}));
   }
 }
 

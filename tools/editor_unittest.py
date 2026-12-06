@@ -14,6 +14,16 @@ from tools.editor import CONTENT_NAMESPACE, MANIFEST_NAMESPACE, package_extensio
 
 
 class EditorPackagingTest(unittest.TestCase):
+    def test_reactive_list_payload_types_have_builtin_syntax_scopes(self) -> None:
+        grammar_path = Path(__file__).resolve().parents[1] / "editors/vscode/syntaxes/vela.tmLanguage.json"
+        grammar = json.loads(grammar_path.read_text(encoding="utf-8"))
+        patterns = [item["match"] for item in grammar["repository"]["builtin-types"]["patterns"]
+                    if item["name"] == "support.type.vela"]
+        for spelling in ("ListBatch", "ListOperation", "ListOperationKind"):
+            with self.subTest(spelling=spelling):
+                self.assertTrue(any(re.fullmatch(pattern, spelling) for pattern in patterns))
+                self.assertFalse(any(re.search(pattern, spelling + "Value") for pattern in patterns))
+
     def test_numeric_highlighting_covers_complete_radix_literals(self) -> None:
         grammar_path = Path(__file__).resolve().parents[1] / "editors/vscode/syntaxes/vela.tmLanguage.json"
         grammar = json.loads(grammar_path.read_text(encoding="utf-8"))
@@ -52,6 +62,7 @@ class EditorPackagingTest(unittest.TestCase):
                 self.assertEqual(scopes['scopes']['method'], ['entity.name.function.vela'])
                 self.assertEqual(scopes['scopes']['property'], ['variable.other.property.vela'])
                 self.assertEqual(scopes['scopes']['property.readonly'], ['variable.other.constant.vela'])
+                self.assertEqual(scopes['scopes']['variable.defaultLibrary'], ['support.variable.vela'])
                 self.assertIn(f'extension/{package["main"].removeprefix("./")}', archive.namelist())
                 for grammar in package["contributes"]["grammars"]:
                     textmate = json.loads(archive.read(f'extension/{grammar["path"].removeprefix("./")}'))

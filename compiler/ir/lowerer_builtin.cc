@@ -285,6 +285,10 @@ void Lowerer::LowerIntrinsicFunction(Function function,
   if (HasReactiveHandleLayoutArgument(builtin)) {
     EmitReactiveHandleLayout(result, function.return_type, source.location);
     ++result;
+    if (builtin == Builtin::ReactiveWatchList) {
+      EmitReactiveListWatchLayouts(result, function.value_types.at(1), source.location);
+      result += 2;
+    }
   }
   RecordValueType(result, function.return_type);
   Emit({
@@ -389,6 +393,19 @@ void Lowerer::EmitReactiveHandleLayout(RegisterId destination,
       .location = location,
       .class_index_constant = true,
   });
+}
+
+void Lowerer::EmitReactiveListWatchLayouts(RegisterId destination,
+                                           const frontend::TypeDescriptor& callback,
+                                           frontend::SourceLocation location) {
+  const auto& signature = model_.function_types.at(callback.name);
+  const auto& batch_type = signature.parameters.front().type;
+  const auto& batch = model_.classes.at(batch_type.name);
+  const auto& operations =
+      batch.fields.at(batch.field_order.at(static_cast<std::size_t>(ListBatchField::Operations)));
+  EmitReactiveHandleLayout(destination, batch_type, location);
+  EmitReactiveHandleLayout(destination + 1, model_.array_elements.at(operations.type.name),
+                           location);
 }
 
 void Lowerer::LowerBuiltinDefaults(Builtin builtin,

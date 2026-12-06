@@ -11,6 +11,9 @@ values.sort((left, right) => left - right);
 const sum = values.reduce((total, value) => total + value, 0);
 ```
 
+标准库静态方法可以提供多个签名。编译器根据显式类型实参、调用实参和回调签名选择唯一目标。
+取重载方法作为函数值时，若仍有多个候选，需提供具体的函数类型。用户声明遵循普通的名称唯一规则。
+
 ## 标准输出
 
 输出使用全局 `print(value)` 函数，向所属 Isolate 的输出流写入内容并自动追加换行符。字符串插值会自动格式化基本类型值与 null。语言未设立内置的 `Console` 对象，亦不提供内置的控制台输入 API。
@@ -49,7 +52,16 @@ const sum = values.reduce((total, value) => total + value, 0);
 
 ## 数学库 Math
 
-所有数学函数的输入参数与数值返回值均为 `double`；在需要的地方请使用显式的 `toDouble()` 或 `toInt()`。`Math` 对象的静态成员包括 `PI`、`E`、`random`、`sqrt`、`log`、`exp`、`sin`、`cos`、`tan`、`atan2`、`cbrt`、`hypot`、`remainder`、`floor`、`ceil`、`round`、`trunc`、`abs`、`pow`、`min`、`max`、`clamp`、`isFinite` 以及 `isNaN`。二元数学函数接收 2 个参数；clamp 接收 `(value, lower, upper)` 3 个参数。`round` 采用半数远离零（round-half-away-from-zero）舍入规则。基础超越函数调用平台 C++ 数学库，其最低有效位可能存在微小平台差异。
+`Math.abs`、`Math.min`、`Math.max` 和 `Math.clamp` 支持 `int` 与 `double` 两种签名。
+实参使用同一种数值类型，结果也采用该类型。`Math.min(1, 2.0)` 报无匹配重载。
+`const min: (int, int) => int = Math.min` 取得整数版函数值。对最小的有符号 64 位整数取绝对值
+抛出 `IntegerOverflow`，整数 `clamp` 的下界大于上界时抛出 `Error`。
+
+其余数学函数的数值参数和数值结果使用 `double`。需要转换时可显式调用 `toDouble()` 或 `toInt()`。
+`Math` 的静态成员包括 `PI`、`E`、`random`、`sqrt`、`log`、`exp`、`sin`、`cos`、`tan`、
+`atan2`、`cbrt`、`hypot`、`remainder`、`floor`、`ceil`、`round`、`trunc`、`abs`、`pow`、
+`min`、`max`、`clamp`、`isFinite` 和 `isNaN`。`round` 采用半数远离零的舍入规则。
+基础超越函数调用平台 C++ 数学库，其最低有效位可能存在微小平台差异。
 
 传入负数的 sqrt、传入非正数的 log 以及无序/包含 NaN 的 clamp 边界会抛出可被捕获的运行时异常。其它定义域越界或数值溢出结果保持 IEEE 标准的 NaN 或正负无穷大，允许脚本通过 `isNaN`/`isFinite` 显式判断。min/max 与 clamp 遵循 fmin/fmax 语义；当恰好有一个操作数为 NaN 时，有效数值优先胜出。不发生任何隐式类型提升。`Math`、`Random`、`performance` 和 `Date` 仅暴露静态接口，不可被实例化构造；数学常量不可在脚本中被赋值修改。宿主显式注册的原生函数优先于默认绑定，且必须匹配其声明的静态签名。
 

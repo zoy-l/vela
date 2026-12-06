@@ -278,6 +278,7 @@ source_set("runtime") {
     "reactivity/native_update_borrowed.cc",
     "reactivity/native_watch.cc",
     "reactivity/native_watch.h",
+    "reactivity/native_watch_list.cc",
     "reactivity/sources.cc",
     "reactivity/sources.h",
     "reactivity/storage.h",

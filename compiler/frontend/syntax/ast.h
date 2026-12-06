@@ -418,6 +418,9 @@ struct Function final {
   MemberStorage storage = MemberStorage::Instance;
   ExportKind export_kind = ExportKind::Local;
   std::string native_symbol;
+  // 标准库同名候选保留源码名；name 仍是绑定和特化使用的唯一名称。
+  std::optional<std::string> overload_name;
+  bool requires_explicit_type_arguments = false;
   // 仅标准声明生产者设置；源码不能声明或覆盖 intrinsic。
   std::optional<Builtin> intrinsic;
   // SDK 的具名类型化桥在 IR 中绑定操作码，不把分派返回值暴露为 dynamic。
@@ -433,6 +436,7 @@ struct Function final {
   std::vector<Attribute> attributes;
 
   enum class ParameterDefault : std::uint8_t { Required, Null, Expression };
+  [[nodiscard]] const std::string& binding_name() const noexcept;
   [[nodiscard]] ParameterDefault DefaultFor(const Parameter& parameter) const;
 
   [[nodiscard]] bool IsVirtualMethod() const {

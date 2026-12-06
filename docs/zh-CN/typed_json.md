@@ -38,7 +38,9 @@ func main(): void {
 
 这些标准静态方法无需 import。泛型调用中的 `T` 必须显式给出；泛型函数可转发自己的类型参数，具体应用时完成可解码性检查。`JSON.safeParse(source)` 缺少目标类型时报告编译错误，不默认选择 `dynamic`。无类型参数的 `JSON.parse(source)` 始终返回 `dynamic`，预期赋值类型不得悄悄改变解析语义。
 
-`JSON.parse` 的函数值仍为 `(string) => dynamic`；显式特化的 `JSON.parse<User>`、`JSON.safeParse<User>` 分别为 `(string) => User`、`(string) => JSONParseResult<User>`。标准声明、特化和工具必须共同表达这两种 parse 调用形态，不通过给普通用户函数增加重载或默认泛型实参来实现。
+`JSON.parse` 的函数值为 `(string) => dynamic`。显式特化的 `JSON.parse<User>`、`JSON.safeParse<User>`
+分别为 `(string) => User`、`(string) => JSONParseResult<User>`。两个 `parse` 签名使用标准库静态重载，
+由显式类型实参数量区分。
 
 `source` 只接受字符串。该 API 不接收任意现有 `dynamic` 对象，也不提供 stringify 后重新 parse 的转换路径。已有动态对象的 nominal 类型检查继续使用 `is`；静态已知的内部接口直接声明准确类型。
 

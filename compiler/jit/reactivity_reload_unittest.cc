@@ -186,6 +186,43 @@ TEST_P(ReactiveReloadTest, ExistingComputedClosuresKeepTheirVersionAndNewInstanc
   EXPECT_EQ(changed->AsInteger(), 6);
 }
 
+TEST_P(ReactiveReloadTest, ListWatchRetainsItsPayloadLayoutsAndCapturedCallbackAcrossPublication) {
+  const auto source = [](std::string_view prefix, std::string_view offset) {
+    return std::string(prefix) + R"(
+signal rows = [20];
+let subscription: WatchSubscription? = null;
+let initial: ListBatch<int>? = null;
+let delivered = 0;
+let calls = 0;
+func changed(batch: ListBatch<int>): void {
+  calls++;
+  if (batch.isInitial) { initial = batch; }
+  else { delivered = batch.operation(0).get(0) + )" +
+           std::string(offset) + R"(; }
+}
+export func start(): void { subscription = Reactive.watch(rows, changed); }
+export func change(): void { Reactive.update(() => { rows.push(22); }); }
+export func verify(): int {
+  const saved = initial;
+  if (saved == null) { return -1; }
+  return calls == 2 && saved.operation(0).get(0) == 20 ? delivered + 20 : -2;
+}
+)";
+  };
+  ASSERT_NO_FATAL_FAILURE(test::ExpectAccepted(Update(source("", "0"))));
+  auto& owner = session().isolate();
+  ASSERT_TRUE(session().Invoke("main.vela", "start"));
+  EXPECT_EQ(owner.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  ASSERT_NO_FATAL_FAILURE(
+      test::ExpectAccepted(Update(source("class Prefix { value: int = 7; }", "100"))));
+  owner.heap().Collect();
+  ASSERT_TRUE(session().Invoke("main.vela", "change"));
+  EXPECT_EQ(owner.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  const auto verified = session().Invoke("main.vela", "verify");
+  ASSERT_TRUE(verified);
+  EXPECT_EQ(verified->AsInteger(), 42);
+}
+
 TEST_P(ReactiveReloadTest, RejectsReactiveQualificationPayloadAndContainerChanges) {
   const auto source = [](std::string_view field) {
     return "export class State { " + std::string(field) +

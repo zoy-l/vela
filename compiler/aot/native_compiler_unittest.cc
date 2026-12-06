@@ -1118,13 +1118,32 @@ export func observe(read: () => double): WatchSubscription {
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   const auto& program = prepared.program;
-  const auto reader = std::ranges::find(program.classes, ir::Class::Kind::ReactiveRead,
-                                        &ir::Class::kind);
+  const auto reader =
+      std::ranges::find(program.classes, ir::Class::Kind::ReactiveRead, &ir::Class::kind);
   ASSERT_NE(reader, program.classes.end());
   ASSERT_TRUE(reader->callable);
   const auto& body = program.functions.at(reader->callable->function).instructions;
   EXPECT_EQ(std::ranges::count(body, Opcode::NewInstance, &ir::Instruction::opcode), 0);
   EXPECT_EQ(std::ranges::count(body, Opcode::CallIndirect, &ir::Instruction::opcode), 1);
+}
+
+TEST(NativeCompilerTest, ListWatchPayloadLayoutsSurviveLinkedAotReachability) {
+  const auto prepared = Prepare(R"(
+signal rows = [1, 2];
+export func main(): WatchSubscription {
+  const watch: (Reactive.read<Reactive.list<int>>, (ListBatch<int>) => void) => WatchSubscription =
+      Reactive.watch<int>;
+  return watch(rows, batch => { print(batch.operation(0).get(0)); });
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"main"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_FALSE(result->object.empty());
+  EXPECT_TRUE(std::ranges::any_of(result->program.classes,
+                                  [](const auto& type) { return type.name == "ListBatch<int>"; }));
+  EXPECT_TRUE(std::ranges::any_of(
+      result->program.classes, [](const auto& type) { return type.name == "ListOperation<int>"; }));
 }
 
 TEST(NativeCompilerTest, ReactiveReadsUseTypedEntriesAndClosedComputedFieldsLoadTheirOwnCell) {

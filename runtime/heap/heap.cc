@@ -29,6 +29,7 @@
 #include "runtime/isolate/isolate.h"
 #include "runtime/reactivity/dependency_storage.h"
 #include "runtime/reactivity/graph.h"
+#include "runtime/reactivity/list_batch.h"
 #include "runtime/reactivity/list_storage.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
@@ -548,9 +549,12 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
     case ObjectKind::Array:
       MarkArray(object);
       return;
-    case ObjectKind::ReactiveList:
-      MarkObject(*reactive_internal::List(object).backing);
+    case ObjectKind::ReactiveList: {
+      const auto& storage = reactive_internal::List(object);
+      MarkObject(*storage.backing);
+      ReactiveListJournal::Trace(*this, storage);
       return;
+    }
     case ObjectKind::ReactiveDependencyBlock:
       TraceReactiveDependencyBlock(object);
       return;

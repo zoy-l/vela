@@ -1,5 +1,6 @@
 #include "compiler/tooling/semantic/semantic_index.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -16,6 +17,7 @@
 #include "compiler/frontend/syntax/parser.h"
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
+#include "compiler/tooling/parameter_list.h"
 #include "compiler/tooling/semantic/semantic_syntax.h"
 
 namespace vela::tooling {
@@ -201,6 +203,42 @@ std::optional<ArgumentCompletionQuery> ReadArgumentSlots(std::span<const Token> 
   return selected ? std::optional(std::move(query)) : std::nullopt;
 }
 
+struct ArgumentDetail final {
+  std::string type;
+  std::string_view default_value;
+};
+
+template <typename Parameter, typename Describe, typename Add>
+void VisitArgumentParameters(const ArgumentCompletionQuery& query,
+                             std::span<const Parameter> parameters,
+                             const Describe& describe,
+                             const Add& add) {
+  if (query.positional_arguments >= parameters.size()) {
+    return;
+  }
+  for (const auto& parameter : parameters.subspan(query.positional_arguments)) {
+    const auto& name = parameter.name;
+    if (!name.starts_with(query.prefix) || query.supplied_names.contains(name)) {
+      continue;
+    }
+    if (const auto detail = describe(parameter)) {
+      add(name, FormatParameter(name, detail->type, {.default_value = detail->default_value}));
+    }
+  }
+}
+
+Completion NamedArgumentCompletion(const ArgumentCompletionQuery& query,
+                                   const std::string& name,
+                                   std::string detail) {
+  return {
+      .label = name + ':',
+      .detail = std::move(detail),
+      .kind = CompletionKind::Field,
+      .insert_text = name + (query.has_colon ? "" : ": "),
+      .documentation = {},
+  };
+}
+
 }  // namespace
 
 std::optional<ArgumentCompletionQuery> PrepareArgumentCompletion(
@@ -235,8 +273,8 @@ std::optional<ArgumentCompletionQuery> PrepareArgumentCompletion(
 }
 
 const frontend::FunctionDescriptor* SemanticIndex::FindCallParameters(
-    std::size_t callee_offset) const {
-  const Key key{0, callee_offset};
+    Key key,
+    const frontend::Expression* call) const {
   if (const auto attribute = attribute_calls_.find(key); attribute != attribute_calls_.end()) {
     const auto& definitions = model_.definitions.attribute_types;
     const frontend::TypeDescriptor* type = nullptr;
@@ -248,18 +286,95 @@ const frontend::FunctionDescriptor* SemanticIndex::FindCallParameters(
     }
     return type == nullptr ? nullptr : &model_.classes.at(type->name).constructor;
   }
-  const auto found = calls_.find(key);
-  if (found == calls_.end()) {
+  if (call == nullptr) {
     return nullptr;
   }
-  const auto& call = *found->second;
-  const auto& facts = FactsFor(call);
-  const auto target = facts.call_targets.find(&call);
+  const auto& facts = FactsFor(*call);
+  const auto target = facts.call_targets.find(call);
   if (target == facts.call_targets.end() ||
       target->second.argument_names == frontend::CallArgumentNames::Positional) {
     return nullptr;
   }
   return &target->second.signature;
+}
+
+std::vector<Completion> SemanticIndex::CompleteArguments(
+    const ArgumentCompletionQuery& query) const {
+  const Key key{0, query.callee_offset};
+  const auto found = calls_.find(key);
+  const auto* call = found == calls_.end() ? nullptr : found->second;
+  const auto* signature = FindCallParameters(key, call);
+  if (signature == nullptr) {
+    return call == nullptr ? std::vector<Completion>{}
+                           : CompleteOverloadArguments(query, *call->callee);
+  }
+  std::vector<Completion> result;
+  VisitArgumentParameters(
+      query, std::span(signature->parameters),
+      [&](const auto& parameter) -> std::optional<ArgumentDetail> {
+        if (parameter.rest) {
+          return std::nullopt;
+        }
+        return ArgumentDetail{
+            .type = DisplayType(parameter.type),
+            .default_value = signature->optional_parameters.contains(parameter.name) ? "…" : "",
+        };
+      },
+      [&](const std::string& name, std::string detail) {
+        result.push_back(NamedArgumentCompletion(query, name, std::move(detail)));
+      });
+  return result;
+}
+
+std::vector<Completion> SemanticIndex::CompleteOverloadArguments(
+    const ArgumentCompletionQuery& query,
+    const frontend::Expression& callee) const {
+  const Key key{0, query.callee_offset};
+  const auto receiver = receivers_.find(key);
+  if (receiver == receivers_.end() || receiver->second.storage != frontend::MemberStorage::Static) {
+    return {};
+  }
+  const auto owner = model_.classes.find(receiver->second.type.name);
+  if (owner == model_.classes.end()) {
+    return {};
+  }
+  const auto& name = callee.text;
+  const auto& source = *owner->second.declaration;
+  absl::flat_hash_map<std::string, std::vector<std::string>> labels;
+  for (const auto methods : {std::span(source.methods), std::span(source.method_templates)}) {
+    for (const auto& method : methods) {
+      if (method.overload_name != name || method.application) {
+        continue;
+      }
+      VisitArgumentParameters(
+          query, std::span(method.parameters),
+          [&](const auto& parameter) {
+            const bool optional =
+                method.DefaultFor(parameter) != frontend::Function::ParameterDefault::Required ||
+                std::ranges::contains(method.optional_parameters, parameter.name);
+            return std::optional(ArgumentDetail{
+                .type = DisplaySymbolName(parameter.type.ToString()),
+                .default_value = optional ? "…" : "",
+            });
+          },
+          [&](const std::string& label, std::string detail) {
+            labels[label].push_back(std::move(detail));
+          });
+    }
+  }
+  std::vector<Completion> result;
+  for (auto& [label, details] : labels) {
+    std::ranges::sort(details);
+    const auto duplicate = std::ranges::unique(details);
+    details.erase(duplicate.begin(), duplicate.end());
+    auto detail = std::move(details.front());
+    for (const auto& variant : std::span(details).subspan(1)) {
+      detail += " | ";
+      detail += variant;
+    }
+    result.push_back(NamedArgumentCompletion(query, label, std::move(detail)));
+  }
+  return result;
 }
 
 const frontend::FunctionDescriptor* SemanticIndex::FindMemberValueParameters(
@@ -275,7 +390,12 @@ const frontend::FunctionDescriptor* SemanticIndex::FindMemberValueParameters(
     if (member != members->end()) {
       const auto& reference = member->second;
       if (const auto owner = model_.classes.find(reference.owner); owner != model_.classes.end()) {
-        return &owner->second.methods.at(reference.member);
+        const auto method = owner->second.methods.find(reference.member);
+        if (method != owner->second.methods.end()) {
+          return &method->second;
+        }
+        const auto& type = facts.expression_types.at(&expression);
+        return &model_.function_types.at(frontend::NonNullableTypeName(type));
       }
       return &model_.interfaces.at(reference.owner).methods.at(reference.member);
     }

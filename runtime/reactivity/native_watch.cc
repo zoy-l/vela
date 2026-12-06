@@ -129,12 +129,24 @@ void ReportBlockedFailure(NativeExecution& execution,
   }
 }
 
+void InvokeWatchCallback(NativeExecution& execution,
+                         Value callback,
+                         std::span<const Value> arguments) {
+  execution.isolate().reactivity().RecordWatchCallback();
+  const auto invoked = InvokeNativeCallable(execution, callback, arguments);
+  if (!invoked) {
+    ReportFailure(execution, invoked.error());
+  }
+}
+
 }  // namespace
 
-std::expected<Value, ExecutionStatus> CreateReactiveWatch(NativeExecution& execution,
-                                                          Value read,
-                                                          Value callback,
-                                                          std::uint32_t layout) {
+std::expected<Value, ExecutionStatus> CreateReactiveWatch(
+    NativeExecution& execution,
+    Value read,
+    Value callback,
+    std::uint32_t layout,
+    std::optional<ReactiveListWatchLayouts> list) {
   if (Heap::FindNominalObject(read, NominalKind::ReactiveRead) == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
@@ -164,6 +176,15 @@ std::expected<Value, ExecutionStatus> CreateReactiveWatch(NativeExecution& execu
   Store(heap, *subscription, WatchField::Computation, Value::Object(computation));
   Store(heap, *subscription, WatchField::Callback, callback);
   Store(heap, *computation, CellField::Function, read);
+  if (list) {
+    reactive_internal::SetComputedFlag(heap, *computation, ComputedState::Flag::ListWatch);
+    Store(heap, *subscription, WatchField::ListProgram, execution.instance().state().front());
+    auto* batches = heap.AllocateArray(isolate.dynamic_array_layout(), 0);
+    if (batches == nullptr) {
+      return std::unexpected(ExecutionStatus::OutOfMemory);
+    }
+    Store(heap, *subscription, WatchField::ListBatches, Value::Object(batches));
+  }
   const auto observed = context.ObserveComputationSource(*computation);
   if (!observed) {
     return std::unexpected(observed.error());
@@ -173,7 +194,7 @@ std::expected<Value, ExecutionStatus> CreateReactiveWatch(NativeExecution& execu
     return std::unexpected(initial.error());
   }
   Store(heap, *subscription, WatchField::Baseline, *initial);
-  const auto activated = (*graph)->ActivateWatch(*computation, *subscription);
+  const auto activated = (*graph)->ActivateWatch(*computation, *subscription, list);
   if (!activated) {
     return std::unexpected(activated.error());
   }
@@ -228,14 +249,20 @@ ExecutionStatus ReactiveGraph::PrepareWatcher(ReactiveObserver& node,
   if (node.subscription == nullptr) {
     return ExecutionStatus::Returned;
   }
-  if (value && node.reconsider_validation_segment) {
-    BindValidationSegment(node);
-  }
+  auto* list = delivery.list;
   if (value) {
-    PrepareWatchValue(node, *value);
-    return ExecutionStatus::Returned;
+    if (node.reconsider_validation_segment) {
+      BindValidationSegment(node);
+    }
+    if (list == nullptr) {
+      PrepareWatchValue(node, *value);
+      return ExecutionStatus::Returned;
+    }
   }
-  const auto status = value.error();
+  const auto status = value ? PrepareListWatch(node, *list, *value) : value.error();
+  if (status == ExecutionStatus::Returned) {
+    return status;
+  }
   if (IsUncacheableReactiveFailure(status)) {
     ReportBlockedFailure(execution, status, delivery.blocked_status);
     return status;
@@ -305,6 +332,9 @@ void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution
         state.callbacks.effect();
       }
     }
+  } else if (delivery.prepared_status == ExecutionStatus::Returned && delivery.changed &&
+             delivery.list != nullptr) {
+    DeliverListWatch(node, execution, callback);
   } else if (delivery.prepared_status == ExecutionStatus::Returned && delivery.changed) {
     const std::array arguments{
         delivery.prepared_value(),
@@ -314,12 +344,25 @@ void ReactiveGraph::DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution
     // 基准先提交；用户回调失败也不重放已经发生的副作用。
     Store(heap, subscription, WatchField::Baseline, arguments[0]);
     delivery.changed = false;
-    context.RecordWatchCallback();
-    const auto invoked = InvokeNativeCallable(execution, callback, arguments);
-    if (!invoked) {
-      ReportFailure(execution, invoked.error());
-    }
+    InvokeWatchCallback(execution, callback, arguments);
   }
+}
+
+void ReactiveGraph::DeliverListWatch(ReactiveObserver& node,
+                                     NativeExecution& execution,
+                                     Value callback) {
+  auto& heap = isolate_->heap();
+  const auto retained = Read(*node.subscription, WatchField::ListBatches);
+  const RootRange roots(heap, &retained, 1, std::nullopt);
+  auto& batches = *retained.AsObject();
+  const auto count = *Heap::ArrayLength(batches);
+  node.delivery().changed = false;
+  for (std::uint32_t index = 0; index < count && node.subscription != nullptr; ++index) {
+    const auto batch = *heap.GetElement(batches, index);
+    execution.ResetInvocation();
+    InvokeWatchCallback(execution, callback, std::span(&batch, 1));
+  }
+  std::ignore = Heap::ClearArray(batches);
 }
 
 void ReactiveGraph::AppendPendingToPrepared() noexcept {
@@ -419,16 +462,11 @@ std::expected<ReactiveCommit, ExecutionStatus> ReactiveGraph::CommitListBinding(
     }
     return committed;
   }
-  auto& list = *value.AsObject();
-  auto& binding = state.list_subscription;
-  if (!binding || !binding->IsObserving(list)) {
-    auto subscribed = ReactiveListSubscription::Subscribe(*isolate_, list);
-    if (!subscribed) {
-      return std::unexpected(subscribed.error());
-    }
-    binding.emplace(std::move(*subscribed));
+  const auto observed = ObserveList(state.list_subscription, *value.AsObject());
+  if (!observed) {
+    return std::unexpected(observed.error());
   }
-  auto& subscription = *binding;
+  auto& subscription = *observed->subscription;
   while (state.active) {
     const auto next = subscription.Next();
     if (!next) {

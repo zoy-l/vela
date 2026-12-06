@@ -188,11 +188,8 @@ bool TypeChecker::AssignmentEffects::MayReadReactive(const Expression& expressio
     return false;
   }
   // 循环回边预检查发生在循环体定型前。可见的 reader 可能在循环中被消费。
-  if (const auto* local = checker->LookupLocal(expression.text)) {
-    return local->type.kind == Type::Kind::ReactiveRead;
-  }
-  const auto global = checker->globals_.find(expression.text);
-  return global != checker->globals_.end() && global->second.type.kind == Type::Kind::ReactiveRead;
+  const auto* type = checker->LookupValueBinding(expression.text).declared_type();
+  return type != nullptr && type->kind == Type::Kind::ReactiveRead;
 }
 
 void TypeChecker::CollectAssignments(const Expression& expression, AssignmentEffects& effects) {

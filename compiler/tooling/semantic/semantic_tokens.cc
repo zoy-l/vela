@@ -65,6 +65,8 @@ std::optional<SemanticToken> SemanticIndex::SemanticTokenFor(const frontend::Tok
       if (is_declaration || reference.expression != nullptr) {
         kind = SemanticTokenKind::Parameter;
       }
+    } else if (symbol.role == Symbol::Role::GlobalApi) {
+      kind = SemanticTokenKind::Variable;
     } else {
       kind = TokenKindFor(symbol.completion.kind);
     }
@@ -72,9 +74,12 @@ std::optional<SemanticToken> SemanticIndex::SemanticTokenFor(const frontend::Tok
         symbol.reactivity == frontend::Reactivity::Computed) {
       modifiers |= kSemanticReadonly;
     }
-    if (sources_[symbol.key.first].path.starts_with(frontend::kStandardSourcePrefix)) {
+    if (frontend::IsStandardSourcePath(sources_[symbol.key.first].path)) {
       modifiers |= kSemanticDefaultLibrary;
     }
+  } else if (builtin_types_.contains(key)) {
+    kind = SemanticTokenKind::Type;
+    modifiers |= kSemanticDefaultLibrary;
   } else if (const auto detail = BuiltinTypeDetail(token.lexeme); !detail.empty()) {
     kind = detail.starts_with("class ") ? SemanticTokenKind::Class : SemanticTokenKind::Type;
     modifiers |= kSemanticDefaultLibrary;

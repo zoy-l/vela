@@ -24,6 +24,7 @@ class ComputedState final {
     ValidationSegment = 1U << 12U,
     Binding = 1U << 13U,
     Watch = 1U << 14U,
+    ListWatch = 1U << 15U,
   };
   static constexpr std::uint64_t kStatusMask = 0xFF;
   static constexpr std::uint64_t kReturned =
@@ -70,7 +71,8 @@ class ComputedState final {
 }
 
 [[nodiscard]] constexpr bool HasReactiveHandleLayoutArgument(Builtin builtin) noexcept {
-  return builtin == Builtin::ReactiveWatch || builtin == Builtin::ReactiveScope;
+  return builtin == Builtin::ReactiveWatch || builtin == Builtin::ReactiveWatchList ||
+         builtin == Builtin::ReactiveScope;
 }
 
 [[nodiscard]] constexpr std::optional<Builtin> ReactiveListBuiltin(Builtin builtin) noexcept {
@@ -198,8 +200,27 @@ enum class WatchStorageField : std::uint8_t {
   Callback,
   Baseline,
   ScopeEntry,
+  ListProgram,
+  ListBatches,
   Count,
 };
+
+struct ReactiveListWatchLayouts final {
+  std::uint32_t batch;
+  std::uint32_t operation;
+};
+
+enum class ListBatchField : std::uint8_t {
+  Batch,
+  StartVersion,
+  EndVersion,
+  StartLength,
+  EndLength,
+  Initial,
+  Operations,
+};
+
+enum class ListOperationField : std::uint8_t { ReplaceAll, Index, Removed, Values };
 
 enum class ReactiveScopeField : std::uint8_t { Value, FirstEntry, ParentEntry, Closed };
 

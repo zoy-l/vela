@@ -374,5 +374,48 @@ TEST(ReflectionRegistrationTest, LoadsExplicitStandardModulesForRegistration) {
   EXPECT_EQ(checked.model.reflection.front().members.front().name, "sqrt");
 }
 
+TEST(ReflectionRegistrationTest, SelectsJsonParseOverloadsByTypeArgumentCount) {
+  const SourceInput source{.path = "main.vela", .text = "func main(): void {}"};
+  const auto argument = ParseTypeSource("int");
+  ASSERT_TRUE(argument) << DiagnosticsText(argument.error());
+  auto selection = Select("JSON");
+  selection.module = "builtin:JSON";
+  selection.members = {
+      {.kind = ReflectionMemberKind::Method, .name = "parse", .type_arguments = {}, .location = {}},
+      {
+          .kind = ReflectionMemberKind::Method,
+          .name = "parse",
+          .type_arguments = {*argument},
+          .location = {},
+      },
+  };
+  auto parsed = LoadSources(std::span(&source, 1), source.path, std::span(&selection, 1));
+  ASSERT_TRUE(parsed.diagnostics.empty()) << DiagnosticsText(parsed.diagnostics);
+  const auto checked = TypeChecker().Check(parsed.program);
+  ASSERT_TRUE(checked.Succeeded()) << DiagnosticsText(checked.diagnostics);
+  ASSERT_EQ(checked.model.reflection.size(), 1U);
+  const auto& methods = checked.model.reflection.front().members;
+  ASSERT_EQ(methods.size(), 2U);
+  EXPECT_EQ(methods.front().name, "parse");
+  EXPECT_TRUE(methods.front().type_arguments.empty());
+  EXPECT_EQ(methods.back().name, "parse");
+  ASSERT_EQ(methods.back().type_arguments.size(), 1U);
+  EXPECT_EQ(methods.back().type_arguments.front().name, "int");
+}
+
+TEST(ReflectionRegistrationTest, RejectsAmbiguousStandardOverloads) {
+  const SourceInput source{.path = "main.vela", .text = "func main(): void {}"};
+  auto selection = Select("Math");
+  selection.module = "builtin:Math";
+  selection.members = {
+      {.kind = ReflectionMemberKind::Method, .name = "abs", .type_arguments = {}, .location = {}},
+  };
+  auto parsed = LoadSources(std::span(&source, 1), source.path, std::span(&selection, 1));
+  ASSERT_TRUE(parsed.diagnostics.empty()) << DiagnosticsText(parsed.diagnostics);
+  const auto checked = TypeChecker().Check(parsed.program);
+  ASSERT_FALSE(checked.Succeeded());
+  EXPECT_TRUE(DiagnosticsText(checked.diagnostics).contains("reflection selection is ambiguous"));
+}
+
 }  // namespace
 }  // namespace vela::frontend

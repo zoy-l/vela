@@ -21,6 +21,11 @@ values.sort((left, right) => left - right);
 const sum = values.reduce((total, value) => total + value, 0);
 ```
 
+Standard static methods can declare multiple signatures. The compiler selects a
+single target from the explicit type arguments, call arguments, and callback
+signatures. Taking an overloaded method as a function value requires a concrete
+function type when multiple candidates remain. User declarations use unique names.
+
 ## Output
 
 Output uses `print(value)`, which writes to the
@@ -108,12 +113,20 @@ Tests verify independent reference vectors, reseeding and extreme bounds.
 
 ## Math
 
-All math inputs and numeric results are `double`; use explicit `toDouble()` or
-`toInt()` where needed. Static members of `Math` are `PI`, `E`, `random`, `sqrt`, `log`, `exp`, `sin`, `cos`,
-`tan`, `atan2`, `cbrt`, `hypot`, `remainder`, `floor`, `ceil`, `round`, `trunc`, `abs`, `pow`, `min`, `max`, `clamp`,
-`isFinite` and `isNaN`. Binary functions take two arguments; clamp takes
-`(value, lower, upper)`. `round` rounds halfway cases away from zero. Basic
-transcendentals use the platform C++ math library and may vary in their last bits.
+`Math.abs`, `Math.min`, `Math.max`, and `Math.clamp` have `int` and `double` signatures.
+All arguments use the same numeric type, which is also the result type.
+`Math.min(1, 2.0)` has no matching overload. Use
+`const min: (int, int) => int = Math.min` to take the integer function value.
+The absolute value of the minimum signed 64-bit integer throws `IntegerOverflow`.
+Integer `clamp` throws `Error` when its lower bound exceeds its upper bound.
+
+Other math functions use `double` for numeric inputs and results. Use
+`toDouble()` or `toInt()` for explicit conversions. Static members of `Math`
+are `PI`, `E`, `random`, `sqrt`, `log`, `exp`, `sin`, `cos`, `tan`, `atan2`,
+`cbrt`, `hypot`, `remainder`, `floor`, `ceil`, `round`, `trunc`, `abs`, `pow`,
+`min`, `max`, `clamp`, `isFinite`, and `isNaN`. `round` rounds halfway cases away
+from zero. Basic transcendentals use the platform C++ math library and may vary
+in their last bits.
 
 `atan2(y, x)` returns a quadrant-aware angle in radians and preserves signed zero.
 `cbrt(value)` computes a real cube root, including negative values.

@@ -1,9 +1,11 @@
 #include "runtime/library/standard_library.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <ratio>
 #include <string>
@@ -12,6 +14,7 @@
 
 #include <absl/container/flat_hash_map.h>
 
+#include "base/execution_status.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/library/random.h"
 #include "runtime/native/native_context.h"
@@ -61,6 +64,30 @@ double Unary(double value) noexcept {
 template <auto Operation>
 double Binary(double left, double right) noexcept {
   return Operation(left, right);
+}
+
+std::expected<std::int64_t, vela::Error> AbsInt(std::int64_t value) noexcept {
+  if (value == std::numeric_limits<std::int64_t>::min()) {
+    return std::unexpected(vela::Error::FromStatus(ExecutionStatus::IntegerOverflow));
+  }
+  return value < 0 ? -value : value;
+}
+
+std::int64_t MinInt(std::int64_t left, std::int64_t right) noexcept {
+  return std::min(left, right);
+}
+
+std::int64_t MaxInt(std::int64_t left, std::int64_t right) noexcept {
+  return std::max(left, right);
+}
+
+std::expected<std::int64_t, vela::Error> ClampInt(std::int64_t value,
+                                                  std::int64_t lower,
+                                                  std::int64_t upper) noexcept {
+  if (lower > upper) {
+    return Failure("clamp bounds must be ordered");
+  }
+  return std::clamp(value, lower, upper);
 }
 
 bool IsFinite(double value) noexcept {
@@ -139,6 +166,10 @@ std::shared_ptr<const NativeFunction> FindStandardNative(std::string_view name) 
     add(NativeFunction::Bind<Binary<static_cast<double (*)(double, double)>(std::fmax)>>(
         "Math.max"));
     add(NativeFunction::Bind<Clamp>("Math.clamp"));
+    add(NativeFunction::Bind<AbsInt>("Math.abs$int"));
+    add(NativeFunction::Bind<MinInt>("Math.min$int"));
+    add(NativeFunction::Bind<MaxInt>("Math.max$int"));
+    add(NativeFunction::Bind<ClampInt>("Math.clamp$int"));
     add(NativeFunction::Bind<IsFinite>("Math.isFinite"));
     add(NativeFunction::Bind<IsNaN>("Math.isNaN"));
     return bindings;

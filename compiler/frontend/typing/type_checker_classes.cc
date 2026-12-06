@@ -1,4 +1,3 @@
-#include "base/builtin.h"
 #include "base/member.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/flow/constructor_observation.h"
@@ -224,11 +223,13 @@ void TypeChecker::ResolveClassMembers(const Class& class_declaration, ClassInfo&
 
 void TypeChecker::ResolveClassMethods(const Class& class_declaration, ClassInfo& info) {
   for (const Function& method : class_declaration.methods) {
+    RegisterStaticOverload(info, method);
     ResolveClassMethod(method, info);
   }
   for (const auto& method : class_declaration.method_templates) {
+    RegisterStaticOverload(info, method);
     if (info.FindField(method.name) != nullptr || info.static_fields.contains(method.name) ||
-        (info.methods.contains(method.name) && method.intrinsic != Builtin::JsonTypedParse) ||
+        info.methods.contains(method.name) ||
         !info.method_templates
              .emplace(method.name,
                       MethodTemplate{.owner = class_declaration.name, .declaration = &method})
@@ -611,8 +612,7 @@ TypeChecker::Type TypeChecker::CheckStaticMember(const Expression& expression,
         MemberReference{.owner = std::string(owner.type.name), .member = expression.text});
     return field->second.type;
   }
-  if (const auto method = CheckDeclaredMethod(owner.method_templates, owner.methods, expression,
-                                              nullptr, expected, MethodAccess::Static)) {
+  if (const auto method = CheckStaticMethod(owner, expression, nullptr, expected)) {
     return *method;
   }
   AddDiagnostic(expression.location, "class access requires a declared static member");

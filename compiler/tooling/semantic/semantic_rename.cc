@@ -31,7 +31,7 @@ std::optional<std::size_t> SemanticIndex::RenameTarget(std::size_t offset) const
   if ((symbol.role != Symbol::Role::TypeParameter &&
        symbol.completion.kind != CompletionKind::Variable &&
        symbol.completion.kind != CompletionKind::Constant) ||
-      sources_[symbol.key.first].path.starts_with(frontend::kStandardSourcePrefix)) {
+      frontend::IsStandardSourcePath(sources_[symbol.key.first].path)) {
     return std::nullopt;
   }
   return reference->second.symbol;
@@ -117,7 +117,7 @@ std::expected<std::vector<Definition>, std::string> SemanticIndex::RenameSymbol(
   overlays.reserve(sources_.size());
   for (std::size_t index = 0; index < sources_.size(); ++index) {
     const auto& source = sources_[index];
-    if (!source.path.starts_with(frontend::kStandardSourcePrefix) &&
+    if (!frontend::IsStandardSourcePath(source.path) &&
         !source.path.starts_with(frontend::kSdkSourcePrefix)) {
       overlays.push_back({.path = source.path, .text = texts[index]});
     }

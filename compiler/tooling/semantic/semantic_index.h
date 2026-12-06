@@ -203,7 +203,7 @@ class SemanticIndex final {
     std::size_t depth = 0;
   };
   struct Symbol final {
-    enum class Role : std::uint8_t { Ordinary, Parameter, TypeParameter };
+    enum class Role : std::uint8_t { Ordinary, Parameter, TypeParameter, GlobalApi };
     Completion completion;
     std::string owner;
     Role role = Role::Ordinary;
@@ -213,6 +213,7 @@ class SemanticIndex final {
     frontend::Visibility visibility = frontend::Visibility::Public;
     frontend::MemberStorage storage = frontend::MemberStorage::Instance;
     frontend::Reactivity reactivity = frontend::Reactivity::None;
+    bool is_overload = false;
   };
   struct Local final {
     std::size_t symbol = 0;
@@ -262,7 +263,7 @@ class SemanticIndex final {
                                                   Symbol::Role role,
                                                   frontend::Reactivity reactivity);
   [[nodiscard]] Key KeyAt(SourceLocation location) const;
-  [[nodiscard]] Key TypeReferenceKey(const frontend::TypeName& type) const;
+  [[nodiscard]] std::optional<TypeReference> VisitNamedType(const frontend::TypeName& type);
   [[nodiscard]] Scope Extent(const frontend::Statement& statement) const;
   [[nodiscard]] Scope ComputeExtent(const frontend::Statement& statement) const;
   std::size_t AddSymbol(SourceLocation location,
@@ -332,6 +333,9 @@ class SemanticIndex final {
   [[nodiscard]] Receiver ReceiverFor(const frontend::Expression& expression) const;
   [[nodiscard]] std::vector<Completion> MemberCompletions(const Receiver& receiver,
                                                           std::string_view prefix) const;
+  void AddOverloadCompletions(
+      std::vector<Completion>& result,
+      absl::flat_hash_map<std::string, std::vector<std::size_t>> candidates) const;
   void AddAsyncCompletions(std::vector<Completion>& result,
                            const frontend::TypeDescriptor& type,
                            frontend::MemberStorage storage,
@@ -350,6 +354,10 @@ class SemanticIndex final {
                                                              std::size_t offset) const;
   void IndexExpression(const frontend::Expression& expression);
   void IndexMemberExpression(const frontend::Expression& expression);
+  [[nodiscard]] std::optional<std::size_t> FindMemberSymbol(
+      std::pair<std::string_view, std::string_view> member) const;
+  [[nodiscard]] std::optional<std::size_t> FindStaticMemberSymbol(
+      const frontend::Expression& expression) const;
   void VisitCallArguments(const frontend::Expression& expression, const Scope& scope);
   using NamedSymbols = absl::flat_hash_map<std::string, std::size_t>;
   [[nodiscard]] const NamedSymbols* ParameterSymbols(std::size_t symbol) const;
@@ -359,9 +367,16 @@ class SemanticIndex final {
   [[nodiscard]] std::vector<Completion> ScopeCompletions(std::size_t offset,
                                                          std::string_view prefix) const;
   [[nodiscard]] const frontend::FunctionDescriptor* FindCallParameters(
-      std::size_t callee_offset) const;
+      Key key,
+      const frontend::Expression* call) const;
+  [[nodiscard]] std::vector<Completion> CompleteOverloadArguments(
+      const ArgumentCompletionQuery& query,
+      const frontend::Expression& callee) const;
   [[nodiscard]] const frontend::FunctionDescriptor* FindMemberValueParameters(
       const frontend::Expression& expression) const;
+  [[nodiscard]] const frontend::FunctionDescriptor* FindHoverMethodParameters(
+      Key key,
+      const frontend::Expression* expression) const;
   [[nodiscard]] std::optional<std::uint32_t> ImportSource(
       const frontend::Program::Import& imported) const;
 
@@ -375,6 +390,7 @@ class SemanticIndex final {
   std::vector<Symbol> symbols_;
   absl::flat_hash_map<Key, std::size_t> declarations_;
   absl::flat_hash_map<Key, Reference> references_;
+  absl::flat_hash_set<Key> builtin_types_;
   absl::flat_hash_map<std::string, std::size_t> names_;
   absl::flat_hash_map<std::string, absl::flat_hash_map<std::string, std::size_t>> members_;
   absl::flat_hash_map<std::size_t, NamedSymbols> parameters_;

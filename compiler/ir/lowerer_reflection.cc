@@ -59,7 +59,7 @@ reflection::Member DescribeMethodTemplate(const frontend::Function& method,
   return {
       .declaration = declaration,
       .declaring_type = declaring_type,
-      .name = method.name,
+      .name = frontend::ReflectedMethodName(method),
       .kind = MemberKind::Method,
       .flags = MemberFlags(method.visibility, method.storage),
       .getter = {},

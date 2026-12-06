@@ -14,6 +14,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/native/native_call.h"
 #include "runtime/native/native_image.h"
+#include "runtime/reactivity/list_batch.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -64,6 +65,11 @@ struct BoundReaderReduction final {
   }
 };
 
+struct ReactiveListWatch final {
+  ReactiveListWatchLayouts layouts;
+  std::optional<ReactiveListSubscription> subscription;
+};
+
 struct ReactiveWatchDelivery final {
   ReactiveWatchDelivery(const std::optional<ExecutionContext>& context,
                         std::weak_ptr<FutureTaskRun> run) noexcept;
@@ -83,6 +89,8 @@ struct ReactiveWatchDelivery final {
   std::array<Value, 3> retained;
   std::optional<ExecutionContext> context;
   std::weak_ptr<FutureTaskRun> run;
+  // 仅列表订阅在交付状态后构造列表观察状态。
+  ReactiveListWatch* list = nullptr;
 };
 
 struct ReactiveObserver final {
@@ -148,8 +156,10 @@ class ReactiveGraph final {
   ReactiveGraph(ReactiveGraph&&) = delete;
   ReactiveGraph& operator=(ReactiveGraph&&) = delete;
 
-  [[nodiscard]] std::expected<void, ExecutionStatus> ActivateWatch(HeapObject& computation,
-                                                                   HeapObject& subscription);
+  [[nodiscard]] std::expected<void, ExecutionStatus> ActivateWatch(
+      HeapObject& computation,
+      HeapObject& subscription,
+      std::optional<ReactiveListWatchLayouts> list = std::nullopt);
   [[nodiscard]] std::expected<void, ExecutionStatus> ActivateBinding(HeapObject& computation,
                                                                      HeapObject& subscription,
                                                                      ReactiveBindingState& state);
@@ -192,7 +202,8 @@ class ReactiveGraph final {
   void CompleteReadyWave() noexcept;
   [[nodiscard]] std::expected<ReactiveObserver*, ExecutionStatus> CreateObserver(
       HeapObject& computation,
-      HeapObject* subscription);
+      HeapObject* subscription,
+      std::optional<ReactiveListWatchLayouts> list = std::nullopt);
   [[nodiscard]] std::expected<void, ExecutionStatus>
   PrepareEdges(ReactiveObserver& root, ExecutionStatus status, DependencyPreparation preparation);
   [[nodiscard]] std::expected<void, ExecutionStatus> AddEdge(ReactiveObserver& node,
@@ -237,7 +248,18 @@ class ReactiveGraph final {
   [[nodiscard]] ExecutionStatus PrepareWatcher(ReactiveObserver& node,
                                                ReactiveWaveExecution& wave_execution);
   void PrepareWatchValue(ReactiveObserver& node, Value value) noexcept;
+  struct ListObservation final {
+    ReactiveListSubscription* subscription = nullptr;
+    bool changed = false;
+  };
+  [[nodiscard]] std::expected<ListObservation, ExecutionStatus> ObserveList(
+      std::optional<ReactiveListSubscription>& subscription,
+      HeapObject& list);
+  [[nodiscard]] ExecutionStatus PrepareListWatch(ReactiveObserver& node,
+                                                 ReactiveListWatch& state,
+                                                 Value value);
   void DeliverWatcher(ReactiveObserver& node, ReactiveWaveExecution& wave_execution);
+  void DeliverListWatch(ReactiveObserver& node, NativeExecution& execution, Value callback);
   [[nodiscard]] ExecutionStatus CommitBinding(ReactiveObserver& node,
                                               ReactiveWaveExecution& wave_execution);
   [[nodiscard]] std::expected<ReactiveCommit, ExecutionStatus>

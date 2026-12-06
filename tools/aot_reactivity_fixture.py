@@ -33,6 +33,14 @@ export func calculate(): int {
   return points[0].x + points[0].y;
 }
 export func verify(): int { return delivered; }
+let batchWatcher: WatchSubscription? = null;
+let batches = 0;
+export func startBatchWatch(): void {
+  const watch: (Reactive.read<Reactive.list<int>>, (ListBatch<int>) => void) => WatchSubscription =
+      Reactive.watch<int>;
+  batchWatcher = watch(model.items, batch => { batches += batch.operation(0).get(0); });
+}
+export func batchValue(): int { return batches; }
 struct ScopePayload { count: int; }
 export func scopeLifecycle(): int {
   let cleanup = 0;
@@ -718,6 +726,23 @@ class ReactiveAotTest : public testing::Test {
   std::expected<std::unique_ptr<vela::runtime::NativeInstance>,
                 vela::runtime::NativeInstantiationError> instance;
 };
+
+TEST_F(ReactiveAotTest, SelectedWatchOverloadDeliversListPayloads) {
+  using namespace vela::runtime;
+  const auto start = (*instance)->FindFunction("startBatchWatch");
+  const auto replace = (*instance)->FindFunction("replace");
+  const auto verify = (*instance)->FindFunction("batchValue");
+  ASSERT_TRUE(start);
+  ASSERT_TRUE(replace);
+  ASSERT_TRUE(verify);
+  ASSERT_TRUE(ExecuteNativeFunction(**instance, *start).Succeeded());
+  EXPECT_EQ(isolate.scheduler().PumpOne(), FuturePumpStep::Executed);
+  ASSERT_TRUE(ExecuteNativeFunction(**instance, *replace).Succeeded());
+  EXPECT_EQ(isolate.scheduler().PumpOne(), FuturePumpStep::Executed);
+  const auto result = ExecuteNativeFunction(**instance, *verify);
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  EXPECT_EQ(result.value.AsInteger(), 43);
+}
 
 TEST_F(ReactiveAotTest, FixedReadsReuseOnlySuccessfulUpstreamCachesAndHonorDebugObservation) {
   using namespace vela::runtime;

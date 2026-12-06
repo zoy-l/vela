@@ -1,7 +1,6 @@
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_checker.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -480,12 +479,7 @@ TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const T
   std::optional<FunctionInfo> context;
   if (expected != nullptr && expected->kind == Type::Kind::Function) {
     context = function_types_.at(NonNullable(*expected).name);
-    const auto count = context->parameters.size();
-    const auto can_omit =
-        count <= function.parameters.size() &&
-        std::ranges::all_of(std::span(function.parameters).subspan(count),
-                            [](const auto& parameter) { return parameter.initializer != nullptr; });
-    if (count != function.parameters.size() && !can_omit) {
+    if (!AcceptsLambdaArity(function, context->parameters.size())) {
       AddDiagnostic(function.location,
                     "lambda parameter count does not match its function type context");
     }

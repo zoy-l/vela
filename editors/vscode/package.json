@@ -22,6 +22,7 @@
         "type": ["entity.name.type.vela"],
         "typeParameter": ["entity.name.type.parameter.vela"],
         "variable": ["variable.other.readwrite.vela"],
+        "variable.defaultLibrary": ["support.variable.vela"],
         "variable.readonly": ["variable.other.constant.vela"],
         "parameter": ["variable.parameter.vela"],
         "keyword": ["storage.type.vela"],

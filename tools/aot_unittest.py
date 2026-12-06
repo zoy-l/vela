@@ -909,6 +909,7 @@ class NativeObjectTest(CommandTestCase):
                                  "guardedPrefix", "guardedStatus"],
             "host_entry": HOST_ENTRY_EXTRA_EXPORTS,
             "reactivity": ["verify", "scopeLifecycle", "makeRead", "change", "replace", "list",
+                           "startBatchWatch", "batchValue",
                            "argument", "constantReader", "useConstantReader",
                            "coreSetup", "coreChange", "coreFail", "coreRetry", "coreRecover", "coreDispose",
                            "borrowedUpdateGc", "borrowedUpdateFailure", "borrowedUpdateNested",
@@ -1235,13 +1236,17 @@ export func calculate(): int {
   const offset: (int) => int? = value.byteOffsetAt;
   const trim: () => string = ' \u3000中\u0085'.trim;
   const angle: (double, double) => double = Math.atan2;
+  const integerMin: (int, int) => int = Math.min;
+  const doubleMin: (double, double) => double = Math.min;
   collect();
   if (slice(1, 8) != '中😀' || replace(1, 4, value) != 'AA中😀e\u0301\0😀e\u0301\0' ||
       value.isCodePointBoundary(2) || !value.isCodePointBoundary(value.byteLength) ||
       offset(2) != 4 || offset(6) != 12 || offset(-1) != null || trim() != '中' ||
       Math.abs(angle(1.0, -1.0) - Math.PI * 0.75) > 0.000000000001 ||
       Math.abs(Math.cbrt(-8.0) + 2.0) > 0.000000000001 || Math.hypot(3.0, 4.0) != 5.0 ||
-      Math.remainder(7.0, 2.0) != -1.0 || Math.remainder(-4.0, 2.0).toString() != '-0') {
+      Math.remainder(7.0, 2.0) != -1.0 || Math.remainder(-4.0, 2.0).toString() != '-0' ||
+      integerMin(42, 43) != 42 || doubleMin(42.0, 43.0) != 42.0 ||
+      Math.max(41, 42) != 42 || Math.clamp(43, 0, 42) != 42 || Math.abs(-42) != 42) {
     return 0;
   }
   try { value.replaceBytes(2, 4, 'invalid'); }
@@ -1257,7 +1262,7 @@ export func calculate(): int {
     def test_reactivity_and_host_list_bindings_execute_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("reactivity", REACTIVITY_SOURCE)
         host = REACTIVITY_TESTS.replace("REACTIVITY_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 18 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 19 tests.")
 
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """
