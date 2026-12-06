@@ -55,10 +55,23 @@ void AssumeInlineObjectStorage(Builder& builder, llvm::Value* object) {
 
 }  // namespace
 
+std::size_t FunctionEmitter::ConstantSlot(const ir::Instruction& instruction) const {
+  if (instruction.opcode == Opcode::LoadConstantReader) {
+    return program_.strings.size() +
+           program_.layouts.classes.at(instruction.index).shared_reader_slot.value();
+  }
+  return instruction.index;
+}
+
 void FunctionEmitter::CacheConstants() {
   llvm::Value* storage = nullptr;
   for (const auto& instruction : source_.instructions) {
-    if (instruction.opcode != Opcode::LoadString || constants_.contains(instruction.index)) {
+    if (instruction.opcode != Opcode::LoadString &&
+        instruction.opcode != Opcode::LoadConstantReader) {
+      continue;
+    }
+    const auto slot = ConstantSlot(instruction);
+    if (constants_.contains(slot)) {
       continue;
     }
     if (storage == nullptr) {
@@ -70,10 +83,10 @@ void FunctionEmitter::CacheConstants() {
           ByteAddress(storage, runtime::NativeMemoryLayout::kObjectNativePayload));
     }
     // 常量池属于当前执行借用的版本实例，发布不会改写旧池；重入返回后也恢复该实例。
-    // 实例发布前已创建全部字符串常量；非移动 GC 和实例根保证整个调用期间可借用。
+    // 实例发布前已创建常量；非移动 GC 和实例根保证整个调用期间可借用。
     const auto offset =
-        (instruction.index * sizeof(runtime::Value)) + runtime::NativeMemoryLayout::kValuePayload;
-    constants_.emplace(instruction.index,
+        (slot * sizeof(runtime::Value)) + runtime::NativeMemoryLayout::kValuePayload;
+    constants_.emplace(slot,
                        builder_.CreateLoad(builder_.getPtrTy(), ByteAddress(storage, offset)));
   }
 }
@@ -1044,8 +1057,13 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
   auto* const index = builder_.getInt32(instruction.index);
   llvm::Value* status = nullptr;
   switch (instruction.opcode) {
-    case Opcode::LoadString: {
-      Store(instruction.dst, constants_.at(instruction.index), {.kind = Kind::String, .name = {}});
+    case Opcode::LoadString:
+      Store(instruction.dst, constants_.at(ConstantSlot(instruction)),
+            {.kind = Kind::String, .name = {}});
+      return {};
+    case Opcode::LoadConstantReader: {
+      const auto& type = source_.value_types.at(instruction.dst);
+      Store(instruction.dst, constants_.at(ConstantSlot(instruction)), type);
       return {};
     }
     case Opcode::NewInstance:

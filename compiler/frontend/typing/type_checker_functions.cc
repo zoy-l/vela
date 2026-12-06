@@ -210,19 +210,18 @@ TypeChecker::Type TypeChecker::ReactiveReadType(const Type& payload) {
   }
   const auto name =
       InternTypeName(std::string(kReactiveReadTypeName) + '<' + std::string(payload.name) + '>');
-  entry->second = RegisterFunctionType(
-      {
-          .kind = Type::Kind::Function,
-          .name = name,
-          .is_abstract = payload.is_abstract,
-          .is_reactive_read = true,
-      },
-      {}, payload);
+  entry->second = {
+      .kind = Type::Kind::ReactiveRead,
+      .name = name,
+      .is_abstract = payload.is_abstract,
+  };
+  types_.try_emplace(name, entry->second);
+  generic_arguments_.try_emplace(name, std::vector{payload});
   return entry->second;
 }
 
 const TypeChecker::Type& TypeChecker::ReactiveReadPayload(const Type& type) const {
-  return function_types_.at(NonNullableTypeName(type)).return_type;
+  return generic_arguments_.at(NonNullableTypeName(type)).front();
 }
 
 TypeChecker::ReactiveReadExpectation TypeChecker::MakeReactiveReadExpectation(
@@ -230,36 +229,67 @@ TypeChecker::ReactiveReadExpectation TypeChecker::MakeReactiveReadExpectation(
   return {.type = &expected, .payload = &ReactiveReadPayload(expected)};
 }
 
-std::optional<TypeChecker::Type> TypeChecker::ForwardReactiveRead(const Type& actual,
-                                                                  const Type* expected) {
-  if (expected == nullptr) {
-    if (actual.is_reactive_read) {
-      return actual;
-    }
-    if (actual.kind == Type::Kind::Function && !actual.nullable) {
-      const auto& signature = function_types_.at(actual.name);
-      if (signature.parameters.empty() && IsValid(signature.return_type) &&
-          signature.return_type.kind != Type::Kind::Void) {
-        return ReactiveReadType(signature.return_type);
-      }
-    }
-    return std::nullopt;
+bool TypeChecker::IsForwardedReader(const Type& actual, const Type* expected) {
+  if (actual.kind == Type::Kind::ReactiveRead ||
+      (actual.kind == Type::Kind::Null && expected != nullptr && expected->nullable)) {
+    return true;
   }
-  if ((actual.kind != Type::Kind::Function && actual.kind != Type::Kind::Null) ||
-      !IsSubtype(actual, *expected)) {
-    return std::nullopt;
-  }
-  if (actual.kind == Type::Kind::Null) {
-    return actual;
-  }
-  return actual.nullable ? *expected : NonNullable(*expected);
+  return actual.kind == Type::Kind::Parameter && ReactiveReadCapability(actual).has_value();
 }
 
-const TypeChecker::Type* TypeChecker::ProjectReactiveReadContext(const Expression& expression,
-                                                                 ReactiveReadExpectation read,
+bool TypeChecker::HasKnownReaderResult(const Expression& expression, const Type* expected) {
+  if (expression.kind == Expression::Kind::Name) {
+    if (const auto* local = LookupLocal(expression.text)) {
+      const auto* refined = refinements_.Find(local->id);
+      return IsForwardedReader(refined == nullptr ? local->type : *refined, expected);
+    }
+    return false;
+  }
+  if (expression.kind == Expression::Kind::Conditional) {
+    return HasKnownReaderResult(*expression.left, expected) &&
+           HasKnownReaderResult(*expression.right, expected);
+  }
+  const bool call = expression.kind == Expression::Kind::Call;
+  const auto& member = call ? *expression.callee : expression;
+  if (member.kind != Expression::Kind::Member) {
+    return false;
+  }
+  // 已经收窄的接收者只在当前求值点有效。声明明确的 reader 结果在此处执行。
+  const auto* receiver = FindReaderReceiver(*member.object);
+  if (receiver == nullptr) {
+    return false;
+  }
+  const auto& owner = classes_.at(receiver->name);
+  if (const auto* field = owner.FindField(member.text)) {
+    if (!call) {
+      return field->type.kind == Type::Kind::ReactiveRead;
+    }
+    return field->type.kind == Type::Kind::Function &&
+           function_types_.at(NonNullableTypeName(field->type)).return_type.kind ==
+               Type::Kind::ReactiveRead;
+  }
+  const auto method = owner.methods.find(member.text);
+  return method != owner.methods.end() && (call || method->second.is_getter) &&
+         method->second.return_type.kind == Type::Kind::ReactiveRead;
+}
+
+const TypeChecker::Type* TypeChecker::FindReaderReceiver(const Expression& expression) const {
+  if (expression.kind != Expression::Kind::Name) {
+    return nullptr;
+  }
+  const auto* local = LookupLocal(expression.text);
+  const auto* refined = local == nullptr ? nullptr : refinements_.Find(local->id);
+  if (refined == nullptr || refined->nullable) {
+    return nullptr;
+  }
+  const auto& receiver =
+      refined->kind == Type::Kind::ReactiveRead ? ReactiveReadPayload(*refined) : *refined;
+  return receiver.kind == Type::Kind::Class && !receiver.nullable ? &receiver : nullptr;
+}
+
+const TypeChecker::Type* TypeChecker::ProjectReactiveReadContext(ReactiveReadExpectation read,
                                                                  const InferenceSignature* source) {
-  if ((expression.kind == Expression::Kind::Lambda && read.payload->kind != Type::Kind::Function) ||
-      (source != nullptr && IsReactiveReadPattern(source->return_type))) {
+  if (source != nullptr && IsReactiveReadPattern(source->return_type)) {
     return read.type;
   }
   return read.payload;
@@ -272,15 +302,8 @@ TypeChecker::Type TypeChecker::CheckReactiveRead(const Expression& expression,
     return facts_.closures.at(existing->second).type;
   }
   const auto* expected = read.type;
-  if (expression.kind == Expression::Kind::Name) {
-    if (const auto* local = LookupLocal(expression.text)) {
-      const auto* refined = refinements_.Find(local->id);
-      if (const auto forwarded =
-              ForwardReactiveRead(refined == nullptr ? local->type : *refined, expected)) {
-        static_cast<void>(CheckExpressionCore(expression, expected));
-        return *forwarded;
-      }
-    }
+  if (HasKnownReaderResult(expression, expected)) {
+    return CheckExpressionCore(expression, expected);
   }
   // 检查读取表达式只沿用不会随捕获值变化而失效的外层收窄。
   const auto checkpoint = refinements_.BeginBranch();
@@ -294,17 +317,17 @@ TypeChecker::Type TypeChecker::CheckReactiveRead(const Expression& expression,
       .captures = {},
   });
   BeginScope();
-  const auto actual = CheckExpressionCore(expression, nullptr, read);
+  auto actual = CheckExpressionCore(expression, nullptr, read);
   EndScope();
   auto scope = std::move(lambda_scopes_.back());
   lambda_scopes_.pop_back();
   refinements_.Discard(checkpoint);
-  if (const auto forwarded = ForwardReactiveRead(actual, expected)) {
+  if (IsForwardedReader(actual, expected)) {
     if (scope.await_location) {
       RecordDeferredAwait(*scope.await_location);
     }
     InvalidateAssignments(expression);
-    return *forwarded;
+    return actual;
   }
   if (!IsValid(actual)) {
     return InvalidType();
@@ -329,22 +352,51 @@ TypeChecker::Type TypeChecker::CheckReactiveRead(const Expression& expression,
 void TypeChecker::RegisterReactiveRead(const Expression& expression,
                                        const Type& type,
                                        std::vector<Capture> captures) {
+  const auto& actual = facts_.expression_types.at(&expression);
+  const auto& payload = ReactiveReadPayload(type);
+  if (actual.kind != Type::Kind::Never && expression.kind == Expression::Kind::Call &&
+      expression.arguments.empty() && expression.callee->kind == Expression::Kind::Lambda &&
+      !expression.callee->function->is_async && IsSameType(actual, payload)) {
+    // 立即调用的无参块本身就是 getter，不需要在读取时再分配并调用一层闭包。
+    const auto index = facts_.lambda_indices.at(expression.callee.get());
+    facts_.closures.at(index).type = type;
+    facts_.reactive_reads.emplace(&expression, index);
+  } else {
+    RegisterReactiveGetter(expression, type, actual.kind, payload, std::move(captures));
+  }
+  expression_flows_.insert_or_assign(
+      &expression, ExpressionFlow{.can_complete = true, .condition = ConditionTruth::Unknown});
+  facts_.non_completing_expressions.erase(&expression);
+  facts_.mutable_struct_places.erase(&expression);
+}
+
+void TypeChecker::RegisterReactiveGetter(const Expression& expression,
+                                         const Type& type,
+                                         Type::Kind actual_kind,
+                                         const Type& payload,
+                                         std::vector<Capture> captures) {
+  auto constant =
+      actual_kind != Type::Kind::Dynamic && !facts_.checked_conversions.contains(&expression)
+          ? EvaluateConstant(expression)
+          : std::nullopt;
+  if (constant) {
+    captures.clear();
+  }
   for (const auto& capture : captures) {
     if (capture.kind == BindingKind::Mutable) {
       TrackMutableCapture(capture.binding, capture.type, capture.reactivity);
     }
   }
   facts_.reactive_reads.emplace(&expression, facts_.closures.size());
+  FunctionInfo getter;
+  getter.return_type = payload;
   facts_.closures.push_back({
       .body = &expression,
-      .signature = function_types_.at(type.name),
+      .signature = std::move(getter),
       .captures = std::move(captures),
       .type = type,
+      .reader_constant = std::move(constant),
   });
-  expression_flows_.insert_or_assign(
-      &expression, ExpressionFlow{.can_complete = true, .condition = ConditionTruth::Unknown});
-  facts_.non_completing_expressions.erase(&expression);
-  facts_.mutable_struct_places.erase(&expression);
 }
 
 void TypeChecker::TrackMutableCapture(std::uint32_t binding,

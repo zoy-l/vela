@@ -69,6 +69,13 @@ for execution and validation.
 
 ### Reactive observations
 
+`Reactive.read<T>` has a distinct language and runtime type. Its declared payload is covariant.
+Contextual typing retains existing handles or defers an ordinary operand at a reader boundary.
+The semantic model records each implicit read at its value consumer and Typed IR uses the getter's
+existing call representation. Dynamic invocation and callable contracts accept ordinary functions.
+Reusable constant readers are installed with the native program's rooted constants. Call sites
+load the shared reference from the current program version.
+
 Module-level signals and computed values use the ordinary global binding and lazy initializer.
 The initializer produces a signal's payload or a computed getter. Global storage publishes a
 rooted reactive cell and accesses use the existing cell operations. The getter signature carries

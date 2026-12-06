@@ -49,6 +49,14 @@ const ClosureDescriptor* NodeFacts::FindClosure(const Expression& expression) co
   return lambda == lambda_indices.end() ? nullptr : &closures.at(lambda->second);
 }
 
+const TypeDescriptor* NodeFacts::FindValueType(const Expression& expression) const {
+  if (const auto read = reactive_loads.find(&expression); read != reactive_loads.end()) {
+    return &read->second;
+  }
+  const auto type = expression_types.find(&expression);
+  return type == expression_types.end() ? nullptr : &type->second;
+}
+
 std::string ClassFieldKey(std::string_view owner, std::string_view name) {
   return IsPrivateName(name) ? std::string(owner) + '.' + std::string(name) : std::string(name);
 }

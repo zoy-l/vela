@@ -60,6 +60,7 @@ struct Class final {
     ReflectionIdentity,
     Struct,
     ComputedCell,
+    ReactiveRead,
   };
   std::string name;
   std::string native_key;
@@ -71,6 +72,7 @@ struct Class final {
   std::vector<std::uint32_t> interfaces;
   std::optional<std::uint32_t> callable_type = std::nullopt;
   std::vector<InlineSlotKind> value_slots;
+  std::optional<std::uint32_t> shared_reader_slot = std::nullopt;
 };
 
 // 源声明事实供公共头和绑定声明生成使用。原生映像只需要规范化后的名义键。

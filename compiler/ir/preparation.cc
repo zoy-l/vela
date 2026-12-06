@@ -69,6 +69,7 @@ void BindTypeDependencies(Program& program,
         }
         break;
       }
+      case Kind::ReactiveRead:
       case Kind::Future:
       case Kind::Completer:
       case Kind::Set:

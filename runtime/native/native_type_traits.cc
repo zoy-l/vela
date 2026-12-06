@@ -44,6 +44,7 @@ void NameRoot(NativeTypeBlueprint& description) {
       description.layouts.collections[type.index].name = name;
       break;
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer:
       description.layouts.signatures[type.index].name = name;

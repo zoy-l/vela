@@ -36,7 +36,12 @@ enum class LanguageTypeKind : std::uint8_t {
   // 抽象参数只用于定义检查，不出现在执行布局中。
   Parameter,
   ReactiveList,
+  ReactiveRead,
 };
+
+[[nodiscard]] constexpr bool UsesCallableLayout(LanguageTypeKind kind) noexcept {
+  return kind == LanguageTypeKind::Function || kind == LanguageTypeKind::ReactiveRead;
+}
 
 // 返回语言中内建类型构造器的拼写；名义类型和语法形式没有固定名称。
 [[nodiscard]] constexpr std::string_view BuiltinTypeName(LanguageTypeKind kind) noexcept {
@@ -81,6 +86,8 @@ enum class LanguageTypeKind : std::uint8_t {
       return "Map";
     case LanguageTypeKind::ReactiveList:
       return "Reactive.list";
+    case LanguageTypeKind::ReactiveRead:
+      return "Reactive.read";
     case LanguageTypeKind::Invalid:
     case LanguageTypeKind::Array:
     case LanguageTypeKind::Function:

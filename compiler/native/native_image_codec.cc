@@ -49,7 +49,7 @@ auto Fields(Record& value) {
                   value.interfaces, value.dispatch_targets, value.first_selector, value.field_count,
                   value.kind, value.callable_function, value.callable_mode, value.callable_type,
                   value.declaration, value.fields, value.base_class, value.constructor,
-                  value.enum_members, value.value_slots);
+                  value.enum_members, value.value_slots, value.shared_reader_slot);
 }
 
 template <class Record>

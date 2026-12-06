@@ -160,7 +160,7 @@ template <class Record>
 auto Fields(Record& value) {
   return std::tie(value.name, value.native_key, value.native_contract, value.kind,
                   value.field_count, value.reference_fields, value.callable, value.interfaces,
-                  value.callable_type, value.value_slots);
+                  value.callable_type, value.value_slots, value.shared_reader_slot);
 }
 
 template <class Record>
@@ -213,7 +213,7 @@ auto Fields(Record& value) {
   return std::tie(value.name, value.field_types, value.callable, value.interfaces,
                   value.dispatch_targets, value.kind, value.native_key, value.native_contract,
                   value.callable_type, value.declaration, value.fields, value.base_class,
-                  value.constructor, value.enum_members, value.value_layout);
+                  value.constructor, value.enum_members, value.value_layout, value.shared_reader);
 }
 
 template <class Record>
@@ -433,15 +433,17 @@ struct WireRecords {
   static constexpr auto EnumMaximum(CallableMode /*kind*/) { return CallableMode::VirtualMethod; }
   static constexpr auto EnumMaximum(MemberKind /*unused*/) { return MemberKind::Property; }
   static constexpr auto EnumMaximum(LanguageTypeKind /*unused*/) {
-    return LanguageTypeKind::ReactiveList;
+    return LanguageTypeKind::ReactiveRead;
   }
   static constexpr auto EnumMaximum(InlineSlotKind /*unused*/) {
     return InlineSlotKind::NullableDouble;
   }
   static constexpr auto EnumMaximum(layout::Class::Kind /*unused*/) {
-    return layout::Class::Kind::ComputedCell;
+    return layout::Class::Kind::ReactiveRead;
   }
-  static constexpr auto EnumMaximum(ir::Class::Kind /*unused*/) { return ir::Class::Kind::Struct; }
+  static constexpr auto EnumMaximum(ir::Class::Kind /*unused*/) {
+    return ir::Class::Kind::ReactiveRead;
+  }
   static constexpr auto EnumMaximum(ir::StructReceiver::Kind /*unused*/) {
     return ir::StructReceiver::Kind::Index;
   }
@@ -461,7 +463,7 @@ struct WireRecords {
     return NativeProgramMode::Reloadable;
   }
   static constexpr auto EnumMaximum(reflection::TypeKind /*unused*/) {
-    return reflection::TypeKind::ReactiveList;
+    return reflection::TypeKind::ReactiveRead;
   }
   static constexpr auto EnumMaximum(reflection::MemberKind /*unused*/) {
     return reflection::MemberKind::EnumMember;

@@ -94,6 +94,7 @@ struct NativeClassDescription final {
   std::uint32_t constructor = kNoNativeIndex;
   NativeTable<NativeText> enum_members;
   NativeTable<InlineSlotKind> value_slots;
+  std::uint32_t shared_reader_slot = kNoNativeIndex;
 
   [[nodiscard]] std::uint32_t VirtualTarget(std::uint32_t selector) const noexcept {
     if (selector < first_selector) {

@@ -578,6 +578,43 @@ std::expected<void, NativeInstantiationError> NativeInstance::BindImports(
   return {};
 }
 
+namespace {
+
+std::size_t ConstantSlotCount(const NativeImage& image) {
+  std::size_t readers = 0;
+  for (const auto& type : image.classes.values()) {
+    if (type.shared_reader_slot != kNoNativeIndex) {
+      readers = std::max(readers, static_cast<std::size_t>(type.shared_reader_slot) + 1);
+    }
+  }
+  return image.strings.size + readers;
+}
+
+std::expected<void, NativeInstantiationError> InstallSharedReaders(const NativeProgramState& state,
+                                                                   HeapObject& anchor) {
+  const auto& image = *state.image;
+  auto& heap = state.isolate->heap();
+  auto& constants = *state.values[NativeProgramState::kConstants].AsObject();
+  const auto classes = image.classes.values();
+  for (std::size_t index = 0; index < classes.size(); ++index) {
+    const auto& type = classes[index];
+    if (type.shared_reader_slot == kNoNativeIndex) {
+      continue;
+    }
+    auto* reader = heap.AllocateInstance(*state.layouts.classes[index]);
+    if (reader == nullptr) {
+      return OutOfMemory("out of memory creating shared constant reader");
+    }
+    // 无捕获句柄随当前映像安装一次，由程序常量池和外部保留的句柄共同保活。
+    heap.SetNativeEnvironment(*reader, anchor, type.callable_function);
+    heap.SetValueSlot(constants, image.strings.size + type.shared_reader_slot,
+                      Value::Object(reader));
+  }
+  return {};
+}
+
+}  // namespace
+
 std::expected<void, NativeInstantiationError> NativeInstance::InitializeConstants() {
   const auto& image = *data_->image;
   auto& heap = data_->isolate->heap();
@@ -588,9 +625,9 @@ std::expected<void, NativeInstantiationError> NativeInstance::InitializeConstant
       return initialized;
     }
   }
-  auto* constants = heap.AllocateValueSlots(image.strings.size);
+  auto* constants = heap.AllocateValueSlots(ConstantSlotCount(image));
   if (constants == nullptr) {
-    return OutOfMemory("out of memory creating native string constant slots");
+    return OutOfMemory("out of memory creating native constant slots");
   }
   heap.SetNativeProgramSlot(*anchor_.AsObject(), NativeProgramState::kConstants,
                             Value::Object(constants));
@@ -628,7 +665,7 @@ std::expected<void, NativeInstantiationError> NativeInstance::InitializeConstant
     }
     heap.SetValueSlot(*constants, index, Value::String(string));
   }
-  return {};
+  return InstallSharedReaders(*data_, *anchor_.AsObject());
 }
 
 std::optional<std::uint32_t> NativeInstance::FindFunction(std::string_view name) const noexcept {

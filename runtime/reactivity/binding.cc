@@ -82,9 +82,8 @@ std::expected<ReactiveReadBinding, ExecutionStatus> ReactiveReadBinding::Create(
     Value read,
     ReactiveBindingCallbacks callbacks,
     ReactiveListCommit list_commit) {
-  const auto* callable = read.AsObjectOrNull();
-  const auto* layout = callable == nullptr ? nullptr : Heap::ClassOf(*callable);
-  if (layout == nullptr || layout->callable() == nullptr || (!callbacks.commit && !list_commit)) {
+  if (Heap::FindNominalObject(read, NominalKind::ReactiveRead) == nullptr ||
+      (!callbacks.commit && !list_commit)) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
   const auto ready = isolate.native_control().Poll();
@@ -152,9 +151,7 @@ std::expected<void, ExecutionStatus> ReactiveReadBinding::Rebind(Value read) {
   if (context.phase() != ReactivePhase::Execution) {
     return std::unexpected(ExecutionStatus::ReactiveReadOnly);
   }
-  const auto* callable = read.AsObjectOrNull();
-  const auto* layout = callable == nullptr ? nullptr : Heap::ClassOf(*callable);
-  if (layout == nullptr || layout->callable() == nullptr) {
+  if (Heap::FindNominalObject(read, NominalKind::ReactiveRead) == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
   const auto ready = isolate.native_control().Poll();

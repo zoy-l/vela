@@ -46,6 +46,7 @@ std::string_view ScalarTypeName(Type::Kind kind) noexcept {
     case Kind::Set:
     case Kind::Map:
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer:
       return {};
@@ -116,6 +117,7 @@ void AppendTypeKey(std::string& output, const Program& program, const Type& type
       break;
     }
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer: {
       const auto& signature = program.signatures.at(type.index);
@@ -212,6 +214,7 @@ bool IsSameType(const Program& left_program,
              (!first.value || IsSameType(left_program, *first.value, right_program, *second.value));
     }
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer:
       return IsSameSignature(left_program, left_program.signatures.at(left.index), right_program,
@@ -286,6 +289,7 @@ Type ImportType(Program& target, const Program& source, const Type& type) {
       break;
     }
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer: {
       const auto& signature = source.signatures.at(type.index);

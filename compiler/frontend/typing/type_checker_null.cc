@@ -57,6 +57,9 @@ void TypeChecker::DiagnoseBinaryOperandMismatch(const Expression& expression,
 }
 
 void TypeChecker::RefineCondition(const Expression& condition, ConditionTruth outcome) {
+  if (facts_.reactive_loads.contains(&condition)) {
+    return;
+  }
   using Kind = Expression::Kind;
   using Truth = ConditionTruth;
   if (condition.kind == Kind::Name) {
@@ -137,7 +140,7 @@ void TypeChecker::RefineNullComparison(const Expression& condition, ConditionTru
   } else if (condition.right->kind == Kind::Name && condition.left->kind == Kind::NullLiteral) {
     name = condition.right.get();
   }
-  if (name == nullptr) {
+  if (name == nullptr || facts_.reactive_loads.contains(name)) {
     return;
   }
   const auto* binding = LookupLocal(name->text);
@@ -152,6 +155,9 @@ void TypeChecker::RefineNullComparison(const Expression& condition, ConditionTru
 }
 
 void TypeChecker::RefineTypeTest(const Expression& condition, ConditionTruth outcome) {
+  if (facts_.reactive_loads.contains(condition.operand.get())) {
+    return;
+  }
   const auto* binding = LookupLocal(condition.operand->text);
   const auto target = facts_.type_operands.find(&condition);
   if (binding == nullptr || target == facts_.type_operands.end()) {
@@ -173,15 +179,31 @@ void TypeChecker::RefineTypeTest(const Expression& condition, ConditionTruth out
   refinements_.Set(binding->id, type);
 }
 
+bool TypeChecker::AssignmentEffects::MayReadReactive(const Expression& expression) const {
+  const auto& facts = checker->facts_;
+  if (facts.reactive_loads.contains(&expression)) {
+    return true;
+  }
+  if (expression.kind != Expression::Kind::Name || facts.expression_types.contains(&expression)) {
+    return false;
+  }
+  // 循环回边预检查发生在循环体定型前。可见的 reader 可能在循环中被消费。
+  if (const auto* local = checker->LookupLocal(expression.text)) {
+    return local->type.kind == Type::Kind::ReactiveRead;
+  }
+  const auto global = checker->globals_.find(expression.text);
+  return global != checker->globals_.end() && global->second.type.kind == Type::Kind::ReactiveRead;
+}
+
 void TypeChecker::CollectAssignments(const Expression& expression, AssignmentEffects& effects) {
   if (expression.kind == Expression::Kind::Call || expression.kind == Expression::Kind::Await ||
-      expression.kind == Expression::Kind::Member) {
+      expression.kind == Expression::Kind::Member || effects.MayReadReactive(expression)) {
     effects.may_call = true;
   }
-  effects.may_compute =
-      effects.may_compute || effects.captures->computed_reads.contains(&expression);
+  const auto& captures = effects.checker->captured_declarations_;
+  effects.may_compute = effects.may_compute || captures.computed_reads.contains(&expression);
   effects.changes_reactive =
-      effects.changes_reactive || effects.captures->reactive_writes.contains(&expression);
+      effects.changes_reactive || captures.reactive_writes.contains(&expression);
   if (expression.kind == Expression::Kind::Binary && expression.operation == TokenKind::Equal &&
       expression.left->kind == Expression::Kind::Name) {
     effects.names.insert(expression.left->text);
@@ -244,7 +266,7 @@ void TypeChecker::CollectAssignments(const Statement& statement, AssignmentEffec
 
 void TypeChecker::InvalidateAssignments(const Expression& expression) {
   if (!refinements_.IsEmpty()) {
-    AssignmentEffects effects(captured_declarations_);
+    AssignmentEffects effects(*this);
     CollectAssignments(expression, effects);
     InvalidateAssignments(effects);
   }
@@ -252,7 +274,7 @@ void TypeChecker::InvalidateAssignments(const Expression& expression) {
 
 void TypeChecker::InvalidateAssignments(const Statement& statement) {
   if (!refinements_.IsEmpty()) {
-    AssignmentEffects effects(captured_declarations_);
+    AssignmentEffects effects(*this);
     CollectAssignments(statement, effects);
     InvalidateAssignments(effects);
   }
@@ -290,11 +312,11 @@ bool TypeChecker::CanInvalidateComputed(const Expression& target) const {
   if (target.kind != Expression::Kind::Member && target.kind != Expression::Kind::Index) {
     return false;
   }
-  const auto type = facts_.expression_types.find(target.object.get());
-  if (type == facts_.expression_types.end()) {
+  const auto* type = facts_.FindValueType(*target.object);
+  if (type == nullptr) {
     return false;
   }
-  if (type->second.kind == Type::Kind::Dynamic || type->second.kind == Type::Kind::Interface) {
+  if (type->kind == Type::Kind::Dynamic || type->kind == Type::Kind::Interface) {
     return true;
   }
   if (target.kind == Expression::Kind::Index) {
@@ -317,7 +339,7 @@ void TypeChecker::InvalidateReactiveWrite(const Expression& target) {
 
 const TypeChecker::AssignmentEffects& TypeChecker::LoopAssignments::Body() {
   if (!body_) {
-    body_.emplace(*captures_);
+    body_.emplace(*checker_);
     CollectAssignments(*statement_->then_branch, *body_);
   }
   return *body_;

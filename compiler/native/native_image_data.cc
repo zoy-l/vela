@@ -32,6 +32,7 @@
 #include "base/reactivity.h"
 #include "base/reflection.h"
 #include "base/source_location.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
@@ -118,7 +119,7 @@ bool IsFixedCallableField(const ir::Class& owner, std::uint32_t slot) {
   const auto& field = owner.fields[slot];
   const auto& type = owner.field_types[slot];
   return field.binding == frontend::BindingKind::Constant && field.reactivity == Reactivity::None &&
-         type.kind == frontend::TypeDescriptor::Kind::Function && !type.nullable;
+         UsesCallableLayout(type.kind) && !type.nullable;
 }
 
 const ir::Class* InlineReadOwner(const FieldTargets& fields, const frontend::TypeDescriptor& type) {
@@ -471,7 +472,6 @@ NativeReactiveRead CountedWatchRead(const ir::Program& program,
 }
 
 bool IsOrderedDoubleReaderSum(const ir::Function& function, std::span<const ir::Instruction> loop) {
-  using Kind = frontend::TypeDescriptor::Kind;
   auto instruction = loop.begin();
   const auto& zero_sum = *instruction++;
   const auto& sum = *instruction++;
@@ -502,7 +502,7 @@ bool IsOrderedDoubleReaderSum(const ir::Function& function, std::span<const ir::
          compare.lhs == index.dst && compare.rhs == length.dst && exit.lhs == compare.dst &&
          std::cmp_equal(exit.index, std::distance(start, &returned)) &&
          element.lhs == readers.dst && element.rhs == index.dst && invoke.rhs == element.dst &&
-         invoke.index == 0 && reader_type.kind == Kind::Function && !reader_type.nullable &&
+         invoke.index == 0 && UsesCallableLayout(reader_type.kind) && !reader_type.nullable &&
          IsNonNullableDouble(function.value_types[invoke.dst]) && addition.lhs == sum.dst &&
          addition.rhs == invoke.dst && total.dst == sum.dst && total.lhs == addition.dst &&
          one.immediate == 1 && advance.lhs == index.dst && advance.rhs == one.dst &&
@@ -738,12 +738,11 @@ NativeReactiveRead GlobalSignalSum(const ir::Program& program,
 }
 
 bool CanPlanReactiveRead(const ir::Program& program, const ir::Function& function) {
-  using Kind = frontend::TypeDescriptor::Kind;
   const auto code = std::span(function.instructions);
   const auto& signature = function.signature;
   return program.native_mode == NativeProgramMode::Closed && function.parameter_count == 1 &&
          signature && signature->hidden_parameters == 1 && !signature->receiver &&
-         signature->parameters.empty() && function.value_types.front().kind == Kind::Function &&
+         signature->parameters.empty() && UsesCallableLayout(function.value_types.front().kind) &&
          ir::CanAnalyzeSynchronousFunction(function) && code.size() >= 3 &&
          code.back().opcode == Opcode::Return;
 }
@@ -934,6 +933,7 @@ runtime::NativeClassDescription NativeImageBuilder::Class(std::size_t index) {
       .constructor = source.constructor,
       .enum_members = Texts(source.enum_members),
       .value_slots = Copy(type.value_slots),
+      .shared_reader_slot = type.shared_reader_slot.value_or(runtime::kNoNativeIndex),
   };
 }
 

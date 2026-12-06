@@ -20,6 +20,9 @@ NominalKind ClassNominalKind(const layout::Class& description) noexcept {
   if (description.kind == layout::Class::Kind::Struct) {
     return NominalKind::Struct;
   }
+  if (description.kind == layout::Class::Kind::ReactiveRead) {
+    return NominalKind::ReactiveRead;
+  }
   return description.callable ? NominalKind::Callable : NominalKind::Class;
 }
 
@@ -124,6 +127,10 @@ TypeConstraint LayoutInstantiation::Constraint(const layout::Type& type) {
       break;
     case Kind::Function:
       result.callable = true;
+      result.signature = Signature(type.index);
+      break;
+    case Kind::ReactiveRead:
+      result.category = TypeConstraint::Category::ReactiveRead;
       result.signature = Signature(type.index);
       break;
     case Kind::Future:

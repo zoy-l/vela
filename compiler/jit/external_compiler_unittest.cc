@@ -211,12 +211,13 @@ let subscription: WatchSubscription? = null;
 let notified = 0;
 export func main(): int {
   const model = Model();
+  const bias: Reactive.read<int> = 2;
   signal local = Counter(value: 0);
   signal offsets = [Counter(value: 0)];
   const erased: dynamic = offsets;
   computed answer: int = model.result + local.value + offsets[0].value;
-  if (answer != 40) { return -1; }
-  subscription = Reactive.watch(() => answer, (current, previous) => { notified = current; });
+  if (answer + bias != 42) { return -1; }
+  subscription = Reactive.watch(answer, (current, previous) => { notified = current; });
   Reactive.update(() => {
     model.value.advance(); local.advance(); erased[0].advance(); erased[0].value = 0;
   });

@@ -110,6 +110,7 @@ struct Class final {
     Metadata,
     ReflectionIdentity,
     Struct,
+    ReactiveRead,
   };
   std::string name;
   std::vector<frontend::TypeDescriptor> field_types;
@@ -127,6 +128,7 @@ struct Class final {
   DeclarationId base_class;
   std::uint32_t constructor = kInvalidFunctionTarget;
   std::vector<std::string> enum_members;
+  bool shared_reader = false;
 };
 
 struct Function final {

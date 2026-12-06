@@ -990,6 +990,40 @@ export func answer(): int {
   }
 }
 
+TEST(JitCompilerTest, ReloadableReactiveReadsCaptureMultipleStructValues) {
+  for (const auto tier : {NativeCodeTier::Baseline, NativeCodeTier::Optimized}) {
+    auto compiler = Compiler::Create();
+    ASSERT_TRUE(compiler) << DiagnosticsText(compiler.error());
+    const auto compiled = CompileText(**compiler, R"(
+struct Color { r: double; g: double; b: double; a: double; }
+class Box { const background: Reactive.read<Color>; }
+class Button {
+  signal hovered = false;
+  mount(): Box {
+    const background = Color(r: 1.0, g: 2.0, b: 3.0, a: 4.0);
+    const hover = Color(r: 5.0, g: 6.0, b: 7.0, a: 8.0);
+    return Box(background: this.hovered ? hover : background);
+  }
+}
+export func answer(): int {
+  const button = Button();
+  const box = button.mount();
+  const initial: Color = box.background;
+  Reactive.update(() => { button.hovered = true; });
+  const updated: Color = box.background;
+  return initial.r == 1.0 && initial.a == 4.0 && updated.r == 5.0 && updated.a == 8.0 ? 42 : -1;
+}
+)",
+                                      tier);
+    ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
+    runtime::Isolate isolate(1);
+    ASSERT_TRUE(test::PublishImage(isolate, compiled->image));
+    const auto entry = isolate.native_dispatch().FindEntry("main.vela", "answer");
+    ASSERT_TRUE(entry);
+    ASSERT_TRUE(test::ReturnsInteger(*entry, 42));
+  }
+}
+
 TEST(JitCompilerTest, NativeImagesCompareUnusedGenericMethodContractsByIdentity) {
   auto compiler = Compiler::Create();
   ASSERT_TRUE(compiler) << DiagnosticsText(compiler.error());

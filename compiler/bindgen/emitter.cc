@@ -129,6 +129,7 @@ frontend::TypeName ScriptType(const layout::Program& program,
       break;
     }
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer: {
       const auto& signature = program.signatures.at(type->index);

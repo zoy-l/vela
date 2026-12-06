@@ -14,26 +14,36 @@
 namespace vela::ir {
 
 RegisterId Lowerer::LowerConstantLabel(const frontend::Expression& source) {
-  const auto& constant = model_.case_values.at(&source);
-  const auto label = AllocateRegister(source.location);
+  return EmitConstantValue(model_.case_values.at(&source), source.location);
+}
+
+RegisterId Lowerer::EmitConstantValue(const frontend::ConstantValue& constant,
+                                      frontend::SourceLocation location) {
+  if (const auto* text = std::get_if<std::string>(&constant)) {
+    return EmitStringConstant(*text, location).reg;
+  }
+  if (const auto* number = std::get_if<double>(&constant)) {
+    return EmitDoubleConstant(*number, location).reg;
+  }
+  const auto result = AllocateRegister(location);
   if (const auto* integer = std::get_if<std::int64_t>(&constant)) {
     Emit({
         .opcode = Opcode::LoadInt,
-        .dst = label,
+        .dst = result,
         .immediate = *integer,
-        .location = source.location,
+        .location = location,
     });
   } else if (const auto* boolean = std::get_if<bool>(&constant)) {
     Emit({
         .opcode = Opcode::LoadBool,
-        .dst = label,
+        .dst = result,
         .immediate = *boolean ? 1 : 0,
-        .location = source.location,
+        .location = location,
     });
   } else {
-    return EmitStringConstant(std::get<std::string>(constant), source.location).reg;
+    Emit({.opcode = Opcode::LoadNull, .dst = result, .location = location});
   }
-  return label;
+  return result;
 }
 
 std::size_t Lowerer::LowerLabelMismatch(const LoweredValue& selector,

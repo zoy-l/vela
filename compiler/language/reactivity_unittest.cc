@@ -1,12 +1,18 @@
+#include <algorithm>
+#include <expected>
+
 #include <gtest/gtest.h>
 
 #include "base/execution_status.h"
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/test_support/checker_test_support.h"
 #include "compiler/test_support/execution_expectations.h"
 #include "compiler/test_support/program_test_support.h"
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_abi.h"
+#include "runtime/native/native_call.h"
 #include "runtime/reactivity/context.h"
 
 namespace vela::compiler {
@@ -27,7 +33,7 @@ func main(): int {
     early.dispose();
     const child = Reactive.scope(() => {
       Reactive.onDispose(() => { order += 'b'; });
-      const retained = Reactive.watch(() => input, (_value, _previous) => { updates++; });
+      const retained = Reactive.watch(input, (_value, _previous) => { updates++; });
       return 42;
     });
     Reactive.untrack(() => { Reactive.onDispose(() => { order += 'c'; }); });
@@ -94,7 +100,7 @@ let closed = 0;
 let owner: Reactive.scope<void>? = null;
 func main(): int {
   owner = Reactive.scope<void>(() => {
-    const retained = Reactive.watch(() => input, (value, _previous) => {
+    const retained = Reactive.watch(input, (value, _previous) => {
       Reactive.scope<void>(() => {
         Reactive.onDispose(() => { closed = value; });
       });
@@ -124,10 +130,10 @@ let owner: Reactive.scope<void>? = null;
 let result = -1;
 func main(): int {
   owner = Reactive.scope(() => {
-    Reactive.watch(() => input, (_value, _previous) => {
+    Reactive.watch(input, (_value, _previous) => {
       owner?.dispose();
       try {
-        Reactive.watch(() => input, (_next, _before) => { result = -2; });
+        Reactive.watch(input, (_next, _before) => { result = -2; });
       } catch (error: Error) {
         if (error.code == 'ReactiveScopeInactive') { result = 42; }
       }
@@ -158,7 +164,7 @@ computed nested: int = ignored * 2;
 let subscription: WatchSubscription? = null;
 let delivered = 0;
 func main(): int {
-  subscription = Reactive.watch(() => {
+  subscription = Reactive.watch((() => {
     try {
       Reactive.untrack<void>(() => {
         Reactive.update(() => { ignored++; });
@@ -167,7 +173,7 @@ func main(): int {
       if (error.code != 'ReactiveReadOnly') { throw error; }
     }
     return Reactive.untrack(() => nested) + tracked;
-  }, (value, _before) => { delivered = value; });
+  })(), (value, _before) => { delivered = value; });
   Reactive.update(() => { ignored = 20; });
   return delivered == 0 ? 42 : -1;
 }
@@ -191,7 +197,7 @@ TEST(ReactiveReadTest, ConstructorInputsStayLazyAndForwardTheSameReader) {
   const auto compiled = test::CompileSource(R"(
 class Text {
   value: Reactive.read<string>;
-  render(): string { return this.value(); }
+  render(): string { return this.value; }
 }
 class Button {
   label: Reactive.read<string>;
@@ -207,13 +213,21 @@ signal clicks = 1;
 const button = Button(label: describe(clicks));
 func label(): Reactive.read<string> { return button.label; }
 func forwarded(): Reactive.read<string> { return guarded(button); }
+func mount(input: Button?): Text {
+  let current = input;
+  if (current == null) { return Text(value: 'missing'); }
+  const view = Text(value: current.label);
+  current = null;
+  return view;
+}
 func main(): int {
-  const text = button.render();
+  const text = mount(button);
   if (reads != 0) { return -1; }
   Reactive.update(() => { clicks = 42; });
   if (text.render() != 'Clicks: 42' || reads != 1) { return -2; }
+  print(text.value);
   const constant = Text(value: 'Hello');
-  return constant.render() == 'Hello' ? 42 : -3;
+  return constant.render() == 'Hello' && reads == 2 ? 42 : -3;
 }
 )",
                                             isolate);
@@ -245,12 +259,12 @@ func escape(): Reactive.read<int> {
 func main(): int {
   const read = escape();
   const observed = infer(read);
-  const explicit = infer(() => 42);
-  if (observed() != 4 || explicit() != 42) { return -1; }
+  const constant = infer(42);
+  if (observed != 4 || constant != 42) { return -1; }
   subscription = Reactive.watch(observed, (value, previous) => { delivered = value + previous; });
   Reactive.update(() => { model.value = 34; });
-  if (read() != 38) { return -2; }
-  return read() + 4;
+  if (read != 38) { return -2; }
+  return read + 4;
 }
 )");
 }
@@ -258,17 +272,21 @@ func main(): int {
 TEST(ReactiveReadTest, ContextualLiteralOptionalPayloadAndExplicitFunctions) {
   test::ExpectRunAnswer(R"(
 type Read<T> = Reactive.read<T>;
-func take(read: Read<int[]>): int { return read().length; }
+func take(read: Read<int[]>): int { return read.length; }
 func noValue(): Reactive.read<int>? { return null; }
 func maybeValue(): Reactive.read<int?> { return null; }
 func main(): int {
   const absent = noValue();
   const read = maybeValue();
   const callback = () => 42;
-  const getter: Reactive.read<int> = callback;
   const nested: Reactive.read<() => int> = callback;
-  if (absent != null || read() != null || take([]) != 0 || getter() != 42) { return -1; }
-  return nested()();
+  let optional: Reactive.read<int?>? = null;
+  optional = read;
+  // 三种写法都检查句柄是否存在，read != null 检查载荷。
+  if (absent != null || read != null || optional == null || null == optional ||
+      optional is null || take([]) != 0) { return -1; }
+  const cb: () => int = nested;
+  return cb();
 }
 )");
 }
@@ -280,7 +298,7 @@ class Model {
   make<T>(value: T): Reactive.read<T> { return value; }
 }
 func first<T>(fallback: T, xs: Reactive.read<T>[]): T {
-  return xs.length == 0 ? fallback : xs[0]();
+  return xs.length == 0 ? fallback : xs[0];
 }
 func make<T>(value: T): Reactive.read<T> { return value; }
 func select(flag: bool, read: Reactive.read<int>): Reactive.read<int> {
@@ -289,7 +307,8 @@ func select(flag: bool, read: Reactive.read<int>): Reactive.read<int> {
 func main(): int {
   const model = Model();
   const read: Reactive.read<int> = model.make(model.value);
-  return first(0, [model.value]) + select(true, read)() - 38;
+  const mixed: Reactive.read<int> = match (true) { true => read, false => 0 };
+  return first(0, [model.value]) + select(true, mixed) - 38;
 }
 )");
 }
@@ -300,9 +319,44 @@ TEST(ReactiveReadTest, RejectsIncompatiblePayloadAndSuspendingReader) {
 async func wrong(): Future<Reactive.read<int>> { return await Future.value(42); }
 )");
   test::ExpectRejectedCheck(R"(
-func consume(reader: Reactive.read<int>): int { return reader(); }
+func consume(reader: Reactive.read<int>): int { return reader; }
 async func wrong(future: Future<Reactive.read<int>>): Future<Reactive.read<int>> {
   return consume(await future);
+}
+)");
+}
+
+TEST(ReactiveReadTest, RejectsDirectAndNestedWritesToAStructPayload) {
+  const auto checked = frontend::CheckTestSource(R"(
+struct Inner { value: int; }
+struct Outer { inner: Inner; direct: int; }
+func write(computedS: Reactive.read<Outer>): void {
+  computedS.direct = 1;
+  computedS.inner.value = 2;
+  computedS.inner.value += 3;
+  computedS.inner.value++;
+}
+)");
+  EXPECT_FALSE(checked.Succeeded());
+  EXPECT_EQ(std::ranges::count(checked.diagnostics, "cannot modify a field of a temporary struct value",
+                              &frontend::Diagnostic::message),
+            4) << frontend::DiagnosticsText(checked.diagnostics);
+}
+
+TEST(ReactiveReadTest, StructProjectionsCanWriteThroughReferencedObjectsAndArrayPlaces) {
+  test::ExpectRunAnswer(R"(
+class Counter { value: int; }
+struct Outer { child: Counter; }
+struct Point { x: int; }
+func main(): int {
+  const counter = Counter(value: 0);
+  const outer: Reactive.read<Outer> = Outer(child: counter);
+  const points = [Point(x: 0)];
+  const array: Reactive.read<Point[]> = points;
+  outer.child.value = 40;
+  array[0].x = 1;
+  array[0].x++;
+  return counter.value + points[0].x;
 }
 )");
 }
@@ -316,7 +370,7 @@ func run(value: int?): int {
     const read: Reactive.read<int> = (current ?? 0) + 1;
     const original: int = current;
     current = null;
-    return original + read();
+    return original + read;
   }
   return -1;
 }
@@ -331,6 +385,136 @@ func run(value: int?): Reactive.read<int> {
   return read;
 }
 )");
+}
+
+TEST(ReactiveReadTest, InferredBindingsKeepHandlesAndValueContextsReadAtUse) {
+  test::ExpectRunAnswer(R"(
+class Theme { const effects: int; }
+class Model {
+  signal theme = Theme(effects: 0);
+  signal disabled = false;
+  signal label: string? = null;
+}
+const model = Model();
+let mounts = 0;
+func useContext(): Reactive.read<Theme> { mounts++; return model.theme; }
+func identity<T>(value: T): T { return value; }
+func options(theme: Theme, disabled: bool): int {
+  return disabled ? theme.effects : -1;
+}
+func readBound<T extends Reactive.read<int>>(source: T): int { return source; }
+func keepBound<T extends Reactive.read<int>>(source: T): T { return source; }
+func main(): int {
+  const theme = identity(useContext());
+  const disabled: Reactive.read<bool> = model.disabled;
+  const enabled: Reactive.read<bool> = !disabled;
+  const label: Reactive.read<string?> = model.label;
+  const initial = theme.effects;
+  const snapshot: string? = label;
+  Reactive.update(() => {
+    model.theme = Theme(effects: 42);
+    model.disabled = true;
+    model.label = 'ready';
+  });
+  if (mounts != 1 || initial != 0 || enabled || snapshot != null || label == null) {
+    return -1;
+  }
+  const result: Reactive.read<int> = options(theme, disabled);
+  return '${result}' == '42' ? readBound(keepBound(result)) : -2;
+}
+)");
+}
+
+TEST(ReactiveReadTest, CovarianceForwardsTheHandleAndSurvivesATypeCheck) {
+  runtime::Isolate isolate;
+  const auto compiled = test::CompileSource(R"(
+class Base { const value: int; }
+class PaintColor extends Base {}
+class Box { const read: Reactive.read<PaintColor>; }
+const box = Box(read: PaintColor(value: 42));
+func precise(): Reactive.read<PaintColor> { return box.read; }
+func widen(read: Reactive.read<Base?>): Reactive.read<Base?> { return read; }
+func wide(): Reactive.read<Base?> { return widen(precise()); }
+func main(): int {
+  const erased: dynamic = box;
+  const raw = erased.read;
+  // 调用使用同一对象的 dynamic 别名，保留运行时类型检查。
+  const untyped = raw;
+  if (raw is (() => PaintColor) || !(raw is Reactive.read<Base?>)) { return -1; }
+  const restored = raw as Reactive.read<Base?>;
+  const snapshot: Base? = restored;
+  try { untyped(); } catch (error: Error) { return snapshot?.value ?? -2; }
+  return -3;
+}
+)",
+                                            isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  const auto precise = test::Execute(*compiled.instance, "precise");
+  const auto wide = test::Execute(*compiled.instance, "wide");
+  ASSERT_TRUE(precise.Succeeded()) << precise.message;
+  ASSERT_TRUE(wide.Succeeded()) << wide.message;
+  EXPECT_EQ(precise.value.AsObject(), wide.value.AsObject());
+  test::ExpectInteger(*compiled.instance);
+}
+
+TEST(ReactiveReadTest, RejectsCallsAndNarrowingARepeatedPayloadRead) {
+  test::ExpectRejectedCheck("func bad(min: Reactive.read<int>): int { return min(); }");
+  test::ExpectRejectedCheck("func bad(cb: Reactive.read<() => void>): void { cb(); }");
+  test::ExpectRejectedCheck(R"(
+func bad(): Reactive.read<int> { return () => 42; }
+)");
+  test::ExpectRejectedCheck(R"(
+func bad(label: Reactive.read<string?>): int {
+  if (label != null) { return label.length; }
+  return 0;
+}
+)");
+}
+
+TEST(ReactiveReadTest, FunctionEntriesRejectAReaderThatTheGetterEntryCanInvoke) {
+  runtime::Isolate isolate;
+  const auto compiled =
+      test::CompileSource("func reader(): Reactive.read<int> { return 42; }", isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  auto& instance = *compiled.instance;
+  const auto read = test::Execute(instance, "reader");
+  ASSERT_TRUE(read.Succeeded()) << read.message;
+
+  runtime::NativeExecution execution(instance);
+  const auto type_error = std::unexpected(ExecutionStatus::TypeError);
+  EXPECT_EQ(runtime::ResolveNativeCallable(instance, read.value), type_error);
+  EXPECT_EQ(runtime::InvokeNativeCallable(execution, read.value), type_error);
+  EXPECT_EQ(runtime::NativeFutureCallbacks(instance).resolve(read.value), type_error);
+  const auto payload = runtime::InvokeNativeGetter(execution, read.value);
+  ASSERT_TRUE(payload.has_value());
+  ASSERT_TRUE(payload->IsInteger());
+  EXPECT_EQ(payload->AsInteger(), 42);
+}
+
+TEST(ReactiveReadTest, ConstantReadersAtCallSitesReuseTheirInstalledObjects) {
+  runtime::Isolate isolate;
+  const auto compiled = test::CompileSource(R"(
+func input<T>(value: Reactive.read<T>): Reactive.read<T> { return value; }
+func minimumReader(): Reactive.read<double> { return input(-0.0); }
+func disabledReader(): Reactive.read<bool> { return input(false); }
+func foldedReader(): Reactive.read<int> { const value = 6 * 7; return input(value); }
+func main(): int {
+  if (minimumReader() != 0.0 || disabledReader()) { return -1; }
+  return foldedReader();
+}
+)",
+                                            isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  for (const auto* const entry : {"minimumReader", "disabledReader", "foldedReader"}) {
+    const auto before = test::Execute(*compiled.instance, entry);
+    const auto allocated = isolate.heap().allocated_bytes();
+    const auto after = test::Execute(*compiled.instance, entry);
+    ASSERT_TRUE(before.Succeeded()) << before.message;
+    ASSERT_TRUE(after.Succeeded()) << after.message;
+    EXPECT_EQ(before.value.AsObject(), after.value.AsObject());
+    EXPECT_EQ(isolate.heap().allocated_bytes(), allocated);
+  }
+  test::ExpectInteger(*compiled.instance);
 }
 
 TEST(ReactiveComputedTest, GlobalGettersKeepDynamicReturnChecksAndSignalListInference) {

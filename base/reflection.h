@@ -47,6 +47,7 @@ enum class TypeKind : std::uint8_t {
   Struct,
   Never,
   ReactiveList,
+  ReactiveRead,
 };
 
 enum class MemberKind : std::uint8_t {

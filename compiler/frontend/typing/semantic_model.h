@@ -27,7 +27,7 @@
 
 namespace vela::frontend {
 
-using ConstantValue = std::variant<std::int64_t, bool, std::string>;
+using ConstantValue = std::variant<std::int64_t, bool, std::string, double, std::monostate>;
 
 struct StructLayout;
 
@@ -41,8 +41,6 @@ struct TypeDescriptor final {
   bool is_abstract = false;
   // 对抽象参数的流分析事实：非空检查不把参数身份替换成上界。
   bool known_non_null = false;
-  // Reactive.read 在执行层沿用函数值布局，只有源码上下文需要区分自动延迟求值。
-  bool is_reactive_read = false;
   // 抽象参数显式借用声明节点；消费者通过身份与上界表读取语义，不解析显示名字。
   const TypeParameter* parameter = nullptr;
   // struct 的规范值布局由类型检查阶段完成；类型副本共享同一份不可变布局。
@@ -206,6 +204,7 @@ struct ClosureDescriptor final {
   FunctionDescriptor signature;
   std::vector<Capture> captures;
   TypeDescriptor type;
+  std::optional<ConstantValue> reader_constant = std::nullopt;
 };
 
 struct JSONDecodeParameter final {
@@ -253,6 +252,7 @@ struct AttributeBinding final {
 // 以 AST 节点为键的检查事实。泛型模板按抽象参数检查时写入独立的一组，执行降级只读取具体声明的事实。
 struct NodeFacts {
   [[nodiscard]] const ClosureDescriptor* FindClosure(const Expression& expression) const;
+  [[nodiscard]] const TypeDescriptor* FindValueType(const Expression& expression) const;
   // 确定初始化分析证明的 signal 首次赋值；后端不得按构造调用深度扩大豁免。
   absl::flat_hash_set<const Expression*> initializing_signal_fields;
   absl::flat_hash_map<std::uint32_t, Reactivity> reactive_bindings;
@@ -261,6 +261,8 @@ struct NodeFacts {
   std::vector<ClosureDescriptor> closures;
   absl::flat_hash_map<const Expression*, std::size_t> lambda_indices;
   absl::flat_hash_map<const Expression*, std::size_t> reactive_reads;
+  // 源表达式仍保留句柄类型。只有在消费该表达式的位置才执行读取。
+  absl::flat_hash_map<const Expression*, TypeDescriptor> reactive_loads;
   absl::flat_hash_map<const void*, std::uint32_t> bindings;
   absl::flat_hash_map<const Expression*, TypeDescriptor> expression_types;
   // 表达式可具有普通值类型，但求值过程的所有路径都不能正常完成。

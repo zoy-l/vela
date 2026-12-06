@@ -136,18 +136,7 @@ const MethodTemplate* TypeChecker::InferenceMethod(const Expression& member) {
     }
     return method == owner->method_templates.end() ? nullptr : &method->second;
   }
-  Type receiver;
-  if (const auto found = facts_.expression_types.find(member.object.get());
-      found != facts_.expression_types.end()) {
-    receiver = found->second;
-  } else if (member.object->kind == Expression::Kind::Name) {
-    if (const auto* binding = LookupLocal(member.object->text)) {
-      const auto* refined = refinements_.Find(binding->id);
-      receiver = refined == nullptr ? binding->type : *refined;
-    }
-  }
-  receiver = ParameterCapability(receiver, member.object->location);
-  receiver = NonNullable(receiver);
+  const auto receiver = NonNullable(InferenceReceiver(*member.object));
   if (receiver.kind == Type::Kind::Class || receiver.kind == Type::Kind::Interface) {
     const auto& methods = receiver.kind == Type::Kind::Class
                               ? classes_.at(receiver.name).method_templates
@@ -156,6 +145,24 @@ const MethodTemplate* TypeChecker::InferenceMethod(const Expression& member) {
     return method == methods.end() ? nullptr : &method->second;
   }
   return nullptr;
+}
+
+TypeChecker::Type TypeChecker::InferenceReceiver(const Expression& expression) {
+  Type receiver;
+  if (const auto* found = facts_.FindValueType(expression)) {
+    receiver = *found;
+  } else if (expression.kind == Expression::Kind::Name) {
+    if (const auto* binding = LookupLocal(expression.text)) {
+      const auto* refined = refinements_.Find(binding->id);
+      receiver = refined == nullptr ? binding->type : *refined;
+    }
+  }
+  receiver = ParameterCapability(receiver, expression.location);
+  if (receiver.kind == Type::Kind::ReactiveRead && !receiver.nullable &&
+      !facts_.reactive_loads.contains(&expression)) {
+    return ReactiveReadPayload(receiver);
+  }
+  return receiver;
 }
 
 void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
@@ -219,7 +226,7 @@ void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
 
 TypeChecker::Type TypeChecker::PrepareInferenceExpression(const Expression& expression) {
   const auto branch = refinements_.BeginBranch();
-  const auto type = CheckExpression(expression, nullptr);
+  const auto type = CheckValueExpression(expression);
   auto changes = refinements_.Capture(branch);
   refinements_.Apply(changes);
   // 保留接收者检查及流效果；上下文就绪后只继续方法具体化，不重新检查源码接收者。

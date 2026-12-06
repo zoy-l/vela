@@ -365,7 +365,10 @@ std::expected<std::string, std::string> SignatureLogicalType(const layout::Progr
     return std::unexpected("signature result: " + result.error());
   }
   if (type.kind != Kind::Function) {
-    const auto wrapper = type.kind == Kind::Future ? CppType::Future : CppType::Completer;
+    auto wrapper = type.kind == Kind::Future ? CppType::Future : CppType::Completer;
+    if (type.kind == Kind::ReactiveRead) {
+      wrapper = CppType::ReactiveRead;
+    }
     return std::string(CppTypeName(wrapper)) + '<' + *result + '>';
   }
   *result = std::string(CppTypeName(CppType::Function)) + '<' + *result + '(';
@@ -616,6 +619,7 @@ std::expected<std::string, std::string> HostLogicalType(const layout::Program& p
     case Kind::Map:
       return CollectionLogicalType(program, type, name_space);
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer:
       return SignatureLogicalType(program, type, name_space);

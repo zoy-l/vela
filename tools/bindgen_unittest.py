@@ -184,10 +184,12 @@ namespace vela { template<class T> class Local; }
 using Payload = vela::Array<std::int64_t>;
 using Values = vela::Array<vela::Map<vela::String, vela::Nullable<vela::Future<Payload>>>>;
 using Callback = vela::Function<vela::Future<Payload>(vela::Set<std::int64_t>)>;
+using Reader = vela::ReactiveRead<vela::ReactiveRead<Payload>>;
 class VELA_CLASS("app.Host") Host {
  public:
   vela::Local<Values> Echo(vela::Local<Values> values) noexcept;
   std::optional<vela::Local<Callback>> Select(std::optional<vela::Local<Callback>> callback) noexcept;
+  vela::Local<Reader> Read(vela::Local<Reader> value) noexcept;
 };"""
         model = json.loads(self.collect(source).stdout)
         self.assertEqual(model["format_version"], 2)
@@ -201,9 +203,14 @@ class VELA_CLASS("app.Host") Host {
         callback = members["Select"]["parameters"][0]["type"]
         self.assertTrue(callback["nullable"])
         self.assertEqual(callback["parameters"][0]["kind"], "set")
+        reader = members["Read"]["result"]
+        self.assertEqual(reader["kind"], "reactive_read")
+        self.assertEqual(reader["result"]["kind"], "reactive_read")
+        self.assertEqual(reader["result"]["result"]["element"]["kind"], "int")
         emitted = model["products"]["app.vela"]
         self.assertIn("Map<string, Future<int[]>?>[]", emitted)
         self.assertIn("Set<int>", emitted)
+        self.assertIn("Reactive.read<Reactive.read<int[]>>", emitted)
         changed = json.loads(self.collect(source.replace("Array<std::int64_t>", "Array<double>")).stdout)
         self.assertNotEqual(host["contract"], changed["classes"][0]["contract"])
 

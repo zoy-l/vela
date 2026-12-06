@@ -1084,12 +1084,12 @@ export func replaced(select: bool): void {
   ASSERT_TRUE(finalized) << finalized.error();
 }
 
-TEST(NativeCompilerTest, ReactiveFieldsWatchFactoriesAndDefaultLocationsSurviveLinkedAotEmission) {
+TEST(NativeCompilerTest, ReactiveFieldsWatchReadersAndDefaultLocationsSurviveLinkedAotEmission) {
   const auto prepared = Prepare(R"(
 export class Model { signal value: int = 1; computed doubled: int = this.value * 2; }
 export func main(): int {
   const model = Model();
-  const subscription = Reactive.watch(() => model.doubled, (current, previous) => {});
+  const subscription = Reactive.watch(model.doubled, (current, previous) => {});
   Reactive.update(() => { model.value = 21; });
   subscription.dispose();
   return model.doubled;
@@ -1108,6 +1108,23 @@ export func main(): int {
   ASSERT_TRUE(location);
   EXPECT_EQ(location->line, 2U);
   EXPECT_TRUE(result->llvm_ir.contains(runtime::kNativeBuiltinSymbol));
+}
+
+TEST(NativeCompilerTest, ImmediateWatchBlockUsesTheLambdaAsTheReaderBody) {
+  const auto prepared = Prepare(R"(
+export func observe(read: () => double): WatchSubscription {
+  return Reactive.watch((() => { read(); return 0.0; })(), (current, previous) => {});
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto& program = prepared.program;
+  const auto reader = std::ranges::find(program.classes, ir::Class::Kind::ReactiveRead,
+                                        &ir::Class::kind);
+  ASSERT_NE(reader, program.classes.end());
+  ASSERT_TRUE(reader->callable);
+  const auto& body = program.functions.at(reader->callable->function).instructions;
+  EXPECT_EQ(std::ranges::count(body, Opcode::NewInstance, &ir::Instruction::opcode), 0);
+  EXPECT_EQ(std::ranges::count(body, Opcode::CallIndirect, &ir::Instruction::opcode), 1);
 }
 
 TEST(NativeCompilerTest, ReactiveReadsUseTypedEntriesAndClosedComputedFieldsLoadTheirOwnCell) {

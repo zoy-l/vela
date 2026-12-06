@@ -58,7 +58,7 @@ TypeName TypeChecker::DescribeType(const Type& type) const {
         .parameter = {},
     };
   }
-  if (type.is_reactive_read) {
+  if (type.kind == Type::Kind::ReactiveRead) {
     return {
         .name = std::string(kReactiveReadTypeName),
         .location = {},
@@ -145,7 +145,11 @@ void TypeChecker::ConstrainInferenceContext(TypeInference& inference,
                                             const TypeName& result,
                                             const Type* expected) {
   if (expected != nullptr && IsValid(*expected) && expected->kind != Type::Kind::Dynamic) {
-    inference.Constrain(result, DescribeType(*expected), TypeInference::Evidence::Context);
+    const auto& produced =
+        expected->kind != Type::Kind::ReactiveRead && result.name == kReactiveReadTypeName
+            ? result.arguments.front()
+            : result;
+    inference.Constrain(produced, DescribeType(*expected), TypeInference::Evidence::Context);
   }
 }
 
@@ -191,13 +195,13 @@ bool TypeChecker::CanInferGenericInvocation(const Expression& expression,
 }
 
 bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* expected) {
-  if (expected != nullptr && expected->is_reactive_read &&
+  if (expected != nullptr && expected->kind == Type::Kind::ReactiveRead &&
       expression.kind != Expression::Kind::Conditional &&
       expression.kind != Expression::Kind::Match) {
     const auto read = MakeReactiveReadExpectation(*expected);
     const auto* source =
         expression.kind == Expression::Kind::Call ? GenericSignature(*expression.callee) : nullptr;
-    expected = ProjectReactiveReadContext(expression, read, source);
+    expected = ProjectReactiveReadContext(read, source);
     if (source != nullptr) {
       return CanInferGenericInvocation(expression, expected, *source);
     }
@@ -271,11 +275,12 @@ TypeChecker::Type TypeChecker::CheckCallback(const Expression& expression,
   if (presence == CallbackPresence::Optional) {
     expected = NullableType(expected);
   }
-  auto actual = CheckExpression(expression, arity == CallbackArity::Prefix &&
-                                                    expression.kind != Expression::Kind::Lambda &&
-                                                    CanCheckExpression(expression, nullptr)
-                                                ? nullptr
-                                                : &expected);
+  const auto* context_type = arity == CallbackArity::Prefix &&
+                                     expression.kind != Expression::Kind::Lambda &&
+                                     CanCheckExpression(expression, nullptr)
+                                 ? nullptr
+                                 : &expected;
+  auto actual = CheckValueExpression(expression, context_type);
   if (!IsValid(signature.return_type) && actual.name != expected.name) {
     function_types_.erase(expected.name);
     types_.erase(expected.name);
@@ -417,12 +422,14 @@ TypeChecker::Type TypeChecker::CheckInferenceArgument(const Expression& expressi
   Type actual;
   if (expected == nullptr && IsReactiveReadPattern(pattern)) {
     actual = CheckReactiveRead(expression, {});
-  } else if (context.kind == Type::Kind::Function && !context.is_reactive_read) {
+  } else if (context.kind == Type::Kind::Function) {
     actual =
         CheckCallback(expression, function_types_.at(NonNullable(context).name), arity,
                       context.nullable ? CallbackPresence::Optional : CallbackPresence::Required);
   } else {
-    actual = CheckExpression(expression, expected);
+    actual = expected == nullptr && pattern.kind != TypeName::Kind::Parameter
+                 ? CheckValueExpression(expression)
+                 : CheckExpression(expression, expected);
   }
   if (!IsValid(actual)) {
     return actual;

@@ -331,9 +331,54 @@ bool TypeChecker::CanFallThrough(const Function& function, const Type& return_ty
 }
 
 TypeChecker::Type TypeChecker::CheckExpression(const Expression& expression, const Type* expected) {
-  return expected != nullptr && expected->is_reactive_read
-             ? CheckReactiveRead(expression, MakeReactiveReadExpectation(*expected))
-             : CheckExpressionCore(expression, expected);
+  if (expected != nullptr && expected->kind == Type::Kind::ReactiveRead) {
+    return CheckReactiveRead(expression, MakeReactiveReadExpectation(*expected));
+  }
+  auto type = CheckExpressionCore(expression, expected);
+  if (expected != nullptr && IsValid(*expected) && !ReactiveReadCapability(*expected)) {
+    return ReadReactiveValue(expression, type);
+  }
+  return type;
+}
+
+TypeChecker::Type TypeChecker::CheckValueExpression(const Expression& expression,
+                                                    const Type* expected) {
+  return ReadReactiveValue(expression, CheckExpressionCore(expression, expected));
+}
+
+TypeChecker::Type TypeChecker::CheckOperandCapability(const Expression& operand,
+                                                      const Type* expected) {
+  const auto type = CheckExpressionCore(operand, expected);
+  return ReadReactiveValue(operand, ParameterCapability(type, operand.location));
+}
+
+std::optional<TypeChecker::Type> TypeChecker::ReactiveReadCapability(const Type& type) {
+  if (type.kind == Type::Kind::ReactiveRead) {
+    return type;
+  }
+  if (type.kind == Type::Kind::Parameter) {
+    auto capability = ParameterCapability(type);
+    if (capability && capability->kind == Type::Kind::ReactiveRead) {
+      return capability;
+    }
+  }
+  return std::nullopt;
+}
+
+TypeChecker::Type TypeChecker::ReadReactiveValue(const Expression& expression, const Type& type) {
+  const auto capability = ReactiveReadCapability(type);
+  if (!capability || capability->nullable) {
+    return type;
+  }
+  const auto& payload =
+      facts_.reactive_loads.try_emplace(&expression, ReactiveReadPayload(*capability))
+          .first->second;
+  InvalidateCapturedRefinements();
+  if (payload.kind == Type::Kind::Never) {
+    expression_flows_.at(&expression).can_complete = false;
+    facts_.non_completing_expressions.insert(&expression);
+  }
+  return payload;
 }
 
 TypeChecker::Type TypeChecker::CheckExpressionCore(const Expression& expression,
@@ -380,7 +425,7 @@ TypeChecker::Type TypeChecker::CheckExpressionType(const Expression& expression,
       PrepareInferenceReceiver(expression);
       source = GenericSignature(*expression.callee);
     }
-    expected = ProjectReactiveReadContext(expression, read, source);
+    expected = ProjectReactiveReadContext(read, source);
     if (source != nullptr && expected == read.payload &&
         CanInferGenericInvocation(expression, nullptr, *source)) {
       expected = nullptr;
@@ -408,7 +453,7 @@ TypeChecker::Type TypeChecker::CheckExpressionType(const Expression& expression,
       return {.kind = Type::Kind::String, .name = kStringTypeName};
     case Expression::Kind::StringInterpolation:
       for (const auto& part : expression.elements) {
-        auto type = CheckExpression(*part, nullptr);
+        auto type = CheckValueExpression(*part);
         type = ParameterCapability(type, part->location);
         if (!CanFormatString(type) && IsValid(type)) {
           AddDiagnostic(part->location,
@@ -447,8 +492,7 @@ TypeChecker::Type TypeChecker::CheckAwait(const Expression& expression, const Ty
   }
   RecordDeferredAwait(expression.location);
   const auto context = expected != nullptr ? MakeFutureType(expression, *expected) : InvalidType();
-  auto operand = CheckExpression(*expression.operand, IsValid(context) ? &context : nullptr);
-  operand = ParameterCapability(operand, expression.operand->location);
+  auto operand = CheckOperandCapability(*expression.operand, IsValid(context) ? &context : nullptr);
   if (operand.kind != Type::Kind::Future) {
     return operand;
   }
@@ -515,6 +559,11 @@ TypeChecker::Type TypeChecker::CheckIndirectCall(const Expression& expression, c
     return CheckDynamicCall(expression);
   }
   const auto& callee = *expression.callee;
+  if (type.kind == Type::Kind::ReactiveRead) {
+    AddDiagnostic(callee.location,
+                  "Reactive.read is not callable; use it in a value context to read its payload");
+    return InvalidType();
+  }
   if (type.kind != Type::Kind::Function || type.nullable) {
     AddDiagnostic(callee.location,
                   "expression is not callable; nullable functions require a non-null check");
@@ -560,7 +609,7 @@ TypeChecker::Type TypeChecker::CheckNamedCall(const Expression& expression, cons
       AddDiagnostic(expression.location, "print expects one argument");
     } else {
       const auto& argument = *expression.arguments.front().value;
-      if (CheckExpression(argument, nullptr).kind == Type::Kind::Void) {
+      if (CheckValueExpression(argument).kind == Type::Kind::Void) {
         AddDiagnostic(argument.location, "print requires a value");
       }
     }
@@ -1061,8 +1110,8 @@ TypeChecker::Type TypeChecker::CheckIntegerLiteral(const Expression& expression)
 }
 
 TypeChecker::Type TypeChecker::CheckIndex(const Expression& expression) {
-  auto object = CheckReceiverExpression(*expression.object);
-  const Type index = CheckExpression(*expression.index, nullptr);
+  auto object = CheckOperandCapability(*expression.object);
+  const Type index = CheckValueExpression(*expression.index);
   const Type integer{.kind = Type::Kind::Int, .name = kIntTypeName};
   RecordConversion(*expression.index, integer, index);
   if (!CanAssign(integer, index)) {
@@ -1152,10 +1201,12 @@ TypeChecker::Type TypeChecker::CheckArrayLiteral(const Expression& expression,
 }
 
 TypeChecker::Type TypeChecker::CheckUnary(const Expression& expression) {
-  Type operand = CheckExpression(*expression.operand, nullptr);
+  const bool increment =
+      expression.operation == TokenKind::PlusPlus || expression.operation == TokenKind::MinusMinus;
+  Type operand = increment ? CheckExpression(*expression.operand, nullptr)
+                           : CheckValueExpression(*expression.operand);
   operand = ParameterCapability(operand, expression.operand->location);
-  if (expression.operation == TokenKind::PlusPlus ||
-      expression.operation == TokenKind::MinusMinus) {
+  if (increment) {
     static_cast<void>(CheckAssignedBinding(*expression.operand));
     CheckBuiltinAssignment(*expression.operand);
     if (!IsAssignable(*expression.operand)) {
@@ -1203,7 +1254,7 @@ TypeChecker::Type TypeChecker::RecordDynamicOperands(const Expression& expressio
 TypeChecker::Type TypeChecker::CheckConditional(const Expression& expression,
                                                 const Type* expected,
                                                 ReactiveReadExpectation read) {
-  const auto condition = CheckExpression(*expression.operand, nullptr);
+  const auto condition = CheckValueExpression(*expression.operand);
   CheckBooleanOperand(*expression.operand, condition, "conditional condition must be bool");
   const auto check_branch = [&](const Expression& branch, ConditionTruth truth,
                                 const Type* context) {
@@ -1230,6 +1281,15 @@ TypeChecker::Type TypeChecker::CheckConditional(const Expression& expression,
   checked[second] = check_branch(*branches[second], outcomes[second], context);
   auto& [when_true, true_facts] = checked[0];
   auto& [when_false, false_facts] = checked[1];
+  if (read.type != nullptr) {
+    const bool true_reader = IsForwardedReader(when_true, read.type);
+    const bool false_reader = IsForwardedReader(when_false, read.type);
+    if (true_reader != false_reader) {
+      ReadMixedConditionalBranch(branches, checked, true_reader ? 0U : 1U);
+    } else if (true_reader) {
+      expected = read.type;
+    }
+  }
   const bool true_completes = ExpressionCanComplete(*expression.left);
   const bool false_completes = ExpressionCanComplete(*expression.right);
   refinements_.MergeAlternatives(true_facts, false_facts,
@@ -1243,6 +1303,26 @@ TypeChecker::Type TypeChecker::CheckConditional(const Expression& expression,
   if (!false_completes) {
     return when_true;
   }
+  return MergeConditionalTypes(expression, when_true, when_false, expected);
+}
+
+void TypeChecker::ReadMixedConditionalBranch(std::span<const Expression* const, 2> branches,
+                                             std::span<std::pair<Type, RefinementDelta>, 2> checked,
+                                             std::size_t branch) {
+  if (!ExpressionCanComplete(*branches[1U - branch])) {
+    return;
+  }
+  auto& [type, changes] = checked[branch];
+  const auto checkpoint = refinements_.BeginBranch();
+  refinements_.Apply(changes);
+  type = ReadReactiveValue(*branches[branch], type);
+  changes = refinements_.Capture(checkpoint);
+}
+
+TypeChecker::Type TypeChecker::MergeConditionalTypes(const Expression& expression,
+                                                     const Type& when_true,
+                                                     const Type& when_false,
+                                                     const Type* expected) {
   if ((when_true.kind == Type::Kind::Dynamic || when_false.kind == Type::Kind::Dynamic) &&
       when_true.kind != Type::Kind::Void && when_false.kind != Type::Kind::Void) {
     return RecordDynamicOperands(expression, when_true, when_false);
@@ -1328,35 +1408,83 @@ TypeChecker::Type TypeChecker::CheckBinary(const Expression& expression, const T
   if (expression.operation == TokenKind::Equal) {
     return CheckAssignment(expression);
   }
-  const bool coalesce = expression.operation == TokenKind::QuestionQuestion && expected != nullptr;
-  const Type left_context = coalesce ? NullableType(*expected) : InvalidType();
-  Type left = CheckExpression(*expression.left, coalesce ? &left_context : nullptr);
+  if (expression.operation == TokenKind::EqualEqual ||
+      expression.operation == TokenKind::BangEqual) {
+    return CheckEqualityOperands(expression);
+  }
+  if (expression.operation == TokenKind::QuestionQuestion) {
+    return CheckCoalesce(expression, expected);
+  }
+  const auto& lhs = *expression.left;
+  const auto& rhs = *expression.right;
+  const auto left = CheckValueExpression(lhs);
   const bool logical =
       expression.operation == TokenKind::AndAnd || expression.operation == TokenKind::OrOr;
   const auto right_branch = expression.operation == TokenKind::AndAnd ? ConditionTruth::AlwaysTrue
                                                                       : ConditionTruth::AlwaysFalse;
-  std::optional<Refinements::Checkpoint> after_left;
+  std::optional<Refinements::Checkpoint> checkpoint;
   if (logical) {
-    after_left = BeginRefinedBranch(*expression.left, right_branch);
+    checkpoint = BeginRefinedBranch(lhs, right_branch);
   }
-  const Type right = CheckExpression(*expression.right, coalesce ? expected : nullptr);
-  if (logical) {
-    auto changes = refinements_.Capture(*after_left);
-    if (ExpressionCanComplete(*expression.right)) {
+  const auto right = CheckValueExpression(rhs);
+  if (checkpoint) {
+    auto changes = refinements_.Capture(*checkpoint);
+    if (ExpressionCanComplete(rhs)) {
       refinements_.MergeAlternatives(changes, {}, {.first = true, .second = true});
     } else {
-      RefineCondition(*expression.left, NegateConditionTruth(right_branch));
+      RefineCondition(lhs, NegateConditionTruth(right_branch));
     }
-  }
-  if (!IsValid(left) || !IsValid(right)) {
-    return InvalidType();
   }
   return CheckBinaryTypes(expression, left, right);
 }
 
-TypeChecker::Type TypeChecker::CheckEquality(const Expression& expression,
-                                             const Type& left,
-                                             const Type& right) {
+TypeChecker::Type TypeChecker::CheckCoalesce(const Expression& expression, const Type* expected) {
+  const Type left_context = expected != nullptr ? NullableType(*expected) : InvalidType();
+  const auto& left_operand = *expression.left;
+  const auto& right_operand = *expression.right;
+  auto left = CheckExpressionCore(left_operand, IsValid(left_context) ? &left_context : nullptr);
+  auto coalesce_type = NullableReaderType(
+      left_operand.kind == Expression::Kind::Name ? LookupLocal(left_operand.text) : nullptr);
+  if (const auto reader = ReactiveReadCapability(left); reader && reader->nullable) {
+    coalesce_type = *reader;
+  }
+  Type right;
+  if (coalesce_type) {
+    right = CheckExpression(right_operand, &*coalesce_type);
+  } else {
+    left = ReadReactiveValue(left_operand, left);
+    right = CheckValueExpression(right_operand, expected);
+  }
+  return CheckBinaryTypes(expression, left, right);
+}
+
+std::optional<TypeChecker::Type> TypeChecker::NullableReaderType(const LocalBinding* binding) {
+  if (binding != nullptr) {
+    if (auto reader = ReactiveReadCapability(binding->type); reader && reader->nullable) {
+      return reader;
+    }
+  }
+  return std::nullopt;
+}
+
+TypeChecker::Type TypeChecker::CheckEqualityOperands(const Expression& expression) {
+  const auto& lhs = *expression.left;
+  const auto& rhs = *expression.right;
+  const auto check_operand = [this](const Expression& operand, const Expression& other) {
+    if (other.kind == Expression::Kind::NullLiteral && operand.kind == Expression::Kind::Name &&
+        NullableReaderType(LookupLocal(operand.text))) {
+      return CheckExpressionCore(operand, nullptr);
+    }
+    return CheckValueExpression(operand);
+  };
+  const auto left = check_operand(lhs, rhs);
+  const auto right = check_operand(rhs, lhs);
+  return CheckBinaryTypes(expression, left, right);
+}
+
+TypeChecker::Type TypeChecker::CheckEqualityTypes(const Expression& expression,
+                                                  const Type& left,
+                                                  const Type& right) {
   if (left.kind == Type::Kind::Void || right.kind == Type::Kind::Void) {
     AddDiagnostic(expression.location, "equality requires value operands");
     return InvalidType();
@@ -1373,7 +1501,8 @@ TypeChecker::Type TypeChecker::CheckEquality(const Expression& expression,
     return {.kind = Type::Kind::Bool, .name = kBoolTypeName};
   }
   if (left.kind == Type::Kind::MutableString || right.kind == Type::Kind::MutableString ||
-      left.kind == Type::Kind::Function || right.kind == Type::Kind::Function) {
+      left.kind == Type::Kind::Function || right.kind == Type::Kind::Function ||
+      left.kind == Type::Kind::ReactiveRead || right.kind == Type::Kind::ReactiveRead) {
     AddDiagnostic(expression.location, "equality is not defined for this type");
     return InvalidType();
   }
@@ -1395,23 +1524,26 @@ TypeChecker::Type TypeChecker::CheckEquality(const Expression& expression,
 TypeChecker::Type TypeChecker::CheckBinaryTypes(const Expression& expression,
                                                 const Type& left,
                                                 const Type& right) {
+  if (!IsValid(left) || !IsValid(right)) {
+    return InvalidType();
+  }
   if (left.kind == Type::Kind::Never) {
     return left;
   }
-  if (right.kind == Type::Kind::Never && expression.operation != TokenKind::AndAnd &&
-      expression.operation != TokenKind::OrOr &&
-      expression.operation != TokenKind::QuestionQuestion) {
+  switch (expression.operation) {
+    case TokenKind::AndAnd:
+    case TokenKind::OrOr:
+      return CheckLogicalTypes(expression, left, right);
+    case TokenKind::QuestionQuestion:
+      return CheckCoalesceTypes(expression, left, right);
+    default:
+      break;
+  }
+  if (right.kind == Type::Kind::Never) {
     return right;
   }
-  if (expression.operation == TokenKind::EqualEqual ||
-      expression.operation == TokenKind::BangEqual) {
-    return CheckEquality(expression, left, right);
-  }
-  if (expression.operation == TokenKind::AndAnd || expression.operation == TokenKind::OrOr) {
-    return CheckLogicalTypes(expression, left, right);
-  }
-  if (expression.operation == TokenKind::QuestionQuestion) {
-    return CheckCoalesceTypes(expression, left, right);
+  if (expression.operation == TokenKind::EqualEqual || expression.operation == TokenKind::BangEqual) {
+    return CheckEqualityTypes(expression, left, right);
   }
   if (left.kind == Type::Kind::Parameter || right.kind == Type::Kind::Parameter) {
     return CheckBoundBinaryTypes(expression, left, right);
@@ -1455,9 +1587,6 @@ TypeChecker::Type TypeChecker::CheckBoundBinaryTypes(const Expression& expressio
                                                      const Type& right) {
   const auto left_capability = ParameterCapability(left, expression.left->location);
   const auto right_capability = ParameterCapability(right, expression.right->location);
-  if (!IsValid(left_capability) || !IsValid(right_capability)) {
-    return InvalidType();
-  }
   return CheckBinaryTypes(expression, left_capability, right_capability);
 }
 
@@ -1476,7 +1605,10 @@ TypeChecker::Type TypeChecker::CheckCoalesceTypes(const Expression& expression,
                           ? LookupLocal(expression.left->text)
                           : nullptr;
   // 非空事实只描述当前读取；?? 的可空契约仍由局部变量的声明类型决定。
-  auto source = local != nullptr && local->type.nullable ? local->type : left;
+  auto source = local != nullptr && local->type.nullable &&
+                        !facts_.reactive_loads.contains(expression.left.get())
+                    ? local->type
+                    : left;
   if (!source.nullable && source.kind != Type::Kind::Null && source.kind != Type::Kind::Dynamic) {
     AddDiagnostic(expression.left->location, "left operand of coalesce must be nullable");
   }
@@ -1577,11 +1709,6 @@ std::optional<TypeChecker::LocalBinding> TypeChecker::CheckAssignedBinding(
   return *local;
 }
 
-TypeChecker::Type TypeChecker::CheckReceiverExpression(const Expression& receiver,
-                                                       const Type* expected) {
-  return ParameterCapability(CheckExpression(receiver, expected), receiver.location);
-}
-
 TypeChecker::CheckStatus TypeChecker::CheckReceiverNullability(const Expression& access,
                                                                Type& receiver) {
   if (receiver.kind == Type::Kind::Null && access.null_safe &&
@@ -1660,9 +1787,10 @@ void TypeChecker::CheckInstanceMemberAssignment(const Expression& member,
 }
 
 void TypeChecker::CheckMemberAssignment(const Expression& member, MemberWrite mode) {
-  const auto object = facts_.expression_types.find(member.object.get());
-  if (object != facts_.expression_types.end() && object->second.value_layout != nullptr) {
-    CheckStructWriteTarget(*member.object);
+  const auto& object = *member.object;
+  const auto* receiver = facts_.FindValueType(object);
+  if (receiver != nullptr && receiver->value_layout != nullptr) {
+    CheckStructWriteTarget(object);
   }
   bool read_only =
       facts_.interface_members.contains(&member) || facts_.builtin_method_values.contains(&member);
@@ -1682,16 +1810,14 @@ void TypeChecker::CheckMemberAssignment(const Expression& member, MemberWrite mo
     const auto private_owner = IsPrivateName(member.text) ? facts_.private_members.find(&member)
                                                           : facts_.private_members.end();
     const bool has_private_owner = private_owner != facts_.private_members.end();
-    if (object != facts_.expression_types.end() &&
-        (object->second.kind == Type::Kind::Class || has_private_owner)) {
+    if (receiver != nullptr && (receiver->kind == Type::Kind::Class || has_private_owner)) {
       const auto& owner =
-          classes_.at(has_private_owner ? private_owner->second : NonNullable(object->second).name);
+          classes_.at(has_private_owner ? private_owner->second : NonNullableTypeName(*receiver));
       CheckInstanceMemberAssignment(member, owner, mode);
       return;
     }
-    if (member.object->kind == Expression::Kind::Name &&
-        LookupLocal(member.object->text) == nullptr) {
-      const auto type = types_.find(member.object->text);
+    if (object.kind == Expression::Kind::Name && LookupLocal(object.text) == nullptr) {
+      const auto type = types_.find(object.text);
       read_only = read_only || (type != types_.end() && type->second.kind == Type::Kind::Enum);
     }
   }

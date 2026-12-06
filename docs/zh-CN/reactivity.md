@@ -13,7 +13,7 @@ class Counter {
 
 func observe(counter: Counter): WatchSubscription {
   return Reactive.watch(
-    () => counter.doubled,
+    counter.doubled,
     (current, previous) => print('${previous} -> ${current}')
   );
 }
@@ -63,13 +63,14 @@ watch 的变化回调接收新值和上次基准值；成功值相等时跳过�
 
 ## 只读响应式输入
 
-`Reactive.read<T>` 是返回 `T` 的同步读取值，使用 `read()` 求值。参数、字段或返回值要求
-这个类型时，普通 `T` 表达式延迟到每次读取时求值。已有的兼容读取函数按原身份传递。
+`Reactive.read<T>` 是独立的只读句柄。形参、字段、返回类型或显式声明要求句柄时，已有句柄按原身份传递，
+载荷允许协变。例如 `Reactive.read<Theme>` 可以传给 `Reactive.read<Theme?>`。普通载荷表达式进入
+句柄位置时延迟到读取时求值。
 
 ```vela
 class Text {
   value: Reactive.read<string>;
-  render(): string { return this.value(); }
+  render(): string { return this.value; }
 }
 
 class Button {
@@ -82,11 +83,19 @@ func makeText(counter: Counter): Text {
 }
 ```
 
-创建 `Button` 时保留表达式及其捕获，传给 `Text` 时保留同一个读取值。`Text.render()`
-调用读取函数时才读取 `counter.value`。在 computed、watch 或宿主绑定的依赖收集作用域内
-执行该读取时，实际访问的响应式源成为该消费者的依赖。已有读取值也可直接传给 `Reactive.watch`。
+创建 `Button` 时保留表达式及其捕获，传给 `Text` 时保留同一个句柄。`Text.render()` 的返回类型为
+`string`，因此该处读取 `counter.value`。成员访问、运算、插值和普通值形参同样在实际消费处读取。
+若在 computed、watch 或宿主绑定的收集作用域内读取，访问的响应式源成为当前消费者的依赖。
+`Reactive.watch` 的首参接收句柄，变化通知仍使用普通函数。
 
-`Reactive.read<T?>` 表示读取结果可以为 `null`。`Reactive.read<T>?` 表示读取值本身可以缺省。
+`const input = getInput()` 按调用的返回类型推导。若返回句柄，调用立即执行一次，绑定保存该句柄。
+用 `const snapshot: string = input` 可以在此处读取并保存值，后续沿用普通值或引用语义。
+
+`Reactive.read<T?>` 的空值比较读取载荷，可空收窄应作用于保存该结果的快照局部变量。
+`Reactive.read<T>?` 的空值比较检查句柄是否存在。直接调用句柄属于类型错误。读取函数载荷时先用
+`const callback: () => void = input` 取出回调，再用 `callback()` 执行。
+
+可共享的编译期常量使用程序实例的常量 reader。重复经过同一个调用点只加载已安装的句柄。
 
 ## 独立的 Reactive.list
 
@@ -148,7 +157,7 @@ func main(): void {
 公共 C++ 入口由 [vela/reactivity.h](../../include/vela/reactivity.h) 导出：
 
 - `ReactiveUpdateScope` 建立与脚本相同的同步更新作用域。
-- `ReactiveReadBinding<T>` 分开只读模型提交、effect 和 cleanup，支持显式 Rebind。
+- `Local<ReactiveRead<T>>` 承载脚本的读取句柄。 `ReactiveReadBinding<T>` 分开只读模型提交、effect 和 cleanup，支持显式 Rebind。
 - `ReactiveListBinding<T>` 处理列表内容、引用换绑和可空输入，成功提交后才确认消费进度。
 - `ReactiveListSubscription<T>` 提供初始快照、逐批只读交付和显式 Acknowledge。
 - 列表句柄提供受查修改与 int/double 作用域只读借用；借用期间拒绝任何别名修改或扩容。

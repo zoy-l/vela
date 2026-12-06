@@ -221,6 +221,7 @@ void Reachability::VisitFunction(const ir::Function& function, TypeExposure expo
         Mark(NodeKind::Selector, instruction.index);
         break;
       case Opcode::NewInstance:
+      case Opcode::LoadConstantReader:
         Mark(NodeKind::Class, instruction.index);
         break;
       case Opcode::IsType:
@@ -338,6 +339,7 @@ void Reachability::VisitLayout(const layout::Type& type, TypeExposure exposure) 
       Mark(NodeKind::Collection, type.index, exposure);
       break;
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer:
       Mark(NodeKind::Signature, type.index, exposure);
@@ -664,7 +666,9 @@ void RemapInstructions(ir::Program& program, const InstructionMappings& mappings
         instruction.index = mappings.functions[instruction.index];
       } else if (instruction.opcode == Opcode::CallVirtual && !mappings.selectors.empty()) {
         instruction.index = mappings.selectors[instruction.index];
-      } else if (instruction.opcode == Opcode::NewInstance && !mappings.classes.empty()) {
+      } else if ((instruction.opcode == Opcode::NewInstance ||
+                  instruction.opcode == Opcode::LoadConstantReader) &&
+                 !mappings.classes.empty()) {
         instruction.index = mappings.classes[instruction.index];
       }
       if (instruction.class_index_constant && !mappings.classes.empty()) {

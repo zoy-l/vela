@@ -761,8 +761,15 @@ void Lowerer::LowerFunction(const frontend::Function& source,
     }
   } else if (closure != nullptr) {
     const auto& expression = *std::get<const frontend::Expression*>(closure->body);
-    const auto value = LowerCheckedExpression(expression);
-    Emit({.opcode = Opcode::Return, .dst = value.reg, .location = expression.location});
+    RegisterId result = 0;
+    if (const auto& constant = closure->reader_constant) {
+      result = EmitConstantValue(*constant, expression.location);
+      // 枚举常量在 getter 内沿用未装箱序号；其声明类型决定返回时的表示。
+      RecordValueType(result, model_.expression_types.at(&expression), ValueTypeRecording::Declare);
+    } else {
+      result = LowerCheckedExpression(expression).reg;
+    }
+    Emit({.opcode = Opcode::Return, .dst = result, .location = expression.location});
   }
   PopScope();
 
@@ -846,9 +853,7 @@ void Lowerer::LowerBlock(const frontend::Statement& statement) {
 Lowerer::LoweredValue Lowerer::LowerExpression(const frontend::Expression& expression) {
   if (const auto read = model_.reactive_reads.find(&expression);
       read != model_.reactive_reads.end()) {
-    const auto value = LowerClosureValue(expression, read->second);
-    RecordValueType(value.reg, value.type);
-    return value;
+    return LowerClosureValue(expression, read->second);
   }
   return LowerCheckedExpression(expression);
 }
@@ -884,6 +889,20 @@ Lowerer::LoweredValue Lowerer::LowerCheckedExpression(const frontend::Expression
     }
   };
   record_definition();
+  if (const auto read = model_.reactive_loads.find(&expression);
+      read != model_.reactive_loads.end()) {
+    const auto result = AllocateRegister(expression.location);
+    const auto& payload = read->second;
+    RecordValueType(result, payload);
+    Emit({
+        .opcode = Opcode::CallIndirect,
+        .dst = result,
+        .rhs = value.reg,
+        .location = expression.location,
+        .no_normal_return = payload.kind == frontend::TypeDescriptor::Kind::Never,
+    });
+    value = {.reg = result, .type = payload};
+  }
   using Kind = frontend::TypeDescriptor::Kind;
   using frontend::Expression;
   if ((value.type.kind == Kind::Future || value.type.kind == Kind::Completer) &&
@@ -1172,7 +1191,7 @@ Lowerer::LoweredValue Lowerer::LowerMemberAssignment(const frontend::Expression&
   }
   const auto* receiver_type = model_.super_members.contains(&left)
                                   ? nullptr
-                                  : &model_.expression_types.at(left.object.get());
+                                  : model_.FindValueType(*left.object);
   if (receiver_type != nullptr && receiver_type->value_layout != nullptr) {
     const auto destination = LowerMemberMutationTarget(left, MutationAccess::Write);
     const auto value = LowerExpression(right);
@@ -1268,7 +1287,7 @@ Lowerer::LoweredValue Lowerer::LowerMember(const frontend::Expression& expressio
     return {.reg = result, .type = result_type};
   }
   if (result_type.kind == frontend::TypeDescriptor::Kind::Function) {
-    const auto& object_type = model_.expression_types.at(expression.object.get());
+    const auto& object_type = *model_.FindValueType(*expression.object);
     const auto name = frontend::NonNullableTypeName(object_type);
     const auto* owner = FindClass(name);
     if (owner != nullptr && owner->methods.contains(expression.text) &&
@@ -1444,7 +1463,7 @@ Lowerer::MethodCallTarget Lowerer::ResolveMethodCall(const frontend::Expression&
                                                      const std::string& key) const {
   const auto selector = method_selectors_.find(key);
   if (selector != method_selectors_.end() && !model_.super_members.contains(&member)) {
-    const auto& receiver = model_.expression_types.at(member.object.get());
+    const auto& receiver = *model_.FindValueType(*member.object);
     if (receiver.value_layout == nullptr) {
       return {.opcode = Opcode::CallVirtual, .index = selector->second};
     }
@@ -1743,9 +1762,8 @@ bool Lowerer::IsInteger(const frontend::TypeDescriptor& type) {
 }
 
 bool Lowerer::IsDynamicExpression(const frontend::Expression& expression) const {
-  const auto type = model_.expression_types.find(&expression);
-  return type != model_.expression_types.end() &&
-         type->second.kind == frontend::TypeDescriptor::Kind::Dynamic;
+  const auto* type = model_.FindValueType(expression);
+  return type != nullptr && type->kind == frontend::TypeDescriptor::Kind::Dynamic;
 }
 
 bool Lowerer::IsDynamicMember(const frontend::Expression& expression) const {
@@ -2210,8 +2228,10 @@ Lowerer::MutationTarget Lowerer::LowerMemberMutationTarget(const frontend::Expre
     return destination;
   }
   LoweredValue receiver;
-  if (!model_.super_members.contains(&target) &&
-      model_.expression_types.at(target.object.get()).value_layout != nullptr) {
+  const auto* receiver_type = model_.super_members.contains(&target)
+                                  ? nullptr
+                                  : model_.FindValueType(*target.object);
+  if (receiver_type != nullptr && receiver_type->value_layout != nullptr) {
     destination.parent = std::make_unique<MutationTarget>(LowerMutationTarget(*target.object));
     receiver = destination.parent->value;
   } else {
@@ -2450,7 +2470,8 @@ bool Lowerer::HasAssignments(const frontend::Expression& expression) {
     return found->second;
   }
   const auto result = [this, &expression] {
-    if (expression.kind == frontend::Expression::Kind::Call) {
+    if (expression.kind == frontend::Expression::Kind::Call ||
+        model_.reactive_loads.contains(&expression)) {
       return true;
     }
     if (expression.kind == frontend::Expression::Kind::CompoundAssignment ||

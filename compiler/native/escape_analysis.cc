@@ -47,7 +47,10 @@ bool IsVirtual(const EscapePlan& plan, std::size_t object) {
   return plan.allocations.at(object).can_scalar_replace;
 }
 
-std::uint64_t Reachable(const EscapePlan& plan, const State& state, std::uint64_t roots) {
+std::uint64_t Reachable(const EscapePlan& plan,
+                        const State& state,
+                        std::uint64_t roots,
+                        std::uint64_t materialized) {
   auto reached = roots;
   auto pending = roots;
   while (pending != 0) {
@@ -59,7 +62,8 @@ std::uint64_t Reachable(const EscapePlan& plan, const State& state, std::uint64_
     }
     const auto count = allocation.fields.size();
     for (std::size_t field = 0; field < count; ++field) {
-      const auto children = state.at(allocation.state_offset + field).objects & ~reached;
+      const auto children =
+          state.at(allocation.state_offset + field).objects & ~(reached | materialized);
       pending |= children;
       reached |= children;
     }
@@ -492,18 +496,21 @@ std::vector<std::vector<ir::RegisterId>> LiveBefore(const ir::Function& function
 
 void CheckMaterialization(EscapePlan& plan, std::size_t root, const State& values) {
   const auto root_bit = std::uint64_t{1} << root;
-  if (!IsVirtual(plan, root) || (MustHeap(values) & root_bit) != 0) {
+  const auto materialized = MustHeap(values);
+  if (!IsVirtual(plan, root) || (materialized & root_bit) != 0) {
     return;
   }
-  auto pending = Reachable(plan, values, root_bit);
+  const auto maybe_materialized = MayHeap(values);
+  auto pending = Reachable(plan, values, root_bit, materialized);
   while (pending != 0) {
     const auto node = static_cast<std::size_t>(std::countr_zero(pending));
     pending &= pending - 1;
-    if (!IsVirtual(plan, node)) {
+    const auto& allocation = plan.allocations.at(node);
+    if (!allocation.can_scalar_replace) {
       continue;
     }
-    const auto& allocation = plan.allocations.at(node);
-    if (node != root && (MayHeap(values) & (std::uint64_t{1} << node)) != 0) {
+    const auto node_bit = std::uint64_t{1} << node;
+    if (node != root && (maybe_materialized & node_bit) != 0) {
       Exclude(plan, root_bit);
     }
     for (std::size_t field = 0; field < allocation.fields.size(); ++field) {

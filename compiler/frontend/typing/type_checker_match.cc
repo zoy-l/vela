@@ -66,16 +66,10 @@ TypeChecker::Type TypeChecker::CheckMatchPattern(const MatchArm& arm,
   return narrowed;
 }
 
-void TypeChecker::CheckMatchResult(const Expression& expression,
+void TypeChecker::MergeMatchResult(SourceLocation location,
+                                   const Type& arm_type,
                                    const Type* expected,
-                                   ReactiveReadExpectation read,
                                    Type& result) {
-  const auto arm_type = read.type != nullptr
-                            ? CheckExpressionCore(expression, nullptr, read)
-                            : CheckExpression(expression, IsValid(result) ? &result : nullptr);
-  if (!ExpressionCanComplete(expression)) {
-    return;
-  }
   const bool unresolved_return = result.kind == Type::Kind::Function &&
                                  !IsValid(function_types_.at(NonNullable(result).name).return_type);
   if (!IsValid(result) || unresolved_return) {
@@ -83,13 +77,45 @@ void TypeChecker::CheckMatchResult(const Expression& expression,
   } else if (IsValid(arm_type) && !CanAssign(result, arm_type)) {
     if (expected == nullptr && CanAssign(arm_type, result)) {
       result = arm_type;
-    } else if (read.type != nullptr && expected != nullptr && CanAssign(*expected, result) &&
+    } else if (expected != nullptr && CanAssign(*expected, result) &&
                CanAssign(*expected, arm_type)) {
       result = *expected;
     } else {
-      AddDiagnostic(expression.location, "match arms must produce the same type");
+      AddDiagnostic(location, "match arms must produce the same type");
     }
   }
+}
+
+void TypeChecker::CheckMatchResult(const Expression& expression, MatchResults& results) {
+  if (results.read.type != nullptr) {
+    const auto source = CheckExpressionCore(expression, nullptr, results.read);
+    if (ExpressionCanComplete(expression)) {
+      results.deferred.emplace_back(&expression, source);
+    }
+    return;
+  }
+  const auto type = CheckExpression(expression, IsValid(results.type) ? &results.type : nullptr);
+  if (ExpressionCanComplete(expression)) {
+    MergeMatchResult(expression.location, type, results.expected, results.type);
+  }
+}
+
+TypeChecker::Type TypeChecker::CompleteMatchResults(MatchResults& results) {
+  if (results.deferred.empty()) {
+    return results.type;
+  }
+  const auto read = results.read;
+  const auto handles = std::ranges::all_of(
+      results.deferred, [&](const auto& arm) { return IsForwardedReader(arm.second, read.type); });
+  Type result = InvalidType();
+  const auto* expected = handles ? read.type : read.payload;
+  for (const auto& [expression, source] : results.deferred) {
+    const auto type = handles ? source : ReadReactiveValue(*expression, source);
+    if (type.kind != Type::Kind::Never) {
+      MergeMatchResult(expression->location, type, expected, result);
+    }
+  }
+  return result;
 }
 
 TypeChecker::Type TypeChecker::EnterMatchArm(const Expression& selector_expression,
@@ -107,7 +133,8 @@ TypeChecker::Type TypeChecker::EnterMatchArm(const Expression& selector_expressi
     }
     narrowed = CheckMatchPattern(arm, selector, coverage);
   }
-  if (selector_expression.kind == Expression::Kind::Name) {
+  if (selector_expression.kind == Expression::Kind::Name &&
+      !facts_.reactive_loads.contains(&selector_expression)) {
     if (const auto* binding = LookupLocal(selector_expression.text)) {
       refinements_.Set(binding->id, narrowed);
     }
@@ -155,30 +182,34 @@ TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
     prepared_matches_.erase(found);
   }
   const bool preparing = phase == MatchPhase::Prepare;
-  const auto selector = preparing ? PrepareInferenceExpression(*expression.operand)
-                                  : CheckExpression(*expression.operand, nullptr);
+  const auto& operand = *expression.operand;
+  const auto selector =
+      preparing ? PrepareInferenceExpression(operand) : CheckValueExpression(operand);
   std::optional<RefinementDelta> exits;
-  bool has_normal_exit = false;
   MatchCoverage coverage;
-  Type result = expected == nullptr || read.type != nullptr ? InvalidType() : *expected;
+  MatchResults results{
+      .type = expected == nullptr || read.type != nullptr ? InvalidType() : *expected,
+      .deferred = {},
+      .expected = expected,
+      .read = read,
+  };
   for (const auto index : order) {
     const auto& arm = expression.arms.at(index);
     const auto branch = refinements_.BeginBranch();
     BeginScope();
-    const auto narrowed = EnterMatchArm(*expression.operand, arm, selector, coverage,
+    const auto narrowed = EnterMatchArm(operand, arm, selector, coverage,
                                         resumed ? &prepared.at(index) : nullptr);
     if (preparing) {
       PrepareInferenceReceiver(*arm.value);
       prepared.push_back({.narrowed = narrowed, .scope = scopes_.back()});
     } else {
-      CheckMatchResult(*arm.value, expected, read, result);
+      CheckMatchResult(*arm.value, results);
     }
     EndScope();
     auto changes = refinements_.Capture(branch);
     if (!preparing && !ExpressionCanComplete(*arm.value)) {
       continue;
     }
-    has_normal_exit = true;
     if (exits) {
       refinements_.Intersect(*exits, changes);
     } else {
@@ -194,10 +225,10 @@ TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
   }
   if (preparing) {
     prepared_matches_.emplace(&expression, std::move(prepared));
-  } else if (!has_normal_exit && !expression.arms.empty()) {
+  } else if (!exits && !expression.arms.empty()) {
     return {.kind = Type::Kind::Never, .name = kNeverTypeName};
   }
-  return result;
+  return CompleteMatchResults(results);
 }
 
 }  // namespace vela::frontend

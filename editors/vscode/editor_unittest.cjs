@@ -284,7 +284,7 @@ async function runEditorTests() {
       "  }",
       "  const signal = Model();",
       "  const computed = signal.total;",
-      "  const subscription: WatchSubscription = Reactive.watch(() => sum,",
+      "  const subscription: WatchSubscription = Reactive.watch(sum,",
       "    (current, previous) => print(current + previous));",
       "  subscription.dispose();",
       "  Reactive.update(() => { value = 21; values.push(value); });",

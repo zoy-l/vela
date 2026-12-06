@@ -50,6 +50,7 @@
 #include "base/declaration.h"
 #include "base/execution_status.h"
 #include "base/opcode.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
@@ -172,7 +173,7 @@ llvm::Value* FunctionEmitter::Load(ir::RegisterId reg) {
     return DecodeValue(builder_, value, type);
   }
   auto* value = builder_.CreateLoad(ValueType(module_.getContext(), type), slots_.at(reg));
-  if (IsBorrowedEntry() && source_.value_types.front().kind == Kind::Function &&
+  if (IsBorrowedEntry() && UsesCallableLayout(source_.value_types.front().kind) &&
       escape_.borrowed_field_slots.at(reg).has_value()) {
     // 原捕获槽保持绑定；投影后的 Cell 载荷可变，必须与不可变捕获引用分域。
     const auto projected = escape_.mutable_borrowed_field_slots.at(reg) != 0;

@@ -689,7 +689,7 @@ void TypeChecker::CheckAccess(Visibility visibility,
 }
 
 TypeChecker::Type TypeChecker::CheckMemberReceiver(const Expression& member, const Type* expected) {
-  return ResolvePrivateReceiver(member, CheckReceiverExpression(*member.object, expected));
+  return ResolvePrivateReceiver(member, CheckOperandCapability(*member.object, expected));
 }
 
 TypeChecker::Type TypeChecker::ResolvePrivateReceiver(const Expression& member, Type receiver) {

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <ranges>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <absl/container/flat_hash_set.h>
@@ -27,7 +28,8 @@ TypeChecker::CheckStatus TypeChecker::CheckConstantLabel(const Expression& label
                                   : "case label type must match switch value type");
   }
   auto constant = EvaluateConstant(label);
-  if (!constant) {
+  if (!constant || std::holds_alternative<double>(*constant) ||
+      std::holds_alternative<std::monostate>(*constant)) {
     AddDiagnostic(location, match ? "match pattern must be a compile-time constant"
                                   : "case label must be a compile-time constant");
     return CheckStatus::Failed;
@@ -41,7 +43,7 @@ TypeChecker::CheckStatus TypeChecker::CheckConstantLabel(const Expression& label
 }
 
 StatementFlow TypeChecker::CheckSwitch(const Statement& statement, const Type& return_type) {
-  const auto type = CheckExpression(*statement.condition, nullptr);
+  const auto type = CheckValueExpression(*statement.condition);
   if (type.nullable || (type.kind != Type::Kind::Never && type.kind != Type::Kind::Int &&
                         type.kind != Type::Kind::Bool && type.kind != Type::Kind::String &&
                         type.kind != Type::Kind::Enum)) {

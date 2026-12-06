@@ -19,10 +19,10 @@ let last: () => double = () => 0.0;
 let selected = 0;
 let counter = Counter();
 func observe(reader: () => double): void {
-  observers.push(Reactive.watch(() => { reader(); return 0.0; }, (current, previous) => {}));
+  observers.push(Reactive.watch((() => { reader(); return 0.0; })(), (current, previous) => {}));
 }
 func observeCounted(reader: () => double): void {
-  observers.push(Reactive.watch(() => { reader(); counter.value++; return 0.0; }, (a, b) => {}));
+  observers.push(Reactive.watch((() => { reader(); counter.value++; return 0.0; })(), (a, b) => {}));
 }
 func busy(): void { let a = 0; for (let i = 0; i < 100; i++) { a++; } }
 export func cleanup(): double {
@@ -55,7 +55,7 @@ const c3 = DerivedValue(evaluate: () => { busy(); return c2.value + 1.0; });
 const c4 = DerivedValue(evaluate: () => c3.value + 2.0);
 const c5 = DerivedValue(evaluate: () => c4.value + 3.0);
 last = () => c5.value;
-observers.push(Reactive.watch(() => { const v = c5.value; busy(); return 0.0; }, (a, b) => {}));
+observers.push(Reactive.watch((() => { const v = c5.value; busy(); return 0.0; })(), (a, b) => {}));
 '''
         plan = [[1, 6.0]] + [[i, 6.0] for i in range(1000)]
     elif name in ['deepPropagation', 'triangle']:
@@ -158,9 +158,9 @@ class Observed { h: double = 0.0; g: double = 0.0; j: double = 0.0; }
 let model = MolState(); let observed = Observed();
 '''
     setup = '''model = MolState(); observed = Observed();
-observers.push(Reactive.watch(() => { observed.h = hard(model.g); return 0.0; }, (a, b) => {}));
-observers.push(Reactive.watch(() => { observed.g = model.g; return 0.0; }, (a, b) => {}));
-observers.push(Reactive.watch(() => { observed.j = hard(model.f); return 0.0; }, (a, b) => {}));
+observers.push(Reactive.watch((() => { observed.h = hard(model.g); return 0.0; })(), (a, b) => {}));
+observers.push(Reactive.watch((() => { observed.g = model.g; return 0.0; })(), (a, b) => {}));
+observers.push(Reactive.watch((() => { observed.j = hard(model.f); return 0.0; })(), (a, b) => {}));
 '''
     write = '''const i = index / 2;
 Reactive.update(() => {

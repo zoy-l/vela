@@ -45,7 +45,7 @@ constexpr auto kDeclarations = std::to_array<StandardDeclaration>({
         .source = R"(class Reactive {
   #constructor() {}
   static external func update(work: () => void): void;
-  static external func watch<T>(read: () => T, onChanged: (T, T) => void): WatchSubscription;
+  static external func watch<T>(read: Reactive.read<T>, onChanged: (T, T) => void): WatchSubscription;
   static external func scope<T>(fn: () => T): Reactive.scope<T>;
   static external func onDispose(action: () => void): void;
   static external func untrack<T>(fn: () => T): T;

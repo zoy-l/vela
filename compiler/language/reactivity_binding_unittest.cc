@@ -45,7 +45,7 @@ struct ScopedBindingState final {
 };
 
 void MountScopedBinding(runtime::NativeContext& context,
-                        Local<Function<std::int64_t()>> read) noexcept {
+                        Local<ReactiveRead<std::int64_t>> read) noexcept {
   auto& isolate = context.isolate();
   auto& state = *runtime::HostData::Find<ScopedBindingState>(isolate);
   auto binding = vela::ReactiveReadBinding<std::int64_t>::Subscribe(
@@ -70,10 +70,10 @@ TEST(ReactiveBindingTest, ScriptScopeDisposesBindingsCreatedThroughTheHost) {
   ASSERT_TRUE(isolate.RegisterNative(
       runtime::NativeFunction::Bind<MountScopedBinding>("mountScopedBinding")));
   const auto program = test::CompileSource(R"(
-external func mountScopedBinding(read: () => int): void;
+external func mountScopedBinding(read: Reactive.read<int>): void;
 func main(): int {
   signal value = 42;
-  const owner = Reactive.scope(() => { mountScopedBinding(() => value); });
+  const owner = Reactive.scope(() => { mountScopedBinding(value); });
   owner.dispose();
   return 42;
 }
@@ -129,12 +129,12 @@ class Model { signal value: int = 0; }
 const model = Model();
 let reads = 0;
 let watcher: WatchSubscription? = null;
-func main(): () => int {
-  watcher = Reactive.watch(() => model.value, (current, previous) => {
+func main(): Reactive.read<int> {
+  watcher = Reactive.watch(model.value, (current, previous) => {
     if (current == 1) { Reactive.update(() => { model.value = 2; }); }
   });
   Reactive.update(() => { model.value = 1; });
-  return () => { reads++; return model.value; };
+  return (() => { reads++; return model.value; })();
 }
 func live(): int { return model.value; }
 func readCount(): int { return reads; }
@@ -183,7 +183,7 @@ TEST(ReactiveBindingTest, CommitFailureRetainsSuccessfulPeerProgressAndPendingEf
   const auto program = test::CompileSource(R"(
 class Model { signal value: int = 42; }
 const model = Model();
-func main(): () => int { return () => model.value; }
+func main(): Reactive.read<int> { return model.value; }
 )",
                                            isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
@@ -240,7 +240,7 @@ func main(): () => int { return () => model.value; }
 TEST(ReactiveBindingTest, SelfDisposalDuringCommitDefersCleanupAndKeepsExecutionRooted) {
   runtime::Isolate isolate(1);
   const auto program = test::CompileSource(R"(
-func main(): () => int { signal value = 42; return () => value; }
+func main(): Reactive.read<int> { signal value = 42; return value; }
 )",
                                            isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
@@ -279,13 +279,13 @@ func main(): () => int { signal value = 42; return () => value; }
 TEST(ReactiveBindingTest, PublicCommitFailuresKeepTheirPayloadAndDiagnosticUntilEffectDelivery) {
   runtime::Isolate isolate(1);
   const auto program = test::CompileSource(R"(
-export func main(): () => int { signal value = 42; return () => value; }
+export func main(): Reactive.read<int> { signal value = 42; return value; }
 export func fail(): int { throw Error(message: 'binding payload'); }
 )",
                                            isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
   HandleScope scope(isolate);
-  const auto factory = Entry<Function<std::int64_t()>()>::Bind(*program.instance, "main");
+  const auto factory = Entry<ReactiveRead<std::int64_t>()>::Bind(*program.instance, "main");
   const auto failure = Entry<std::int64_t()>::Bind(*program.instance, "fail");
   ASSERT_TRUE(factory);
   ASSERT_TRUE(failure);
@@ -348,7 +348,7 @@ export func fail(): int { throw Error(message: 'binding payload'); }
 TEST(ReactiveBindingTest, NestedMountsFinishBeforeAnyEffectsAndDisposeCancelsQueuedMounts) {
   runtime::Isolate isolate;
   const auto program = test::CompileSource(R"(
-func main(): () => int { signal value = 42; return () => value; }
+func main(): Reactive.read<int> { signal value = 42; return value; }
 )",
                                            isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
@@ -408,8 +408,8 @@ class Model { signal first: int = 1; signal second: int = 20; }
 const model = Model();
 let reads = 0;
 let offset = 0;
-export func main(): () => int { return () => { reads++; return model.first + offset; }; }
-export func alternate(): () => int { return () => { reads++; return model.second + offset; }; }
+export func main(): Reactive.read<int> { return (() => { reads++; return model.first + offset; })(); }
+export func alternate(): Reactive.read<int> { return (() => { reads++; return model.second + offset; })(); }
 func untracked(): int { offset = 2; return 42; }
 func oldChange(): int { Reactive.update(() => { model.first = 10; }); return 42; }
 func newChange(): int { Reactive.update(() => { model.second = 40; }); return 42; }
@@ -418,7 +418,7 @@ func readCount(): int { return reads; }
                                            isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
   HandleScope scope(isolate);
-  using Read = Function<std::int64_t()>;
+  using Read = ReactiveRead<std::int64_t>;
   const auto entry = Entry<Read()>::Bind(*program.instance, "main");
   ASSERT_TRUE(entry);
   const auto read = entry->Call(scope);
@@ -465,7 +465,7 @@ TEST(ReactiveBindingTest,
 class Model { signal items: Reactive.list<int> = [1, 2]; }
 const model = Model();
 let previous: Reactive.list<int>? = null;
-export func main(): () => Reactive.list<int> { return () => model.items; }
+export func main(): Reactive.read<Reactive.list<int>> { return model.items; }
 func change(): int {
   Reactive.update(() => { model.items.push(3); });
   Reactive.update(() => { model.items[0] = 4; });
@@ -487,7 +487,7 @@ func oldChange(): int {
                                            isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
   HandleScope scope(isolate);
-  using Read = Function<vela::ReactiveList<std::int64_t>()>;
+  using Read = ReactiveRead<vela::ReactiveList<std::int64_t>>;
   const auto entry = Entry<Read()>::Bind(*program.instance, "main");
   ASSERT_TRUE(entry);
   const auto read = entry->Call(scope);
@@ -551,7 +551,7 @@ TEST(ReactiveBindingTest, PullMountRequestedByAnEffectWaitsForTheCommittedBounda
   runtime::Isolate isolate;
   const auto program = test::CompileSource(R"(
 const list: Reactive.list<int> = [42];
-func main(): () => Reactive.list<int> { return () => list; }
+func main(): Reactive.read<Reactive.list<int>> { return list; }
 func current(): Reactive.list<int> { return list; }
 )",
                                            isolate);
@@ -593,14 +593,14 @@ TEST(ReactiveBindingTest, NullableListInputsClearAndMountThroughThePublicLifecyc
   const auto program = test::CompileSource(R"(
 class Model { signal items: Reactive.list<int>? = null; }
 const model = Model();
-export func main(): () => Reactive.list<int>? { return () => model.items; }
+export func main(): Reactive.read<Reactive.list<int>?> { return model.items; }
 func mount(): int { Reactive.update(() => { model.items = [42]; }); return 42; }
 func clear(): int { Reactive.update(() => { model.items = null; }); return 42; }
 )",
                                            isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
   HandleScope scope(isolate);
-  using Read = Function<Nullable<vela::ReactiveList<std::int64_t>>()>;
+  using Read = ReactiveRead<Nullable<vela::ReactiveList<std::int64_t>>>;
   const auto entry = Entry<Read()>::Bind(*program.instance, "main");
   ASSERT_TRUE(entry);
   const auto read = entry->Call(scope);
@@ -640,7 +640,7 @@ TEST(ReactiveBindingTest, RegistrationRollsBackAllFallibleAllocations) {
   for (std::uint64_t limit = 0; limit < kMaximumAllocations; ++limit) {
     runtime::Isolate isolate(1);
     const auto program = test::CompileSource(R"(
-func main(): () => int { signal value = 42; return () => value; }
+func main(): Reactive.read<int> { signal value = 42; return value; }
 )",
                                              isolate);
     ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);
@@ -681,7 +681,7 @@ func main(): () => int { signal value = 42; return () => value; }
 TEST(ReactiveBindingTest, CancelledHostHandlesStillBlockDestructiveReloadUntilRelease) {
   runtime::Isolate isolate;
   auto program = test::CompileSource(R"(
-func main(): () => int { signal value = 42; return () => value; }
+func main(): Reactive.read<int> { signal value = 42; return value; }
 )",
                                      isolate);
   ASSERT_TRUE(program.Succeeded()) << frontend::DiagnosticsText(program.diagnostics);

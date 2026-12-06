@@ -140,7 +140,7 @@ StatementFlow TypeChecker::CheckStatement(const Statement& statement, const Type
       flow.can_fall_through = false;
       break;
     case Statement::Kind::Throw: {
-      auto type = CheckExpression(*statement.expression, nullptr);
+      auto type = CheckValueExpression(*statement.expression);
       type = ParameterCapability(type, statement.expression->location);
       if (type.kind != Type::Kind::Never && !IsThrowable(type)) {
         AddDiagnostic(statement.location, "throw requires a non-null class or interface value");
@@ -218,7 +218,7 @@ StatementFlow TypeChecker::CheckSequence(const Statement& statement, const Type&
 }
 
 StatementFlow TypeChecker::CheckIf(const Statement& statement, const Type& return_type) {
-  const auto condition_type = CheckExpression(*statement.condition, nullptr);
+  const auto condition_type = CheckValueExpression(*statement.condition);
   CheckBooleanOperand(*statement.condition, condition_type, "if condition must be bool");
   auto [then_flow, then_facts] = CaptureRefinedBranch(
       *statement.condition, ConditionTruth::AlwaysTrue,
@@ -254,11 +254,11 @@ StatementFlow TypeChecker::CheckIf(const Statement& statement, const Type& retur
 }
 
 StatementFlow TypeChecker::CheckWhile(const Statement& statement, const Type& return_type) {
-  LoopAssignments assignments(statement, captured_declarations_);
+  LoopAssignments assignments(statement, *this);
   if (!refinements_.IsEmpty()) {
     InvalidateAssignments(assignments.Whole());
   }
-  const auto condition_type = CheckExpression(*statement.condition, nullptr);
+  const auto condition_type = CheckValueExpression(*statement.condition);
   CheckBooleanOperand(*statement.condition, condition_type, "while condition must be bool");
   ++loop_depth_;
   const auto before = BeginRefinedBranch(*statement.condition, ConditionTruth::AlwaysTrue);
@@ -285,13 +285,13 @@ StatementFlow TypeChecker::CheckFor(const Statement& statement, const Type& retu
   if (statement.initializer) {
     can_enter_loop = CheckStatement(*statement.initializer, return_type).can_fall_through;
   }
-  LoopAssignments assignments(statement, captured_declarations_);
+  LoopAssignments assignments(statement, *this);
   if (!refinements_.IsEmpty()) {
     InvalidateAssignments(assignments.Whole());
   }
   auto condition = ConditionTruth::AlwaysTrue;
   if (statement.condition) {
-    const auto condition_type = CheckExpression(*statement.condition, nullptr);
+    const auto condition_type = CheckValueExpression(*statement.condition);
     CheckBooleanOperand(*statement.condition, condition_type, "for condition must be bool");
     can_enter_loop = can_enter_loop && ExpressionCanComplete(*statement.condition);
     condition = EvaluateCondition(*statement.condition);
@@ -341,9 +341,9 @@ StatementFlow TypeChecker::CheckLoopExit(const Statement& statement,
 
 StatementFlow TypeChecker::CheckForEach(const Statement& statement, const Type& return_type) {
   BeginScope();
-  auto iterable = CheckExpression(*statement.iterable, nullptr);
+  auto iterable = CheckValueExpression(*statement.iterable);
   iterable = ParameterCapability(iterable, statement.iterable->location);
-  LoopAssignments assignments(statement, captured_declarations_);
+  LoopAssignments assignments(statement, *this);
   if (!refinements_.IsEmpty()) {
     InvalidateAssignments(assignments.Body());
   }

@@ -15,6 +15,8 @@ class Module;
 
 namespace vela::compiler::native {
 
+void RemoveDeadGlobals(llvm::Module& module);
+
 // 分区独占 LLVM context；全部成功后按固定顺序合并，恢复原模块的符号可见性。
 [[nodiscard]] std::expected<void, std::string> OptimizeModulePartitions(
     std::unique_ptr<llvm::Module>& module,

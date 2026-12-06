@@ -15,8 +15,10 @@
 #include <absl/container/flat_hash_map.h>
 
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/Attributes.h>
@@ -25,6 +27,7 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/InstrTypes.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
@@ -78,54 +81,69 @@ Bitcode WriteBitcode(const llvm::Module& module) {
   return bytes;
 }
 
+constexpr std::size_t kInlineOptimizationInputs = 32;
+
+void FindOptimizationInputs(
+    const llvm::Function& function,
+    llvm::SmallSetVector<const llvm::Function*, kInlineOptimizationInputs>& callees,
+    llvm::SmallSetVector<const llvm::GlobalVariable*, kInlineOptimizationInputs>& constants) {
+  for (const auto& instruction : llvm::instructions(function)) {
+    if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      const auto* callee =
+          llvm::dyn_cast<llvm::Function>(call->getCalledOperand()->stripPointerCastsAndAliases());
+      if (callee != nullptr && !callee->isDeclaration() &&
+          !call->hasFnAttr(llvm::Attribute::NoInline)) {
+        callees.insert(callee);
+      }
+    } else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {
+      const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(
+          llvm::getUnderlyingObject(load->getPointerOperand()));
+      if (global != nullptr && global->isConstant() && global->hasDefinitiveInitializer()) {
+        constants.insert(global);
+      }
+    }
+  }
+}
+
 void ImportDefinitions(llvm::Module& source, llvm::Module* partition) {
   llvm::ValueToValueMapTy values;
   for (auto& value : source.global_values()) {
     values[&value] = partition->getNamedValue(value.getName());
   }
-  // 只读描述允许各分区独立常量折叠；实际存储只由其原属分区发射。
-  for (auto& global : source.globals()) {
-    auto* imported = partition->getGlobalVariable(global.getName(), true);
-    if (global.isConstant() && global.hasInitializer() && imported->isDeclaration()) {
-      imported->setInitializer(llvm::MapValue(global.getInitializer(), values));
-      imported->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
-      imported->setComdat(nullptr);
-    }
-  }
-  // 从当前引用出发导入传递依赖，避免定义顺序决定内联和属性推导能否看见函数体。
-  constexpr std::size_t kInlinePendingFunctions = 32;
-  llvm::SmallVector<llvm::Function*, kInlinePendingFunctions> pending;
-  for (auto& function : source) {
-    const auto* imported = partition->getFunction(function.getName());
-    if (!imported->use_empty()) {
-      pending.push_back(&function);
+  // 镜像描述中的函数地址和表地址由最终链接解析。优化只需当前代码能调用或读取的定义。
+  llvm::SmallSetVector<const llvm::Function*, kInlineOptimizationInputs> callees;
+  llvm::SmallSetVector<const llvm::GlobalVariable*, kInlineOptimizationInputs> constants;
+  for (const auto& function : source) {
+    if (!partition->getFunction(function.getName())->isDeclaration()) {
+      FindOptimizationInputs(function, callees, constants);
     }
   }
   constexpr std::size_t kImportedFunctionInstructions = 256;
-  while (!pending.empty()) {
-    auto& function = *pending.pop_back_val();
+  for (std::size_t callee_index = 0; callee_index < callees.size(); ++callee_index) {
+    const auto& function = *callees[callee_index];
     auto* imported = partition->getFunction(function.getName());
-    if (function.isDeclaration() || !imported->isDeclaration() ||
-        function.hasFnAttribute(llvm::Attribute::NoInline) ||
+    if (!imported->isDeclaration() || function.hasFnAttribute(llvm::Attribute::NoInline) ||
         (function.getInstructionCount() > kImportedFunctionInstructions &&
          !function.hasFnAttribute(llvm::Attribute::AlwaysInline))) {
       continue;
     }
-    for (std::size_t index = 0; index < function.arg_size(); ++index) {
-      values[function.getArg(static_cast<unsigned>(index))] =
-          imported->getArg(static_cast<unsigned>(index));
+    for (std::size_t argument = 0; argument < function.arg_size(); ++argument) {
+      const auto argument_index = static_cast<unsigned>(argument);
+      values[function.getArg(argument_index)] = imported->getArg(argument_index);
     }
     llvm::SmallVector<llvm::ReturnInst*, 4> returns;
     llvm::CloneFunctionInto(imported, &function, values,
                             llvm::CloneFunctionChangeType::ClonedModule, returns);
     imported->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
     imported->setComdat(nullptr);
-    for (const auto& instruction : llvm::instructions(function)) {
-      const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-      auto* callee = call == nullptr ? nullptr : call->getCalledFunction();
-      if (callee != nullptr) {
-        pending.push_back(callee);
-      }
+    FindOptimizationInputs(function, callees, constants);
+  }
+  for (const auto* global : constants) {
+    auto* imported = partition->getGlobalVariable(global->getName(), true);
+    if (imported->isDeclaration()) {
+      imported->setInitializer(llvm::MapValue(global->getInitializer(), values));
+      imported->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+      imported->setComdat(nullptr);
     }
   }
 }
@@ -263,14 +281,18 @@ std::expected<void, std::string> OptimizeModulePartitions(
       value.setDSOLocal(original.dso_local);
     }
   }
-  llvm::ModuleAnalysisManager analyses;
-  llvm::GlobalDCEPass().run(*combined, analyses);
+  RemoveDeadGlobals(*combined);
   module = std::move(combined);
   if (progress) {
     progress(
         {.phase = NativeCompilePhase::Merging, .completed = 1, .elapsed = Clock::now() - merging});
   }
   return {};
+}
+
+void RemoveDeadGlobals(llvm::Module& module) {
+  llvm::ModuleAnalysisManager analyses;
+  llvm::GlobalDCEPass().run(module, analyses);
 }
 
 }  // namespace vela::compiler::native

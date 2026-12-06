@@ -57,6 +57,7 @@
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
@@ -481,7 +482,7 @@ bool IsCaptureCell(const SourceType& type) {
 bool HasScalarClosureBoundary(const ir::Function& function) {
   const auto& signature = function.signature;
   return signature && signature->hidden_parameters == 1 && !signature->receiver &&
-         function.value_types.front().kind == Kind::Function && IsScalar(function.return_type) &&
+         UsesCallableLayout(function.value_types.front().kind) && IsScalar(function.return_type) &&
          std::ranges::all_of(
              std::span(function.value_types).first(function.parameter_count).subspan(1), IsScalar);
 }
@@ -1938,6 +1939,8 @@ std::expected<void, std::string> Finalize(NativeModule& generated,
       llvm::legacy::PassManager helpers;
       helpers.add(llvm::createAlwaysInlinerLegacyPass());
       helpers.run(module);
+      // 分区将内部符号外部化。先删除内联后失去调用者的定义，避免各分区优化无效代码。
+      RemoveDeadGlobals(module);
     }
     if (jobs != 1) {
       const auto optimized = OptimizeReleasePartitions(generated, jobs, progress);

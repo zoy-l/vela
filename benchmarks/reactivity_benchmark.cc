@@ -255,7 +255,7 @@ const subscriptions: WatchSubscription[] = [];
 func setup(): void {
   for (let index = 0; index < )" +
                              fanout + R"(; index++) {
-    subscriptions.push(Reactive.watch(() => model.doubled, (current, previous) => {
+    subscriptions.push(Reactive.watch(model.doubled, (current, previous) => {
       if (current > previous) { callbacks++; }
     }));
   }
@@ -290,7 +290,7 @@ void Dormant(benchmark::State& state, DormantWork work) {
   auto expected = kAnswer * kBatchWrites;
   auto items = kBatchWrites;
   if (work == DormantWork::Activate) {
-    source += "const subscription = Reactive.watch(() => " + result +
+    source += "const subscription = Reactive.watch(" + result +
               ", (current, previous) => { print(current + previous); }); subscription.dispose(); "
               "return " +
               result + "; }";
@@ -326,7 +326,7 @@ void ActiveChain(benchmark::State& state, ActiveChainWork work) {
   source +=
       "} const model = Model(); let subscription: WatchSubscription? = null; "
       "func main(): int { if (subscription == null) { "
-      "subscription = Reactive.watch(() => " +
+      "subscription = Reactive.watch(" +
       result + ", (current, previous) => { callbacks++; }); } bodies = 0; callbacks = 0; ";
   if (work == ActiveChainWork::BatchWrites) {
     source +=
@@ -367,7 +367,7 @@ void DisposeMany(benchmark::State& state, ObserverTopology topology) {
       "export func prepare(): int { for (let index = 0; index < " +
       std::to_string(count) + "; index++) { " +
       (topology == ObserverTopology::Shared ? "const model = Model(shared: shared); " : "") +
-      "subscriptions.push(Reactive.watch(() => model.value, "
+      "subscriptions.push(Reactive.watch(model.value, "
       "(current, previous) => {})); } return 42; } "
       "func main(): int { for (const subscription in subscriptions) { subscription.dispose(); } "
       "subscriptions.clear(); return 42; } "
@@ -393,7 +393,7 @@ void OrderedInputs(benchmark::State& state, DependencyOrder order) {
   source += "computed total = this.reverse ? " + descending + " : " + ascending +
             "; } const model = Model(); let subscription: WatchSubscription? = null; "
             "let callbacks = 0; export func prepare(): int { if (subscription == null) { "
-            "subscription = Reactive.watch(() => model.total, (current, previous) => { "
+            "subscription = Reactive.watch(model.total, (current, previous) => { "
             "if (current - previous == " +
             std::to_string(kBatchWrites) +
             ") { callbacks++; } }); } callbacks = 0; return 42; } "
@@ -426,7 +426,7 @@ void ObsoleteBranch(benchmark::State& state) {
       " : 42; } const model = Model(); let subscription: WatchSubscription? = null; "
       "export func prepare(): int { const previous = subscription; "
       "if (previous != null) { previous.dispose(); } Reactive.update(() => { model.input = 0; "
-      "model.enabled = true; }); subscription = Reactive.watch(() => model.result, "
+      "model.enabled = true; }); subscription = Reactive.watch(model.result, "
       "(current, previous) => { if (current == 42 && previous == " +
       std::to_string(depth) +
       ") { calls++; } }); bodies = 0; calls = 0; return 42; } "
@@ -452,7 +452,7 @@ void DirectDirtyChain(benchmark::State& state) {
   source +=
       "} const model = Model(); let subscription: WatchSubscription? = null; "
       "export func prepare(): int { if (subscription == null) { subscription = "
-      "Reactive.watch(() => " +
+      "Reactive.watch(" +
       result +
       ", (current, previous) => { "
       "if (current - previous == " +

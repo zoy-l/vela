@@ -425,8 +425,10 @@ MappedType MapLogicalContainer(clang::QualType type,
   const auto* declaration = container.getSpecializedTemplate();
   auto element = LogicalType(Argument(container, 0), context, hosts);
   const bool async = kind == Kind::Future || kind == Kind::Completer;
+  const bool reader = kind == Kind::ReactiveRead;
+  const bool signature = async || reader;
   std::string path = declaration->getNameAsString();
-  if (async) {
+  if (signature) {
     path += ".payload";
   } else if (container_kind == CppType::Map) {
     path += ".key";
@@ -440,12 +442,15 @@ MappedType MapLogicalContainer(clang::QualType type,
   if (async && element_type && element_type->kind == Kind::Future) {
     return At(Unsupported(type, context, "Future payload types must be flattened"), path);
   }
+  if (reader && !element_type) {
+    return At(Unsupported(type, context, "Reactive.read payloads cannot be void"), path);
+  }
   Type result{.layouts = {}, .cpp = {}};
   std::optional<layout::Type> imported;
   if (element_type) {
     imported = layout::ImportType(result.layouts, element->layouts, *element_type);
   }
-  if (async) {
+  if (signature) {
     result.value = layout::Type{
         .kind = kind,
         .index = static_cast<std::uint32_t>(result.layouts.signatures.size()),
@@ -490,6 +495,7 @@ MappedType LogicalContainer(clang::QualType type,
   constexpr auto kContainers = std::to_array<std::pair<CppType, Kind>>({
       {CppType::Array, Kind::Array},
       {CppType::ReactiveList, Kind::ReactiveList},
+      {CppType::ReactiveRead, Kind::ReactiveRead},
       {CppType::Map, Kind::Map},
       {CppType::Set, Kind::Set},
       {CppType::Future, Kind::Future},

@@ -130,6 +130,38 @@ define i32 @entry() {
   EXPECT_FALSE(llvm::verifyModule(*module));
 }
 
+TEST(ParallelOptimizerTest, ImportsLoadedConstantsAndLeavesAddressOnlyFunctionsDeclared) {
+  llvm::LLVMContext context;
+  auto module = test::ParseModule(R"(
+@addresses = internal constant [1 x ptr] [ptr @address_only]
+@value = internal constant i32 42
+declare void @publish(ptr)
+define i32 @entry() {
+  call void @publish(ptr @addresses)
+  %result = load i32, ptr @value
+  ret i32 %result
+}
+define internal i32 @address_only() {
+  %result = load i32, ptr @value
+  ret i32 %result
+}
+)",
+                                  context);
+  ASSERT_NE(module, nullptr);
+  const auto optimized = OptimizeModulePartitions(
+      module, 2, [](llvm::Module& partition) -> std::expected<void, std::string> {
+        EXPECT_TRUE(partition.getGlobalVariable("value", true)->hasInitializer());
+        if (!partition.getFunction("entry")->isDeclaration()) {
+          EXPECT_TRUE(partition.getFunction("address_only")->isDeclaration());
+        }
+        return {};
+      });
+  ASSERT_TRUE(optimized) << optimized.error();
+  EXPECT_FALSE(llvm::verifyModule(*module));
+  EXPECT_TRUE(module->getGlobalVariable("addresses", true)->hasInitializer());
+  EXPECT_FALSE(module->getFunction("address_only")->isDeclaration());
+}
+
 TEST(ParallelOptimizerTest, ATrivialModuleUsesOneTask) {
   llvm::LLVMContext context;
   auto module = test::ParseModule("define i32 @answer() { ret i32 42 }", context);

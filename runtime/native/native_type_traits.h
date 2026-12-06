@@ -124,6 +124,15 @@ struct NativeLogicalType<::vela::ReactiveList<T>> final {
   }
 };
 
+template <class T>
+struct NativeLogicalType<::vela::ReactiveRead<T>> final {
+  [[nodiscard]] static NativeType Get() {
+    static const auto kDescription =
+        DescribeNativeSignature(layout::Type::Kind::ReactiveRead, NativeTypeOf<T>(), {});
+    return kDescription.View();
+  }
+};
+
 template <class K, class V>
 struct NativeLogicalType<Map<K, V>> final {
   [[nodiscard]] static NativeType Get() {

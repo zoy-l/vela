@@ -648,6 +648,7 @@ class FunctionEmitter final {
   void CacheImports();
   void BorrowHostExecution();
   void CacheConstants();
+  [[nodiscard]] std::size_t ConstantSlot(const ir::Instruction& instruction) const;
   void CacheNativeStringViews();
   void CacheCollectionStorage();
   std::size_t PlanStringViewStorage();
@@ -789,7 +790,7 @@ class FunctionEmitter final {
   std::uint64_t storage_bytes_ = 0;
   std::optional<NativeFrameLayout> frame_plan_;
   absl::flat_hash_map<std::uint32_t, llvm::Value*> imports_;
-  absl::flat_hash_map<std::uint32_t, llvm::Value*> constants_;
+  absl::flat_hash_map<std::size_t, llvm::Value*> constants_;
   std::span<const std::optional<std::uint32_t>> string_constant_registers_;
   std::vector<std::uint32_t> native_view_constants_;
   absl::flat_hash_map<std::uint32_t, llvm::Value*> constant_string_views_;

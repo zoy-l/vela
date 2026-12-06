@@ -29,6 +29,7 @@
 #include "base/execution_status.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/ir/analysis.h"
@@ -480,7 +481,7 @@ void FunctionEmitter::EmitField(const ir::Instruction& instruction) {
                          builder_.getInt64(runtime::FieldStorage::kPayloadBytes)),
       builder_.getInt64(runtime::FieldStorage::KindOffset(0, slot)));
   llvm::Value* fields = nullptr;
-  if (receiver.kind == Kind::Function || (owner != nullptr && owner->callable)) {
+  if (UsesCallableLayout(receiver.kind) || (owner != nullptr && owner->callable)) {
     fields = ByteAddress(object, sizeof(runtime::HeapObject));
   } else if (owner != nullptr) {
     fields = ByteAddress(object, NativeMemoryLayout::kInlineObjectFields);
@@ -489,7 +490,7 @@ void FunctionEmitter::EmitField(const ir::Instruction& instruction) {
   }
   auto address = FieldAddress(fields, *builder_.getInt32(slot), kind_offset);
   if (IsClosedLinkedProgram(program_.native_mode, placement_)) {
-    if (receiver.kind == Kind::Function) {
+    if (UsesCallableLayout(receiver.kind)) {
       address.payload_region = MemoryRegion::CallableCaptures;
     } else if (owner != nullptr && owner->kind == ir::Class::Kind::CaptureCell) {
       address.payload_region = MemoryRegion::CaptureCellPayloads;

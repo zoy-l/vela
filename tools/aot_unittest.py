@@ -909,7 +909,7 @@ class NativeObjectTest(CommandTestCase):
                                  "guardedPrefix", "guardedStatus"],
             "host_entry": HOST_ENTRY_EXTRA_EXPORTS,
             "reactivity": ["verify", "scopeLifecycle", "makeRead", "change", "replace", "list",
-                           "argument",
+                           "argument", "constantReader", "useConstantReader",
                            "coreSetup", "coreChange", "coreFail", "coreRetry", "coreRecover", "coreDispose",
                            "borrowedUpdateGc", "borrowedUpdateFailure", "borrowedUpdateNested",
                            "borrowedUpdateReadonly",
@@ -1030,6 +1030,26 @@ export func calculate(): int {
         object_file, manifest = self.emit(name, source)
         host = COLLECTED_CALCULATION_TESTS.replace("CALCULATION_IMAGE", manifest["image"])
         self.check_object_host(object_file, host)
+
+    def test_materialized_arguments_share_mutable_captures(self) -> None:
+        self.check_collected_calculation("shared_captures", """
+func retain(first: () => int, second: () => int): (() => int)[] {
+  return [first, second];
+}
+
+func callbacks(initial: int): (() => int)[] {
+  let counter = initial;
+  return retain(
+    () => { counter += 1; return counter; },
+    () => { counter += 2; return counter; },
+  );
+}
+
+export func calculate(): int {
+  const result = callbacks(39);
+  return result[0]() == 40 ? result[1]() : 0;
+}
+""")
 
     def test_typed_string_queries_preserve_unicode_bounds_and_gc(self) -> None:
         self.check_collected_calculation("typed_string_queries", r"""
@@ -1237,7 +1257,7 @@ export func calculate(): int {
     def test_reactivity_and_host_list_bindings_execute_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("reactivity", REACTIVITY_SOURCE)
         host = REACTIVITY_TESTS.replace("REACTIVITY_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 17 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 18 tests.")
 
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """

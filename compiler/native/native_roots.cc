@@ -15,6 +15,7 @@
 
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
@@ -52,7 +53,7 @@ bool HasImmutableField(const ir::Function& function,
                        const ir::Instruction& instruction,
                        const FieldTargets& fields) {
   const auto& receiver = function.value_types[instruction.lhs];
-  if (receiver.kind == frontend::TypeDescriptor::Kind::Function) {
+  if (UsesCallableLayout(receiver.kind)) {
     // 闭包字段在创建后不再替换；可变捕获的内容另存于 Cell，其载荷不满足此条件。
     return !instruction.field_declaration;
   }
@@ -87,7 +88,7 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
   const auto& signature = function.signature;
   if (callable == NativeCallableOwnership::CallerRooted && signature &&
       signature->hidden_parameters == 1 && !signature->receiver &&
-      function.value_types.front().kind == frontend::TypeDescriptor::Kind::Function) {
+      UsesCallableLayout(function.value_types.front().kind)) {
     // 普通闭包入口由调用方保活 callable；它的不可变字段链覆盖本次同步调用。
     rooted[0] = 1;
     unknown[0] = 0;
@@ -105,6 +106,7 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
     switch (instruction.opcode) {
       case Opcode::LoadNull:
       case Opcode::LoadString:
+      case Opcode::LoadConstantReader:
         rooted[reg] = 1;
         break;
       case Opcode::GetGlobal:

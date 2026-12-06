@@ -44,7 +44,7 @@ struct ValueField final {
   Reactivity reactivity = Reactivity::None;
 };
 
-enum class NominalKind : std::uint8_t { Class, Enum, Callable, Struct };
+enum class NominalKind : std::uint8_t { Class, Enum, Callable, Struct, ReactiveRead };
 struct NominalTypeOptions final {
   NominalKind kind = NominalKind::Class;
   std::vector<const InterfaceType*> interfaces;
@@ -63,6 +63,7 @@ class NominalType final {
   [[nodiscard]] bool IsEnum() const noexcept { return kind_ == NominalKind::Enum; }
   [[nodiscard]] bool IsStruct() const noexcept { return kind_ == NominalKind::Struct; }
   [[nodiscard]] bool IsCallable() const noexcept { return kind_ == NominalKind::Callable; }
+  [[nodiscard]] bool IsReactiveRead() const noexcept { return kind_ == NominalKind::ReactiveRead; }
   [[nodiscard]] bool IsImplementing(const InterfaceType& interface) const noexcept;
   [[nodiscard]] bool IsSubtypeOf(const NominalType& target) const noexcept;
   [[nodiscard]] const NominalType* base() const noexcept { return base_; }
@@ -209,7 +210,7 @@ template <class T, class Header>
 }
 
 struct TypeConstraint final {
-  enum class Category : std::uint8_t { Value, Dynamic, Never };
+  enum class Category : std::uint8_t { Value, Dynamic, Never, ReactiveRead };
   ValueKind kind = ValueKind::Null;
   ObjectKind object_kind = ObjectKind::Instance;
   const NominalType* nominal = nullptr;
@@ -223,6 +224,7 @@ struct TypeConstraint final {
 
   [[nodiscard]] bool IsDynamic() const noexcept { return category == Category::Dynamic; }
   [[nodiscard]] bool IsNever() const noexcept { return category == Category::Never; }
+  [[nodiscard]] bool IsReactiveRead() const noexcept { return category == Category::ReactiveRead; }
   [[nodiscard]] bool IsSubtypeOf(const TypeConstraint& target) const noexcept;
 
   bool operator==(const TypeConstraint&) const = default;

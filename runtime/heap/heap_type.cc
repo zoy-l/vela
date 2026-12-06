@@ -104,14 +104,20 @@ TypeConstraint Heap::TypeOf(Value value) noexcept {
       return type;
     }
     const auto* layout = ClassOf(object);
-    type.nominal = layout == nullptr ? nullptr : &layout->nominal_type();
     type.array =
         object.kind == ObjectKind::ReactiveList ? object.array_layout() : ArrayTypeOf(object);
     type.collection = CollectionTypeOf(object);
-    if (layout != nullptr && (layout->callable() != nullptr)) {
-      type.callable = true;
-      type.signature = layout->callable_type();
-      type.nominal = nullptr;
+    if (layout != nullptr) {
+      const auto& nominal = layout->nominal_type();
+      if (layout->callable() == nullptr) {
+        type.nominal = &nominal;
+      } else {
+        type.callable = nominal.IsCallable();
+        if (nominal.IsReactiveRead()) {
+          type.category = TypeConstraint::Category::ReactiveRead;
+        }
+        type.signature = layout->callable_type();
+      }
     }
   }
   return type;
@@ -136,7 +142,7 @@ bool IsTypedFuture(const TypeConstraint& type) noexcept {
          type.signature != nullptr;
 }
 
-// 无结果表示两侧都是 Future，需要继续比较载荷；其余类型在本层即可判定。
+// 无结果表示两侧有同一种协变容器，需要继续比较载荷。
 std::optional<bool> CompareOuterTypes(TypeConstraint actual, TypeConstraint expected) noexcept {
   if (actual.IsNever()) {
     return true;
@@ -165,10 +171,11 @@ std::optional<bool> CompareOuterTypes(TypeConstraint actual, TypeConstraint expe
   if (IsNominalSubtype(actual, expected)) {
     return true;
   }
-  if (!IsTypedFuture(actual) || !IsTypedFuture(expected)) {
-    return false;
+  if ((actual.IsReactiveRead() && expected.IsReactiveRead()) ||
+      (IsTypedFuture(actual) && IsTypedFuture(expected))) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  return false;
 }
 
 }  // namespace
@@ -233,7 +240,7 @@ bool Heap::IsValueOfType(Value value, const TypeConstraint& type) noexcept {
   if (!type.callable) {
     return true;
   }
-  if (layout == nullptr || layout->callable() == nullptr) {
+  if (layout == nullptr || !layout->nominal_type().IsCallable()) {
     return false;
   }
   const auto* callable_type = layout->callable_type();

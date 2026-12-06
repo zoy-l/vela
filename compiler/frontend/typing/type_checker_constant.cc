@@ -22,6 +22,8 @@ std::string TypeChecker::ConstantKey(const ConstantValue& value) {
         using T = std::decay_t<decltype(item)>;
         if constexpr (std::is_same_v<T, std::string>) {
           return item;
+        } else if constexpr (std::is_same_v<T, std::monostate>) {
+          return "null";
         } else {
           return std::to_string(item);
         }
@@ -80,6 +82,9 @@ std::optional<ConstantValue> TypeChecker::EvaluateUnaryConstant(
         EvaluateIntegerArithmetic(Opcode::SubInt, 0, std::get<std::int64_t>(*operand));
     return result ? std::optional<ConstantValue>(*result) : std::nullopt;
   }
+  if (expression.operation == TokenKind::Minus && std::holds_alternative<double>(*operand)) {
+    return -std::get<double>(*operand);
+  }
   return std::nullopt;
 }
 
@@ -111,11 +116,26 @@ std::optional<ConstantValue> TypeChecker::EvaluateBinaryConstant(
     return IntegerConstant(expression.operation, std::get<std::int64_t>(*left),
                            std::get<std::int64_t>(*right));
   }
+  if (const auto* number = std::get_if<double>(&*left)) {
+    const auto other = std::get<double>(*right);
+    switch (expression.operation) {
+      case TokenKind::Plus:
+        return *number + other;
+      case TokenKind::Minus:
+        return *number - other;
+      case TokenKind::Star:
+        return *number * other;
+      case TokenKind::Slash:
+        return other != 0.0 ? std::optional<ConstantValue>(*number / other) : std::nullopt;
+      default:
+        break;
+    }
+  }
   return std::nullopt;
 }
 
 std::optional<ConstantValue> TypeChecker::EvaluateConstant(const Expression& expression) const {
-  if (facts_.reactive_reads.contains(&expression)) {
+  if (facts_.reactive_reads.contains(&expression) || facts_.reactive_loads.contains(&expression)) {
     return std::nullopt;
   }
   using Kind = Expression::Kind;
@@ -126,15 +146,26 @@ std::optional<ConstantValue> TypeChecker::EvaluateConstant(const Expression& exp
     }
     case Kind::BooleanLiteral:
       return expression.boolean_value;
+    case Kind::DoubleLiteral:
+      return expression.double_value;
+    case Kind::NullLiteral:
+      return std::monostate{};
     case Kind::StringLiteral:
       return expression.text;
     case Kind::Unary:
       return EvaluateUnaryConstant(expression);
     case Kind::Binary:
       return EvaluateBinaryConstant(expression);
+    case Kind::Conditional: {
+      const auto condition = EvaluateConstant(*expression.operand);
+      if (condition && std::holds_alternative<bool>(*condition)) {
+        return EvaluateConstant(std::get<bool>(*condition) ? *expression.left : *expression.right);
+      }
+      return std::nullopt;
+    }
     case Kind::Name: {
       const auto* binding = LookupLocal(expression.text);
-      if (binding != nullptr) {
+      if (binding != nullptr && binding->reactivity == Reactivity::None) {
         const auto found = constant_bindings_.find(binding->id);
         if (found != constant_bindings_.end()) {
           return found->second;

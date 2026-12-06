@@ -6,7 +6,7 @@ async func main(): Future<void> {
   computed contents = values.toArray().join(', ');
   let callbacks = 0;
   const subscription = Reactive.watch(
-    () => contents,
+    contents,
     (current, previous) => {
       callbacks++;
       print('list: ${previous} -> ${current}');

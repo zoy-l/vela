@@ -39,7 +39,7 @@ func demo(): WatchSubscription {
 
   // 初次读取建立基准；变化后回调接收新值、上一次建立或交付的基准值。
   const subscription = Reactive.watch(
-    () => remaining,
+    remaining,
     (current, previous) => print('${previous} -> ${current}')
   );
 
@@ -274,7 +274,7 @@ struct 作为所属响应式槽的原子值。读取 `player.position.x` 或调�
 
 ```vela
 const subscription = Reactive.watch(
-  () => player.position.x,
+  player.position.x,
   (current, previous) => print('${previous} -> ${current}')
 );
 
@@ -649,13 +649,14 @@ computed 缓存求值失败，输入变化后可以重试；读取会传播原�
 标准 API 为：
 
 ```vela
-// 标准入口的签名示意；不是本文件之外已经实现的声明。
 Reactive.update(work: () => void): void
-Reactive.watch<T>(read: () => T, onChanged: (T, T) => void): WatchSubscription
+Reactive.watch<T>(read: Reactive.read<T>, onChanged: (T, T) => void): WatchSubscription
 WatchSubscription.dispose(): void
 ```
 
-watch 注册时同步执行 read 并建立基准，首次成功不调用 onChanged；首次失败抛给注册者。
+watch 接收只读句柄，注册时同步读取并建立基准。首次成功不调用 onChanged，首次失败抛给注册者。
+普通值表达式在句柄形参处延迟到读取时求值。已有句柄沿用其身份和载荷协变规则。
+[脚本读取规则](zh-CN/reactivity.md#只读响应式输入)
 后续失效只排队，在检查点按以下阶段处理：
 
 1. 固定本波截止批次和待处理集合，在只读作用域刷新 computed、执行 watch 的 read，准备并保根候选结果或错误。

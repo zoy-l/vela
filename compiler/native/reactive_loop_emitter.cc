@@ -12,6 +12,7 @@
 
 #include "base/builtin.h"
 #include "base/opcode.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
@@ -161,7 +162,7 @@ bool IsStableReadBody(const ir::Program& program,
 void FunctionEmitter::PlanRepeatedReactiveLoop() {
   const auto code = std::span(source_.instructions);
   if (!IsClosedLinkedProgram(program_.native_mode, placement_) || roots_.debug_values ||
-      source_.parameter_count != 1 || source_.value_types[0].kind != Kind::Function ||
+      source_.parameter_count != 1 || !UsesCallableLayout(source_.value_types[0].kind) ||
       !source_.signature || source_.signature->hidden_parameters != 1 ||
       source_.signature->receiver || !source_.signature->parameters.empty() ||
       source_.return_type.kind != Kind::Double || source_.return_type.nullable ||

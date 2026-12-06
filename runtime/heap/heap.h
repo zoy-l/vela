@@ -482,6 +482,11 @@ class Heap final {
     return object.kind == ObjectKind::Instance || object.kind == ObjectKind::Host ? object.layout
                                                                                   : nullptr;
   }
+  [[nodiscard]] static HeapObject* FindNominalObject(Value value, NominalKind kind) noexcept {
+    auto* object = value.AsObjectOrNull();
+    const auto* layout = object == nullptr ? nullptr : ClassOf(*object);
+    return layout != nullptr && layout->nominal_type().kind_ == kind ? object : nullptr;
+  }
   [[nodiscard]] static ObjectKind KindOf(const HeapObject& object) noexcept { return object.kind; }
   [[nodiscard]] static TypeConstraint TypeOf(Value value) noexcept;
   [[nodiscard]] static const ArrayLayout* ArrayTypeOf(const HeapObject& object) noexcept {

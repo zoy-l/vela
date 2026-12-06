@@ -47,6 +47,9 @@ reflection::TypeKind ReflectedKind(ReflectedType type) noexcept {
   if (constraint.callable) {
     return TypeKind::Function;
   }
+  if (constraint.IsReactiveRead()) {
+    return TypeKind::ReactiveRead;
+  }
   if (constraint.interface != nullptr) {
     return TypeKind::Interface;
   }
@@ -101,7 +104,7 @@ void DescribeSignature(ReflectedTypeDescription& description, const TypeConstrai
           .is_rest = parameter.rest,
       });
     }
-  } else if (HasFuturePayload(type.object_kind)) {
+  } else if (type.IsReactiveRead() || HasFuturePayload(type.object_kind)) {
     description.type_arguments.push_back(returned);
   }
 }
@@ -140,8 +143,9 @@ std::expected<ReflectedTypeDescription, ExecutionStatus> DescribeReflectedType(
       "Struct",
       BuiltinTypeName(vela::LanguageTypeKind::Never),
       BuiltinTypeName(vela::LanguageTypeKind::ReactiveList),
+      BuiltinTypeName(vela::LanguageTypeKind::ReactiveRead),
   });
-  static_assert(kNames.size() == static_cast<std::size_t>(reflection::TypeKind::ReactiveList) + 1);
+  static_assert(kNames.size() == static_cast<std::size_t>(reflection::TypeKind::ReactiveRead) + 1);
   const auto& constraint = type.constraint;
   const auto is_nominal = constraint.nominal != nullptr || constraint.interface != nullptr;
   ReflectedTypeDescription result{

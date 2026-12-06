@@ -47,6 +47,10 @@ export func scopeLifecycle(): int {
   return scope.value.count + cleanup;
 }
 export func makeRead(): Reactive.read<Reactive.list<int>> { return model.items; }
+export func constantReader(): Reactive.read<bool> { return false; }
+export func useConstantReader(value: Reactive.read<bool?>): int {
+  return value == false ? 42 : -1;
+}
 export func list(): Reactive.list<int> { return model.items; }
 export func argument(values: Reactive.list<int>): int { return values.length; }
 export func change(): void {
@@ -71,7 +75,7 @@ class Core {
 const core = Core();
 let coreWatch: WatchSubscription? = null;
 export func coreSetup(): int {
-  coreWatch = Reactive.watch(() => core.total, (current, previous) => {});
+  coreWatch = Reactive.watch(core.total, (current, previous) => {});
   return core.total;
 }
 export func coreChange(): int {
@@ -269,7 +273,7 @@ export func streamedReduction(): int {
                   StreamedValue(value: 12.0)];
   const model = StreamedComputation(values: values);
   let changes = 0;
-  const watcher = Reactive.watch(() => model.total, (current, previous) => {
+  const watcher = Reactive.watch(model.total, (current, previous) => {
     changes += current == previous ? 0 : 1;
   });
   if (model.total != 42.0) { watcher.dispose(); return -1; }
@@ -297,7 +301,7 @@ export func repeatedSignalSum(value: double): double {
     for (let i = 0; i < 30; i++) { sum += input.value; }
     return sum;
   });
-  const watch = Reactive.watch(() => node.value, (current, previous) => {});
+  const watch = Reactive.watch(node.value, (current, previous) => {});
   Reactive.update(() => { input.value = value; });
   const result = node.value;
   watch.dispose();
@@ -314,7 +318,7 @@ export func repeatedConditionalSum(value: double): double {
     }
     return sum;
   });
-  const watch = Reactive.watch(() => result.value, (current, previous) => {});
+  const watch = Reactive.watch(result.value, (current, previous) => {});
   if (result.value >= 0.0) { return -1.0; }
   Reactive.update(() => { choose.value = 1.0; });
   const one = FixedReadForwarder(evaluate: () => 1.0);
@@ -377,7 +381,7 @@ export func boundReaderSum(): int {
   const inputs: (() => double)[] = [() => left.value, () => right.value];
   const count = ReadCounter();
   const sum = ReaderSum(readers: inputs, counter: count);
-  const watch = Reactive.watch(() => sum.value, (a, b) => {});
+  const watch = Reactive.watch(sum.value, (a, b) => {});
   let valid = sum.value == 42.0 && count.value == 1;
   Reactive.update(() => { left.value = 11.0; });
   valid = valid && sum.value == 43.0 && count.value == 2;
@@ -395,7 +399,7 @@ export func boundReaderSum(): int {
   const ordered: (() => double)[] = [() => left.value, () => other.value];
   const high = ReadCounter();
   const guarded = ReaderSum(readers: ordered, counter: high);
-  const guardWatch = Reactive.watch(() => guarded.value, (a, b) => {});
+  const guardWatch = Reactive.watch(guarded.value, (a, b) => {});
   valid = valid && guarded.value == 83.0 && high.value == 1;
   high.value = 9223372036854775807;
   Reactive.update(() => { left.value = 13.0; });
@@ -416,7 +420,7 @@ export func forwardedReduction(): int {
   }
   const total = FixedReadForwarder(evaluate: () =>
       forwardedReaders.map(reader => reader()).reduce((sum, value) => sum + value, 0.0));
-  const watch = Reactive.watch(() => total.value, (current, previous) => {});
+  const watch = Reactive.watch(total.value, (current, previous) => {});
   if (total.value != 42.0) { watch.dispose(); return -1; }
   Reactive.update(() => { input.value = 14.0; });
   if (total.value != 45.0) { watch.dispose(); return -2; }
@@ -456,7 +460,7 @@ export func forwardedReductionFailure(): int {
   });
   const total = FixedReadForwarder(evaluate: () =>
       readers.map(reader => reader()).reduce((sum, value) => sum + value, 0.0));
-  const watch = Reactive.watch(() => total.value, (current, previous) => {});
+  const watch = Reactive.watch(total.value, (current, previous) => {});
   let valid = total.value == 43.0 && visits == 1;
   mutate = true;
   Reactive.update(() => { input.value = 14.0; });
@@ -476,7 +480,7 @@ export func forwardedReductionFailure(): int {
   return valid ? 42 : -1;
 }
 func observeFixedRead(reader: () => double): WatchSubscription {
-  return Reactive.watch(() => { reader(); return 0.0; }, (current, previous) => {
+  return Reactive.watch((() => { reader(); return 0.0; })(), (current, previous) => {
     fixedReadChanges++;
   });
 }
@@ -506,7 +510,7 @@ let countedWatchCounter = ReadCounter();
 let countedWatch: WatchSubscription? = null;
 const countedWatchInput = FixedReadInput(value: 0.0);
 func watchReaderAndCount(reader: () => double): WatchSubscription {
-  return Reactive.watch(() => { reader(); countedWatchCounter.value++; return 0.0; },
+  return Reactive.watch((() => { reader(); countedWatchCounter.value++; return 0.0; })(),
                         (current, previous) => {});
 }
 export func countedWatchSetup(): void {
@@ -530,7 +534,7 @@ computed readyWaveCurrent = readyWaveValue;
 let readyWaveOrder = 0;
 let readyWaveWatch: WatchSubscription? = null;
 export func readyWaveSetup(): void {
-  readyWaveWatch = Reactive.watch(() => readyWaveCurrent, (current, previous) => {
+  readyWaveWatch = Reactive.watch(readyWaveCurrent, (current, previous) => {
     if (current % 2 == 0) {
       readyWaveOrder = readyWaveOrder * 10 + 3;
       return;
@@ -589,7 +593,7 @@ export func additionSetup(): int {
     additionReaders.push(current);
   }
   const tail = current;
-  additionWatch = Reactive.watch(() => tail(), (current, previous) => { additionWatchCalls++; });
+  additionWatch = Reactive.watch(tail(), (current, previous) => { additionWatchCalls++; });
   return tail() == 4.0 ? 42 : -1;
 }
 export func additionReadPrefix(): int {
@@ -624,7 +628,7 @@ export func validationSetup(depth: int): int {
     validationNodes.push(FixedReadForwarder(evaluate: () => local.value));
   }
   const tail = validationNodes[validationNodes.length - 1];
-  validationWatch = Reactive.watch(() => { validationWatchBodies++; return tail.value; },
+  validationWatch = Reactive.watch((() => { validationWatchBodies++; return tail.value; })(),
                                    (current, previous) => {});
   return tail.value == depth.toDouble() ? 42 : -1;
 }
@@ -643,7 +647,7 @@ export func validationWrite(value: double, intermediate: bool): int {
 }
 export func validationAddBranch(): int {
   const first = validationNodes[0];
-  validationBranch = Reactive.watch(() => first.value, (current, previous) => {
+  validationBranch = Reactive.watch(first.value, (current, previous) => {
     validationBranchCalls++;
   });
   return 42;
@@ -1010,9 +1014,27 @@ TEST_F(ReactiveAotTest, DynamicStructWritesAndWatchDeliveryRunWithoutCompilerSta
   EXPECT_EQ(length.value.AsInteger(), 2);
 }
 
+TEST_F(ReactiveAotTest, SharedConstantReaderSurvivesGcAndCovariantCall) {
+  using namespace vela::runtime;
+  const auto make = (*instance)->FindFunction("constantReader");
+  const auto use = (*instance)->FindFunction("useConstantReader");
+  ASSERT_TRUE(make && use);
+  const auto first = ExecuteNativeFunction(**instance, *make);
+  ASSERT_TRUE(first.Succeeded()) << first.message;
+  isolate.heap().Collect();
+  const auto bytes = isolate.heap().allocated_bytes();
+  const auto second = ExecuteNativeFunction(**instance, *make);
+  ASSERT_TRUE(second.Succeeded()) << second.message;
+  EXPECT_EQ(first.value.AsObject(), second.value.AsObject());
+  EXPECT_EQ(isolate.heap().allocated_bytes(), bytes);
+  const auto result = ExecuteNativeFunction(**instance, *use, std::span(&second.value, 1));
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  EXPECT_EQ(result.value.AsInteger(), 42);
+}
+
 TEST_F(ReactiveAotTest, PublicListBindingReplaysFinalModelsAndRebindsWithGc) {
   vela::HandleScope scope(isolate);
-  using Read = vela::Function<vela::ReactiveList<std::int64_t>()>;
+  using Read = vela::ReactiveRead<vela::ReactiveList<std::int64_t>>;
   const auto factory = vela::Entry<Read()>::Bind(**instance, "makeRead");
   ASSERT_TRUE(factory);
   const auto read = factory->Call(scope);

@@ -584,9 +584,8 @@ SemanticIndex::Receiver SemanticIndex::ReceiverFor(const Expression& expression)
   Receiver receiver;
   receiver.context_class = context_class_;
   const auto& facts = FactsFor(expression);
-  const auto type = facts.expression_types.find(&expression);
-  if (type != facts.expression_types.end()) {
-    receiver.type = Capability(type->second);
+  if (const auto* type = facts.FindValueType(expression)) {
+    receiver.type = Capability(*type);
   } else if (expression.kind == Expression::Kind::Name && !facts.bindings.contains(&expression)) {
     if (expression.text == frontend::kFutureTypeName) {
       receiver.type = {

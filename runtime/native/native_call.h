@@ -169,6 +169,10 @@ ResolveNativeMethod(const NativeInstance& caller, CallableTarget method, Value r
 [[nodiscard]] std::expected<NativeResolvedCallable, ExecutionStatus> ResolveNativeCallable(
     const NativeInstance& caller,
     Value callable);
+// 供静态调用指令及响应式计算解析内部 getter；用户动态调用使用 ResolveNativeCallable。
+[[nodiscard]] std::expected<NativeResolvedCallable, ExecutionStatus> ResolveNativeInvocation(
+    const NativeInstance& caller,
+    HeapObject* object);
 
 // 调用者已保根函数值并进入其捕获版本。
 [[nodiscard]] std::expected<Value, ExecutionStatus> InvokeResolvedNativeCallable(
@@ -193,6 +197,9 @@ struct NativeCallableContract final {
     NativeExecution& execution,
     Value callable,
     std::span<const Value> arguments = {});
+
+[[nodiscard]] std::expected<Value, ExecutionStatus> InvokeNativeGetter(NativeExecution& execution,
+                                                                       Value getter);
 
 // 公开命名/版本入口与 AOT 宿主包装共用参数检查；Value 参数在执行期间保根。
 [[nodiscard]] std::expected<Value, ExecutionStatus> InvokeNativeEntry(NativeExecution& execution,

@@ -70,34 +70,43 @@ std::optional<TypeChecker::StructMemberField> TypeChecker::FindStructMemberField
                ? std::nullopt
                : std::optional(StructMemberField{.field = &field->second, .receiver = nullptr});
   }
-  const auto found = facts_.expression_types.find(expression.object.get());
-  if (found == facts_.expression_types.end() || found->second.kind != Type::Kind::Class) {
+  const auto* receiver = facts_.FindValueType(*expression.object);
+  if (receiver == nullptr || receiver->kind != Type::Kind::Class) {
     return std::nullopt;
   }
-  const auto& receiver = found->second;
-  const auto* field = classes_.at(NonNullableTypeName(receiver)).FindField(expression.text);
+  const auto* field = classes_.at(NonNullableTypeName(*receiver)).FindField(expression.text);
   return field == nullptr ? std::nullopt
-                          : std::optional(StructMemberField{.field = field, .receiver = &receiver});
+                          : std::optional(StructMemberField{.field = field, .receiver = receiver});
 }
 
 void TypeChecker::CheckStructWriteTarget(const Expression& target) {
-  if (target.kind == Expression::Kind::Name) {
-    if (target.text != kReceiverName) {
-      static_cast<void>(CheckAssignedBinding(target));
+  // 结构体字段沿值投影追溯到根；隐式 reader 读取只提供一个值副本。
+  if (!facts_.reactive_loads.contains(&target)) {
+    switch (target.kind) {
+      case Expression::Kind::Name:
+        if (target.text != kReceiverName) {
+          static_cast<void>(CheckAssignedBinding(target));
+        }
+        return;
+      case Expression::Kind::Index:
+        return;
+      case Expression::Kind::Member:
+        if (FindStructMemberField(target)) {
+          CheckMemberAssignment(target);
+          return;
+        }
+        break;
+      default:
+        break;
     }
-    return;
-  }
-  if (target.kind == Expression::Kind::Index) {
-    return;
-  }
-  if (target.kind == Expression::Kind::Member && FindStructMemberField(target)) {
-    CheckMemberAssignment(target);
-    return;
   }
   AddDiagnostic(target.location, "cannot modify a field of a temporary struct value");
 }
 
 bool TypeChecker::IsMutableStructPlace(const Expression& expression) const {
+  if (facts_.reactive_loads.contains(&expression)) {
+    return false;
+  }
   if (expression.kind == Expression::Kind::Name) {
     if (expression.text == kReceiverName) {
       return true;
@@ -109,8 +118,9 @@ bool TypeChecker::IsMutableStructPlace(const Expression& expression) const {
     return global != globals_.end() && global->second.declaration->binding == BindingKind::Mutable;
   }
   if (expression.kind == Expression::Kind::Index) {
-    const auto kind = facts_.expression_types.at(expression.object.get()).kind;
-    return kind == Type::Kind::Array || kind == Type::Kind::ReactiveList;
+    const auto* receiver = facts_.FindValueType(*expression.object);
+    return receiver != nullptr &&
+           (receiver->kind == Type::Kind::Array || receiver->kind == Type::Kind::ReactiveList);
   }
   if (expression.kind != Expression::Kind::Member) {
     return false;

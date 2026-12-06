@@ -15,11 +15,12 @@ async func main(): Future<void> {
     return width * height;
   }
 
+  const readArea = () => {
+    reads++;
+    return area;
+  };
   const subscription: WatchSubscription = Reactive.watch(
-    () => {
-      reads++;
-      return area;
-    },
+    readArea(),
     (current, previous) => {
       callbacks++;
       print('area: ${previous} -> ${current}');

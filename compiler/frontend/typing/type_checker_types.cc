@@ -175,7 +175,7 @@ bool TypeChecker::IsSubtype(const Type& subtype, const Type& supertype) const {
     return IsFunctionSubtype(subtype, supertype);
   }
   if (subtype.kind != Type::Kind::Class && subtype.kind != Type::Kind::Parameter &&
-      subtype.kind != Type::Kind::Future) {
+      subtype.kind != Type::Kind::Future && subtype.kind != Type::Kind::ReactiveRead) {
     return subtype.kind == Type::Kind::Null
                ? supertype.nullable
                : (!subtype.nullable || supertype.nullable) &&
@@ -235,6 +235,11 @@ bool TypeChecker::IsSubtypeThroughParents(Type current, const Type& supertype) c
       // Future 沿用载荷适配契约；dynamic 载荷不能证明其它载荷类型。
       return (payload.kind != Type::Kind::Dynamic || expected.kind == Type::Kind::Dynamic) &&
              CanAssign(expected, payload);
+    }
+    if (current.kind == Type::Kind::ReactiveRead && supertype.kind == Type::Kind::ReactiveRead) {
+      const auto& source = ReactiveReadPayload(current);
+      const auto& target = ReactiveReadPayload(supertype);
+      return target.kind == Type::Kind::Dynamic || IsSubtype(source, target);
     }
     const auto* parameter = FindTypeParameter(current);
     if (parameter == nullptr || !parameter->bound || remaining_bounds == 0) {

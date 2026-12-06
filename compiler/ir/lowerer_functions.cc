@@ -97,7 +97,8 @@ frontend::Capture Lowerer::MakeReceiverCapture(const frontend::TypeDescriptor& t
 ClassId Lowerer::CallableClass(std::uint32_t function_id,
                                CallableMode mode,
                                std::span<const frontend::Capture> captures,
-                               const frontend::FunctionDescriptor* callable_signature) {
+                               const frontend::FunctionDescriptor* callable_signature,
+                               Class::Kind kind) {
   const auto target = (static_cast<std::uint64_t>(mode) << 32U) | function_id;
   const auto shape = callable_signature == nullptr
                          ? std::string_view{}
@@ -113,6 +114,7 @@ ClassId Lowerer::CallableClass(std::uint32_t function_id,
   }
   Class layout;
   layout.name = "$callable" + std::to_string(target) + "." + std::string(shape);
+  layout.kind = kind;
   layout.callable = CallableTarget{.function = function_id, .mode = mode};
   if (callable_signature != nullptr) {
     layout.callable_type = DescribeCallSignature(*callable_signature);
@@ -204,7 +206,9 @@ Lowerer::LoweredValue Lowerer::LowerFunctionValue(const frontend::Expression& ex
     return LowerClosureValue(expression, model_.lambda_indices.at(&expression));
   }
   const auto plan = ResolveFunctionValue(expression);
-  return EmitFunctionValue(expression, plan, model_.expression_types.at(&expression));
+  const auto& type = model_.expression_types.at(&expression);
+  const auto& signature = model_.function_types.at(frontend::NonNullableTypeName(type));
+  return EmitFunctionValue(expression, plan, type, signature);
 }
 
 Lowerer::LoweredValue Lowerer::LowerClosureValue(const frontend::Expression& expression,
@@ -214,22 +218,43 @@ Lowerer::LoweredValue Lowerer::LowerClosureValue(const frontend::Expression& exp
   plan.target = closure_ids_.at(index);
   plan.mode = CallableMode::Closure;
   plan.captures = closure.captures;
-  return EmitFunctionValue(expression, plan, closure.type);
+  plan.shared_reader = closure.reader_constant.has_value();
+  const auto& type = closure.type;
+  const auto& signature = type.kind == frontend::TypeDescriptor::Kind::ReactiveRead
+                              ? closure.signature
+                              : model_.function_types.at(frontend::NonNullableTypeName(type));
+  return EmitFunctionValue(expression, plan, type, signature);
 }
 
 Lowerer::LoweredValue Lowerer::EmitFunctionValue(const frontend::Expression& expression,
                                                  const FunctionValuePlan& plan,
-                                                 const frontend::TypeDescriptor& type) {
+                                                 const frontend::TypeDescriptor& type,
+                                                 const frontend::FunctionDescriptor& signature) {
   const auto& receiver = plan.receiver;
   const std::array receiver_captures{
       receiver ? MakeReceiverCapture(receiver->type) : frontend::Capture{},
   };
-  const auto captures =
-      receiver ? std::span<const frontend::Capture>(receiver_captures) : plan.captures;
+  const auto captures = receiver ? std::span<const frontend::Capture>(receiver_captures)
+                                 : plan.captures;
   const auto mode = plan.mode;
-  const auto& signature = model_.function_types.at(frontend::NonNullableTypeName(type));
-  const auto layout = CallableClass(plan.target, mode, captures, &signature);
+  const bool reader = type.kind == frontend::TypeDescriptor::Kind::ReactiveRead;
+  const auto layout = CallableClass(plan.target, mode, captures, &signature,
+                                    reader ? Class::Kind::ReactiveRead : Class::Kind::Instance);
   const auto object = AllocateRegister(expression.location);
+  if (reader) {
+    // LowerExpression 直接返回 reader，必须在定义处登记其类型。
+    RecordValueType(object, type);
+  }
+  if (plan.shared_reader) {
+    program_.classes.at(layout).shared_reader = true;
+    Emit({
+        .opcode = Opcode::LoadConstantReader,
+        .dst = object,
+        .index = layout,
+        .location = expression.location,
+    });
+    return {.reg = object, .type = type};
+  }
   std::optional<std::size_t> null_jump;
   if (receiver && expression.null_safe) {
     null_jump = BeginNullSafe(receiver->reg, expression.location);

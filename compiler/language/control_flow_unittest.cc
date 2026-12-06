@@ -107,6 +107,23 @@ TEST(ControlFlowCompilerTest, NeverFunctionCannotFinishNormally) {
   EXPECT_FALSE(compiled.Succeeded());
 }
 
+TEST(ControlFlowCompilerTest, NeverLeftOfCoalesceUnwindsBeforeReadingTheRightOperand) {
+  test::ExpectRunAnswer(R"(
+class Failure {}
+let fallbackCalls = 0;
+func fail(): never { throw Failure(); }
+func fallback(): int { fallbackCalls++; return 0; }
+func direct(): never { return fail() ?? fallback(); }
+func deferred(read: Reactive.read<never>): never { return read ?? fallback(); }
+func main(): int {
+  let caught = 0;
+  try { direct(); } catch (error: Failure) { caught++; }
+  try { deferred(fail()); } catch (error: Failure) { caught++; }
+  return caught == 2 && fallbackCalls == 0 ? 42 : -1;
+}
+)");
+}
+
 TEST(ControlFlowCompilerTest, ConditionAliasesRetainFactsAcrossBooleanComposition) {
   test::ExpectRunAnswer(R"(
 func require(value: int?): int {

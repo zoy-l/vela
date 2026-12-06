@@ -10,7 +10,6 @@
 
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/type_inference.h"
-#include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
 
@@ -41,13 +40,6 @@ std::vector<TypeName> TypeChecker::ProjectSupertypes(const Projection& projectio
   const auto& subtype = *projection.subtype;
   const auto& supertype = *projection.supertype;
   using Kind = TypeName::Kind;
-  if (subtype.name == kReactiveReadTypeName && subtype.arguments.size() == 1 &&
-      supertype.kind == Kind::Function && supertype.arguments.size() == 1) {
-    auto function = subtype;
-    function.name.clear();
-    function.kind = Kind::Function;
-    return {std::move(function)};
-  }
   if (subtype.kind == Kind::Generic) {
     if (specializer_->ClassTemplate(subtype.name) == nullptr &&
         specializer_->InterfaceTemplate(subtype.name) == nullptr) {

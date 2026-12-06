@@ -83,6 +83,7 @@ class Lowerer final {
     std::span<const frontend::Capture> captures;
     std::optional<LoweredValue> receiver;
     std::optional<DeclarationId> binding_receiver;
+    bool shared_reader = false;
   };
 
   struct MethodCallTarget final {
@@ -234,6 +235,8 @@ class Lowerer final {
   void LowerControlExit(const frontend::Statement& statement);
   Completion LowerFinalizers(std::size_t depth);
   RegisterId LowerConstantLabel(const frontend::Expression& source);
+  RegisterId EmitConstantValue(const frontend::ConstantValue& constant,
+                               frontend::SourceLocation location);
   std::size_t LowerLabelMismatch(const LoweredValue& selector,
                                  RegisterId label,
                                  frontend::SourceLocation location);
@@ -325,7 +328,8 @@ class Lowerer final {
   LoweredValue LowerClosureValue(const frontend::Expression& expression, std::size_t index);
   LoweredValue EmitFunctionValue(const frontend::Expression& expression,
                                  const FunctionValuePlan& plan,
-                                 const frontend::TypeDescriptor& type);
+                                 const frontend::TypeDescriptor& type,
+                                 const frontend::FunctionDescriptor& signature);
   LoweredValue LowerIndirectCall(const frontend::Expression& expression);
   LoweredValue LowerInterfaceCall(const frontend::Expression& expression);
   LoweredValue LowerTypeOperation(const frontend::Expression& expression);
@@ -362,7 +366,8 @@ class Lowerer final {
   ClassId CallableClass(std::uint32_t function_id,
                         CallableMode mode,
                         std::span<const frontend::Capture> captures,
-                        const frontend::FunctionDescriptor* callable_signature = nullptr);
+                        const frontend::FunctionDescriptor* callable_signature = nullptr,
+                        Class::Kind kind = Class::Kind::Instance);
 
   [[nodiscard]] const frontend::ClassDescriptor* FindClass(std::string_view name) const;
   [[nodiscard]] const Local* FindLocal(std::string_view name) const;

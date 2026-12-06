@@ -48,9 +48,12 @@ func read(): int { return model.doubled + )" +
 func changed(current: int, previous: int): void { delivered = current + previous + )" +
          std::to_string(offset) + R"(; }
 export func start(): void {
-  subscription = Reactive.watch(() => model.doubled, changed);
+  subscription = Reactive.watch(model.doubled, changed);
 }
-export func makeRead(): () => int { return read; }
+export func makeRead(): Reactive.read<int> {
+  const getter = read;
+  return getter();
+}
 export func list(): Reactive.list<int> { return model.items; }
 export func change(): void {
   Reactive.update(() => { model.value = 2; model.items.push(2); });
@@ -101,7 +104,7 @@ TEST_P(ReactiveReloadTest, PreservesSourceListAndCallbackIdentitiesUntilExplicit
   auto& owner = session().isolate();
   ASSERT_TRUE(session().Invoke("main.vela", "start"));
   HandleScope scope(owner);
-  using Read = Function<std::int64_t()>;
+  using Read = ReactiveRead<std::int64_t>;
   const auto factory = Entry<Read()>::Bind(owner.native_dispatch(), "main.vela", "makeRead");
   ASSERT_TRUE(factory);
   const auto read = factory->Call(scope);
@@ -207,7 +210,7 @@ TEST_P(ReactiveReloadTest, ModuleReactiveBindingsRetainTheirStateAndSubscription
 let subscription: WatchSubscription? = null;
 let delivered = 0;
 export func start(): void {
-  subscription = Reactive.watch(() => total, (current, previous) => { delivered = current; });
+  subscription = Reactive.watch(total, (current, previous) => { delivered = current; });
 }
 export func advance(): void { Reactive.update(() => { value++; }); }
 export func notified(): int { return delivered; }

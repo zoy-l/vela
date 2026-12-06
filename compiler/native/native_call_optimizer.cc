@@ -20,6 +20,7 @@
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
 #include "base/reflection.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
@@ -276,7 +277,7 @@ const ir::RegisterFlow& CachedRegisterFlow(const ir::Program& program,
 ir::ClassId ReturnedClosure(const ir::Program& program,
                             const ir::Function& function,
                             std::optional<ir::RegisterFlow>& cached) {
-  if (function.return_type.kind != TypeKind::Function || function.return_type.nullable ||
+  if (!UsesCallableLayout(function.return_type.kind) || function.return_type.nullable ||
       !ir::CanAnalyzeSynchronousFunction(function)) {
     return kNoClass;
   }
@@ -358,7 +359,7 @@ class ClosureOrigins final {
   [[nodiscard]] static bool HasCallableCapture(const ir::Class& type) {
     return type.callable && type.callable->mode == CallableMode::Closure &&
            std::ranges::any_of(type.field_types, [](const auto& field) {
-             return field.kind == TypeKind::Function && !field.nullable;
+             return UsesCallableLayout(field.kind) && !field.nullable;
            });
   }
 
@@ -466,7 +467,7 @@ class ClosureOrigins final {
         std::views::filter([&](std::size_t parameter) {
           const auto& type = callee.value_types[parameter];
           return origins[parameter].state != CaptureState::Unknown &&
-                 type.kind == TypeKind::Function && !type.nullable;
+                 UsesCallableLayout(type.kind) && !type.nullable;
         });
     if (parameters.begin() == parameters.end()) {
       return false;
@@ -540,7 +541,7 @@ class ClosureOrigins final {
         capture.state = CaptureState::Unknown;
         return;
       }
-      const auto origin = field.kind == TypeKind::Function && !field.nullable
+      const auto origin = UsesCallableLayout(field.kind) && !field.nullable
                               ? ValueOrigin(function_index, flow, store.lhs)
                               : Origin{.state = CaptureState::Unknown};
       const auto type = origin.state == CaptureState::Initialized ? origin.type : kNoClass;

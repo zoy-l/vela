@@ -73,6 +73,7 @@ class ScalarRewriter final {
           .kind = frontend::TypeDescriptor::Kind::Class,
           .name = type.name,
       }));
+      virtual_allocations_ |= std::uint64_t{1} << node;
       plan_->reference_count = node + 1;
     }
     if (!plan_->checkpoints.empty()) {
@@ -114,13 +115,11 @@ class ScalarRewriter final {
 
  private:
   template <typename Visitor>
-  void ForEachVirtualObject(std::uint64_t objects, Visitor visit) {
+  void ForEachAllocation(std::uint64_t objects, Visitor visit) {
     while (objects != 0) {
       const auto node = static_cast<std::size_t>(std::countr_zero(objects));
       objects &= objects - 1;
-      if (IsVirtual(*plan_, node)) {
-        visit(node, plan_->allocations.at(node));
-      }
+      visit(node, plan_->allocations.at(node));
     }
   }
 
@@ -139,8 +138,8 @@ class ScalarRewriter final {
         checkpoint.required.push_back(reg);
       }
     }
-    const auto reachable = Reachable(*plan_, values, objects);
-    ForEachVirtualObject(reachable, [&](std::size_t node, const AllocationSite& allocation) {
+    const auto reachable = Reachable(*plan_, values, objects) & virtual_allocations_;
+    ForEachAllocation(reachable, [&](std::size_t node, const AllocationSite& allocation) {
       const auto& type = program_->classes.at(allocation.type);
       EscapeObjectSnapshot snapshot{.allocation = node, .fields = {}};
       checkpoint.required.push_back(allocation.reference);
@@ -186,9 +185,9 @@ class ScalarRewriter final {
     function_->instructions.at(position).index = static_cast<std::uint32_t>(target);
   }
 
-  void Materialize(std::size_t object, const State& values) {
-    const auto bit = std::uint64_t{1} << object;
-    if ((MustHeap(values) & bit) != 0) {
+  void Materialize(std::size_t object, const State& values, std::uint64_t& materialized) {
+    const auto root_bit = std::uint64_t{1} << object;
+    if ((materialized & root_bit) != 0) {
       return;
     }
     const auto reference = plan_->allocations.at(object).reference;
@@ -196,10 +195,11 @@ class ScalarRewriter final {
     const auto ready = Emit({.opcode = Opcode::Jump, .location = {}});
     Patch(missing, function_->instructions.size());
     // 临时引用只在完整填充后提交；OOM 的异常后继仍保有原来的字段状态。
-    const auto graph = Reachable(*plan_, values, bit);
+    const auto to_materialize =
+        Reachable(*plan_, values, root_bit, materialized) & virtual_allocations_;
     const auto group_start = function_->instructions.size();
     std::vector<ir::RegisterId> temporaries(plan_->allocations.size());
-    ForEachVirtualObject(graph, [&](std::size_t node, AllocationSite& allocation) {
+    ForEachAllocation(to_materialize, [&](std::size_t node, AllocationSite& allocation) {
       allocation.materialized = true;
       const auto temporary = AddValue(function_->value_types.at(allocation.reference));
       temporaries.at(node) = temporary;
@@ -210,13 +210,19 @@ class ScalarRewriter final {
           .location = {},
       });
     });
-    ForEachVirtualObject(graph, [&](std::size_t node, const AllocationSite& allocation) {
+    ForEachAllocation(to_materialize, [&](std::size_t node, const AllocationSite& allocation) {
+      const auto temporary = temporaries.at(node);
       for (std::size_t field = 0; field < allocation.fields.size(); ++field) {
-        const auto child = ScalarObject(*plan_, values.at(allocation.state_offset + field));
+        auto value = allocation.fields.at(field);
+        if (const auto child = ScalarObject(*plan_, values.at(allocation.state_offset + field))) {
+          const auto child_bit = std::uint64_t{1} << *child;
+          value = (materialized & child_bit) != 0 ? plan_->allocations.at(*child).reference
+                                                  : temporaries.at(*child);
+        }
         Emit({
             .opcode = Opcode::SetField,
-            .dst = temporaries.at(node),
-            .lhs = child ? temporaries.at(*child) : allocation.fields.at(field),
+            .dst = temporary,
+            .lhs = value,
             .index = static_cast<std::uint32_t>(field),
             .location = {},
             .field_declaration =
@@ -227,7 +233,7 @@ class ScalarRewriter final {
         });
       }
     });
-    ForEachVirtualObject(graph, [&](std::size_t node, const AllocationSite& allocation) {
+    ForEachAllocation(to_materialize, [&](std::size_t node, const AllocationSite& allocation) {
       Emit({
           .opcode = Opcode::Move,
           .dst = allocation.reference,
@@ -248,11 +254,12 @@ class ScalarRewriter final {
       function_->instructions.back().completes_construction = true;
     }
     Patch(ready, function_->instructions.size());
+    materialized |= to_materialize;
   }
 
-  void Spill(ir::RegisterId reg, const State& values) {
+  void Spill(ir::RegisterId reg, const State& values, std::uint64_t& materialized) {
     if (const auto object = ScalarObject(*plan_, values.at(reg))) {
-      Materialize(*object, values);
+      Materialize(*object, values, materialized);
       Emit({
           .opcode = Opcode::Move,
           .dst = reg,
@@ -394,7 +401,10 @@ class ScalarRewriter final {
       Emit(instruction);
       return;
     }
-    ir::ForEachUse(instruction, access, [&](ir::RegisterId reg) { Spill(reg, values); });
+    // 同一条指令的后续实参复用前面已物化的共享捕获。
+    auto materialized = MustHeap(values) & virtual_allocations_;
+    ir::ForEachUse(instruction, access,
+                   [&](ir::RegisterId reg) { Spill(reg, values, materialized); });
     if (instruction.opcode == Opcode::Jump || instruction.opcode == Opcode::JumpIfFalse ||
         instruction.opcode == Opcode::JumpIfNull) {
       branches_.emplace_back(function_->instructions.size(), instruction.index);
@@ -410,6 +420,7 @@ class ScalarRewriter final {
   std::vector<std::size_t> origins_;
   std::vector<std::size_t> targets_;
   std::vector<std::pair<std::size_t, std::size_t>> branches_;
+  std::uint64_t virtual_allocations_ = 0;
   std::size_t position_ = 0;
   ir::RegisterId marker_ = 0;
 };

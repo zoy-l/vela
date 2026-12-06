@@ -134,9 +134,10 @@ TypeInference::Relation TypeInference::ArgumentRelation(const TypeName& pattern,
   if (relation == Relation::Callback) {
     return index + 1 == pattern.arguments.size() ? Relation::Conversion : Relation::Context;
   }
-  return pattern.kind != TypeName::Kind::Generic || pattern.name != kFutureTypeName
-             ? Relation::Equal
-             : relation;
+  return pattern.kind == TypeName::Kind::Generic &&
+                 (pattern.name == kFutureTypeName || pattern.name == kReactiveReadTypeName)
+             ? relation
+             : Relation::Equal;
 }
 
 void TypeInference::Match(const TypeName& pattern,

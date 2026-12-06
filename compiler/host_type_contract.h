@@ -101,6 +101,7 @@ enum class CppType : std::uint8_t {
   Nullable,
   Array,
   ReactiveList,
+  ReactiveRead,
   Map,
   Set,
   Function,
@@ -146,6 +147,8 @@ enum class CppType : std::uint8_t {
       return "vela::Array";
     case CppType::ReactiveList:
       return "vela::ReactiveList";
+    case CppType::ReactiveRead:
+      return "vela::ReactiveRead";
     case CppType::Map:
       return "vela::Map";
     case CppType::Set:

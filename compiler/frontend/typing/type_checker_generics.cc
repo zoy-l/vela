@@ -151,17 +151,22 @@ void TypeChecker::ValidateTypeParameters(std::span<const TypeParameter> paramete
 }
 
 TypeChecker::Type TypeChecker::ParameterCapability(const Type& type, SourceLocation location) {
+  if (auto capability = ParameterCapability(type)) {
+    return std::move(*capability);
+  }
+  AddDiagnostic(location, "generic parameter '" + TypeNameFor(type) +
+                              "' needs an 'extends' bound that provides this operation");
+  return InvalidType();
+}
+
+std::optional<TypeChecker::Type> TypeChecker::ParameterCapability(const Type& type) {
   auto current = type;
   std::size_t steps = 0;
   while (current.kind == Type::Kind::Parameter) {
     const auto* parameter = FindTypeParameter(current);
     const auto* bound = parameter == nullptr ? nullptr : ResolveParameterBound(*parameter);
     if (bound == nullptr || ++steps > type_parameters_.size()) {
-      const auto name =
-          parameter == nullptr ? std::string(current.name) : parameter->declaration->name;
-      AddDiagnostic(location, "generic parameter '" + name +
-                                  "' needs an 'extends' bound that provides this operation");
-      return InvalidType();
+      return std::nullopt;
     }
     if (current.known_non_null) {
       current = NonNullable(*bound);

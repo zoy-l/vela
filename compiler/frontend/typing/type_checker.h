@@ -156,6 +156,7 @@ class TypeChecker final : private InferenceTypeRelations {
   const Type* ResolveParameterBound(const TypeParameterInfo& parameter);
   void ValidateTypeParameters(std::span<const TypeParameter> parameters);
   [[nodiscard]] Type ParameterCapability(const Type& type, SourceLocation location);
+  [[nodiscard]] std::optional<Type> ParameterCapability(const Type& type);
   [[nodiscard]] bool IsPotentiallyNullable(const Type& type) const;
   void CheckDefinitions(Program& program);
   void CheckTemplateFunction(const Function& function, const ClassInfo* owner);
@@ -355,6 +356,7 @@ class TypeChecker final : private InferenceTypeRelations {
                                                    const TypeInference* inference);
   bool CanInferInvocation(const Expression& expression, const Type* expected);
   const MethodTemplate* InferenceMethod(const Expression& member);
+  [[nodiscard]] Type InferenceReceiver(const Expression& expression);
   void PrepareInferenceReceiver(const Expression& expression);
   Type PrepareInferenceExpression(const Expression& expression);
   [[nodiscard]] std::optional<std::size_t> CallbackParameterCount(const Expression& expression);
@@ -469,6 +471,10 @@ class TypeChecker final : private InferenceTypeRelations {
                                    ArrayAlgorithm algorithm,
                                    const Type& result);
   Type CheckExpression(const Expression& expression, const Type* expected);
+  Type CheckValueExpression(const Expression& expression, const Type* expected = nullptr);
+  Type CheckOperandCapability(const Expression& operand, const Type* expected = nullptr);
+  [[nodiscard]] std::optional<Type> ReactiveReadCapability(const Type& type);
+  Type ReadReactiveValue(const Expression& expression, const Type& type);
   struct ReactiveReadExpectation final {
     const Type* type;
     const Type* payload;
@@ -481,13 +487,19 @@ class TypeChecker final : private InferenceTypeRelations {
   [[nodiscard]] const Type& ReactiveReadPayload(const Type& type) const;
   [[nodiscard]] ReactiveReadExpectation MakeReactiveReadExpectation(const Type& expected) const;
   [[nodiscard]] static bool IsReactiveReadPattern(const TypeName& pattern);
-  [[nodiscard]] std::optional<Type> ForwardReactiveRead(const Type& actual, const Type* expected);
-  [[nodiscard]] static const Type* ProjectReactiveReadContext(const Expression& expression,
-                                                              ReactiveReadExpectation read,
+  [[nodiscard]] bool IsForwardedReader(const Type& actual, const Type* expected);
+  [[nodiscard]] bool HasKnownReaderResult(const Expression& expression, const Type* expected);
+  [[nodiscard]] const Type* FindReaderReceiver(const Expression& expression) const;
+  [[nodiscard]] static const Type* ProjectReactiveReadContext(ReactiveReadExpectation read,
                                                               const InferenceSignature* source);
   void RegisterReactiveRead(const Expression& expression,
                             const Type& type,
                             std::vector<Capture> captures);
+  void RegisterReactiveGetter(const Expression& expression,
+                              const Type& type,
+                              Type::Kind actual_kind,
+                              const Type& payload,
+                              std::vector<Capture> captures);
   Type CheckExpressionType(const Expression& expression,
                            const Type* expected,
                            ReactiveReadExpectation read);
@@ -533,10 +545,18 @@ class TypeChecker final : private InferenceTypeRelations {
   [[nodiscard]] static bool IsMatchComplete(const Type& selector, const MatchCoverage& coverage);
   Type CheckMatchPattern(const MatchArm& arm, const Type& selector, MatchCoverage& coverage);
   void CheckMatchConstant(const MatchArm& arm, const Type& base, MatchCoverage& coverage);
-  void CheckMatchResult(const Expression& expression,
+  struct MatchResults final {
+    Type type;
+    std::vector<std::pair<const Expression*, Type>> deferred;
+    const Type* expected;
+    ReactiveReadExpectation read;
+  };
+  void CheckMatchResult(const Expression& expression, MatchResults& results);
+  void MergeMatchResult(SourceLocation location,
+                        const Type& arm_type,
                         const Type* expected,
-                        ReactiveReadExpectation read,
                         Type& result);
+  Type CompleteMatchResults(MatchResults& results);
   struct PreparedMatchArm;
   Type EnterMatchArm(const Expression& selector_expression,
                      const MatchArm& arm,
@@ -643,7 +663,6 @@ class TypeChecker final : private InferenceTypeRelations {
                          const ClassInfo& owner,
                          const Type* expected);
   Type CheckObjectMember(const Expression& expression, const Type& object, const Type* expected);
-  Type CheckReceiverExpression(const Expression& receiver, const Type* expected = nullptr);
   Type CheckMemberReceiver(const Expression& member, const Type* expected = nullptr);
   Type ResolvePrivateReceiver(const Expression& member, Type receiver);
   Type CheckBuiltinMethodValue(const Expression& expression,
@@ -720,8 +739,9 @@ class TypeChecker final : private InferenceTypeRelations {
   void InvalidateAssignments(const Statement& statement);
   void InvalidateAssignments(const Expression& expression);
   struct AssignmentEffects final {
-    explicit AssignmentEffects(const CapturedDeclarations& source) : captures(&source) {}
-    const CapturedDeclarations* captures;
+    explicit AssignmentEffects(const TypeChecker& source) : checker(&source) {}
+    [[nodiscard]] bool MayReadReactive(const Expression& expression) const;
+    const TypeChecker* checker;
     absl::flat_hash_set<std::string_view> names;
     bool may_call = false;
     bool may_compute = false;
@@ -729,14 +749,14 @@ class TypeChecker final : private InferenceTypeRelations {
   };
   class LoopAssignments final {
    public:
-    LoopAssignments(const Statement& statement, const CapturedDeclarations& captures)
-        : statement_(&statement), captures_(&captures) {}
+    LoopAssignments(const Statement& statement, const TypeChecker& checker)
+        : statement_(&statement), checker_(&checker) {}
     const AssignmentEffects& Body();
     const AssignmentEffects& Whole();
 
    private:
     const Statement* statement_;
-    const CapturedDeclarations* captures_;
+    const TypeChecker* checker_;
     std::optional<AssignmentEffects> body_;
     std::optional<AssignmentEffects> whole_;
   };
@@ -808,15 +828,25 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckConditional(const Expression& expression,
                         const Type* expected,
                         ReactiveReadExpectation read);
+  void ReadMixedConditionalBranch(std::span<const Expression* const, 2> branches,
+                                  std::span<std::pair<Type, RefinementDelta>, 2> checked,
+                                  std::size_t branch);
+  Type MergeConditionalTypes(const Expression& expression,
+                             const Type& when_true,
+                             const Type& when_false,
+                             const Type* expected);
 
   Type CheckBinary(const Expression& expression, const Type* expected);
+  Type CheckCoalesce(const Expression& expression, const Type* expected);
+  Type CheckEqualityOperands(const Expression& expression);
+  [[nodiscard]] std::optional<Type> NullableReaderType(const LocalBinding* binding);
   Type CheckBinaryTypes(const Expression& expression, const Type& left, const Type& right);
   Type CheckBoundBinaryTypes(const Expression& expression, const Type& left, const Type& right);
   Type CheckLogicalTypes(const Expression& expression, const Type& left, const Type& right);
   Type CheckCoalesceTypes(const Expression& expression, const Type& left, const Type& right);
   Type CheckIntegerTypes(const Expression& expression, const Type& left, const Type& right);
   Type CheckRelationalTypes(const Expression& expression, const Type& left, const Type& right);
-  Type CheckEquality(const Expression& expression, const Type& left, const Type& right);
+  Type CheckEqualityTypes(const Expression& expression, const Type& left, const Type& right);
 
   FunctionInfo ResolveSignature(const Function& function, const FunctionInfo* context = nullptr);
   [[nodiscard]] bool CanFallThrough(const Function& function, const Type& return_type) const;

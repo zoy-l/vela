@@ -36,7 +36,7 @@ let delivered = 0;
 let previous = -1;
 func main(): int {
   const model = Model();
-  subscription = Reactive.watch(() => model.value, (current, before) => {
+  subscription = Reactive.watch(model.value, (current, before) => {
     delivered = current;
     previous = before;
   });
@@ -81,7 +81,7 @@ let calls = 0;
 let valid = true;
 func main(): int {
   const model = Model();
-  first = Reactive.watch(() => { reads++; return model.value; }, (current, previous) => {
+  first = Reactive.watch((() => { reads++; return model.value; })(), (current, previous) => {
     calls++;
     if (current == 1) {
       valid = valid && reads == 4 && previous == 0;
@@ -89,7 +89,7 @@ func main(): int {
     }
     print(model.extra);
   });
-  second = Reactive.watch(() => { reads++; return model.value; }, (current, previous) => {
+  second = Reactive.watch((() => { reads++; return model.value; })(), (current, previous) => {
     calls++;
     if (current == 1) { valid = valid && previous == 0 && model.value == 2; }
     if (current == 2) { valid = valid && reads == 6 && previous == 1; }
@@ -116,7 +116,7 @@ let calls = 0;
 func main(): int {
   const model = Model();
   retained = model;
-  subscription = Reactive.watch(() => model.doubled, (current, previous) => { calls++; });
+  subscription = Reactive.watch(model.doubled, (current, previous) => { calls++; });
   Reactive.update(() => { model.value = 21; });
   return 42;
 }
@@ -148,7 +148,7 @@ let retained: Model? = null;
 func main(): int {
   const model = Model();
   retained = model;
-  const discarded = Reactive.watch(() => model.doubled, (current, previous) => {});
+  const discarded = Reactive.watch(model.doubled, (current, previous) => {});
   return 42;
 }
 )",
@@ -168,11 +168,11 @@ TEST(ReactiveWatchTest, InitialFailuresAndRegistrationDuringCollectionDoNotCreat
 func main(): int {
   let caught = 0;
   try {
-    const failed = Reactive.watch<int>(() => { throw Error(message: 'initial failure'); },
+    const failed = Reactive.watch<int>((() => { throw Error(message: 'initial failure'); })(),
                                       (current, previous) => {});
   } catch (error: Error) { caught++; }
   signal value = 42;
-  computed invalid: WatchSubscription = Reactive.watch(() => value, (current, previous) => {});
+  computed invalid: WatchSubscription = Reactive.watch(value, (current, previous) => {});
   try { print(invalid); } catch (error: Error) {
     if (error.code == 'ReactiveReadOnly') { caught++; }
   }
@@ -202,16 +202,16 @@ let baseline = 0;
 func main(): int {
   const current = Model();
   model = current;
-  first = Reactive.watch(() => {
+  first = Reactive.watch((() => {
     const value = current.value;
     if (current.failing) { throw Error(message: 'read failure'); }
     return value;
-  }, (value, previous) => {
+  })(), (value, previous) => {
     firstCalls++;
     baseline = previous;
     throw Error(message: 'callback failure');
   });
-  second = Reactive.watch(() => current.value, (value, previous) => { secondCalls++; });
+  second = Reactive.watch(current.value, (value, previous) => { secondCalls++; });
   Reactive.update(() => { current.failing = true; current.value = 2; });
   return 42;
 }
@@ -255,7 +255,7 @@ let first: WatchSubscription? = null;
 let second: WatchSubscription? = null;
 func main(): int {
   const model = Model();
-  first = Reactive.watch(() => model.tick, (current, previous) => {
+  first = Reactive.watch(model.tick, (current, previous) => {
     Reactive.update(() => { model.failing = false; });
     if (model.value != 0) { throw Error(message: 'recovery'); }
     Reactive.update(() => { model.failing = true; });
@@ -263,7 +263,7 @@ func main(): int {
       if (model.value != 0) { throw Error(message: 'unexpected value'); }
     } catch (error: Error) {}
   });
-  second = Reactive.watch(() => model.value, (current, previous) => {});
+  second = Reactive.watch(model.value, (current, previous) => {});
   Reactive.update(() => { model.tick = 1; model.failing = true; });
   return 42;
 }
@@ -286,15 +286,15 @@ let second: WatchSubscription? = null;
 let calls = 0;
 func main(): int {
   const model = Model();
-  first = Reactive.watch(() => {
+  first = Reactive.watch((() => {
     const value = model.value;
     if (value == 1) {
       const current = first;
       if (current != null) { current.dispose(); }
     }
     return value;
-  }, (value, previous) => { calls += 100; });
-  second = Reactive.watch(() => model.value, (value, previous) => {
+  })(), (value, previous) => { calls += 100; });
+  second = Reactive.watch(model.value, (value, previous) => {
     calls++;
     const current = second;
     if (current != null) { current.dispose(); }
@@ -329,7 +329,7 @@ let third: WatchSubscription? = null;
 let calls = 0;
 func main(): int {
   const model = Model();
-  first = Reactive.watch(() => {
+  first = Reactive.watch((() => {
     const value = model.value;
     if (value == 1) {
       const active = first;
@@ -337,12 +337,12 @@ func main(): int {
       throw Error(message: 'discarded reader');
     }
     return value;
-  }, (current, previous) => { calls += 100; });
-  second = Reactive.watch(() => model.value, (current, previous) => {
+  })(), (current, previous) => { calls += 100; });
+  second = Reactive.watch(model.value, (current, previous) => {
     const values: int[] = [];
     calls += values[current];
   });
-  third = Reactive.watch(() => model.value, (current, previous) => { calls++; });
+  third = Reactive.watch(model.value, (current, previous) => { calls++; });
   Reactive.update(() => { model.value = 1; });
   return 42;
 }
@@ -366,7 +366,7 @@ let subscription: WatchSubscription? = null;
 let calls = 0;
 func main(): int {
   const model = Model();
-  subscription = Reactive.watch(() => model.value, (current, previous) => { calls += current; });
+  subscription = Reactive.watch(model.value, (current, previous) => { calls += current; });
   Reactive.update(() => { model.value = 1; });
   return 42;
 }
@@ -379,7 +379,7 @@ let subscription: WatchSubscription? = null;
 let calls = 0;
 func main(): int {
   const model = Other();
-  subscription = Reactive.watch(() => model.value, (current, previous) => { calls += current * 2; });
+  subscription = Reactive.watch(model.value, (current, previous) => { calls += current * 2; });
   Reactive.update(() => { model.value = 1; });
   return 42;
 }
@@ -409,7 +409,7 @@ let retained: Payload? = null;
 let delivered = 0;
 func main(): int {
   const model = Model();
-  subscription = Reactive.watch(() => model.value, (current, previous) => {
+  subscription = Reactive.watch(model.value, (current, previous) => {
     const active = subscription;
     if (active != null) { active.dispose(); }
     for (let index = 0; index < 128; index++) {
@@ -441,7 +441,7 @@ func subscribe(): int {
   const current = model;
   if (current == null) { return -1; }
   const target: Model = current;
-  subscription = Reactive.watch(() => target.doubled, (value, previous) => {});
+  subscription = Reactive.watch(target.doubled, (value, previous) => {});
   return 42;
 }
 func dispose(): int { const current = subscription; if (current != null) { current.dispose(); } return 42; }
@@ -495,11 +495,11 @@ let second: WatchSubscription? = null;
 let firstCalls = 0;
 let secondCalls = 0;
 func main(): int {
-  first = Reactive.watch(() => model.value, (current, previous) => { firstCalls++; });
+  first = Reactive.watch(model.value, (current, previous) => { firstCalls++; });
   return 42;
 }
 func owned(): int {
-  second = Reactive.watch(() => model.value, (current, previous) => { secondCalls++; });
+  second = Reactive.watch(model.value, (current, previous) => { secondCalls++; });
   Reactive.update(() => { model.value = 1; });
   return 42;
 }
@@ -532,7 +532,7 @@ let calls = 0;
 let valid = true;
 func main(): int {
   const model = Model();
-  subscription = Reactive.watch(() => model.selected, (current, previous) => {
+  subscription = Reactive.watch(model.selected, (current, previous) => {
     calls++;
     valid = valid && current == 2 && previous == 1;
   });
@@ -585,7 +585,7 @@ func main(): int {
   computed first: int = failing ? invoke() : 1;
   computed second: int = first;
   invoke = () => second;
-  subscription = Reactive.watch(() => second, (current, previous) => {});
+  subscription = Reactive.watch(second, (current, previous) => {});
   Reactive.update(() => { failing = true; });
   return 42;
 }
@@ -639,7 +639,7 @@ func main(): int {
   }
   const target = root;
   retained = target;
-  subscription = Reactive.watch(() => target.total, (current, previous) => {
+  subscription = Reactive.watch(target.total, (current, previous) => {
     calls++;
     valid = valid && current == 513 && previous == 512 && counter.value == 1024;
   });
@@ -680,7 +680,7 @@ class Model {
 const model = Model();
 let subscription: WatchSubscription? = null;
 func main(): int {
-  subscription = Reactive.watch(() => model.second, (current, previous) => {});
+  subscription = Reactive.watch(model.second, (current, previous) => {});
   return model.second;
 }
 func readAfterUnrelatedWrites(): int {
@@ -716,7 +716,7 @@ func main(): int {
   signal value = 1;
   computed doubled = value * 2;
   computed result = doubled + 1;
-  subscription = Reactive.watch(() => result, (current, previous) => {
+  subscription = Reactive.watch(result, (current, previous) => {
     calls++;
     valid = valid && current == 43 && previous == 3;
   });
@@ -745,8 +745,8 @@ let first: WatchSubscription? = null;
 let second: WatchSubscription? = null;
 let calls = 0;
 func main(): int {
-  first = Reactive.watch(() => model.doubled, (current, previous) => { calls += 100; });
-  second = Reactive.watch(() => model.doubled, (current, previous) => { calls++; });
+  first = Reactive.watch(model.doubled, (current, previous) => { calls += 100; });
+  second = Reactive.watch(model.doubled, (current, previous) => { calls++; });
   const disposable = first;
   if (disposable != null) { disposable.dispose(); }
   Reactive.update(() => { model.value = 21; });
@@ -786,7 +786,7 @@ func main(): int {
   }
   computed second = first;
   invoke = () => second;
-  subscription = Reactive.watch(() => second, (current, previous) => {});
+  subscription = Reactive.watch(second, (current, previous) => {});
   Reactive.update(() => { cyclic = true; });
   return 42;
 }

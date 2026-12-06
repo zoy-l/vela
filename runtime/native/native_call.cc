@@ -207,8 +207,7 @@ struct SameInstanceNullary final {
 }
 
 [[clang::always_inline]] std::expected<NativeResolvedCallable, ExecutionStatus>
-ResolveCallableInDomain(const NativeCallDomain& domain, Value callable) {
-  auto* object = callable.AsObjectOrNull();
+ResolveCallableInDomain(const NativeCallDomain& domain, HeapObject* object) {
   const auto environment = FindCallableEnvironment(domain, object);
   if (!environment) {
     return std::unexpected(environment.error());
@@ -271,8 +270,9 @@ Future FailedCallback(Isolate& isolate,
   }
   const auto* layout = Heap::ClassOf(*value.AsObject());
   if (layout != nullptr && layout->callable() != nullptr) {
-    if (const auto checked = ResolveNativeCallable(instance, value); !checked) {
-      return std::unexpected(checked.error());
+    // 函数与 reader 已通过各自的语言类型检查，此处验证被捕获的程序域。
+    if (const auto domain = FindCallableEnvironment(Domain(instance), value.AsObject()); !domain) {
+      return std::unexpected(domain.error());
     }
   }
   output = EncodeNativeValue(UnboxDynamicValue(value, type));
@@ -745,8 +745,7 @@ ResolveNativeMethod(const NativeInstance& caller, CallableTarget method, Value r
 }
 
 [[clang::always_inline]] std::expected<NativeResolvedCallable, ExecutionStatus>
-ResolveNativeCallable(const NativeInstance& caller, Value callable) {
-  auto* object = callable.AsObjectOrNull();
+ResolveNativeInvocation(const NativeInstance& caller, HeapObject* object) {
   auto* environment = object != nullptr ? Heap::NativeEnvironment(*object) : nullptr;
   if (environment == caller.state().front().AsObject()) {
     // 同一 managed 程序状态已经确定 isolate、映像和分派域；直接消费当前实例的元数据。
@@ -755,7 +754,13 @@ ResolveNativeCallable(const NativeInstance& caller, Value callable) {
     BindNativeCallable(*object, caller.program(), *environment, *resolved);
     return resolved;
   }
-  return ResolveCallableInDomain(Domain(caller), callable);
+  return ResolveCallableInDomain(Domain(caller), object);
+}
+
+std::expected<NativeResolvedCallable, ExecutionStatus> ResolveNativeCallable(
+    const NativeInstance& caller,
+    Value callable) {
+  return ResolveNativeInvocation(caller, Heap::FindNominalObject(callable, NominalKind::Callable));
 }
 
 std::expected<NativeCallableContract, ExecutionStatus> InspectNativeCallable(
@@ -910,18 +915,24 @@ NativeArrayEntry::NativeArrayEntry(NativeInstance& instance,
   return CompleteInvocation(execution, InvokeNativeEntry(execution, function, input), failure);
 }
 
-std::expected<Value, ExecutionStatus> InvokeNativeCallable(NativeExecution& execution,
-                                                           Value callable,
-                                                           std::span<const Value> arguments) {
+namespace {
+
+std::expected<Value, ExecutionStatus> InvokeNativeValue(NativeExecution& execution,
+                                                        HeapObject* callable,
+                                                        std::span<const Value> arguments) {
+  if (callable == nullptr) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
   auto& heap = execution.isolate().heap();
-  const NativeRootScope callable_root(heap, std::span(&callable, 1));
+  const auto value = Value::Object(callable);
+  const NativeRootScope callable_root(heap, std::span(&value, 1));
   const auto& instance = execution.instance();
   if (arguments.empty()) {
-    if (const auto target = FindSameInstanceNullary(instance, callable.AsObjectOrNull())) {
+    if (const auto target = FindSameInstanceNullary(instance, callable)) {
       return internal::InvokeNativeNullaryTarget(execution, *target->function, target->implicit);
     }
   }
-  const auto callback = ResolveNativeCallable(instance, callable);
+  const auto callback = ResolveNativeInvocation(instance, callable);
   if (!callback) {
     return std::unexpected(callback.error());
   }
@@ -929,6 +940,19 @@ std::expected<Value, ExecutionStatus> InvokeNativeCallable(NativeExecution& exec
     return InvokeResolvedNativeCallable(execution, *callback, arguments);
   }
   return InvokeCapturedCallable(execution, *callback, arguments);
+}
+
+}  // namespace
+
+std::expected<Value, ExecutionStatus> InvokeNativeCallable(NativeExecution& execution,
+                                                           Value callable,
+                                                           std::span<const Value> arguments) {
+  return InvokeNativeValue(execution, Heap::FindNominalObject(callable, NominalKind::Callable),
+                           arguments);
+}
+
+std::expected<Value, ExecutionStatus> InvokeNativeGetter(NativeExecution& execution, Value getter) {
+  return InvokeNativeValue(execution, getter.AsObjectOrNull(), {});
 }
 
 std::expected<Value, ExecutionStatus> internal::BoxNativeEnumResult(const NativeInstance& instance,
@@ -947,13 +971,14 @@ FutureCallbacks NativeFutureCallbacks(const NativeInstance& instance) {
   const auto domain = Domain(instance);
   return {
       .resolve = [domain](Value callable) -> std::expected<FutureCallback, ExecutionStatus> {
-        const auto callback = ResolveCallableInDomain(domain, callable);
+        auto* function = Heap::FindNominalObject(callable, NominalKind::Callable);
+        const auto callback = ResolveCallableInDomain(domain, function);
         if (!callback) {
           return std::unexpected(callback.error());
         }
         return FutureCallback{
             .arity = static_cast<std::uint32_t>(
-                Heap::ClassOf(*callable.AsObject())->callable_type()->parameters.size()),
+                Heap::ClassOf(*function)->callable_type()->parameters.size()),
             .invoke =
                 [isolate = domain.isolate, resolved = *callback,
                  callable](std::span<const Value> arguments) {
@@ -1037,8 +1062,8 @@ extern "C" std::uint8_t vela_native_v1_call_indirect(NativeExecution* execution,
                                                      std::uint64_t count,
                                                      NativeValue* result) {
   const auto& instance = execution->instance();
-  const auto value = DecodeNativeValue(*callable);
-  const auto resolved = ResolveNativeCallable(instance, value);
+  auto* object = DecodeNativeValue(*callable).AsObjectOrNull();
+  const auto resolved = ResolveNativeInvocation(instance, object);
   if (!resolved) {
     return static_cast<std::uint8_t>(resolved.error());
   }
@@ -1056,7 +1081,7 @@ namespace {
                                                       NativeNullaryDispatch dispatch,
                                                       NativeValue* result) {
   const auto& instance = execution->instance();
-  const auto resolved = ResolveNativeCallable(instance, Value::Object(callable));
+  const auto resolved = ResolveNativeInvocation(instance, callable);
   if (!resolved) {
     return ToNativeStatus(resolved.error());
   }

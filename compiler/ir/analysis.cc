@@ -13,6 +13,7 @@
 #include "base/byte_access.h"
 #include "base/json_decode.h"
 #include "base/opcode.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
 #include "compiler/ir/register_set.h"
@@ -128,7 +129,7 @@ bool IsNullaryFunctionCall(const Function& function, const Instruction& instruct
     return false;
   }
   const auto& type = function.value_types[instruction.rhs];
-  return type.kind == frontend::TypeDescriptor::Kind::Function && !type.nullable;
+  return UsesCallableLayout(type.kind) && !type.nullable;
 }
 
 bool IsNullaryDoubleParameterForwarder(const Function& function) {
@@ -138,7 +139,7 @@ bool IsNullaryDoubleParameterForwarder(const Function& function) {
   const auto code = std::span(function.instructions);
   if (!CanAnalyzeSynchronousFunction(function) || !signature || signature->hidden_parameters != 1 ||
       signature->receiver || function.parameter_count != 2 ||
-      function.value_types.front().kind != Kind::Function || result.kind != Kind::Double ||
+      !UsesCallableLayout(function.value_types.front().kind) || result.kind != Kind::Double ||
       result.nullable || code.size() < 2 || code.back().opcode != Opcode::Return) {
     return false;
   }
@@ -199,6 +200,7 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::LoadInt:
     case Opcode::LoadDouble:
     case Opcode::LoadString:
+    case Opcode::LoadConstantReader:
     case Opcode::CheckTransientComputed:
     case Opcode::NewArray:
     case Opcode::NewCollection:
@@ -819,6 +821,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
     case Opcode::LoadInt:
     case Opcode::LoadDouble:
     case Opcode::LoadString:
+    case Opcode::LoadConstantReader:
     case Opcode::Move:
     case Opcode::NotBool:
     case Opcode::NegDouble:

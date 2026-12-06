@@ -31,6 +31,8 @@ template <class T>
 struct Array;
 template <class T>
 struct ReactiveList;
+template <class T>
+struct ReactiveRead;
 template <class K, class V>
 struct Map;
 template <class T>
@@ -83,6 +85,11 @@ struct LogicalType<Array<T>> {
 
 template <class T>
 struct LogicalType<ReactiveList<T>> {
+  static constexpr bool kValid = kValueLogicalType<T>;
+};
+
+template <class T>
+struct LogicalType<ReactiveRead<T>> {
   static constexpr bool kValid = kValueLogicalType<T>;
 };
 template <class K, class V>

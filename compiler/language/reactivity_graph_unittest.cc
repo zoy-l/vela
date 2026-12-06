@@ -98,7 +98,7 @@ let subscription: WatchSubscription? = null;
 let delivered = 0;
 func prime(): int { return model.doubled; }
 func main(): int {
-  subscription = Reactive.watch(() => model.doubled, (current, previous) => { delivered = current; });
+  subscription = Reactive.watch(model.doubled, (current, previous) => { delivered = current; });
   if (bodies != 1) { return -1; }
   Reactive.update(() => { model.value = 22; });
   return model.doubled == 44 && bodies == 2 ? 42 : -1;
@@ -143,7 +143,7 @@ func main(): int {
   let root = leaf;
   for (let index = 1; index < 512; index++) { root = Node(child: root); }
   const model = Model(root: root);
-  subscription = Reactive.watch(() => model.result, (current, previous) => {
+  subscription = Reactive.watch(model.result, (current, previous) => {
     if (current == 42 && previous == 512) { calls++; }
   });
   bodies = 0;
@@ -181,8 +181,8 @@ const model = Model();
 const subscriptions: WatchSubscription[] = [];
 let calls = 0;
 func main(): int {
-  subscriptions.push(Reactive.watch(() => model.left, (current, previous) => { calls++; }));
-  subscriptions.push(Reactive.watch(() => model.total, (current, previous) => { calls++; }));
+  subscriptions.push(Reactive.watch(model.left, (current, previous) => { calls++; }));
+  subscriptions.push(Reactive.watch(model.total, (current, previous) => { calls++; }));
   Reactive.update(() => { model.value = 2; });
   return 42;
 }
@@ -224,7 +224,7 @@ class Model {
 const model = Model();
 let subscription: WatchSubscription? = null;
 func main(): int {
-  subscription = Reactive.watch(() => model.total, (current, previous) => {});
+  subscription = Reactive.watch(model.total, (current, previous) => {});
   return model.total == 8 ? 42 : -1;
 }
 func reorder(): int {
@@ -322,7 +322,7 @@ class Model {
 const model = Model();
 let subscription: WatchSubscription? = null;
 func main(): int {
-  subscription = Reactive.watch(() => model.total, (current, previous) => {});
+  subscription = Reactive.watch(model.total, (current, previous) => {});
   return model.total == 6 ? 42 : -1;
 }
 func warm(): int {
@@ -366,7 +366,7 @@ func dormantWarm(): int {
   return model.total == 34 ? 42 : -1;
 }
 func reactivate(): int {
-  subscription = Reactive.watch(() => model.total, (current, previous) => {});
+  subscription = Reactive.watch(model.total, (current, previous) => {});
   return model.total == 34 ? 42 : -1;
 }
 func afterActivation(): int {
@@ -415,7 +415,7 @@ class Model {
 const model = Model();
 let subscription: WatchSubscription? = null;
 func main(): int {
-  subscription = Reactive.watch(() => model.result, (current, previous) => {});
+  subscription = Reactive.watch(model.result, (current, previous) => {});
   Reactive.update(() => { model.failing = true; model.value = 2; });
   return 42;
 }
@@ -471,7 +471,7 @@ class Model {
 func scenario(active: bool): int {
   const model = Model();
   const subscription: WatchSubscription? = active
-      ? Reactive.watch(() => model.value, (current, previous) => {}) : null;
+      ? Reactive.watch(model.value, (current, previous) => {}) : null;
   if (model.read() != 10 || model.calls != 1) { return -1; }
   Reactive.update(() => { model.a = 11; });
   if (model.read() != 11 || model.calls != 2) { return -2; }
@@ -539,7 +539,7 @@ func main(): int {
     try { print(first); } catch (error: Error) {}
     return cycleErrors == 0 ? 42 : -1;
   };
-  subscription = Reactive.watch(() => second, (current, previous) => {});
+  subscription = Reactive.watch(second, (current, previous) => {});
   Reactive.update(() => { stage = 1; });
   return 42;
 }
@@ -581,8 +581,8 @@ func main(): int {
   computed second = first;
   invoke = () => second;
   change = () => { Reactive.update(() => { cyclic = !cyclic; }); };
-  firstRoot = Reactive.watch(() => first, (current, previous) => {});
-  secondRoot = Reactive.watch(() => second, (current, previous) => {});
+  firstRoot = Reactive.watch(first, (current, previous) => {});
+  secondRoot = Reactive.watch(second, (current, previous) => {});
   return 42;
 }
 func toggle(): int { change(); return 42; }
@@ -629,8 +629,8 @@ func main(): int {
   }
   computed first = second;
   readFirst = () => first;
-  firstRoot = Reactive.watch(() => first, (current, previous) => {});
-  secondRoot = Reactive.watch(() => second, (current, previous) => {});
+  firstRoot = Reactive.watch(first, (current, previous) => {});
+  secondRoot = Reactive.watch(second, (current, previous) => {});
   toggle = () => { Reactive.update(() => { cyclic = true; }); };
   return 42;
 }
@@ -683,7 +683,7 @@ func main(): int {
     if (root.total != index + 1) { return -2; }
   }
   const target = root;
-  subscription = Reactive.watch(() => target.total, (current, previous) => {});
+  subscription = Reactive.watch(target.total, (current, previous) => {});
   Reactive.update(() => { shared.value = 2; });
   let caught = false;
   try { print(target.total); }
@@ -721,7 +721,7 @@ class Model {
 const model = Model();
 let subscription: WatchSubscription? = null;
 func main(): int {
-  subscription = Reactive.watch(() => model.result, (current, previous) => {});
+  subscription = Reactive.watch(model.result, (current, previous) => {});
   return model.result;
 }
 func first(): int { Reactive.update(() => { model.stage = 1; }); return 42; }
@@ -766,7 +766,7 @@ class Model {
 const model = Model();
 let subscription: WatchSubscription? = null;
 func main(): int {
-  subscription = Reactive.watch(() => model.result, (current, previous) => { calls++; });
+  subscription = Reactive.watch(model.result, (current, previous) => { calls++; });
   let valid = true;
   Reactive.update(() => { model.value = 1; valid = model.value == 1; model.value = 0; });
   return valid ? 42 : -1;
@@ -790,7 +790,7 @@ class Model {
 }
 const model = Model();
 func main(): int {
-  const subscription = Reactive.watch(() => model.result, (current, previous) => {});
+  const subscription = Reactive.watch(model.result, (current, previous) => {});
   subscription.dispose();
   return model.result == 42 && model.result == 42 && bodies == 1 ? 42 : -1;
 }
@@ -818,17 +818,17 @@ const retained = Model();
 let old: WatchSubscription? = null;
 let current: WatchSubscription? = null;
 func main(): int {
-  old = Reactive.watch(() => retained.total, (value, previous) => {});
+  old = Reactive.watch(retained.total, (value, previous) => {});
   const models: Model[] = [];
   for (let index = 0; index < 128; index++) { models.push(Model()); }
-  current = Reactive.watch(() => {
+  current = Reactive.watch((() => {
     let sum = 0;
     for (const model in models) { sum += model.total; }
     finishCollection();
     old = null;
     startCollection();
     return sum;
-  }, (value, previous) => {});
+  })(), (value, previous) => {});
   return 42;
 }
 )",
@@ -854,7 +854,7 @@ class Model {
 const model = Model();
 func main(): int {
   for (let index = 0; index < 8; index++) {
-    const subscription = Reactive.watch(() => model.result, (current, previous) => {});
+    const subscription = Reactive.watch(model.result, (current, previous) => {});
     collect();
     Reactive.update(() => { model.value++; });
     if (model.result != model.value * 2) { return -1; }

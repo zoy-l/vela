@@ -121,6 +121,7 @@ void LayoutDescription::Canonicalize(layout::Type type) {
       break;
     }
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer: {
       const auto signature = result_.signatures.at(type.index);
@@ -178,6 +179,7 @@ layout::Type LayoutDescription::Type(const SourceType& type) {
       result.index = Collection(type);
       break;
     case Source::Function:
+    case Source::ReactiveRead:
     case Source::Future:
     case Source::Completer:
       result.index = Signature(type);
@@ -353,6 +355,9 @@ layout::Class LayoutDescription::DescribeClass(const Class& type) {
       descriptor.kind = layout::Class::Kind::Struct;
       descriptor.field_count = static_cast<std::uint32_t>(type.value_layout->slots.size());
       break;
+    case Class::Kind::ReactiveRead:
+      descriptor.kind = layout::Class::Kind::ReactiveRead;
+      break;
   }
   std::vector<SourceType> physical_fields;
   if (type.value_layout == nullptr) {
@@ -409,8 +414,13 @@ layout::Program LayoutDescription::Build() {
   for (std::size_t index = 0; index < program.classes.size(); ++index) {
     classes_.emplace(program.classes.at(index).name, static_cast<std::uint32_t>(index));
   }
+  std::uint32_t shared_reader_slots = 0;
   for (const auto& type : program.classes) {
-    result_.classes.push_back(DescribeClass(type));
+    auto descriptor = DescribeClass(type);
+    if (type.shared_reader) {
+      descriptor.shared_reader_slot = shared_reader_slots++;
+    }
+    result_.classes.push_back(std::move(descriptor));
   }
   for (const auto& type : program.array_types) {
     result_.array_types.push_back(Array(type));

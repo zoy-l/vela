@@ -32,7 +32,7 @@ void TypeChecker::RefinePredicateCall(const Expression& condition, ConditionTrut
     if (argument_order[index] != 0) {
       continue;
     }
-    if (argument.kind != Expression::Kind::Name) {
+    if (argument.kind != Expression::Kind::Name || facts_.reactive_loads.contains(&argument)) {
       return;
     }
     const auto* binding = LookupLocal(argument.text);
@@ -45,7 +45,7 @@ void TypeChecker::RefinePredicateCall(const Expression& condition, ConditionTrut
     if (!narrowed) {
       return;
     }
-    AssignmentEffects later(captured_declarations_);
+    AssignmentEffects later(*this);
     for (const auto& following : std::span(condition.arguments).subspan(index + 1)) {
       CollectAssignments(*following.value, later);
     }

@@ -56,6 +56,8 @@ std::string_view TypeName(const layout::Program& program, const layout::Type& ty
       return "array";
     case Kind::ReactiveList:
       return "reactive_list";
+    case Kind::ReactiveRead:
+      return "reactive_read";
     case Kind::Set:
       return "set";
     case Kind::Map:
@@ -145,6 +147,7 @@ llvm::json::Object SerializeShape(const layout::Program& program,
       break;
     }
     case Kind::Function:
+    case Kind::ReactiveRead:
     case Kind::Future:
     case Kind::Completer: {
       const auto& signature = program.signatures[type->index];

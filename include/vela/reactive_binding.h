@@ -34,9 +34,11 @@ struct ReactiveBindingCallbacks final {
 template <class T>
 class ReactiveReadBinding final {
  public:
-  [[nodiscard]] static Result<ReactiveReadBinding>
-  Subscribe(HandleScope& scope, Local<Function<T()>> read, ReactiveBindingCallbacks<T> callbacks) {
-    const auto encoded = internal::EncodeHostValue<Function<T()>>(scope, read);
+  [[nodiscard]] static Result<ReactiveReadBinding> Subscribe(
+      HandleScope& scope,
+      Local<ReactiveRead<T>> read,
+      ReactiveBindingCallbacks<T> callbacks) {
+    const auto encoded = internal::EncodeHostValue<ReactiveRead<T>>(scope, read);
     if (!encoded) {
       return std::unexpected(encoded.error());
     }
@@ -77,11 +79,11 @@ class ReactiveReadBinding final {
   ReactiveReadBinding(const ReactiveReadBinding&) = delete;
   ReactiveReadBinding& operator=(const ReactiveReadBinding&) = delete;
   ReactiveReadBinding& operator=(ReactiveReadBinding&&) = delete;
-  [[nodiscard]] Result<void> Rebind(HandleScope& scope, Local<Function<T()>> read) {
+  [[nodiscard]] Result<void> Rebind(HandleScope& scope, Local<ReactiveRead<T>> read) {
     if (&scope.isolate() != isolate_) {
       return std::unexpected(Error::FromStatus(ExecutionStatus::InvalidIsolate));
     }
-    const auto encoded = internal::EncodeHostValue<Function<T()>>(scope, read);
+    const auto encoded = internal::EncodeHostValue<ReactiveRead<T>>(scope, read);
     if (!encoded) {
       return std::unexpected(encoded.error());
     }
@@ -115,9 +117,9 @@ class ReactiveListBinding final {
     requires(std::is_same_v<R, ReactiveList<T>> || std::is_same_v<R, Nullable<ReactiveList<T>>>)
   [[nodiscard]] static Result<ReactiveListBinding> Subscribe(
       HandleScope& scope,
-      Local<Function<R()>> read,
+      Local<ReactiveRead<R>> read,
       ReactiveListBindingCallbacks<T> callbacks) {
-    const auto encoded = internal::EncodeHostValue<Function<R()>>(scope, read);
+    const auto encoded = internal::EncodeHostValue<ReactiveRead<R>>(scope, read);
     if (!encoded) {
       return std::unexpected(encoded.error());
     }
@@ -156,11 +158,11 @@ class ReactiveListBinding final {
   ReactiveListBinding& operator=(ReactiveListBinding&&) = delete;
   template <class R>
     requires(std::is_same_v<R, ReactiveList<T>> || std::is_same_v<R, Nullable<ReactiveList<T>>>)
-  [[nodiscard]] Result<void> Rebind(HandleScope& scope, Local<Function<R()>> read) {
+  [[nodiscard]] Result<void> Rebind(HandleScope& scope, Local<ReactiveRead<R>> read) {
     if (&scope.isolate() != isolate_) {
       return std::unexpected(Error::FromStatus(ExecutionStatus::InvalidIsolate));
     }
-    const auto encoded = internal::EncodeHostValue<Function<R()>>(scope, read);
+    const auto encoded = internal::EncodeHostValue<ReactiveRead<R>>(scope, read);
     if (!encoded) {
       return std::unexpected(encoded.error());
     }

@@ -1039,7 +1039,7 @@ ExecutionStatus InvokeComputedRead(NativeExecution& execution, HeapObject& cell,
     output = *result;
     return ExecutionStatus::Returned;
   }
-  const auto result = InvokeNativeCallable(execution, Read(cell, CellField::Function));
+  const auto result = InvokeNativeGetter(execution, Read(cell, CellField::Function));
   if (!result) {
     return result.error();
   }

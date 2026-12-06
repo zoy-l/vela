@@ -405,12 +405,13 @@ void ReactiveObserver::BindRead() noexcept {
                                GetterStorage::CapturedReceiver);
     return;
   }
-  auto* environment = Heap::NativeEnvironment(*read.AsObject());
+  auto* getter = read.AsObject();
+  auto* environment = Heap::NativeEnvironment(*getter);
   if (environment == nullptr) {
     return;
   }
   auto origin = NativeInstance::BorrowRooted(*environment);
-  const auto resolved = ResolveNativeCallable(origin, read);
+  const auto resolved = ResolveNativeInvocation(origin, getter);
   if (!resolved) {
     return;
   }

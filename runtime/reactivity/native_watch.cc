@@ -135,6 +135,9 @@ std::expected<Value, ExecutionStatus> CreateReactiveWatch(NativeExecution& execu
                                                           Value read,
                                                           Value callback,
                                                           std::uint32_t layout) {
+  if (Heap::FindNominalObject(read, NominalKind::ReactiveRead) == nullptr) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
   auto& isolate = execution.isolate();
   auto& context = isolate.reactivity();
   if (context.phase() != ReactivePhase::Execution) {
