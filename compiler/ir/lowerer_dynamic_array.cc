@@ -86,8 +86,12 @@ void Lowerer::RegisterArrayAlgorithmMember(const frontend::TypeDescriptor& recei
       .immediate = static_cast<std::int64_t>(algorithm),
       .location = {},
   });
-  const auto wrapper =
-      EmitTemporary({.opcode = Opcode::LoadInt, .immediate = closure, .location = {}, .class_index_constant = true});
+  const auto wrapper = EmitTemporary({
+      .opcode = Opcode::LoadInt,
+      .immediate = closure,
+      .location = {},
+      .class_index_constant = true,
+  });
   const auto plan = AllocateRegister({});
   const std::array prepare{RegisterId{0}, RegisterId{1}, initial, selector, wrapper};
   EmitBuiltinCall(Builtin::DynamicArrayPrepare, plan, prepare, {});
@@ -115,7 +119,7 @@ void Lowerer::RegisterArrayAlgorithmMember(const frontend::TypeDescriptor& recei
           .signature = &callback_signature,
           .validation_plan = plan,
       },
-      algorithm, receiver, signature.return_type, {}, output);
+      algorithm, receiver, signature.return_type, {}, {.output = output});
   Emit({.opcode = Opcode::Return, .dst = result.reg, .location = {}});
   if (default_sort) {
     BindJump(*default_sort);

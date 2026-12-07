@@ -341,11 +341,19 @@ void TypeChecker::RegisterInterface(const Interface& source, bool abstract) {
       AddDiagnostic(method.location, "duplicate interface method '" + method.name + "'");
     }
   }
-  interfaces_.insert_or_assign(source.name, std::move(interface));
+  auto [entry, inserted] = interfaces_.try_emplace(source.name, std::move(interface));
+  if (inserted) {
+    for (const auto& method : source.methods) {
+      QueueParameterInference(method, entry->second.methods.at(method.name));
+    }
+  }
 }
 
 void TypeChecker::CheckTemplateFunction(const Function& function, const ClassInfo* owner) {
   const auto errors = ErrorCount(diagnostics_);
+  if (owner != nullptr && function.HasInferredDefaults()) {
+    method_default_owners_.emplace(&function, owner);
+  }
   if (owner != nullptr && !function.attributes.empty()) {
     CheckAttributeTarget(function.attributes, owner->type, &function,
                          ReflectionMemberBinding{
@@ -357,7 +365,7 @@ void TypeChecker::CheckTemplateFunction(const Function& function, const ClassInf
     CheckTopLevelFunctionAttributes(function);
   }
   CollectCapturedDeclarations(function, captured_declarations_);
-  const auto signature = ResolveSignature(function);
+  const auto signature = ResolveSignatureWithDefaults(function, owner);
   CheckFunctionBody(function, signature, owner);
   if (ErrorCount(diagnostics_) != errors) {
     failed_templates_.insert(&function);
@@ -388,6 +396,11 @@ void TypeChecker::CheckTemplateClass(const Class& source) {
   }
 }
 
+void TypeChecker::CheckInterfaceMethodDefaults(const Function& method) {
+  const auto signature = ResolveSignatureWithDefaults(method);
+  CheckFunctionBody(method, signature, nullptr);
+}
+
 void TypeChecker::CheckDefinitions(Program& program) {
   // 模板事实与具体声明事实分开记录；具体特化仍由各自的函数体检查产生执行事实。
   auto concrete = std::exchange(facts_, {});
@@ -403,7 +416,7 @@ void TypeChecker::CheckDefinitions(Program& program) {
     ValidateTypeParameters(interface.type_parameters);
     for (const auto& method : interface.method_templates) {
       ValidateTypeParameters(method.type_parameters);
-      CheckFunctionBody(method, ResolveSignature(method), nullptr);
+      CheckInterfaceMethodDefaults(method);
     }
     const auto self =
         ResolveType(SelfApplication(interface.name, interface.type_parameters, interface.location),
@@ -412,7 +425,7 @@ void TypeChecker::CheckDefinitions(Program& program) {
       CheckInterfaceAttributes(interface, self);
     }
     for (const auto& method : interface.methods) {
-      CheckFunctionBody(method, ResolveSignature(method), nullptr);
+      CheckInterfaceMethodDefaults(method);
     }
   }
   for (const auto& function : templates.functions) {
@@ -446,7 +459,7 @@ void TypeChecker::CheckDefinitions(Program& program) {
     }
     for (const auto& method : interface.method_templates) {
       ValidateTypeParameters(method.type_parameters);
-      static_cast<void>(ResolveSignature(method));
+      CheckInterfaceMethodDefaults(method);
     }
     CheckInterfaceTemplateAttributes(interface, interfaces_.at(interface.name).type);
   }
@@ -571,6 +584,7 @@ void TypeChecker::RegisterSpecializations() {
     types_.try_emplace(source.name, type);
     ClassInfo info;
     info.type = type;
+    info.declaration = &source;
     classes_.try_emplace(source.name, std::move(info));
   }
   for (auto index = class_begin; index < class_end; ++index) {
@@ -589,7 +603,9 @@ void TypeChecker::RegisterSpecializations() {
   }
   while (registered_functions_ < specializer_->function_count()) {
     const auto& function = specializer_->function(registered_functions_++);
-    functions_.try_emplace(function.name, ResolveSignature(function));
+    auto& signature =
+        functions_.try_emplace(function.name, ResolveSignature(function)).first->second;
+    QueueParameterInference(function, signature);
     CollectCapturedDeclarations(function, captured_declarations_);
   }
   RegisterMethodApplications();

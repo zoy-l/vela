@@ -1130,7 +1130,8 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
                            std::size_t function_index,
                            const EscapePlan& escape,
                            NativeDebugging debugging,
-                           std::span<const std::uint8_t> readonly_globals) {
+                           std::span<const std::uint8_t> readonly_globals,
+                           std::optional<FrameLocalArray> frame_array) {
   const auto& function = escape.function.get();
   std::vector<std::vector<ir::RegisterId>> required;
   std::vector<std::uint8_t> safepoints;
@@ -1170,6 +1171,18 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
     for (std::size_t index = 0; index < escape.borrowed_calls.size(); ++index) {
       if (const auto& call = escape.borrowed_calls.at(index)) {
         required.at(index) = call->fields;
+      }
+    }
+    requirements.values = required;
+  }
+  if (frame_array && frame_array->lifetime == FrameArrayLifetime::RootedResult) {
+    // 后续分配或回调可以收集。让成功返回边持有独立结果，存活性会回传至创建点。
+    required.resize(function.instructions.size());
+    const auto allocation = frame_array->instruction;
+    const auto result = function.instructions[allocation].dst;
+    for (std::size_t index = allocation + 1; index < function.instructions.size(); ++index) {
+      if (function.instructions[index].opcode == Opcode::Return) {
+        required[index].push_back(result);
       }
     }
     requirements.values = required;
@@ -1247,7 +1260,8 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
                                         const EscapePlan& escape,
                                         const NativeRootPlan& roots,
                                         NativeCodeTier tier,
-                                        NativeCodePlacement placement) {
+                                        NativeCodePlacement placement,
+                                        std::optional<FrameLocalArray> frame_array) {
   const auto& function = escape.function.get();
   FunctionEmissionFacts facts{
       .placement = placement,
@@ -1262,10 +1276,7 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       .reflection_operations = {},
       .collections = {},
       .arrays = {},
-      .frame_array = roots.bounded_polls && !roots.debug_values &&
-                             IsClosedLinkedProgram(program.native_mode, placement)
-                         ? FindFrameLocalArray(function, program.functions)
-                         : std::nullopt,
+      .frame_array = frame_array,
       .global_access = &global_access,
   };
   PlanConstantOperands(function, program.functions, facts);
@@ -1385,9 +1396,13 @@ NativeFunctionAnalysis PlanFunctionAnalysis(
       debugging == NativeDebugging::Safepoints && optimization == EscapeOptimization::Enabled) {
     ScalarReplaceAsyncArrays(escape, program);
   }
-  auto roots =
-      EscapeRoots(program, field_targets, function_index, escape, debugging, readonly_globals);
-  return {.escape = std::move(escape), .roots = std::move(roots)};
+  const auto frame_array = debugging == NativeDebugging::Safepoints &&
+                                   IsClosedLinkedProgram(program.native_mode, placement)
+                               ? FindFrameLocalArray(escape.function.get(), program.functions)
+                               : std::nullopt;
+  auto roots = EscapeRoots(program, field_targets, function_index, escape, debugging,
+                           readonly_globals, frame_array);
+  return {.escape = std::move(escape), .roots = std::move(roots), .frame_array = frame_array};
 }
 
 std::expected<NativeFunctionMetrics, std::string> EmitFunction(
@@ -1408,8 +1423,9 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
   const auto& escape = analysis.escape;
   const auto& roots = analysis.roots;
   const auto& function = generated[function_index];
-  const auto facts = PlanEmissionFacts(program, calls, field_targets, array_access, global_access,
-                                       generated, function_index, escape, roots, tier, placement);
+  const auto facts =
+      PlanEmissionFacts(program, calls, field_targets, array_access, global_access, generated,
+                        function_index, escape, roots, tier, placement, analysis.frame_array);
   FunctionEmitter initial(module, program, calls, image, function_index, escape, generated, roots,
                           facts, NativeEntryKind::Initial, tier);
   if (std::ranges::any_of(escape.allocations, &AllocationSite::stack_record)) {
@@ -1509,9 +1525,9 @@ std::expected<NativeFunctionMetrics, std::string> EmitBorrowedFunction(
       function, program.functions, program.native_mode, debugging,
       {.values = {}, .safepoints = {}, .materialized = {}, .uniform_values = plan.borrowed_fields},
       global_access.readonly_slots);
-  const auto facts =
-      PlanEmissionFacts(program, calls, field_targets, array_access, global_access, generated,
-                        function_index, plan, roots, NativeCodeTier::Baseline, placement);
+  const auto facts = PlanEmissionFacts(program, calls, field_targets, array_access, global_access,
+                                       generated, function_index, plan, roots,
+                                       NativeCodeTier::Baseline, placement, std::nullopt);
   FunctionEmitter borrowed(module, program, calls, image, function_index, plan, generated, roots,
                            facts, NativeEntryKind::Borrowed, NativeCodeTier::Baseline);
   if (const auto emitted = borrowed.Emit(); !emitted) {

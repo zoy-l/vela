@@ -124,6 +124,7 @@ void TypeChecker::CollectClassType(const Program& program, const Class& class_de
   if (IsStandardTypeNamespace(program, class_declaration)) {
     ClassInfo info;
     info.type = types_.at(name);
+    info.declaration = &class_declaration;
     classes_.emplace(name, std::move(info));
     return;
   }
@@ -168,8 +169,11 @@ void TypeChecker::ResolveDeclarations(const Program& program) {
       AddDiagnostic(function.location, "function name is reserved for a type or builtin");
       continue;
     }
-    if (!functions_.emplace(function.name, std::move(function_info)).second) {
+    const auto [entry, inserted] = functions_.emplace(function.name, std::move(function_info));
+    if (!inserted) {
       AddDiagnostic(function.location, "duplicate function '" + function.name + "'");
+    } else {
+      QueueParameterInference(function, entry->second);
     }
   }
 }
@@ -227,6 +231,9 @@ void TypeChecker::ResolveClassMethods(const Class& class_declaration, ClassInfo&
     ResolveClassMethod(method, info);
   }
   for (const auto& method : class_declaration.method_templates) {
+    if (method.HasInferredDefaults()) {
+      method_default_owners_.emplace(&method, &info);
+    }
     RegisterStaticOverload(info, method);
     if (info.FindField(method.name) != nullptr || info.static_fields.contains(method.name) ||
         info.methods.contains(method.name) ||
@@ -256,7 +263,8 @@ void TypeChecker::ResolveClassMethod(const Function& method, ClassInfo& info) {
       method_info.setter_parameter_type = method_info.parameters.front().type;
       method_info.setter_return_type = method_info.return_type;
     }
-    info.methods.emplace(method.name, std::move(method_info));
+    auto& declared = info.methods.emplace(method.name, std::move(method_info)).first->second;
+    QueueParameterInference(method, declared, &info);
   } else if ((found->second.is_getter && method_info.is_setter) ||
              (found->second.is_setter && method_info.is_getter)) {
     MergeAccessor(found->second, method_info, method.location);
@@ -327,12 +335,79 @@ void TypeChecker::ResolveClassConstructor(const Class& declaration, ClassInfo& i
     }
   }
   info.constructor = std::move(signature);
-  if (constructor != nullptr) {
+  incomplete_constructors_.emplace(
+      &info.constructor, IncompleteConstructor{.owner = &info, .calls = {}, .derived = {}});
+  // 先登记参数名与缺省契约。字段初始值里的闭包也可以构造本类。
+  for (const auto& field : declaration.fields) {
+    if (field.storage == MemberStorage::Instance && field.type.kind == TypeName::Kind::Inferred) {
+      static_cast<void>(InferFieldType(info, field));
+    }
+  }
+  if (base != nullptr) {
+    if (const auto parent = incomplete_constructors_.find(&base->constructor);
+        parent != incomplete_constructors_.end()) {
+      // 基类默认表达式可以引用派生类。两者的构造形状已知，继承类型随基类一起完成。
+      parent->second.derived.push_back(&info);
+      return;
+    }
+  }
+  FinishClassContracts(info, base);
+}
+
+void TypeChecker::FinishClassContracts(ClassInfo& info, const ClassInfo* base) {
+  for (std::size_t index = 0; index < info.constructor_bindings.size(); ++index) {
+    const auto& binding = info.constructor_bindings[index];
+    auto& type = info.constructor.parameters[index].type;
+    if (binding.base_parameter) {
+      type = base->constructor.parameters[*binding.base_parameter].type;
+    } else if (binding.field != nullptr) {
+      type = binding.field->type;
+    }
+  }
+  const auto& declaration = *info.declaration;
+  if (const auto* constructor = declaration.constructor.get()) {
+    if (info.constructor_kind == ConstructorKind::Explicit) {
+      InferDefaultParameters(*constructor, info.constructor, &info);
+    }
     auto body_signature = info.constructor_kind == ConstructorKind::Explicit
                               ? info.constructor
                               : ResolveSignature(*constructor);
     body_signature.return_type = ResolveType(constructor->return_type, VoidTypePolicy::Allowed);
     info.methods.insert_or_assign(kConstructorName, std::move(body_signature));
+  }
+  for (const auto& method : declaration.methods) {
+    CompleteParameterInference(info.methods.at(method.name));
+  }
+  CheckOverrides(info);
+  auto pending = std::move(incomplete_constructors_.at(&info.constructor));
+  incomplete_constructors_.erase(&info.constructor);
+  for (const auto* call : pending.calls) {
+    facts_.call_targets.at(call).signature = info.constructor;
+  }
+  if (pending.check_interfaces) {
+    CheckClassImplementation(declaration);
+  }
+  for (auto* derived : pending.derived) {
+    for (const auto& key : info.field_order) {
+      auto& field = derived->fields.at(key);
+      if (field.owner != derived->type.name) {
+        field.type = info.fields.at(key).type;
+      }
+    }
+    for (auto& [name, method] : derived->methods) {
+      if (method.member_owner != derived->type.name && !method.is_getter && !method.is_setter) {
+        method = info.methods.at(name);
+      }
+    }
+    FinishClassContracts(*derived, &info);
+  }
+}
+
+void TypeChecker::ResolveConstructorArgumentType(ClassInfo& owner, std::size_t index) {
+  const auto* field = owner.constructor_bindings[index].field;
+  if (field != nullptr && field->declaration->type.kind == TypeName::Kind::Inferred) {
+    owner.constructor.parameters[index].type =
+        InferFieldType(classes_.at(field->owner), *field->declaration);
   }
 }
 
@@ -499,29 +574,41 @@ TypeChecker::Type TypeChecker::CheckFieldInitializer(const ClassInfo& owner,
              : actual;
 }
 
-TypeChecker::Type TypeChecker::InferReactiveField(const ClassInfo& owner, const Field& field) {
-  auto& descriptor = classes_.at(owner.type.name).fields.at(owner.FieldKey(field.name));
-  if (checked_reactive_fields_.contains(&field)) {
+TypeChecker::Type TypeChecker::InferFieldType(const ClassInfo& owner, const Field& field) {
+  auto& info = classes_.at(owner.type.name);
+  auto& descriptor = field.storage == MemberStorage::Static
+                         ? info.static_fields.at(field.name)
+                         : info.fields.at(owner.FieldKey(field.name));
+  if (inferred_fields_.contains(&field)) {
     return descriptor.type;
   }
-  if (!resolving_reactive_fields_.insert(&field).second) {
+  if (!resolving_fields_.insert(&field).second) {
     AddDiagnostic(field.location, "cyclic field type inference requires an explicit result type");
     return InvalidType();
   }
   auto type = InvalidType();
   if (field.initializer) {
     type = CheckFieldInitializer(owner, field, nullptr);
-    if (type.kind == Type::Kind::Void) {
-      AddDiagnostic(field.location, "void is not a value type");
-      type = InvalidType();
+    if (field.reactivity == Reactivity::None) {
+      type = CheckInferredDeclarationType(*field.initializer, type);
+    } else {
+      type = CheckDeclarationValueType(*field.initializer, type);
     }
   } else {
-    AddDiagnostic(field.location, "inferred reactive fields require an initializer");
+    AddDiagnostic(field.location, "field requires a type annotation or an initializer");
   }
   descriptor.type = type;
-  resolving_reactive_fields_.erase(&field);
-  checked_reactive_fields_.insert(&field);
+  RecordInferredDeclarationType(field.location, type);
+  resolving_fields_.erase(&field);
+  inferred_fields_.insert(&field);
   return type;
+}
+
+TypeChecker::Type TypeChecker::FieldValueType(const ClassInfo::Field& field) {
+  const auto& declaration = *field.declaration;
+  return !IsValid(field.type) && declaration.type.kind == TypeName::Kind::Inferred
+             ? InferFieldType(classes_.at(field.owner), declaration)
+             : field.type;
 }
 
 TypeChecker::Type TypeChecker::CheckClassConstruction(
@@ -574,8 +661,7 @@ TypeChecker::Type TypeChecker::CheckMemberAccess(const Expression& expression,
   if (CheckReceiverNullability(expression, object) == CheckStatus::Failed) {
     return InvalidType();
   }
-  const auto result = CheckObjectMember(expression, object, expected);
-  return expression.null_safe && IsValid(result) ? NullableType(result) : result;
+  return CheckObjectMember(expression, object, expected);
 }
 
 TypeChecker::Type TypeChecker::CheckSuperMember(const Expression& expression,
@@ -610,7 +696,7 @@ TypeChecker::Type TypeChecker::CheckStaticMember(const Expression& expression,
     facts_.static_members.insert_or_assign(
         &expression,
         MemberReference{.owner = std::string(owner.type.name), .member = expression.text});
-    return field->second.type;
+    return FieldValueType(field->second);
   }
   if (const auto method = CheckStaticMethod(owner, expression, nullptr, expected)) {
     return *method;
@@ -668,15 +754,10 @@ TypeChecker::Type TypeChecker::CheckClassMember(const Expression& expression,
   }
   CheckAccess(field->visibility, field->owner, expression.location);
   const auto& declaration = *field->declaration;
-  auto type = field->type;
-  if (declaration.type.kind == TypeName::Kind::Inferred &&
-      declaration.reactivity != Reactivity::None) {
-    type = InferReactiveField(classes_.at(field->owner), declaration);
-  }
   if (declaration.reactivity == Reactivity::Computed) {
     refinements_.Erase(unstable_captures_);
   }
-  return type;
+  return FieldValueType(*field);
 }
 
 void TypeChecker::CheckAccess(Visibility visibility,
@@ -688,8 +769,8 @@ void TypeChecker::CheckAccess(Visibility visibility,
   }
 }
 
-TypeChecker::Type TypeChecker::CheckMemberReceiver(const Expression& member, const Type* expected) {
-  return ResolvePrivateReceiver(member, CheckOperandCapability(*member.object, expected));
+TypeChecker::Type TypeChecker::CheckMemberReceiver(const Expression& member) {
+  return ResolvePrivateReceiver(member, CheckAccessReceiver(*member.object, member));
 }
 
 TypeChecker::Type TypeChecker::ResolvePrivateReceiver(const Expression& member, Type receiver) {
@@ -730,9 +811,11 @@ void TypeChecker::CheckFieldInitializers(const Class& owner, const ClassInfo& in
   owner_ = &info;
   for (const auto& field : owner.fields) {
     if (field.initializer) {
-      const auto& expected = field.storage == MemberStorage::Static
-                                 ? info.static_fields.at(field.name).type
-                                 : info.FindField(field.name)->type;
+      if (field.type.kind == TypeName::Kind::Inferred) {
+        static_cast<void>(InferFieldType(info, field));
+        continue;
+      }
+      const auto& expected = info.FindField(field.name, field.storage)->type;
       const auto actual = CheckFieldInitializer(info, field, &expected);
       if (field.reactivity != Reactivity::Computed) {
         RecordConversion(*field.initializer, expected, actual);

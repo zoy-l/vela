@@ -648,8 +648,26 @@ std::unique_ptr<Expression> Parser::ParseExpression() {
   return ParseAssignment();
 }
 
+namespace {
+
+void WrapWriteTarget(std::unique_ptr<Expression>& expression,
+                     std::unique_ptr<Expression> write,
+                     std::unique_ptr<Expression> Expression::* operand) {
+  auto* target = &expression;
+  while ((*target)->kind == Expression::Kind::NullSafeChain) {
+    target = &(*target)->right;
+  }
+  (*write).*operand = std::move(*target);
+  *target = std::move(write);
+}
+
+}  // namespace
+
 std::unique_ptr<Expression> Parser::ParseAssignment() {
   std::unique_ptr<Expression> expression = ParseConditional();
+  if (!expression) {
+    return nullptr;
+  }
   const auto compound = CompoundOperator(Peek().kind);
   if (Check(TokenKind::Equal) || compound) {
     const auto operation = Advance().kind;
@@ -661,9 +679,8 @@ std::unique_ptr<Expression> Parser::ParseAssignment() {
     auto assignment = MakeExpression(
         compound ? Expression::Kind::CompoundAssignment : Expression::Kind::Binary, location);
     assignment->operation = compound ? *compound : operation;
-    assignment->left = std::move(expression);
     assignment->right = std::move(right);
-    return assignment;
+    WrapWriteTarget(expression, std::move(assignment), &Expression::left);
   }
   return expression;
 }
@@ -676,8 +693,11 @@ std::unique_ptr<Expression> Parser::ParseConditional() {
   AnnotatePrevious(TokenRole::ConditionalOperator);
   const auto location = Previous().location;
   auto when_true = ParseExpression();
-  if (!when_true ||
-      (Expect(TokenKind::Colon, "expected ':' in conditional expression") == nullptr)) {
+  if (!when_true) {
+    return nullptr;
+  }
+  if (!Match(TokenKind::Colon)) {
+    AddDiagnostic(location, "conditional '?' requires ':' after its true branch");
     return nullptr;
   }
   AnnotatePrevious(TokenRole::ConditionalOperator);
@@ -792,7 +812,7 @@ std::unique_ptr<Expression> Parser::ParseRelational() {
   while (Check(TokenKind::Is) || Check(TokenKind::As)) {
     const auto operation = Advance().kind;
     const auto location = Previous().location;
-    auto type = ParseType();
+    auto type = ParseType(TypeContext::ExpressionOperand);
     if (!type || !expression) {
       return nullptr;
     }
@@ -820,48 +840,110 @@ std::unique_ptr<Expression> Parser::ParseRelational() {
   return expression;
 }
 
+Parser::ExpressionStart Parser::ClassifyExpressionStart(TokenKind kind) {
+  switch (kind) {
+    case TokenKind::Bang:
+    case TokenKind::Minus:
+    case TokenKind::Tilde:
+    case TokenKind::PlusPlus:
+    case TokenKind::MinusMinus:
+      return ExpressionStart::Prefix;
+    case TokenKind::Await:
+      return ExpressionStart::Await;
+    case TokenKind::Async:
+      return ExpressionStart::Async;
+    case TokenKind::Match:
+      return ExpressionStart::Match;
+    case TokenKind::Null:
+      return ExpressionStart::Null;
+    case TokenKind::IntegerLiteral:
+      return ExpressionStart::Integer;
+    case TokenKind::DoubleLiteral:
+      return ExpressionStart::Double;
+    case TokenKind::StringLiteral:
+    case TokenKind::StringHead:
+      return ExpressionStart::String;
+    case TokenKind::LeftBracket:
+      return ExpressionStart::Array;
+    case TokenKind::LeftBrace:
+      return ExpressionStart::Map;
+    case TokenKind::True:
+    case TokenKind::False:
+      return ExpressionStart::Boolean;
+    case TokenKind::Identifier:
+    case TokenKind::Get:
+    case TokenKind::Set:
+    case TokenKind::Print:
+    case TokenKind::Super:
+      return ExpressionStart::Name;
+    case TokenKind::LeftParen:
+      return ExpressionStart::Parenthesis;
+    default:
+      return ExpressionStart::None;
+  }
+}
+
 std::unique_ptr<Expression> Parser::ParseUnary() {
-  if (Match(TokenKind::Await)) {
+  const auto start = ClassifyExpressionStart(Peek().kind);
+  if (start == ExpressionStart::Await) {
+    Advance();
     auto await = MakeExpression(Expression::Kind::Await, Previous().location);
     await->operand = ParseUnary();
     return await->operand ? std::move(await) : nullptr;
   }
-  if (Match(TokenKind::Bang) || Match(TokenKind::Minus) || Match(TokenKind::Tilde) ||
-      Match(TokenKind::PlusPlus) || Match(TokenKind::MinusMinus)) {
+  if (start == ExpressionStart::Prefix) {
+    Advance();
     AnnotatePrevious(TokenRole::PrefixOperator);
     auto unary = MakeExpression(Expression::Kind::Unary, Previous().location);
     unary->operation = Previous().kind;
-    unary->operand = ParseUnary();
-    if (unary->operation == TokenKind::Minus && unary->operand &&
+    auto operand = ParseUnary();
+    if (!operand) {
+      return nullptr;
+    }
+    if (unary->operation == TokenKind::PlusPlus || unary->operation == TokenKind::MinusMinus) {
+      WrapWriteTarget(operand, std::move(unary), &Expression::operand);
+      return operand;
+    }
+    unary->operand = std::move(operand);
+    if (unary->operation == TokenKind::Minus &&
         unary->operand->kind == Expression::Kind::IntegerLiteral &&
         !unary->operand->text.starts_with('-')) {
       unary->operand->text.insert(unary->operand->text.begin(), '-');
       unary->operand->location = unary->location;
       return std::move(unary->operand);
     }
-    return unary->operand ? std::move(unary) : nullptr;
+    return unary;
   }
-  return ParsePostfix();
+  return ParsePostfix(start);
 }
 
-std::unique_ptr<Expression> Parser::ParsePostfix() {
-  auto expression = ParsePrimary();
+std::unique_ptr<Expression> Parser::ParsePostfix(ExpressionStart start) {
+  auto expression = ParsePrimary(start);
   if (!expression) {
     return nullptr;
   }
+  auto* suffix = &expression;
   while (true) {
-    auto status = ParsePostfixTypeApplication(expression);
+    if (Check(TokenKind::QuestionDot)) {
+      const auto location = Peek().location;
+      auto chain = MakeExpression(Expression::Kind::NullSafeChain, location);
+      chain->left = std::move(*suffix);
+      chain->right = MakeExpression(Expression::Kind::GuardedReceiver, location);
+      *suffix = std::move(chain);
+      suffix = &(*suffix)->right;
+    }
+    auto status = ParsePostfixTypeApplication(*suffix);
     if (status == PostfixStatus::Unmatched) {
-      status = ParsePostfixCall(expression);
+      status = ParsePostfixCall(*suffix);
     }
     if (status == PostfixStatus::Unmatched) {
-      status = ParsePostfixMember(expression);
+      status = ParsePostfixMember(*suffix);
     }
     if (status == PostfixStatus::Unmatched) {
-      status = ParsePostfixIndex(expression);
+      status = ParsePostfixIndex(*suffix);
     }
     if (status == PostfixStatus::Unmatched) {
-      status = ParsePostfixIncrement(expression);
+      status = ParsePostfixIncrement(*suffix);
     }
     switch (status) {
       case PostfixStatus::Unmatched:
@@ -927,7 +1009,6 @@ Parser::PostfixStatus Parser::ParsePostfixMember(std::unique_ptr<Expression>& ex
   auto access = MakeExpression(Expression::Kind::Member, member->location);
   access->object = std::move(expression);
   access->text = member->lexeme;
-  access->null_safe = null_safe;
   expression = std::move(access);
   return PostfixStatus::Parsed;
 }
@@ -943,11 +1024,11 @@ Parser::PostfixStatus Parser::ParseBracketIndex(std::unique_ptr<Expression>& exp
                                                 IndexAccess access) {
   auto index = MakeExpression(Expression::Kind::Index, Previous().location);
   index->object = std::move(expression);
-  index->null_safe = access == IndexAccess::NullSafe;
   index->index = ParseExpression();
   if (!index->index ||
-      Expect(TokenKind::RightBracket, index->null_safe ? "expected ']' after '?.['"
-                                                       : "expected ']' after index") == nullptr) {
+      Expect(TokenKind::RightBracket, access == IndexAccess::NullSafe
+                                          ? "expected ']' after '?.['"
+                                          : "expected ']' after index") == nullptr) {
     expression.reset();
     return PostfixStatus::Failed;
   }
@@ -1044,66 +1125,73 @@ bool Parser::IsLambdaReturnType(std::size_t begin) const {
   return false;
 }
 
-std::unique_ptr<Expression> Parser::ParsePrimary() {
-  if (Match(TokenKind::Async)) {
-    auto expression = ParsePrimary();
-    if (!expression || expression->kind != Expression::Kind::Lambda || !expression->function) {
-      AddDiagnostic(Peek().location, "expected async lambda expression");
+std::unique_ptr<Expression> Parser::ParsePrimary(ExpressionStart start) {
+  switch (start) {
+    case ExpressionStart::None:
+    case ExpressionStart::Prefix:
+    case ExpressionStart::Await:
+      AddDiagnostic(Peek().location, "expected expression");
       return nullptr;
+    case ExpressionStart::Async: {
+      Advance();
+      auto expression = ParsePrimary(ClassifyExpressionStart(Peek().kind));
+      if (!expression || expression->kind != Expression::Kind::Lambda || !expression->function) {
+        AddDiagnostic(Peek().location, "expected async lambda expression");
+        return nullptr;
+      }
+      expression->function->is_async = true;
+      return expression;
     }
-    expression->function->is_async = true;
-    return expression;
-  }
-  if (Match(TokenKind::Match)) {
-    return ParseMatch();
-  }
-  if (Match(TokenKind::Null)) {
-    return MakeExpression(Expression::Kind::NullLiteral, Previous().location);
-  }
-  if (Match(TokenKind::IntegerLiteral)) {
-    auto expression = MakeExpression(Expression::Kind::IntegerLiteral, Previous().location);
-    expression->text = Previous().lexeme;
-    return expression;
-  }
-  if (Match(TokenKind::DoubleLiteral)) {
-    return ParseDoubleLiteral();
-  }
-  if (Check(TokenKind::StringLiteral) || Check(TokenKind::StringHead)) {
-    return ParseString();
-  }
-  if (Match(TokenKind::LeftBracket)) {
-    return ParseArrayLiteral();
-  }
-  if (Match(TokenKind::LeftBrace)) {
-    return ParseMapLiteral();
-  }
-  if (Match(TokenKind::True) || Match(TokenKind::False)) {
-    auto expression = MakeExpression(Expression::Kind::BooleanLiteral, Previous().location);
-    expression->boolean_value = Previous().kind == TokenKind::True;
-    return expression;
-  }
-  if (Match(TokenKind::Identifier) || Match(TokenKind::Get) || Match(TokenKind::Set) ||
-      Match(TokenKind::Print) || Match(TokenKind::Super)) {
-    if (Check(TokenKind::Arrow) && Previous().kind == TokenKind::Identifier) {
-      return ParseLambda(LambdaParameters::Single);
+    case ExpressionStart::Match:
+      Advance();
+      return ParseMatch();
+    case ExpressionStart::Null:
+      return MakeExpression(Expression::Kind::NullLiteral, Advance().location);
+    case ExpressionStart::Integer: {
+      const auto& token = Advance();
+      auto expression = MakeExpression(Expression::Kind::IntegerLiteral, token.location);
+      expression->text = token.lexeme;
+      return expression;
     }
-    auto expression = MakeExpression(Expression::Kind::Name, Previous().location);
-    expression->text = Previous().lexeme;
-    return expression;
-  }
-  if (Match(TokenKind::LeftParen)) {
-    if (IsLambda()) {
-      return ParseLambda(LambdaParameters::Parenthesized);
+    case ExpressionStart::Double:
+      Advance();
+      return ParseDoubleLiteral();
+    case ExpressionStart::String:
+      return ParseString();
+    case ExpressionStart::Array:
+      Advance();
+      return ParseArrayLiteral();
+    case ExpressionStart::Map:
+      Advance();
+      return ParseMapLiteral();
+    case ExpressionStart::Boolean: {
+      const auto& token = Advance();
+      auto expression = MakeExpression(Expression::Kind::BooleanLiteral, token.location);
+      expression->boolean_value = token.kind == TokenKind::True;
+      return expression;
     }
-    std::unique_ptr<Expression> expression = ParseExpression();
-    if (Expect(TokenKind::RightParen, "expected ')' after expression") == nullptr) {
-      return nullptr;
+    case ExpressionStart::Name: {
+      const auto& token = Advance();
+      if (Check(TokenKind::Arrow) && token.kind == TokenKind::Identifier) {
+        return ParseLambda(LambdaParameters::Single);
+      }
+      auto expression = MakeExpression(Expression::Kind::Name, token.location);
+      expression->text = token.lexeme;
+      return expression;
     }
-    return expression;
+    case ExpressionStart::Parenthesis: {
+      Advance();
+      if (IsLambda()) {
+        return ParseLambda(LambdaParameters::Parenthesized);
+      }
+      auto expression = ParseExpression();
+      if (Expect(TokenKind::RightParen, "expected ')' after expression") == nullptr) {
+        return nullptr;
+      }
+      return expression;
+    }
   }
-
-  AddDiagnostic(Peek().location, "expected expression");
-  return nullptr;
+  std::unreachable();
 }
 
 std::unique_ptr<Expression> Parser::ParseMatch() {

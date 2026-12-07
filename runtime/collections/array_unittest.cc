@@ -1,4 +1,5 @@
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -166,6 +167,37 @@ TEST_F(ArrayIncludesTest, RejectsNonArrayReceiversAtTheBuiltinBoundary) {
   EXPECT_EQ(result.error(), ExecutionStatus::TypeError);
 }
 
+TEST_F(ArrayIncludesTest, TaggedDoubleSearchChecksKindsBlocksTailsAndSignedZero) {
+  const auto* tagged =
+      isolate.CreateArrayLayout({.element = {.category = TypeConstraint::Category::Dynamic}});
+  constexpr std::uint32_t kCount = 19;
+  constexpr double kNeedle = -42.5;
+  const auto receiver = Value::Object(heap.AllocateArray(*tagged, kCount));
+  ASSERT_NE(receiver.AsObject(), nullptr);
+  const RootRange root(heap, &receiver, 1);
+  auto& array = *receiver.AsObject();
+  ASSERT_TRUE(
+      heap.FillArray(array, Value::Integer(std::bit_cast<std::int64_t>(kNeedle)), 0, kCount));
+  const auto expect = [&](double target, std::int64_t start, bool expected) {
+    const std::array arguments{receiver, Value::Double(target), Value::Integer(start)};
+    const auto result = ExecuteArrayBuiltin(Builtin::ArrayIncludes, arguments, heap);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->AsBoolean(), expected);
+  };
+  ASSERT_NO_FATAL_FAILURE(expect(kNeedle, 0, false));
+  for (const auto position : {0U, 7U, 8U, 16U, kCount - 1}) {
+    ASSERT_TRUE(heap.SetElement(array, position, Value::Double(kNeedle)));
+    ASSERT_NO_FATAL_FAILURE(expect(kNeedle, 0, true));
+    ASSERT_NO_FATAL_FAILURE(expect(kNeedle, position + 1, false));
+    ASSERT_TRUE(heap.SetElement(array, position, Value::Null()));
+  }
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_TRUE(heap.SetElement(array, kCount - 2, Value::Double(-0.0)));
+  ASSERT_TRUE(heap.SetElement(array, kCount - 1, Value::Double(nan)));
+  ASSERT_NO_FATAL_FAILURE(expect(0.0, -2, true));
+  ASSERT_NO_FATAL_FAILURE(expect(nan, -1, true));
+}
+
 TEST_F(ArrayIncludesTest, DoesNotAllocateMutateOrInvalidateIntegerRanges) {
   const auto array = Value::Object(heap.AllocateArray(*layout, 4));
   ASSERT_NE(array.AsObject(), nullptr);
@@ -258,10 +290,10 @@ TEST_F(IntegerArrayRangeTest, MutationsAndFailedWritesOnlyWeakenTheRange) {
   ASSERT_TRUE(heap.FillArray(array, Value::Integer(-1), 0, 0));
   EXPECT_EQ(range, internal::IntegerArrayRange::Nonnegative31);
   ASSERT_TRUE(heap.SetElement(array, 0, Value::Integer(-1)));
-  EXPECT_EQ(range, internal::IntegerArrayRange::Unknown);
+  EXPECT_EQ(range, internal::IntegerArrayRange::Signed32);
   ASSERT_TRUE(heap.ClearArray(array));
   ASSERT_TRUE(heap.PushArray(array, Value::Integer(1)));
-  EXPECT_EQ(range, internal::IntegerArrayRange::Unknown);
+  EXPECT_EQ(range, internal::IntegerArrayRange::Signed32);
   Value filled = Value::Object(heap.AllocateArray(*layout, 2));
   ASSERT_NE(filled.AsObject(), nullptr);
   const RootRange filled_root(heap, &filled, 1);
@@ -281,8 +313,11 @@ TEST_F(IntegerArrayRangeTest, MutationsAndFailedWritesOnlyWeakenTheRange) {
 
 TEST_F(IntegerArrayRangeTest, SignedEndpointsInvalidateExactlyOutsideTheCertifiedDomain) {
   constexpr auto kMaximum = std::numeric_limits<std::int32_t>::max();
-  constexpr std::array<std::int64_t, 6> kValues{
+  constexpr auto kMinimum = std::numeric_limits<std::int32_t>::min();
+  constexpr std::array<std::int64_t, 8> kValues{
       std::numeric_limits<std::int64_t>::min(),
+      static_cast<std::int64_t>(kMinimum) - 1,
+      kMinimum,
       -1,
       0,
       kMaximum,
@@ -296,9 +331,12 @@ TEST_F(IntegerArrayRangeTest, SignedEndpointsInvalidateExactlyOutsideTheCertifie
     const RootRange root(heap, &value, 1);
     auto& array = *value.AsObject();
     ASSERT_TRUE(heap.SetElement(array, 0, Value::Integer(integer)));
-    EXPECT_EQ(internal::ArrayBuffer(array).integer_range,
-              integer < 0 || integer > kMaximum ? internal::IntegerArrayRange::Unknown
-                                                : internal::IntegerArrayRange::Nonnegative31);
+    auto expected = internal::IntegerArrayRange::Unknown;
+    if (integer >= kMinimum && integer <= kMaximum) {
+      expected = integer < 0 ? internal::IntegerArrayRange::Signed32
+                             : internal::IntegerArrayRange::Nonnegative31;
+    }
+    EXPECT_EQ(internal::ArrayBuffer(array).integer_range, expected);
   }
 }
 
@@ -338,6 +376,14 @@ TEST_F(IntegerArrayRangeTest, SlicesAndSplicesPropagateOnlyExistingProofs) {
   ASSERT_TRUE(heap.ReplaceArrayRange(target, 0, 0, source));
   EXPECT_EQ(internal::ArrayBuffer(target).integer_range,
             internal::IntegerArrayRange::Nonnegative31);
+  ASSERT_TRUE(heap.SetElement(source, 0, Value::Integer(-1)));
+  ASSERT_TRUE(heap.ReplaceArrayRange(target, 1, 0, source));
+  EXPECT_EQ(internal::ArrayBuffer(target).integer_range, internal::IntegerArrayRange::Signed32);
+  const auto signed_slice = heap.SliceArray(target, 1, 2);
+  ASSERT_TRUE(signed_slice);
+  EXPECT_EQ(internal::ArrayBuffer(**signed_slice).integer_range,
+            internal::IntegerArrayRange::Signed32);
+  EXPECT_EQ(heap.GetElement(**signed_slice, 0)->AsInteger(), -1);
   const auto elements = Heap::IntegerElements(source);
   ASSERT_TRUE(elements);
   elements->front() = std::numeric_limits<std::int64_t>::max();
@@ -588,6 +634,32 @@ TEST(DynamicArrayTest, ReserveAccountsStorageAndPreservesContentsAndMutationVers
                 .error(),
             ArrayAccessError::OutOfMemory);
   EXPECT_EQ(Heap::ArrayLength(array), kCount);
+}
+
+TEST(DynamicArrayTest, ReservedArraysPublishOnlyInitializedElementsAndRetainReferencesOnGrowth) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::String}});
+  constexpr std::uint32_t kCapacity = 64;
+  std::array<Value, 2> roots;
+  const RootRange root_range(heap, roots.data(), roots.size());
+  roots[0] = Value::Object(heap.AllocateReservedArray(*layout, kCapacity));
+  ASSERT_FALSE(roots[0].IsNull());
+  auto& array = *roots[0].AsObject();
+  EXPECT_EQ(Heap::ArrayLength(array), 0U);
+  EXPECT_EQ(Heap::ArrayCapacity(array), kCapacity);
+  EXPECT_EQ(Heap::ArrayMutation(array), 0U);
+  heap.Collect();
+  roots[1] = Value::String(heap.AllocateString("alive"));
+  ASSERT_FALSE(roots[1].IsNull());
+  for (std::uint32_t index = 0; index <= kCapacity; ++index) {
+    ASSERT_TRUE(heap.PushArray(array, roots[1]));
+  }
+  const auto* saved = roots[1].AsString();
+  roots[1] = Value::Null();
+  heap.Collect();
+  EXPECT_EQ(heap.GetElement(array, kCapacity)->AsString(), saved);
+  EXPECT_EQ(Heap::ArrayMutation(array), kCapacity + 1);
 }
 
 TEST(DynamicArrayTest, ShiftsTaggedValuesAndRejectsInvalidMutationsAtomically) {

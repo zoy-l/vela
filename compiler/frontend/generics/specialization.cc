@@ -591,7 +591,7 @@ void Specializer::CollectFunctionTemplates() {
     auto& origin = program_.origins.at(function.name);
     DescribeParameters(origin, function.type_parameters);
     if (!function.type_parameters.empty()) {
-      origin.generic_signature = DescribeFunctionContract(function);
+      origin.generic_signature = DescribeFunctionContract(function, function.name, std::nullopt);
     }
     if (IsBuiltinName(function.name)) {
       Error(function.location, "function name is reserved for a builtin");

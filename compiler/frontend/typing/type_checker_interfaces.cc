@@ -3,6 +3,7 @@
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_checker.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -15,6 +16,23 @@
 #include "compiler/frontend/syntax/names.h"
 
 namespace vela::frontend {
+namespace {
+
+bool MatchesGenericType(const TypeName& implementation,
+                        const TypeSubstitutions& substitutions,
+                        const TypeName& signature) {
+  const auto found = implementation.kind == TypeName::Kind::Parameter
+                         ? substitutions.find(implementation.parameter)
+                         : substitutions.end();
+  const auto& actual = found != substitutions.end() ? found->second : implementation;
+  return actual.kind != TypeName::Kind::Inferred && IsSameTypeConstructor(actual, signature) &&
+         std::ranges::equal(actual.arguments, signature.arguments,
+                            [&](const TypeName& left, const TypeName& right) {
+                              return MatchesGenericType(left, substitutions, right);
+                            });
+}
+
+}  // namespace
 
 bool TypeChecker::MatchesImplementationSignature(const FunctionInfo& implementation,
                                                  const FunctionInfo& signature) {
@@ -42,7 +60,10 @@ bool TypeChecker::IsMatchingGenericSignature(const Function& implementation,
                                              const Function& signature) {
   const auto& parameters = implementation.type_parameters;
   const auto& expected = signature.type_parameters;
-  if (parameters.size() != expected.size()) {
+  if (parameters.size() != expected.size() || implementation.visibility != Visibility::Public ||
+      implementation.storage != MemberStorage::Instance ||
+      implementation.is_getter != signature.is_getter ||
+      implementation.is_setter != signature.is_setter) {
     return false;
   }
   TypeSubstitutions substitutions;
@@ -63,22 +84,24 @@ bool TypeChecker::IsMatchingGenericSignature(const Function& implementation,
       return false;
     }
   }
-  FunctionInfo actual;
-  actual.visibility = implementation.visibility;
-  actual.storage = implementation.storage;
-  actual.return_type = ResolveType(SubstituteTypeName(implementation.return_type, substitutions),
-                                   VoidTypePolicy::Allowed);
-  for (const auto& parameter : implementation.parameters) {
-    actual.AddParameter(
-        parameter.name,
-        ResolveType(SubstituteTypeName(parameter.type, substitutions), VoidTypePolicy::Forbidden));
-    const auto default_kind = implementation.DefaultFor(parameter);
-    actual.parameters.back().has_default = default_kind == Function::ParameterDefault::Expression;
-    if (default_kind != Function::ParameterDefault::Required) {
-      actual.optional_parameters.insert(parameter.name);
+  // 缓存签名已经展开别名；参数按声明身份重命名，返回值使用同一结构匹配契约。
+  const auto& actual = FunctionInferenceSignature(implementation);
+  const auto& target = FunctionInferenceSignature(signature);
+  if (!MatchesGenericType(actual.return_type, substitutions, target.return_type) ||
+      actual.parameters.size() != target.parameters.size()) {
+    return false;
+  }
+  for (std::size_t index = 0; index < target.parameters.size(); ++index) {
+    const auto& parameter = actual.parameters[index];
+    const auto& expected_parameter = target.parameters[index];
+    if (!MatchesGenericType(parameter.type, substitutions, expected_parameter.type) ||
+        parameter.has_default != expected_parameter.has_default ||
+        actual.optional_parameters.contains(parameter.name) !=
+            target.optional_parameters.contains(expected_parameter.name)) {
+      return false;
     }
   }
-  return MatchesImplementationSignature(actual, ResolveSignature(signature));
+  return true;
 }
 
 void TypeChecker::ResolveInterfaces(const Program& program) {
@@ -102,6 +125,11 @@ void TypeChecker::CheckClassImplementation(const Class& source) {
     return;
   }
   auto& owner = found->second;
+  if (const auto pending = incomplete_constructors_.find(&owner.constructor);
+      pending != incomplete_constructors_.end()) {
+    pending->second.check_interfaces = true;
+    return;
+  }
   RegisterClassDispatch(owner);
   absl::flat_hash_map<std::string, std::string> applications;
   for (const auto& name : owner.interfaces) {
@@ -121,6 +149,7 @@ void TypeChecker::CheckInterfaceImplementation(ClassInfo& owner, const std::stri
   const auto& applications = method_applications_.at(name);
   bool valid = true;
   for (const auto& [method_name, signature] : interface.methods) {
+    CompleteParameterInference(signature);
     if (applications.contains(method_name)) {
       continue;
     }
@@ -221,15 +250,9 @@ void TypeChecker::MergeBaseClass(std::string_view name) {
     }
     MergeInheritedMembers(info, base->second);
   }
-  for (const auto& field : info.declaration->fields) {
-    if (field.reactivity != Reactivity::None && field.type.kind == TypeName::Kind::Inferred) {
-      static_cast<void>(InferReactiveField(info, field));
-    }
-  }
-  ResolveClassConstructor(*info.declaration, info);
-  CheckOverrides(info);
   visiting_classes_.erase(name);
   merged_classes_.insert(std::string(name));
+  ResolveClassConstructor(*info.declaration, info);
 }
 
 void TypeChecker::MergeInheritedMembers(ClassInfo& info, const ClassInfo& base) {

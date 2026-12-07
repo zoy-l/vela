@@ -19,6 +19,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
@@ -841,8 +842,7 @@ void FunctionEmitter::EmitIndex(const ir::Instruction& instruction) {
     EmitIndexRead(instruction, address, element_type, storage);
   } else {
     auto value = LoadStoredValue(instruction.rhs);
-    WriteElement(address, element_type, storage, value);
-    InvalidateArrayIntegerRange(array, array_reg, element);
+    WriteElement(array, array_reg, address, element_type, storage, value);
     EmitWriteBarrier(array, value);
   }
 }
@@ -915,22 +915,40 @@ void FunctionEmitter::EmitRecordField(const ir::Instruction& instruction) {
   }
 }
 
-void FunctionEmitter::InvalidateArrayIntegerRange(llvm::Value* array,
-                                                  ir::RegisterId reg,
-                                                  const layout::Type& element) {
-  if (element.kind != layout::Type::Kind::Int || element.nullable ||
-      (reg < array_access_.element_bits.size() &&
-       array_access_.element_bits[reg] <= runtime::internal::kNonnegative31Mask)) {
+void FunctionEmitter::UpdateArrayIntegerRange(llvm::Value* array,
+                                              ir::RegisterId reg,
+                                              llvm::Value* value) {
+  if (reg < array_access_.element_bits.size() &&
+      array_access_.element_bits[reg] <= runtime::internal::kNonnegative31Mask) {
     return;
   }
-  StoreMemory(llvm::ConstantInt::get(
-                  builder_.getIntNTy(runtime::NativeMemoryLayout::kArrayIntegerRangeBits),
-                  static_cast<std::uint64_t>(runtime::internal::IntegerArrayRange::Unknown)),
-              ByteAddress(array, runtime::NativeMemoryLayout::kArrayIntegerRange),
+  auto& context = module_.getContext();
+  auto* invalidate = llvm::BasicBlock::Create(context, "array.range.invalidate", body_);
+  auto* ready = llvm::BasicBlock::Create(context, "array.range.ready", body_);
+  // 与 Heap 的写入契约一致。只由实际越界的值撤销证明，绝不把 Unknown 写回已知状态。
+  auto* wide =
+      builder_.CreateICmpUGT(value, builder_.getInt64(runtime::internal::kNonnegative31Mask));
+  builder_.CreateCondBr(wide, invalidate, ready,
+                        llvm::MDBuilder(context).createUnlikelyBranchWeights());
+  builder_.SetInsertPoint(invalidate);
+  auto* previous = LoadArrayIntegerRange(builder_, array);
+  auto* signed_range =
+      IntegerArrayRangeConstant(previous, runtime::internal::IntegerArrayRange::Signed32);
+  auto* narrowed = builder_.CreateSExt(builder_.CreateTrunc(value, builder_.getInt32Ty()),
+                                       builder_.getInt64Ty());
+  auto* range = builder_.CreateSelect(
+      builder_.CreateICmpEQ(narrowed, value),
+      builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, previous, signed_range),
+      IntegerArrayRangeConstant(previous, runtime::internal::IntegerArrayRange::Unknown));
+  StoreMemory(range, ByteAddress(array, runtime::NativeMemoryLayout::kArrayIntegerRange),
               MemoryRegion::ArrayIntegerRange);
+  builder_.CreateBr(ready);
+  builder_.SetInsertPoint(ready);
 }
 
-void FunctionEmitter::WriteElement(llvm::Value* address,
+void FunctionEmitter::WriteElement(llvm::Value* array,
+                                   ir::RegisterId array_reg,
+                                   llvm::Value* address,
                                    const SourceType& element_type,
                                    llvm::Type* storage,
                                    StoredValue& stored) {
@@ -947,6 +965,9 @@ void FunctionEmitter::WriteElement(llvm::Value* address,
     value = builder_.CreateZExt(value, storage);
   }
   StoreMemory(value, address, MemoryRegion::Elements);
+  if (element_type.kind == Kind::Int && !element_type.nullable) {
+    UpdateArrayIntegerRange(array, array_reg, value);
+  }
 }
 
 void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Builtin builtin) {
@@ -1051,8 +1072,7 @@ void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Built
   auto* address = builder_.CreateGEP(
       storage, data, builder_.CreateZExt(length, builder_.getInt64Ty()), "array.element");
   auto value = LoadStoredValue(reg);
-  WriteElement(address, element_type, storage, value);
-  InvalidateArrayIntegerRange(array, instruction.lhs, element);
+  WriteElement(array, instruction.lhs, address, element_type, storage, value);
   auto* next_length = builder_.CreateNUWAdd(length, builder_.getInt32(1));
   StoreMemory(next_length, length_address, MemoryRegion::HeapHeader);
   auto* mutation_address = ByteAddress(array, NativeMemoryLayout::kArrayMutation);

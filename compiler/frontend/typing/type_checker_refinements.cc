@@ -11,6 +11,13 @@
 #include <absl/container/flat_hash_set.h>
 
 namespace vela::frontend {
+namespace {
+
+bool IsSameRefinement(const TypeDescriptor& left, const TypeDescriptor& right) {
+  return left.known_non_null == right.known_non_null && IsSameType(left, right);
+}
+
+}  // namespace
 
 TypeChecker::Refinements::Refinements(Refinements&& other) noexcept
     : facts_(std::exchange(other.facts_, {})),
@@ -103,21 +110,22 @@ void TypeChecker::Refinements::Invalidate(std::uint32_t binding) {
   }
 }
 
-void TypeChecker::Refinements::Save(std::uint32_t binding, const Type* previous) {
+void TypeChecker::Refinements::Save(std::uint32_t binding, const Type* previous, Effect effect) {
   if (branch_depth_ != 0) {
     undo_.push_back({
         .binding = binding,
         .previous = previous == nullptr ? std::nullopt : std::optional(*previous),
+        .effect = effect,
     });
   }
 }
 
 void TypeChecker::Refinements::Set(std::uint32_t binding, const Type& type) {
   const auto* previous = Find(binding);
-  if (previous != nullptr && IsSameType(*previous, type)) {
+  if (previous != nullptr && IsSameRefinement(*previous, type)) {
     return;
   }
-  Save(binding, previous);
+  Save(binding, previous, Effect::Refine);
   facts_.insert_or_assign(binding, type);
 }
 
@@ -126,14 +134,14 @@ void TypeChecker::Refinements::Erase(std::uint32_t binding) {
   if (found == facts_.end()) {
     return;
   }
-  Save(binding, &found->second);
+  Save(binding, &found->second, Effect::Invalidate);
   facts_.erase(found);
 }
 
 void TypeChecker::Refinements::Clear() {
   if (branch_depth_ != 0) {
     for (const auto& [binding, type] : facts_) {
-      Save(binding, &type);
+      Save(binding, &type, Effect::Invalidate);
     }
   }
   facts_.clear();
@@ -197,7 +205,11 @@ void TypeChecker::Refinements::Discard(Checkpoint checkpoint) {
 TypeChecker::RefinementDelta TypeChecker::Refinements::Capture(Checkpoint checkpoint) {
   RefinementDelta changes;
   for (std::size_t index = checkpoint.offset; index < undo_.size(); ++index) {
-    const auto binding = undo_.at(index).binding;
+    const auto& change = undo_.at(index);
+    const auto binding = change.binding;
+    if (change.effect == Effect::Invalidate) {
+      changes.invalidated.insert(binding);
+    }
     if (!changes.types.contains(binding)) {
       const auto* type = Find(binding);
       changes.types.emplace(binding, type == nullptr ? std::nullopt : std::optional(*type));
@@ -213,10 +225,12 @@ TypeChecker::RefinementDelta TypeChecker::Refinements::Capture(Checkpoint checkp
 
 void TypeChecker::Refinements::Apply(const RefinementDelta& changes) {
   for (const auto& [binding, type] : changes.types) {
+    // 即使内层分支建立了新事实，外层分支仍需知道原值已经失效。
+    if (!type || changes.invalidated.contains(binding)) {
+      Erase(binding);
+    }
     if (type) {
       Set(binding, *type);
-    } else {
-      Erase(binding);
     }
   }
   for (const auto& [binding, facts] : changes.conditions) {
@@ -237,30 +251,49 @@ void TypeChecker::Refinements::MergeAlternatives(RefinementDelta& first,
   Apply(first);
 }
 
+std::optional<TypeChecker::Type> TypeChecker::Refinements::CommonType(
+    std::uint32_t binding,
+    const RefinementDelta& first,
+    const RefinementDelta& second) const {
+  const auto* baseline = Find(binding);
+  const auto after = [&](const RefinementDelta& branch) -> const Type* {
+    const auto found = branch.types.find(binding);
+    if (found == branch.types.end()) {
+      return baseline;
+    }
+    return found->second ? &*found->second : nullptr;
+  };
+  const auto* left = after(first);
+  const auto* right = after(second);
+  if (left == nullptr || right == nullptr) {
+    return std::nullopt;
+  }
+  if (IsSameRefinement(*left, *right)) {
+    return *left;
+  }
+  if (baseline == nullptr) {
+    return std::nullopt;
+  }
+  // 两侧继续收窄同一个值时，共同的入口事实仍成立，包括不能表示为交集的接口类型。
+  // 改写过绑定的路径只有在重新证明该事实时才能参与保留。
+  const auto preserves = [&](const RefinementDelta& branch, const Type& result) {
+    return !branch.invalidated.contains(binding) || IsSameRefinement(result, *baseline);
+  };
+  return preserves(first, *left) && preserves(second, *right) ? std::optional(*baseline)
+                                                              : std::nullopt;
+}
+
 void TypeChecker::Refinements::Intersect(RefinementDelta& target,
                                          const RefinementDelta& other) const {
-  // 两个增量以当前事实表为共同基线；没有修改的绑定直接读取基线。
   for (auto& [binding, type] : target.types) {
-    const auto found = other.types.find(binding);
-    const TypeDescriptor* right = nullptr;
-    if (found == other.types.end()) {
-      right = Find(binding);
-    } else if (found->second) {
-      right = &*found->second;
-    }
-    if (!type || right == nullptr || !IsSameType(*type, *right)) {
-      type.reset();
-    }
+    type = CommonType(binding, target, other);
   }
   for (const auto& [binding, type] : other.types) {
-    if (target.types.contains(binding)) {
-      continue;
-    }
-    const auto* left = Find(binding);
-    if (!type || left == nullptr || !IsSameType(*left, *type)) {
-      target.types.emplace(binding, std::nullopt);
+    if (!target.types.contains(binding)) {
+      target.types.emplace(binding, CommonType(binding, target, other));
     }
   }
+  target.invalidated.insert(other.invalidated.begin(), other.invalidated.end());
   for (auto& [binding, facts] : target.conditions) {
     const auto found = other.conditions.find(binding);
     const auto right = found == other.conditions.end() ? FindCondition(binding) : found->second;

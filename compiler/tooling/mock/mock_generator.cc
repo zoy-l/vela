@@ -1,5 +1,6 @@
 #include "compiler/tooling/mock/mock_generator.h"
 #include "compiler/frontend/builtins/standard_environment.h"
+#include "compiler/frontend/typing/semantic_model.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -85,7 +86,9 @@ std::string RelativeModule(std::string_view module, const std::filesystem::path&
 
 class MockGenerator final {
  public:
-  MockGenerator(const frontend::Program& program, const std::filesystem::path& output);
+  MockGenerator(const frontend::Program& program,
+                const frontend::SemanticModel& model,
+                const std::filesystem::path& output);
   std::expected<std::string, frontend::Diagnostics> Generate(std::span<const std::string> names);
 
  private:
@@ -123,6 +126,7 @@ class MockGenerator final {
   [[nodiscard]] std::string Fingerprint(std::span<const frontend::Interface* const> selected) const;
 
   const frontend::Program* program_;
+  const frontend::SemanticModel* model_;
   std::filesystem::path directory_;
   std::filesystem::path api_directory_;
   absl::flat_hash_set<std::string> identifiers_;
@@ -138,8 +142,11 @@ class MockGenerator final {
   frontend::Diagnostics diagnostics_;
 };
 
-MockGenerator::MockGenerator(const frontend::Program& program, const std::filesystem::path& output)
+MockGenerator::MockGenerator(const frontend::Program& program,
+                             const frontend::SemanticModel& model,
+                             const std::filesystem::path& output)
     : program_(&program),
+      model_(&model),
       directory_(output.parent_path()),
       api_directory_(Utf8Path(program.sources.front().path).parent_path()) {
   for (const auto& [name, origin] : program.origins) {
@@ -398,7 +405,9 @@ void MockGenerator::Parameters(const frontend::Function& method, AdapterKind kin
       body_ << ", ";
     }
     body_ << parameter.name << ": "
-          << (kind == AdapterKind::Pattern ? "dynamic" : NameType(parameter.type).ToString());
+          << (kind == AdapterKind::Pattern
+                  ? "dynamic"
+                  : NameType(model_->DeclarationType(parameter.type)).ToString());
     if (parameter.initializer && kind == AdapterKind::Implementation) {
       DefaultValue(parameter);
     }
@@ -707,9 +716,10 @@ std::expected<std::string, frontend::Diagnostics> MockGenerator::Generate(
 
 std::expected<std::string, frontend::Diagnostics> GenerateMocks(
     const frontend::Program& program,
+    const frontend::SemanticModel& model,
     std::span<const std::string> interfaces,
     const std::filesystem::path& output) {
-  return MockGenerator(program, output).Generate(interfaces);
+  return MockGenerator(program, model, output).Generate(interfaces);
 }
 
 }  // namespace vela::tooling

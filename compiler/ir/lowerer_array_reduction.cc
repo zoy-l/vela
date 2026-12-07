@@ -8,6 +8,8 @@
 
 #include "base/array_algorithm.h"
 #include "base/builtin.h"
+#include "base/execution_limits.h"
+#include "base/source_location.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
@@ -40,13 +42,11 @@ std::optional<Opcode> DoubleReductionOperation(const frontend::Expression& expre
     }
   }
   const auto& function = *expression.function;
-  const auto& body = *function.body;
-  if (function.parameters.size() != 2 || body.kind != frontend::Statement::Kind::Block ||
-      body.statements.size() != 1 ||
-      body.statements.front()->kind != frontend::Statement::Kind::Return) {
+  const auto* statement = function.SingleStatement();
+  if (statement == nullptr || statement->kind != frontend::Statement::Kind::Return) {
     return std::nullopt;
   }
-  const auto& value = *body.statements.front()->expression;
+  const auto& value = *statement->expression;
   if (value.kind != Expression::Kind::Binary || value.left->kind != Expression::Kind::Name ||
       value.right->kind != Expression::Kind::Name ||
       value.left->text != function.parameters[0].name ||
@@ -67,13 +67,78 @@ std::optional<Opcode> DoubleReductionOperation(const frontend::Expression& expre
 
 }  // namespace
 
+std::optional<Lowerer::LoweredValue> Lowerer::LowerCapturedIntegerSum(
+    const ArrayAlgorithmRegisters& inputs,
+    const frontend::Expression& callback,
+    const frontend::TypeDescriptor& receiver,
+    const frontend::TypeDescriptor& result,
+    SourceLocation location) {
+  using frontend::Expression;
+  using frontend::Statement;
+  using Kind = frontend::TypeDescriptor::Kind;
+  if (callback.kind != Expression::Kind::Lambda || inputs.callback_arity != 1) {
+    return std::nullopt;
+  }
+  const auto& function = *callback.function;
+  const auto* statement = function.SingleStatement();
+  const auto& captures = model_.closures.at(model_.lambda_indices.at(&callback)).captures;
+  if (captures.size() != 1 || statement == nullptr ||
+      statement->kind != Statement::Kind::Expression) {
+    return std::nullopt;
+  }
+  const auto& capture = captures.front();
+  const auto& add = *statement->expression;
+  if (capture.reactivity != frontend::Reactivity::None || !capture.UsesCell() ||
+      capture.type.kind != Kind::Int || capture.type.nullable ||
+      add.kind != Expression::Kind::CompoundAssignment ||
+      add.operation != frontend::TokenKind::Plus || add.left->kind != Expression::Kind::Name ||
+      add.left->text != capture.name || add.right->kind != Expression::Kind::Name ||
+      add.right->text != function.parameters.front().name) {
+    return std::nullopt;
+  }
+  const auto index = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
+  const auto chunk = EmitTemporary({
+      .opcode = Opcode::LoadInt,
+      .immediate = static_cast<std::int64_t>(kNativeMaximumUnpolledIterations),
+      .location = location,
+  });
+  const auto nonempty = EmitTemporary(
+      {.opcode = Opcode::LessInt, .lhs = index, .rhs = inputs.length, .location = location});
+  const auto empty = current_function_->instructions.size();
+  Emit({.opcode = Opcode::JumpIfFalse, .lhs = nonempty, .location = location});
+  const auto loop = static_cast<std::uint32_t>(current_function_->instructions.size());
+  // 每段边界重读可能被观察修改的捕获槽；已经完成的片段只提交一次。
+  auto destination = LowerMutationTarget(*add.left);
+  const std::array args{inputs.array, inputs.guard + 1, destination.value.reg, index};
+  const auto sum = AllocateRegister(location);
+  EmitBuiltinCall(Builtin::ArrayTrySumInt, sum, args, location);
+  const auto ordinary = BeginNullSafe(sum, location);
+  StoreMutationTarget(destination, sum, location);
+  const auto next =
+      EmitTemporary({.opcode = Opcode::AddInt, .lhs = index, .rhs = chunk, .location = location});
+  const auto more = EmitTemporary(
+      {.opcode = Opcode::LessInt, .lhs = next, .rhs = inputs.length, .location = location});
+  const auto done = current_function_->instructions.size();
+  Emit({.opcode = Opcode::JumpIfFalse, .lhs = more, .location = location});
+  Emit({.opcode = Opcode::Move, .dst = index, .lhs = next, .location = location});
+  Emit({.opcode = Opcode::Jump, .index = loop, .location = location});
+  BindJump(ordinary);
+  LowerArrayTraversal(inputs, ArrayAlgorithm::ForEach, receiver, result, location,
+                      {.start = index});
+  BindJump(done);
+  BindJump(empty);
+  const auto output = EmitTemporary({.opcode = Opcode::LoadNull, .location = location});
+  RecordValueType(output, result);
+  return LoweredValue{.reg = output, .type = result};
+}
+
 std::optional<Lowerer::LoweredValue> Lowerer::LowerArrayMapReduction(
     const frontend::Expression& expression) {
   using frontend::Expression;
   using Kind = frontend::TypeDescriptor::Kind;
   if (array_reductions_ != ArrayReductionOptimization::Enabled ||
       model_.array_algorithms.at(&expression) != ArrayAlgorithm::Reduce ||
-      expression.arguments.size() != 2 || expression.callee->null_safe) {
+      expression.arguments.size() != 2) {
     return std::nullopt;
   }
   const auto& mapping = *expression.callee->object;
@@ -81,8 +146,7 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerArrayMapReduction(
     return std::nullopt;
   }
   const auto algorithm = model_.array_algorithms.find(&mapping);
-  if (algorithm == model_.array_algorithms.end() || algorithm->second != ArrayAlgorithm::Map ||
-      mapping.callee->null_safe) {
+  if (algorithm == model_.array_algorithms.end() || algorithm->second != ArrayAlgorithm::Map) {
     return std::nullopt;
   }
   const auto& source = *mapping.callee->object;

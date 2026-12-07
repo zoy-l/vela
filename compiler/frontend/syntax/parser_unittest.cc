@@ -541,6 +541,30 @@ TEST(ParserTest, SplitsTypeClosingsFromAdjacentAssignmentWithoutConsumingOuterCo
   EXPECT_EQ(function.parameters.front().type.arguments.back().arguments.size(), 2U);
 }
 
+TEST(ParserTest, TypeOperandsDistinguishNullableSuffixesAndConditionalBranches) {
+  for (const auto* const expression : {
+           "value is Box<int?>?x:y",
+           "value is Box<int?>? ? x : y",
+           "(value is Box<int?>?) ? x : y",
+           "value is (int) => int ? -1 : 2",
+           "value is T?[] ? [] : [1]",
+           "value is T ? [1] : []",
+           "value as bool ? (x ? 1 : 2) : 3",
+       }) {
+    SCOPED_TRACE(expression);
+    const auto parsed = ParseSource("func f(): int { return " + std::string(expression) + "; }");
+    ASSERT_TRUE(parsed.diagnostics.empty()) << DiagnosticsText(parsed.diagnostics);
+    const auto& result = *parsed.program.functions.front().body->statements.front()->expression;
+    EXPECT_EQ(result.kind, Expression::Kind::Conditional);
+  }
+  constexpr std::string_view source = "func f(): int { return value is T ? 1; }";
+  const auto invalid = ParseSource(source);
+  ASSERT_FALSE(invalid.diagnostics.empty());
+  const auto& diagnostic = invalid.diagnostics.front();
+  EXPECT_EQ(diagnostic.location.column, source.find('?') + 1);
+  EXPECT_TRUE(diagnostic.message.contains("':'"));
+}
+
 TEST(ParserTest, PreservesTypeOperatorGrammarAndAssignmentAssociativity) {
   const auto typed = ParseSource("func f(): bool { return (a + b as int) < c << d; }");
   ASSERT_TRUE(typed.diagnostics.empty());

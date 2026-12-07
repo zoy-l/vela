@@ -162,13 +162,6 @@ Lowerer::LoweredValue Lowerer::LowerIndex(const frontend::Expression& expression
   const auto& result_type = model_.expression_types.at(&expression);
   const LoweredValue array = LowerExpression(*expression.object);
   const RegisterId result = AllocateRegister(expression.location);
-  if (expression.null_safe) {
-    const auto null_jump = BeginNullSafe(array.reg, expression.location);
-    const LoweredValue index = LowerExpression(*expression.index);
-    EmitIndexRead(result, array, index.reg, expression.location);
-    FinishNullSafe(null_jump, result, expression.location);
-    return {.reg = result, .type = result_type};
-  }
   const LoweredValue stable_array = SnapshotBefore(array, *expression.index);
   const LoweredValue index = LowerExpression(*expression.index);
   EmitIndexRead(result, stable_array, index.reg, expression.location);

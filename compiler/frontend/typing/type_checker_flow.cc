@@ -55,14 +55,12 @@ bool TypeChecker::ExpressionCanComplete(const Expression& expression) const {
       if (!completes(expression.callee)) {
         return false;
       }
-      // 空安全调用可在不求值实参的情况下完成。
-      if (expression.callee->null_safe) {
-        return true;
-      }
       return std::ranges::all_of(expression.arguments,
                                  [&](const auto& argument) { return completes(argument.value); });
     case Expression::Kind::Binary:
       return BinaryExpressionCanComplete(expression);
+    case Expression::Kind::NullSafeChain:
+      return completes(expression.left);
     case Expression::Kind::Conditional: {
       if (!completes(expression.operand)) {
         return false;

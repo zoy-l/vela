@@ -187,6 +187,20 @@ void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
   if (prepared_expressions_.contains(&expression)) {
     return;
   }
+  if (expression.kind == Expression::Kind::NullSafeChain) {
+    const auto& receiver = *expression.left;
+    if (CanCheckExpression(receiver, nullptr)) {
+      const auto prepared = prepared_expressions_.find(&receiver);
+      const auto type = prepared == prepared_expressions_.end()
+                            ? PrepareInferenceExpression(receiver)
+                            : prepared->second.type;
+      const auto branch = BeginGuardedAccess(receiver, ParameterCapability(type, receiver.location),
+                                             expression.GuardedAccess());
+      PrepareInferenceReceiver(*expression.right);
+      refinements_.Discard(branch);
+    }
+    return;
+  }
   if (expression.kind == Expression::Kind::Match) {
     if (!prepared_matches_.contains(&expression)) {
       static_cast<void>(CheckMatch(expression, nullptr, MatchPhase::Prepare));
@@ -262,6 +276,9 @@ TypeChecker::Type TypeChecker::PrepareInferenceExpression(const Expression& expr
 }
 
 std::optional<std::size_t> TypeChecker::CallbackParameterCount(const Expression& expression) {
+  if (expression.kind == Expression::Kind::NullSafeChain) {
+    return CallbackParameterCount(*expression.right);
+  }
   if (expression.kind == Expression::Kind::Lambda) {
     return expression.function->parameters.size();
   }
@@ -286,16 +303,17 @@ std::optional<std::size_t> TypeChecker::CallbackParameterCount(const Expression&
     }
     return !right || left == right ? left : std::nullopt;
   }
+  if (expression.kind != Expression::Kind::Match) {
+    return std::nullopt;
+  }
   std::optional<std::size_t> count;
-  if (expression.kind == Expression::Kind::Match) {
-    for (const auto& arm : expression.arms) {
-      const auto current = CallbackParameterCount(*arm.value);
-      if (current && count && current != count) {
-        return std::nullopt;
-      }
-      if (current) {
-        count = current;
-      }
+  for (const auto& arm : expression.arms) {
+    const auto current = CallbackParameterCount(*arm.value);
+    if (current && count && current != count) {
+      return std::nullopt;
+    }
+    if (current) {
+      count = current;
     }
   }
   return count;
@@ -309,7 +327,32 @@ const TypeChecker::InferenceSignature& TypeChecker::FunctionInferenceSignature(
   }
   InferenceSignature source;
   source.type_parameters = function.type_parameters;
-  SetInferenceParameters(function, source);
+  std::optional<FunctionInfo> resolved;
+  if (!function.name.empty() && function.HasInferredDefaults()) {
+    resolved = ResolveSignatureWithDefaults(function);
+  }
+  for (const auto& parameter : function.parameters) {
+    auto type = parameter.type;
+    if (parameter.HasInferredDefault()) {
+      if (resolved) {
+        type = DescribeType(
+            resolved->parameters.at(resolved->parameter_indices.at(parameter.name)).type);
+      } else if (const auto inferred = inferred_parameters_.find(&parameter);
+                 inferred != inferred_parameters_.end()) {
+        type = DescribeType(inferred->second);
+      }
+    }
+    const auto default_kind = function.DefaultFor(parameter);
+    source.parameters.push_back({
+        .type = std::move(type),
+        .name = parameter.name,
+        .location = parameter.location,
+        .has_default = default_kind == Function::ParameterDefault::Expression,
+    });
+    if (default_kind != Function::ParameterDefault::Required) {
+      source.optional_parameters.insert(parameter.name);
+    }
+  }
   source.return_type = function.return_type;
   source.optional_parameters.insert(function.optional_parameters.begin(),
                                     function.optional_parameters.end());
@@ -422,7 +465,9 @@ void TypeChecker::RegisterMethodApplications() {
     const auto index = registered_methods_++;
     const auto& method = specializer_->method(index);
     const auto owner = std::string(specializer_->method_owner(index));
-    auto signature = ResolveSignature(method);
+    const auto class_owner = classes_.find(owner);
+    auto signature = ResolveSignatureWithDefaults(
+        method, class_owner == classes_.end() ? nullptr : &class_owner->second);
     signature.member_owner = owner;
     if (specializer_->method_owner_kind(index) == DeclarationKind::Interface) {
       auto& interface = interfaces_.at(owner);

@@ -142,22 +142,21 @@ Opcode Lowerer::SelectBinaryOpcode(TokenKind operation, const frontend::TypeDesc
   return SelectIntegerOpcode(operation);
 }
 
-Opcode Lowerer::SelectEqualityOpcode(const frontend::TypeDescriptor& type) {
+Opcode Lowerer::SelectEqualityOpcode(TokenKind operation, const frontend::TypeDescriptor& type) {
   using Kind = frontend::TypeDescriptor::Kind;
   if (!type.nullable) {
     switch (type.kind) {
       case Kind::Int:
       case Kind::Enum:
-        return Opcode::EqualInt;
       case Kind::Bool:
-        return Opcode::EqualBool;
+      case Kind::Double:
       case Kind::String:
-        return Opcode::EqualString;
+        return SelectBinaryOpcode(operation, type);
       default:
         break;
     }
   }
-  return Opcode::EqualValue;
+  return operation == TokenKind::EqualEqual ? Opcode::EqualValue : Opcode::NotEqualValue;
 }
 
 LoweringResult Lowerer::Lower() && {
@@ -978,17 +977,23 @@ Lowerer::LoweredValue Lowerer::LowerConversion(LoweredValue value,
     const auto boxed = result;
     result = AllocateRegister(location);
     RecordValueType(result, target);
-    std::optional<std::size_t> null_jump;
-    if (target.nullable) {
-      Emit({.opcode = Opcode::LoadNull, .dst = result, .location = location});
-      null_jump = BeginNullSafe(boxed, location);
-    }
-    Emit({.opcode = Opcode::GetField, .dst = result, .lhs = boxed, .location = location});
-    if (null_jump) {
-      BindJump(*null_jump);
-    }
+    EmitEnumOrdinal(result, boxed, location);
   }
   return {.reg = result, .type = target};
+}
+
+void Lowerer::EmitEnumOrdinal(RegisterId result,
+                              RegisterId boxed,
+                              frontend::SourceLocation location) {
+  std::optional<std::size_t> null_jump;
+  if (current_function_->value_types.at(result).nullable) {
+    Emit({.opcode = Opcode::LoadNull, .dst = result, .location = location});
+    null_jump = BeginNullSafe(boxed, location);
+  }
+  Emit({.opcode = Opcode::GetField, .dst = result, .lhs = boxed, .location = location});
+  if (null_jump) {
+    BindJump(*null_jump);
+  }
 }
 
 Lowerer::LoweredValue Lowerer::LowerExpressionValue(const frontend::Expression& expression) {
@@ -1058,6 +1063,10 @@ Lowerer::LoweredValue Lowerer::LowerExpressionValue(const frontend::Expression& 
       return LowerAwait(expression);
     case frontend::Expression::Kind::Conditional:
       return LowerConditional(expression);
+    case frontend::Expression::Kind::NullSafeChain:
+      return LowerNullSafeChain(expression);
+    case frontend::Expression::Kind::GuardedReceiver:
+      return guarded_receiver_->value;
     case frontend::Expression::Kind::Unary:
       return LowerUnary(expression);
     case frontend::Expression::Kind::Binary:
@@ -1314,22 +1323,17 @@ Lowerer::LoweredValue Lowerer::LowerObjectMember(const frontend::Expression& exp
     return LowerGetter(expression, object, place ? &*place : nullptr);
   }
   const RegisterId result = AllocateRegister(expression.location);
-  std::optional<std::size_t> null_jump;
-  if (expression.null_safe) {
-    null_jump = BeginNullSafe(object.reg, expression.location);
-  }
+  const auto& member = field->second;
+  RecordValueType(result, member.type);
   Emit({
       .opcode = Opcode::GetField,
       .dst = result,
       .lhs = object.reg,
-      .index = field->second.index,
+      .index = member.index,
       .location = expression.location,
-      .field_declaration = FieldDeclaration(object.type, field->second.index),
+      .field_declaration = FieldDeclaration(object.type, member.index),
   });
-  FinishNullSafe(null_jump, result, expression.location);
-  const auto type =
-      expression.null_safe ? model_.expression_types.at(&expression) : field->second.type;
-  return {.reg = result, .type = type};
+  return {.reg = result, .type = member.type};
 }
 
 Lowerer::LoweredValue Lowerer::LowerGetter(const frontend::Expression& expression,
@@ -1338,16 +1342,11 @@ Lowerer::LoweredValue Lowerer::LowerGetter(const frontend::Expression& expressio
   const auto location = expression.location;
   const auto& signature = MemberClass(expression, object.type).methods.at(expression.text);
   const auto& method_owner = signature.member_owner;
-  std::optional<std::size_t> null_jump;
-  if (expression.null_safe) {
-    null_jump = BeginNullSafe(object.reg, location);
-  }
   const auto base = AllocateRegister(location);
   Emit({.opcode = Opcode::Move, .dst = base, .lhs = object.reg, .location = location});
   const auto& result_type = model_.expression_types.at(&expression);
   if (signature.intrinsic == Builtin::Reflection) {
     const auto result = EmitReflectionCall(signature, base, location, 1);
-    FinishNullSafe(null_jump, result, location);
     return {.reg = result, .type = result_type};
   }
   const std::string method_key = MethodKey(method_owner, DeclarationKind::Getter, expression.text);
@@ -1366,7 +1365,6 @@ Lowerer::LoweredValue Lowerer::LowerGetter(const frontend::Expression& expressio
       .struct_receiver =
           place == nullptr ? nullptr : std::make_shared<const StructReceiver>(*place),
   });
-  FinishNullSafe(null_jump, result, location);
   return {.reg = result, .type = result_type};
 }
 
@@ -1479,9 +1477,6 @@ Lowerer::LoweredValue Lowerer::LowerMemberReceiver(const frontend::Expression& m
       found != model_.private_members.end()) {
     auto type = model_.classes.at(found->second).type;
     if (receiver.type.kind == frontend::TypeDescriptor::Kind::Dynamic) {
-      if (member.null_safe) {
-        type = frontend::MakeNullableType(type);
-      }
       receiver = LowerConversion(receiver, type, member.location);
     } else {
       receiver.type = receiver.type.nullable ? frontend::MakeNullableType(type) : type;
@@ -1526,16 +1521,8 @@ Lowerer::LoweredValue Lowerer::LowerMethodCall(const frontend::Expression& expre
   const auto kind = MethodDeclarationKind(method);
   const auto method_key = MethodKey(target.owner, kind, target.member);
   const auto selected = ResolveMethodCall(callee, method_key);
-  if (!callee.null_safe) {
-    return LowerInvocation(expression, method, selected.index, &receiver, selected.opcode,
-                           place ? &*place : nullptr);
-  }
-  const auto null_jump = BeginNullSafe(receiver.reg, expression.location);
-  auto result = LowerInvocation(expression, method, selected.index, &receiver, selected.opcode,
-                                place ? &*place : nullptr);
-  FinishNullSafe(null_jump, result.reg, expression.location);
-  result.type = model_.expression_types.at(&expression);
-  return result;
+  return LowerInvocation(expression, method, selected.index, &receiver, selected.opcode,
+                         place ? &*place : nullptr);
 }
 
 Lowerer::LoweredValue Lowerer::LowerFutureCall(const frontend::Expression& expression) {
@@ -1820,13 +1807,13 @@ void Lowerer::EmitReactiveField(const Instruction& instruction,
       EmitTemporary({.opcode = Opcode::LoadInt, .immediate = physical_slot, .location = location});
   if (instruction.opcode == Opcode::GetField) {
     const std::array arguments{instruction.lhs, identity, slot};
-    auto operation = field.kind == frontend::Reactivity::Computed
-                         ? Builtin::ReactiveReadComputedField
-                         : Builtin::ReactiveReadField;
-    if (write == FieldWrite::Initialization) {
-      operation = Builtin::ReactiveReadStorageField;
+    if (field.kind == frontend::Reactivity::Computed && write != FieldWrite::Initialization) {
+      EmitComputedRead(Builtin::ReactiveReadComputedField, instruction.dst, arguments, location);
+    } else {
+      EmitBuiltinCall(write == FieldWrite::Initialization ? Builtin::ReactiveReadStorageField
+                                                          : Builtin::ReactiveReadField,
+                      instruction.dst, arguments, location);
     }
-    EmitBuiltinCall(operation, instruction.dst, arguments, location);
     return;
   }
   const std::array arguments{instruction.dst, identity, slot, instruction.lhs};
@@ -1834,6 +1821,22 @@ void Lowerer::EmitReactiveField(const Instruction& instruction,
   EmitBuiltinCall(write == FieldWrite::Initialization ? Builtin::ReactiveInitializeField
                                                       : Builtin::ReactiveWriteField,
                   result, arguments, location);
+}
+
+void Lowerer::EmitComputedRead(Builtin builtin,
+                               RegisterId result,
+                               std::span<const RegisterId> arguments,
+                               frontend::SourceLocation location) {
+  if (current_function_->value_types.at(result).kind != frontend::TypeDescriptor::Kind::Enum) {
+    EmitBuiltinCall(builtin, result, arguments, location);
+    return;
+  }
+  // 计算缓存与 watch 共享带名义身份的运行时值；静态枚举表达式消费其中的序号。
+  const auto boxed = AllocateRegister(location);
+  RecordValueType(
+      boxed, {.kind = frontend::TypeDescriptor::Kind::Dynamic, .name = frontend::kDynamicTypeName});
+  EmitBuiltinCall(builtin, boxed, arguments, location);
+  EmitEnumOrdinal(result, boxed, location);
 }
 
 Lowerer::Emission Lowerer::LowerReactiveListAccess(Instruction& instruction) {
@@ -1873,8 +1876,8 @@ void Lowerer::Emit(Instruction instruction, FieldWrite write) {
       current_function_->value_types.at(instruction.lhs).name == kComputedCellName) {
     const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = instruction.location});
     const std::array arguments{instruction.lhs, zero, zero};
-    EmitBuiltinCall(Builtin::ReactiveReadComputed, instruction.dst, arguments,
-                    instruction.location);
+    EmitComputedRead(Builtin::ReactiveReadComputed, instruction.dst, arguments,
+                     instruction.location);
     return;
   }
   const bool initializes_closed_field = instruction.opcode == Opcode::SetField &&
@@ -1931,17 +1934,42 @@ std::size_t Lowerer::BeginNullSafe(RegisterId receiver, frontend::SourceLocation
   return jump;
 }
 
-void Lowerer::FinishNullSafe(std::optional<std::size_t> null_jump,
-                             RegisterId result,
-                             frontend::SourceLocation location) {
-  if (!null_jump) {
-    return;
+Lowerer::LoweredValue Lowerer::LowerNullSafeChain(const frontend::Expression& expression) {
+  const auto& receiver = *expression.left;
+  const auto location = expression.location;
+  GuardedReceiver guarded;
+  if (model_.mutable_struct_places.contains(&receiver)) {
+    guarded.target = LowerMutationTarget(receiver);
+    guarded.value = guarded.target.value;
+  } else if (IsDynamicExpression(receiver)) {
+    const auto dynamic = LowerDynamicReceiver(receiver);
+    guarded.dynamic_place = dynamic.place;
+    guarded.value = {.reg = dynamic.value, .type = *model_.FindValueType(receiver)};
+  } else {
+    guarded.value = LowerExpression(receiver);
   }
-  const auto end_jump = current_function_->instructions.size();
-  Emit({.opcode = Opcode::Jump, .location = location});
-  BindJump(*null_jump);
-  Emit({.opcode = Opcode::LoadNull, .dst = result, .location = location});
-  BindJump(end_jump);
+  const auto& type = model_.expression_types.at(expression.GuardedAccess().object.get());
+  return LowerBranchValue(
+      expression, Opcode::JumpIfNull, guarded.value.reg,
+      [&] {
+        // 汇合前使用非空表示。可变 struct 还保留原位置供方法写回。
+        const auto value = AllocateRegister(location);
+        RecordValueType(value, type);
+        Emit(
+            {.opcode = Opcode::Move, .dst = value, .lhs = guarded.value.reg, .location = location});
+        guarded.value = {.reg = value, .type = type};
+        auto* outer = std::exchange(guarded_receiver_, &guarded);
+        const auto result = LowerExpression(*expression.right);
+        guarded_receiver_ = outer;
+        return result;
+      },
+      [&] {
+        const auto reg = EmitTemporary({.opcode = Opcode::LoadNull, .location = location});
+        return LoweredValue{
+            .reg = reg,
+            .type = {.kind = frontend::TypeDescriptor::Kind::Null, .name = frontend::kNullTypeName},
+        };
+      });
 }
 
 void Lowerer::PushScope() {
@@ -2166,6 +2194,9 @@ Lowerer::MutationTarget Lowerer::LowerGlobalMutationTarget(const frontend::Globa
 }
 
 Lowerer::MutationTarget Lowerer::LowerMutationTarget(const frontend::Expression& target) {
+  if (target.kind == frontend::Expression::Kind::GuardedReceiver) {
+    return std::move(guarded_receiver_->target);
+  }
   MutationTarget destination;
   if (target.kind == frontend::Expression::Kind::Name) {
     if (const auto* local = FindLocal(target.text)) {
@@ -2259,14 +2290,16 @@ Lowerer::MutationTarget Lowerer::LowerMemberMutationTarget(const frontend::Expre
   destination.slot = field->second.index;
   destination.value.type = model_.expression_types.at(&target);
   if (access == MutationAccess::Read) {
-    destination.value.reg = EmitTemporary({
+    destination.value.reg = AllocateRegister(target.location);
+    RecordValueType(destination.value.reg, destination.value.type);
+    Emit({
         .opcode = Opcode::GetField,
+        .dst = destination.value.reg,
         .lhs = receiver.reg,
         .index = destination.slot,
         .location = target.location,
         .field_declaration = FieldDeclaration(receiver.type, destination.slot),
     });
-    RecordValueType(destination.value.reg, destination.value.type);
   }
   return destination;
 }
@@ -2379,6 +2412,7 @@ Lowerer::LoweredValue Lowerer::ReadMutationTarget(const MutationTarget& target,
     return receiver;
   }
   const auto value = AllocateRegister(location);
+  RecordValueType(value, target.value.type);
   switch (target.kind) {
     case MutationTarget::Kind::Local:
       std::unreachable();
@@ -2406,7 +2440,6 @@ Lowerer::LoweredValue Lowerer::ReadMutationTarget(const MutationTarget& target,
     case MutationTarget::Kind::Setter:
       std::unreachable();
   }
-  RecordValueType(value, target.value.type);
   return {.reg = value, .type = target.value.type};
 }
 
@@ -2613,27 +2646,12 @@ Lowerer::LoweredValue Lowerer::LowerBinaryValue(const frontend::Expression& expr
     });
     return {.reg = result, .type = {.kind = Kind::String, .name = frontend::kStringTypeName}};
   }
-  if ((expression.operation == TokenKind::EqualEqual ||
-       expression.operation == TokenKind::BangEqual) &&
-      (left.type.nullable || right.type.nullable || left.type.kind == Kind::Null ||
-       right.type.kind == Kind::Null || left.type.kind == Kind::Class ||
-       left.type.kind == Kind::Interface || left.type.kind == Kind::Function ||
-       left.type.kind == Kind::Array || left.type.kind == Kind::ReactiveList ||
-       left.type.kind == Kind::Map || left.type.kind == Kind::Set ||
-       left.type.kind == Kind::ByteArray || left.type.kind == Kind::ByteData ||
-       left.type.kind == Kind::RegExp || left.type.kind == Kind::RegExpMatch)) {
-    const auto result = AllocateRegister(expression.location);
-    Emit({
-        .opcode = expression.operation == TokenKind::EqualEqual ? Opcode::EqualValue
-                                                                : Opcode::NotEqualValue,
-        .dst = result,
-        .lhs = left.reg,
-        .rhs = right.reg,
-        .location = expression.location,
-    });
-    return {.reg = result, .type = {.kind = Kind::Bool, .name = frontend::kBoolTypeName}};
-  }
-  const auto opcode = SelectBinaryOpcode(expression.operation, left.type);
+  const auto operation = expression.operation;
+  const auto& comparison_type =
+      right.type.nullable || right.type.kind == Kind::Null ? right.type : left.type;
+  const auto opcode = operation == TokenKind::EqualEqual || operation == TokenKind::BangEqual
+                          ? SelectEqualityOpcode(operation, comparison_type)
+                          : SelectBinaryOpcode(operation, left.type);
   const auto result = EmitTemporary({
       .opcode = opcode,
       .lhs = left.reg,

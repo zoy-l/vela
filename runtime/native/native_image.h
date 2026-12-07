@@ -53,13 +53,6 @@ struct NativeText final {
   [[nodiscard]] std::string_view text() const noexcept { return {data, size}; }
 };
 
-template <class T>
-struct NativeTable final {
-  const T* data = nullptr;
-  std::uint64_t size = 0;
-  [[nodiscard]] std::span<const T> values() const noexcept { return {data, size}; }
-};
-
 struct NativeTypeDescription final {
   std::uint32_t kind = 0;
   std::uint32_t nullable = 0;

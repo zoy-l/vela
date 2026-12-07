@@ -632,8 +632,12 @@ void FunctionEmitter::EmitArraySlice(const ir::Instruction& instruction) {
                                            });
   Check(builder_.CreateIsNotNull(copy), ExecutionStatus::OutOfMemory);
   Store(instruction.dst, copy, source_.value_types.at(instruction.dst));
-  if (frame_array_instruction_ == instruction_index_) {
-    frame_array_ = copy;
+  RecordFrameArray(copy);
+}
+
+void FunctionEmitter::RecordFrameArray(llvm::Value* array) {
+  if (frame_array_plan_ && frame_array_plan_->instruction == instruction_index_) {
+    frame_array_ = array;
     frame_array_epoch_ = LoadMemory(
         builder_.getInt64Ty(),
         ByteAddress(ControlState(), offsetof(runtime::NativeControlState, observation_epoch)),
@@ -697,6 +701,10 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
                                         result_,
                                     });
     CompleteCall(status, instruction.dst);
+    return {};
+  }
+  if (IsGuardedArrayScan(builtin)) {
+    EmitGuardedArrayScan(instruction, builtin);
     return {};
   }
   if (IsByteStorageAccess(builtin) && builtin != Builtin::ByteDataSetFloat32) {
@@ -893,6 +901,7 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::SetAdd:
     case Builtin::CollectionHas:
     case Builtin::CollectionSize:
+    case Builtin::CollectionDelete:
       EmitCollectionBuiltin(instruction, builtin);
       return {};
     case Builtin::ArrayReserve: {
@@ -992,13 +1001,18 @@ void FunctionEmitter::EmitNewArray(const ir::Instruction& instruction) {
   auto* length = instruction.opcode == Opcode::NewArray
                      ? builder_.getInt64(std::bit_cast<std::uint64_t>(instruction.immediate))
                      : Payload(instruction.lhs);
-  if (instruction.opcode == Opcode::NewDynamicArray) {
+  if (instruction.opcode != Opcode::NewArray) {
     Check(builder_.CreateICmpSGE(length, builder_.getInt64(0)), ExecutionStatus::IndexOutOfBounds);
   }
   const auto& type = source_.value_types.at(instruction.dst);
   const bool reactive = type.kind == Kind::ReactiveList;
-  const auto symbol =
-      reactive ? runtime::kNativeNewReactiveListSymbol : runtime::kNativeNewArraySymbol;
+  const auto reserved = instruction.opcode == Opcode::NewReservedArray;
+  auto symbol = reactive ? runtime::kNativeNewReactiveListSymbol : runtime::kNativeNewArraySymbol;
+  if (reserved) {
+    symbol = runtime::kNativeNewReservedArraySymbol;
+  } else if (instruction.opcode == Opcode::NewMapResultArray) {
+    symbol = runtime::kNativeNewMapResultArraySymbol;
+  }
   auto helper = module_.getOrInsertFunction(symbol, pointer, pointer, word, builder_.getInt64Ty());
   auto& allocation = *llvm::cast<llvm::Function>(helper.getCallee());
   MarkHeapAllocation(allocation);
@@ -1006,6 +1020,9 @@ void FunctionEmitter::EmitNewArray(const ir::Instruction& instruction) {
   Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
   auto* record = EncodeValue(builder_, array, {.kind = Kind::Array, .name = {}});
   Store(instruction.dst, DecodeValue(builder_, record, type), type);
+  if (reserved || instruction.opcode == Opcode::NewMapResultArray) {
+    RecordFrameArray(array);
+  }
   if (reactive) {
     return;
   }
@@ -1013,7 +1030,8 @@ void FunctionEmitter::EmitNewArray(const ir::Instruction& instruction) {
                             ByteAddress(array, runtime::NativeMemoryLayout::kObjectLength),
                             MemoryRegion::HeapHeader);
   builder_.CreateAssumption(
-      builder_.CreateICmpEQ(builder_.CreateZExt(actual, builder_.getInt64Ty()), length));
+      builder_.CreateICmpEQ(builder_.CreateZExt(actual, builder_.getInt64Ty()),
+                            reserved ? builder_.getInt64(0) : length));
 }
 
 void FunctionEmitter::EmitNewInstance(const ir::Instruction& instruction) {
@@ -1075,12 +1093,15 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
       return {};
     case Opcode::NewArray:
     case Opcode::NewDynamicArray:
+    case Opcode::NewReservedArray:
+    case Opcode::NewMapResultArray:
       EmitNewArray(instruction);
       return {};
     case Opcode::NewCollection: {
       auto helper = module_.getOrInsertFunction(runtime::kNativeNewCollectionSymbol, status_type,
-                                                pointer, word, pointer);
-      status = builder_.CreateCall(helper, {context, index, result_});
+                                                pointer, word, pointer, word);
+      auto* capacity = builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate));
+      status = builder_.CreateCall(helper, {context, index, result_, capacity});
       break;
     }
     case Opcode::CallIndirect: {

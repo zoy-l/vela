@@ -257,22 +257,15 @@ std::expected<Value, ExecutionStatus> AccessPlaceMember(NativeExecution& executi
                                                         Builtin operation,
                                                         std::span<const Value> arguments) {
   return InCurrentInstance(execution, [&] -> std::expected<Value, ExecutionStatus> {
-    const auto receiver = ReadDynamicPlace(execution, arguments[0]);
-    if (!receiver) {
-      return receiver;
-    }
-    if (receiver->IsNull() && arguments[2].AsBoolean()) {
-      return Value::Null();
-    }
-    const RootRange root(execution.isolate().heap(), &*receiver, 1, std::nullopt);
+    const auto receiver = arguments[2];
     const auto* member =
-        execution.instance().members().Find(*receiver, arguments[1].AsString()->value());
+        execution.instance().members().Find(receiver, arguments[1].AsString()->value());
     if (member == nullptr) {
       return std::unexpected(ExecutionStatus::TypeError);
     }
     const auto place =
         IsMutableDynamicPlace(execution, arguments[0]) ? arguments[0] : Value::Null();
-    return ReadMember(execution, *member, *receiver, operation, place);
+    return ReadMember(execution, *member, receiver, operation, place);
   });
 }
 
@@ -354,8 +347,9 @@ std::expected<Value, ExecutionStatus> ReadNativeField(NativeExecution& execution
                : heap.ReadValueField(object, field);
   };
   const auto loaded = read();
-  if (!loaded) {
-    return std::unexpected(loaded.error());
+  if (!loaded || reactivity == Reactivity::Computed) {
+    // computed 缓存已经保存 getter 返回的运行时值，包括带身份的枚举盒。
+    return loaded;
   }
   return BoxDynamicValue(heap, *loaded, type);
 }

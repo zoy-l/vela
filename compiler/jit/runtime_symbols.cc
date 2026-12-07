@@ -140,6 +140,9 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeStringCollectionHasSymbol, &runtime::vela_native_v1_string_collection_has);
   bind(runtime::kNativeObjectCollectionHasSymbol, &runtime::vela_native_v1_object_collection_has);
   bind(runtime::kNativeStructCollectionHasSymbol, &runtime::vela_native_v1_struct_collection_has);
+  bind(runtime::kNativeIntegerStructHasSymbol, &runtime::vela_native_v1_integer_struct_has);
+  bind(runtime::kNativeStructCollectionDeleteSymbol,
+       &runtime::vela_native_v1_struct_collection_delete);
   bind(runtime::kNativeStoreFieldSymbol, &runtime::vela_native_v3_store_field);
   bind(runtime::kNativeStoreMaterializedFieldSymbol,
        &runtime::vela_native_v7_store_materialized_field);
@@ -148,11 +151,14 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewObjectSymbol, &runtime::vela_native_v10_new_object);
   bind(runtime::kNativeNewCallableSymbol, &runtime::vela_native_v10_new_callable);
   bind(runtime::kNativeNewArraySymbol, &runtime::vela_native_v10_new_array);
+  bind(runtime::kNativeNewReservedArraySymbol, &runtime::vela_native_v1_new_reserved_array);
+  bind(runtime::kNativeNewMapResultArraySymbol, &runtime::vela_native_v1_new_map_result_array);
   bind(runtime::kNativeSliceArraySymbol, &runtime::vela_native_v1_slice_array);
   bind(runtime::kNativeReleaseFrameArraySymbol, &runtime::vela_native_v1_release_frame_array);
+  bind(runtime::kNativeReleaseArrayResultSymbol, &runtime::vela_native_v1_release_array_result);
   bind(runtime::kNativeNewReactiveListSymbol, &runtime::vela_native_v1_new_reactive_list);
   bind(runtime::kNativePushRecordSymbol, &runtime::vela_native_v1_push_record);
-  bind(runtime::kNativeNewCollectionSymbol, &runtime::vela_native_v1_new_collection);
+  bind(runtime::kNativeNewCollectionSymbol, &runtime::vela_native_v2_new_collection);
   bind(runtime::kNativeWriteBarrierSymbol, &runtime::vela_native_v1_write_barrier);
   bind(runtime::kNativeBuiltinSymbol, &runtime::vela_native_v1_builtin);
   bind(runtime::kNativeJsonParseSymbol, &runtime::vela_native_v1_json_view_parse);

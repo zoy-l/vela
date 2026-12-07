@@ -96,8 +96,14 @@ std::optional<std::int64_t> IntegerOrderResult(const frontend::Expression& expre
   return std::nullopt;
 }
 
-std::optional<Builtin> IntegerSortBuiltin(const frontend::Expression& expression,
-                                          const frontend::FunctionDescriptor& signature) {
+struct IntegerSortOrder final {
+  Builtin builtin;
+  bool requires_range_check = false;
+};
+
+std::optional<IntegerSortOrder> FindIntegerSortOrder(
+    const frontend::Expression& expression,
+    const frontend::FunctionDescriptor& signature) {
   using Kind = frontend::TypeDescriptor::Kind;
   if (expression.kind != frontend::Expression::Kind::Lambda || signature.parameters.size() != 2 ||
       signature.return_type.kind != Kind::Int ||
@@ -107,13 +113,30 @@ std::optional<Builtin> IntegerSortBuiltin(const frontend::Expression& expression
     return std::nullopt;
   }
   const auto& function = *expression.function;
-  const auto& body = *function.body;
-  if (body.kind != frontend::Statement::Kind::Block || body.statements.size() != 1 ||
-      body.statements.front()->kind != frontend::Statement::Kind::Return) {
+  const auto* statement = function.SingleStatement();
+  if (statement == nullptr || statement->kind != frontend::Statement::Kind::Return) {
     return std::nullopt;
   }
-  const auto& result = *body.statements.front()->expression;
+  const auto& result = *statement->expression;
   const auto parameters = std::span(function.parameters);
+  using frontend::Expression;
+  if (result.kind == Expression::Kind::Binary && result.operation == frontend::TokenKind::Minus &&
+      result.left->kind == Expression::Kind::Name && result.right->kind == Expression::Kind::Name) {
+    const auto& left = result.left->text;
+    const auto& right = result.right->text;
+    if (left == parameters[0].name && right == parameters[1].name) {
+      return IntegerSortOrder{
+          .builtin = Builtin::ArraySortIntAscending,
+          .requires_range_check = true,
+      };
+    }
+    if (right == parameters[0].name && left == parameters[1].name) {
+      return IntegerSortOrder{
+          .builtin = Builtin::ArraySortIntDescending,
+          .requires_range_check = true,
+      };
+    }
+  }
   // 只解释参数间比较、条件选择和整数常量；三个关系覆盖整个 int64 域，
   // 并非以少量输入采样猜测比较器，也不会省略可观察调用或算术错误。
   const auto less = IntegerOrderResult(result, parameters, -1);
@@ -123,17 +146,20 @@ std::optional<Builtin> IntegerSortBuiltin(const frontend::Expression& expression
     return std::nullopt;
   }
   if (*less < 0 && *greater > 0) {
-    return Builtin::ArraySortIntAscending;
+    return IntegerSortOrder{.builtin = Builtin::ArraySortIntAscending};
   }
   if (*less > 0 && *greater < 0) {
-    return Builtin::ArraySortIntDescending;
+    return IntegerSortOrder{.builtin = Builtin::ArraySortIntDescending};
   }
   return std::nullopt;
 }
 
-std::optional<std::int64_t> IntegerSearchNeedle(const frontend::Expression& expression,
-                                                const frontend::FunctionDescriptor& signature,
-                                                ArrayAlgorithm algorithm) {
+}  // namespace
+
+std::optional<RegisterId> Lowerer::LowerIntegerSearchNeedle(
+    const frontend::Expression& expression,
+    const frontend::FunctionDescriptor& signature,
+    ArrayAlgorithm algorithm) {
   using frontend::Expression;
   using frontend::TokenKind;
   using Kind = frontend::TypeDescriptor::Kind;
@@ -143,31 +169,47 @@ std::optional<std::int64_t> IntegerSearchNeedle(const frontend::Expression& expr
     return std::nullopt;
   }
   const auto& function = *expression.function;
-  const auto& body = *function.body;
-  if (body.kind != frontend::Statement::Kind::Block || body.statements.size() != 1 ||
-      body.statements.front()->kind != frontend::Statement::Kind::Return) {
+  const auto* statement = function.SingleStatement();
+  if (statement == nullptr || statement->kind != frontend::Statement::Kind::Return) {
     return std::nullopt;
   }
-  const auto& value = *body.statements.front()->expression;
-  const auto compare =
-      algorithm == ArrayAlgorithm::Every ? TokenKind::BangEqual : TokenKind::EqualEqual;
+  const auto& value = *statement->expression;
+  auto compare = algorithm == ArrayAlgorithm::Every ? TokenKind::BangEqual : TokenKind::EqualEqual;
+  if (algorithm == ArrayAlgorithm::Filter) {
+    compare = TokenKind::Less;
+  }
   if (value.kind != Expression::Kind::Binary || value.operation != compare) {
     return std::nullopt;
   }
-  const auto* parameter = value.left.get();
-  const auto* constant = value.right.get();
-  if (constant->kind == Expression::Kind::Name) {
-    std::swap(parameter, constant);
+  const auto& left = *value.left;
+  const auto* needle = value.right.get();
+  const auto& name = function.parameters.front().name;
+  const auto is_parameter = [&](const Expression& operand) {
+    return operand.kind == Expression::Kind::Name && operand.text == name;
+  };
+  if (!is_parameter(left)) {
+    if (algorithm == ArrayAlgorithm::Filter || !is_parameter(*needle)) {
+      return std::nullopt;
+    }
+    needle = &left;
   }
-  if (parameter->kind != Expression::Kind::Name ||
-      parameter->text != function.parameters.front().name ||
-      constant->kind != Expression::Kind::IntegerLiteral) {
+  if (needle->kind == Expression::Kind::IntegerLiteral ||
+      (needle->kind == Expression::Kind::Unary && needle->operation == TokenKind::Minus &&
+       needle->operand->kind == Expression::Kind::IntegerLiteral)) {
+    return LowerExpression(*needle).reg;
+  }
+  if (needle->kind != Expression::Kind::Name) {
     return std::nullopt;
   }
-  return constant->IntegerValue();
+  // 只复用按值捕获的整数。cell、响应式读取和全局值需要在回调执行时重新求值。
+  const auto& captures = model_.closures.at(model_.lambda_indices.at(&expression)).captures;
+  const auto capture = std::ranges::find(captures, needle->text, &frontend::Capture::name);
+  if (capture == captures.end() || capture->UsesCell() || capture->type.kind != Kind::Int ||
+      capture->type.nullable) {
+    return std::nullopt;
+  }
+  return binding_registers_.at(capture->binding);
 }
-
-}  // namespace
 
 RegisterId Lowerer::EmitTemporary(Instruction instruction) {
   const auto result = AllocateRegister(instruction.location);
@@ -220,17 +262,7 @@ Lowerer::LoweredValue Lowerer::LowerArrayAlgorithm(const frontend::Expression& e
   const auto base = AllocateRegisterWindow(slots, location);
   const auto receiver = LowerExpression(*expression.callee->object);
   Emit({.opcode = Opcode::Move, .dst = base, .lhs = receiver.reg, .location = location});
-  std::optional<std::size_t> null_jump;
-  if (expression.callee->null_safe) {
-    null_jump = BeginNullSafe(base, location);
-  }
-  const auto& receiver_type = receiver.type.nullable
-                                  ? model_.types.at(frontend::NonNullableTypeName(receiver.type))
-                                  : receiver.type;
-  auto result = LowerArrayAlgorithmBody(expression, {.reg = base, .type = receiver_type});
-  FinishNullSafe(null_jump, result.reg, location);
-  result.type = model_.expression_types.at(&expression);
-  return result;
+  return LowerArrayAlgorithmBody(expression, {.reg = base, .type = receiver.type});
 }
 
 Lowerer::LoweredValue Lowerer::LowerArrayAlgorithmBody(const frontend::Expression& expression,
@@ -265,11 +297,6 @@ Lowerer::LoweredValue Lowerer::LowerArrayAlgorithmBody(const frontend::Expressio
     EmitBuiltinCall(Builtin::ReactiveListCheckWrite, AllocateRegister(location), base, location);
   }
   const auto& element_type = model_.array_elements.at(receiver.type.name);
-  std::optional<Builtin> integer_sort;
-  if (!reactive && algorithm == ArrayAlgorithm::Sort && native_mode_ == NativeProgramMode::Closed &&
-      element_type.kind == frontend::TypeDescriptor::Kind::Int && !element_type.nullable) {
-    integer_sort = IntegerSortBuiltin(*callback_expression, *signature);
-  }
   using Comparison = ArrayAlgorithmRegisters::Comparison;
   auto comparison = Comparison::Integer;
   std::size_t callback_arity = 0;
@@ -285,28 +312,6 @@ Lowerer::LoweredValue Lowerer::LowerArrayAlgorithmBody(const frontend::Expressio
   const auto guard = AllocateRegisterWindow(2, location);
   Emit({.opcode = Opcode::Move, .dst = guard, .lhs = base, .location = location});
   EmitBuiltinCall(Builtin::ArrayMutation, guard + 1, base, location);
-  if (integer_sort) {
-    const auto one =
-        EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
-    const auto compares = EmitTemporary(
-        {.opcode = Opcode::GreaterInt, .lhs = length, .rhs = one, .location = location});
-    const auto trivial = current_function_->instructions.size();
-    Emit({.opcode = Opcode::JumpIfFalse, .lhs = compares, .location = location});
-    // 纯比较器仍占用一个逻辑调用层级；非平凡输入先沿原调用入口检查深度与请求。
-    // 之后无用户代码、分配或可失败算术，排序期间不再需要逐元素重复此检查。
-    const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
-    const auto first =
-        EmitTemporary({.opcode = Opcode::GetIndex, .lhs = base, .rhs = one, .location = location});
-    const auto previous =
-        EmitTemporary({.opcode = Opcode::GetIndex, .lhs = base, .rhs = zero, .location = location});
-    const std::array values{first, previous};
-    const std::array types{element_type, element_type};
-    EmitArrayCallback(callback, values, *signature, types, guard, location);
-    BindJump(trivial);
-    const auto result = AllocateRegister(location);
-    EmitBuiltinCall(*integer_sort, result, base, location);
-    return {.reg = result, .type = result_type};
-  }
   const ArrayAlgorithmRegisters inputs{
       .array = base,
       .callback = callback,
@@ -317,27 +322,80 @@ Lowerer::LoweredValue Lowerer::LowerArrayAlgorithmBody(const frontend::Expressio
       .element_type = element_type,
       .signature = signature,
   };
-  const auto search = algorithm == ArrayAlgorithm::Find || algorithm == ArrayAlgorithm::FindIndex ||
-                      algorithm == ArrayAlgorithm::Some || algorithm == ArrayAlgorithm::Every;
-  if (search && !reactive && array_reductions_ == ArrayReductionOptimization::Enabled &&
-      native_mode_ == NativeProgramMode::Closed &&
+  if (!reactive && native_mode_ == NativeProgramMode::Closed &&
       element_type.kind == frontend::TypeDescriptor::Kind::Int && !element_type.nullable) {
-    if (const auto needle = IntegerSearchNeedle(*callback_expression, *signature, algorithm)) {
-      return LowerIntArraySearch(inputs, algorithm, result_type, *needle, location);
+    if (auto specialized = LowerClosedIntegerTraversal(inputs, algorithm, *callback_expression,
+                                                       receiver.type, result_type, location)) {
+      return *specialized;
     }
   }
-  return LowerArrayTraversal(inputs, algorithm, receiver.type, result_type, location);
+  return LowerArrayTraversal(inputs, algorithm, receiver.type, result_type, location, {});
+}
+
+std::optional<Lowerer::LoweredValue> Lowerer::LowerClosedIntegerTraversal(
+    const ArrayAlgorithmRegisters& inputs,
+    ArrayAlgorithm algorithm,
+    const frontend::Expression& callback,
+    const frontend::TypeDescriptor& receiver,
+    const frontend::TypeDescriptor& result_type,
+    frontend::SourceLocation location) {
+  if (algorithm == ArrayAlgorithm::Sort) {
+    if (const auto sort_order = FindIntegerSortOrder(callback, *inputs.signature)) {
+      if (!sort_order->requires_range_check) {
+        EmitOrderedIntegerSort(inputs, sort_order->builtin, location);
+        return LoweredValue{
+            .reg = inputs.array,
+            .type = result_type,
+        };
+      }
+      if (array_reductions_ == ArrayReductionOptimization::Enabled) {
+        return LowerArraySortTraversal(inputs, result_type, location, sort_order->builtin);
+      }
+    }
+  }
+  if (array_reductions_ != ArrayReductionOptimization::Enabled) {
+    return std::nullopt;
+  }
+  if (algorithm == ArrayAlgorithm::ForEach) {
+    return LowerCapturedIntegerSum(inputs, callback, receiver, result_type, location);
+  }
+  const auto search = algorithm == ArrayAlgorithm::Find || algorithm == ArrayAlgorithm::FindIndex ||
+                      algorithm == ArrayAlgorithm::Some || algorithm == ArrayAlgorithm::Every;
+  if (search || algorithm == ArrayAlgorithm::Filter) {
+    if (const auto needle = LowerIntegerSearchNeedle(callback, *inputs.signature, algorithm)) {
+      return algorithm == ArrayAlgorithm::Filter
+                 ? LowerIntegerFilter(inputs, result_type, *needle, location)
+                 : LowerIntArraySearch(inputs, algorithm, result_type, *needle, location);
+    }
+  }
+  return std::nullopt;
+}
+
+std::size_t Lowerer::BeginArrayPredicate(const ArrayAlgorithmRegisters& inputs,
+                                         frontend::SourceLocation location) {
+  const auto ready = AllocateRegister(location);
+  EmitBuiltinCall(Builtin::ArrayPredicateCanInline, ready, inputs.guard, location);
+  const auto observe = current_function_->instructions.size();
+  Emit({.opcode = Opcode::JumpIfFalse, .lhs = ready, .location = location});
+  return observe;
+}
+
+RegisterId Lowerer::EmitObservedArrayPredicate(const ArrayAlgorithmRegisters& inputs,
+                                               RegisterId element,
+                                               frontend::SourceLocation location) {
+  const std::array values{element};
+  const std::array types{inputs.element_type};
+  return EmitArrayCallback(inputs.callback, values, *inputs.signature, types, inputs.guard,
+                           location);
 }
 
 Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters& inputs,
                                                    ArrayAlgorithm algorithm,
                                                    const frontend::TypeDescriptor& result_type,
-                                                   std::int64_t needle,
+                                                   RegisterId key,
                                                    frontend::SourceLocation location) {
   const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
   const auto one = EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
-  const auto key =
-      EmitTemporary({.opcode = Opcode::LoadInt, .immediate = needle, .location = location});
   const auto limit = EmitTemporary({
       .opcode = Opcode::LoadInt,
       .immediate = static_cast<std::int64_t>(kNativeMaximumUnpolledIterations),
@@ -345,7 +403,7 @@ Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters
   });
   const auto begin = EmitTemporary({.opcode = Opcode::Move, .lhs = zero, .location = location});
   const auto result =
-      InitializeArrayAlgorithmResult(inputs, algorithm, result_type, std::nullopt, zero, location);
+      InitializeArrayAlgorithmResult(inputs, algorithm, result_type, std::nullopt, location);
   const auto loop = static_cast<std::uint32_t>(current_function_->instructions.size());
   const auto nonempty = EmitTemporary(
       {.opcode = Opcode::LessInt, .lhs = begin, .rhs = inputs.length, .location = location});
@@ -354,11 +412,19 @@ Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters
   const auto element = EmitTemporary(
       {.opcode = Opcode::GetIndex, .lhs = inputs.array, .rhs = begin, .location = location});
   RecordValueType(element, inputs.element_type);
-  // 每个有界片段沿真实回调边界检查深度和修改版本，内层只比较已验证的 int[]。
-  const std::array values{element};
-  const std::array types{inputs.element_type};
-  const auto matched =
-      EmitArrayCallback(inputs.callback, values, *inputs.signature, types, inputs.guard, location);
+  const auto observe = BeginArrayPredicate(inputs, location);
+  const auto matched = EmitTemporary({
+      .opcode = algorithm == ArrayAlgorithm::Every ? Opcode::NotEqualInt : Opcode::EqualInt,
+      .lhs = element,
+      .rhs = key,
+      .location = location,
+  });
+  const auto inline_done = current_function_->instructions.size();
+  Emit({.opcode = Opcode::Jump, .location = location});
+  BindJump(observe);
+  const auto observed = EmitObservedArrayPredicate(inputs, element, location);
+  Emit({.opcode = Opcode::Move, .dst = matched, .lhs = observed, .location = location});
+  BindJump(inline_done);
   const auto first =
       LowerArrayPredicateResult(inputs, algorithm, {.reg = result, .type = result_type},
                                 {.element = element, .index = begin, .matched = matched}, location);
@@ -403,9 +469,65 @@ Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters
   return {.reg = result, .type = result_type};
 }
 
+Lowerer::LoweredValue Lowerer::LowerIntegerFilter(const ArrayAlgorithmRegisters& inputs,
+                                                  const frontend::TypeDescriptor& result_type,
+                                                  RegisterId key,
+                                                  frontend::SourceLocation location) {
+  const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
+  const auto one = EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
+  const auto result = InitializeArrayAlgorithmResult(inputs, ArrayAlgorithm::Filter, result_type,
+                                                     std::nullopt, location);
+  const auto index = EmitTemporary({.opcode = Opcode::Move, .lhs = zero, .location = location});
+  const auto loop = static_cast<std::uint32_t>(current_function_->instructions.size());
+  const auto more = EmitTemporary(
+      {.opcode = Opcode::LessInt, .lhs = index, .rhs = inputs.length, .location = location});
+  const auto done = current_function_->instructions.size();
+  Emit({.opcode = Opcode::JumpIfFalse, .lhs = more, .location = location});
+  const auto observe = BeginArrayPredicate(inputs, location);
+  const auto next = AllocateRegister(location);
+  const std::array arguments{inputs.array, result, key, index};
+  EmitBuiltinCall(Builtin::ArrayFilterIntLess, next, arguments, location);
+  Emit({.opcode = Opcode::Move, .dst = index, .lhs = next, .location = location});
+  Emit({.opcode = Opcode::Jump, .index = loop, .location = location});
+  BindJump(observe);
+  // 批量路径不读取单个元素；观察路径仍在真实回调前读取并保留当前值。
+  const auto element = EmitTemporary(
+      {.opcode = Opcode::GetIndex, .lhs = inputs.array, .rhs = index, .location = location});
+  RecordValueType(element, inputs.element_type);
+  const auto matched = EmitObservedArrayPredicate(inputs, element, location);
+  LowerArrayPredicateResult(inputs, ArrayAlgorithm::Filter, {.reg = result, .type = result_type},
+                            {.element = element, .index = index, .matched = matched}, location);
+  Emit({.opcode = Opcode::AddInt, .dst = index, .lhs = index, .rhs = one, .location = location});
+  Emit({.opcode = Opcode::Jump, .index = loop, .location = location});
+  BindJump(done);
+  return {.reg = result, .type = result_type};
+}
+
+void Lowerer::EmitOrderedIntegerSort(const ArrayAlgorithmRegisters& inputs,
+                                     Builtin order,
+                                     frontend::SourceLocation location) {
+  const auto one = EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
+  const auto compares = EmitTemporary(
+      {.opcode = Opcode::GreaterInt, .lhs = inputs.length, .rhs = one, .location = location});
+  const auto trivial = current_function_->instructions.size();
+  Emit({.opcode = Opcode::JumpIfFalse, .lhs = compares, .location = location});
+  // 非平凡输入先沿原比较器入口检查逻辑深度、控制请求及 receiver 的修改版本。
+  const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
+  const auto first = EmitTemporary(
+      {.opcode = Opcode::GetIndex, .lhs = inputs.array, .rhs = one, .location = location});
+  const auto previous = EmitTemporary(
+      {.opcode = Opcode::GetIndex, .lhs = inputs.array, .rhs = zero, .location = location});
+  const std::array values{first, previous};
+  const std::array types{inputs.element_type, inputs.element_type};
+  EmitArrayCallback(inputs.callback, values, *inputs.signature, types, inputs.guard, location);
+  BindJump(trivial);
+  EmitBuiltinCall(order, inputs.array, inputs.array, location);
+}
+
 Lowerer::LoweredValue Lowerer::LowerArraySortTraversal(const ArrayAlgorithmRegisters& inputs,
                                                        const frontend::TypeDescriptor& result_type,
-                                                       frontend::SourceLocation location) {
+                                                       frontend::SourceLocation location,
+                                                       std::optional<Builtin> difference_order) {
   const bool reactive = result_type.kind == frontend::TypeDescriptor::Kind::ReactiveList;
   const auto work_type = reactive ? frontend::MakeArrayType(inputs.element_type) : result_type;
   const auto base = inputs.array;
@@ -417,6 +539,20 @@ Lowerer::LoweredValue Lowerer::LowerArraySortTraversal(const ArrayAlgorithmRegis
   const auto work = AllocateRegister(location);
   EmitBuiltinCall(Builtin::ArraySlice, work, arguments, location);
   RecordValueType(work, work_type);
+  auto sorting = inputs;
+  sorting.array = work;
+  std::optional<std::size_t> sorted;
+  if (difference_order) {
+    // 值域证明只依赖私有快照，比较器入口即使交付宿主请求也不会使这个证明失效。
+    const auto fits = AllocateRegister(location);
+    EmitBuiltinCall(Builtin::ArrayIntegerDifferencesFit, fits, work, location);
+    const auto checked = current_function_->instructions.size();
+    Emit({.opcode = Opcode::JumpIfFalse, .lhs = fits, .location = location});
+    EmitOrderedIntegerSort(sorting, *difference_order, location);
+    sorted = current_function_->instructions.size();
+    Emit({.opcode = Opcode::Jump, .location = location});
+    BindJump(checked);
+  }
   const auto scratch = EmitTemporary({
       .opcode = Opcode::NewDynamicArray,
       .lhs = length,
@@ -424,12 +560,10 @@ Lowerer::LoweredValue Lowerer::LowerArraySortTraversal(const ArrayAlgorithmRegis
       .location = location,
   });
   RecordValueType(scratch, work_type);
-  const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
-  const auto one = EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
-  const auto index = EmitTemporary({.opcode = Opcode::Move, .lhs = zero, .location = location});
-  auto sorting = inputs;
-  sorting.array = work;
   LowerArraySort(sorting, scratch, location);
+  if (sorted) {
+    BindJump(*sorted);
+  }
   if (reactive) {
     const std::array commit{base, work};
     const auto result = AllocateRegister(location);
@@ -437,7 +571,8 @@ Lowerer::LoweredValue Lowerer::LowerArraySortTraversal(const ArrayAlgorithmRegis
     return {.reg = result, .type = result_type};
   }
   // 比较器读取快照；全部比较成功后才写回原数组。
-  Emit({.opcode = Opcode::Move, .dst = index, .lhs = zero, .location = location});
+  const auto index = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
+  const auto one = EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
   const auto write = static_cast<std::uint32_t>(current_function_->instructions.size());
   const auto more =
       EmitTemporary({.opcode = Opcode::LessInt, .lhs = index, .rhs = length, .location = location});
@@ -512,7 +647,6 @@ RegisterId Lowerer::InitializeArrayAlgorithmResult(const ArrayAlgorithmRegisters
                                                    ArrayAlgorithm algorithm,
                                                    const frontend::TypeDescriptor& result_type,
                                                    std::optional<RegisterId> output,
-                                                   RegisterId zero,
                                                    frontend::SourceLocation location) {
   using Algorithm = ArrayAlgorithm;
   const auto base = inputs.array;
@@ -527,7 +661,14 @@ RegisterId Lowerer::InitializeArrayAlgorithmResult(const ArrayAlgorithmRegisters
       initial.lhs = *output;
     } else {
       initial.opcode = Opcode::NewDynamicArray;
-      initial.lhs = algorithm == Algorithm::Filter ? zero : length;
+      if (algorithm == Algorithm::Filter) {
+        initial.opcode = Opcode::NewReservedArray;
+      } else if (native_mode_ == NativeProgramMode::Closed &&
+                 array_reductions_ == ArrayReductionOptimization::Enabled) {
+        // 结果对 mapper 不可见，成功返回前必定顺序写满每个元素。
+        initial.opcode = Opcode::NewMapResultArray;
+      }
+      initial.lhs = length;
       initial.index = RegisterArrayType(result_type);
     }
   } else if (algorithm == Algorithm::FindIndex) {
@@ -539,8 +680,7 @@ RegisterId Lowerer::InitializeArrayAlgorithmResult(const ArrayAlgorithmRegisters
   }
   const auto result = EmitTemporary(initial);
   RecordValueType(result, result_type);
-  if (algorithm == Algorithm::Filter) {
-    // 只遍历和调用谓词一次；预留长度上界，匹配值直接写入连续结果存储。
+  if (algorithm == Algorithm::Filter && output) {
     const std::array reserve{result, length};
     EmitBuiltinCall(Builtin::ArrayReserve, AllocateRegister(location), reserve, location);
   }
@@ -607,7 +747,7 @@ Lowerer::LoweredValue Lowerer::LowerArrayTraversal(const ArrayAlgorithmRegisters
                                                    const frontend::TypeDescriptor& receiver_type,
                                                    const frontend::TypeDescriptor& result_type,
                                                    frontend::SourceLocation location,
-                                                   std::optional<RegisterId> output_array) {
+                                                   ArrayTraversalState state) {
   using Algorithm = ArrayAlgorithm;
   const auto base = inputs.array;
   const auto callback = inputs.callback;
@@ -618,11 +758,12 @@ Lowerer::LoweredValue Lowerer::LowerArrayTraversal(const ArrayAlgorithmRegisters
   if (algorithm == Algorithm::Sort) {
     return LowerArraySortTraversal(inputs, result_type, location);
   }
-  const auto zero = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
+  const auto first =
+      state.start ? *state.start : EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
   const auto one = EmitTemporary({.opcode = Opcode::LoadInt, .immediate = 1, .location = location});
-  const auto index = EmitTemporary({.opcode = Opcode::Move, .lhs = zero, .location = location});
+  const auto index = EmitTemporary({.opcode = Opcode::Move, .lhs = first, .location = location});
   const auto result =
-      InitializeArrayAlgorithmResult(inputs, algorithm, result_type, output_array, zero, location);
+      InitializeArrayAlgorithmResult(inputs, algorithm, result_type, state.output, location);
   const auto loop = static_cast<std::uint32_t>(current_function_->instructions.size());
   const auto condition =
       EmitTemporary({.opcode = Opcode::LessInt, .lhs = index, .rhs = length, .location = location});

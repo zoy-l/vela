@@ -194,6 +194,7 @@ class NativeHostEntryTest : public ::testing::Test {
     std::ranges::copy_n(original.global_states, global_count, state->global_states);
     // 原实例在整个测试期间保根；只共享 managed 图，独占的原生表必须分别释放。
     state->values = original.values;
+    state->global_values = original.global_values;
     return isolate.heap().AllocateNativeProgram(std::move(state));
   }
   void ExpectOrdinaryStop(NativeHostTarget target) {

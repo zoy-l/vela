@@ -154,7 +154,7 @@ void VisitGeneratedEntries(const GeneratedFunction& function,
   static constexpr auto kEntries = std::to_array<EntryUses>({
       {&Entry::body, {true, true, true, true}},
       {&Entry::entry, {true, false, false, true}},
-      {&Entry::nullary_entry, {true, false, false, false}},
+      {&Entry::nullary_entry, {true, false, false, true}},
       {&Entry::reflection_entry, {true, false, false, false}},
       {&Entry::scalar_field_body, {false, true, false, false}},
       {&Entry::resume, {true, true, false, true}},
@@ -207,7 +207,7 @@ struct FunctionEmissionFacts final {
   std::vector<std::optional<reflection::Operation>> reflection_operations;
   CollectionStoragePlan collections;
   ArrayEmissionFacts arrays;
-  std::optional<std::size_t> frame_array;
+  std::optional<FrameLocalArray> frame_array;
   const GlobalAccessFacts* global_access = nullptr;
 };
 
@@ -248,8 +248,7 @@ class FunctionEmitter final {
         string_constant_registers_(facts.string_constants),
         collection_storage_(facts.collections),
         array_access_(facts.arrays),
-        frame_array_instruction_(kind == NativeEntryKind::Initial ? facts.frame_array
-                                                                  : std::nullopt),
+        frame_array_plan_(kind == NativeEntryKind::Initial ? facts.frame_array : std::nullopt),
         global_access_(*facts.global_access),
         roots_(roots),
         reflection_operations_(facts.reflection_operations),
@@ -423,6 +422,7 @@ class FunctionEmitter final {
                                    ValueEquality equality = ValueEquality::Language);
   void EmitArrayIncludes(const ir::Instruction& instruction);
   void EmitIntegerArraySearch(const ir::Instruction& instruction, Builtin builtin);
+  void EmitGuardedArrayScan(const ir::Instruction& instruction, Builtin builtin);
   struct ReceiverLayout final {
     llvm::Value* object;
     llvm::Value* expected;
@@ -481,13 +481,13 @@ class FunctionEmitter final {
   const layout::Type& ArrayElement(const ir::Instruction& instruction) const;
   bool CanInlineArrayPop(const ir::Instruction& instruction) const;
   llvm::Type* ElementStorage(const SourceType& type);
-  void WriteElement(llvm::Value* address,
+  void WriteElement(llvm::Value* array,
+                    ir::RegisterId array_reg,
+                    llvm::Value* address,
                     const SourceType& element_type,
                     llvm::Type* storage,
                     StoredValue& stored);
-  void InvalidateArrayIntegerRange(llvm::Value* array,
-                                   ir::RegisterId reg,
-                                   const layout::Type& element);
+  void UpdateArrayIntegerRange(llvm::Value* array, ir::RegisterId reg, llvm::Value* value);
   void EmitIndex(const ir::Instruction& instruction);
   void EmitIndexRead(const ir::Instruction& instruction,
                      llvm::Value* address,
@@ -496,6 +496,7 @@ class FunctionEmitter final {
   void EmitRecordField(const ir::Instruction& instruction);
   void EmitArrayBuiltin(const ir::Instruction& instruction, Builtin builtin);
   void EmitArraySlice(const ir::Instruction& instruction);
+  void RecordFrameArray(llvm::Value* array);
   void EmitByteBuiltin(const ir::Instruction& instruction, Builtin builtin);
   llvm::Value* ByteOrderSwap(ir::RegisterId order);
   void EmitStringCodePointAt(const ir::Instruction& instruction);
@@ -801,7 +802,7 @@ class FunctionEmitter final {
   std::size_t fixed_array_cache_bytes_ = 0;
   const CollectionStoragePlan& collection_storage_;
   ArrayEmissionFacts array_access_;
-  std::optional<std::size_t> frame_array_instruction_;
+  std::optional<FrameLocalArray> frame_array_plan_;
   const GlobalAccessFacts& global_access_;
   const NativeRootPlan& roots_;
   std::span<const std::optional<reflection::Operation>> reflection_operations_;
@@ -815,6 +816,7 @@ class FunctionEmitter final {
 struct NativeFunctionAnalysis final {
   EscapePlan escape;
   NativeRootPlan roots;
+  std::optional<FrameLocalArray> frame_array;
 };
 
 [[nodiscard]] NativeFunctionAnalysis PlanFunctionAnalysis(

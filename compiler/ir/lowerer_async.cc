@@ -110,10 +110,6 @@ Lowerer::LoweredValue Lowerer::LowerAsyncCall(const frontend::Expression& expres
   if (descriptor.receiver) {
     receiver = LowerExpression(*member.object);
   }
-  std::optional<std::size_t> null_jump;
-  if (receiver && member.null_safe) {
-    null_jump = BeginNullSafe(receiver->reg, expression.location);
-  }
   const auto base = next_register_;
   for (std::size_t index = 0; index < count; ++index) {
     const auto reg = AllocateRegister(expression.location);
@@ -163,7 +159,6 @@ Lowerer::LoweredValue Lowerer::LowerAsyncCall(const frontend::Expression& expres
       .index = static_cast<std::uint32_t>(operation),
       .location = expression.location,
   });
-  FinishNullSafe(null_jump, result, expression.location);
   return {.reg = result, .type = type};
 }
 

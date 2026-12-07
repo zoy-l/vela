@@ -22,6 +22,7 @@ struct FunctionDeclarations;
 struct NativeTargetGroup final {
   std::vector<llvm::Function*> functions;
   llvm::Function* entry = nullptr;
+  llvm::Function* nullary_entry = nullptr;
 };
 
 void CloneWideVersion(llvm::Function& generic,

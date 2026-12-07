@@ -51,7 +51,10 @@ struct NativeMemoryLayout final {
   static constexpr auto kExecutionBaseDepth = offsetof(NativeExecution, base_frame_count_);
   static constexpr auto kExecutionStackLimit = offsetof(NativeExecution, stack_limit_);
   static constexpr auto kExecutionStackStatus = offsetof(NativeExecution, stack_status_);
-  static constexpr auto kExecutionInstance = offsetof(NativeExecution, instance_);
+  static constexpr auto kExecutionInstance =
+      offsetof(NativeExecution, binding_) + offsetof(NativeExecution::Binding, instance);
+  static constexpr auto kExecutionProgram =
+      offsetof(NativeExecution, binding_) + offsetof(NativeExecution::Binding, program);
   static constexpr auto kExecutionContext = offsetof(NativeExecution, context_);
   static constexpr auto kHostProgram = offsetof(NativeHostContext, program);
   static constexpr auto kHostControl = offsetof(NativeHostContext, control);
@@ -73,7 +76,6 @@ struct NativeMemoryLayout final {
   static constexpr auto kExecutionException = offsetof(NativeExecution, pending_exception_);
   static constexpr auto kExecutionExceptionAllocationFailed =
       offsetof(NativeExecution, exception_allocation_failed_);
-  static constexpr auto kInstanceData = offsetof(NativeInstance, data_);
   static constexpr auto kProgramImage = offsetof(NativeProgramState, image);
   static constexpr auto kProgramImports = offsetof(NativeProgramState, imports);
   static constexpr auto kProgramHostTarget = offsetof(NativeProgramState, host_target);
@@ -85,6 +87,7 @@ struct NativeMemoryLayout final {
       offsetof(NativeProgramState, direct_field_layouts);
   static constexpr auto kInstanceAnchor = offsetof(NativeInstance, anchor_);
   static constexpr auto kProgramGlobalStates = offsetof(NativeProgramState, global_states);
+  static constexpr auto kProgramGlobalValues = offsetof(NativeProgramState, global_values);
   static constexpr auto kProgramGlobalCaches = offsetof(NativeProgramState, global_caches);
   static constexpr auto kProgramGlobals =
       offsetof(NativeProgramState, values) + (sizeof(Value) * NativeProgramState::kGlobals);

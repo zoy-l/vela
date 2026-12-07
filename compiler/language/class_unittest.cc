@@ -29,6 +29,34 @@ func main(): int {
 )");
 }
 
+TEST(StructTest, NullSafeAccessPreservesFieldPresenceAndCopiesThePayload) {
+  test::ExpectRunAnswer(R"(
+struct Color { red: double; label: string; }
+struct Layer { color: Color; }
+class Drawing {
+  color: Color;
+  fallback: Color?;
+  readColor(): Color { return this.color; }
+}
+func field(drawing: Drawing?): Color? { return drawing?.color; }
+func fallback(drawing: Drawing?): Color? { return drawing?.fallback; }
+func method(drawing: Drawing?): Color? { return drawing?.readColor(); }
+func nested(layer: Layer?): Color? { return layer?.color; }
+func first(colors: Color[]?): Color? { return colors?.[0]; }
+func main(): int {
+  const color = Color(red: 0.5, label: 'original');
+  const drawing = Drawing(color: color, fallback: color);
+  const saved = field(drawing);
+  drawing.color.red = 0.0;
+  if (saved?.red != 0.5 || saved?.label != 'original' || field(drawing)?.red != 0.0) return -1;
+  if (fallback(drawing) != color || first([color]) != color || nested(Layer(color: color)) != color) return -2;
+  if (field(null) != null || first(null) != null || method(null) != null || nested(null) != null) return -3;
+  drawing.fallback = null;
+  return fallback(drawing) == null && method(drawing) == drawing.color ? 42 : -4;
+}
+)");
+}
+
 TEST(StructTest, EmptyNestedValuesPreserveLogicalAndPhysicalFieldOffsets) {
   test::ExpectRunAnswer(R"(
 struct Empty {}

@@ -10,8 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/syntax/ast.h"
+#include "compiler/frontend/syntax/names.h"
 #include "compiler/frontend/typing/type_inference.h"
 #include "compiler/frontend/typing/type_name.h"
 #include "compiler/frontend/typing/type_names.h"
@@ -49,27 +51,181 @@ TypeChecker::FunctionContext::~FunctionContext() {
   checker.switch_depth_ = switching_;
 }
 
+void TypeChecker::RecordInferredDeclarationType(SourceLocation location, const Type& type) {
+  if (IsValid(type) && (checking_definitions_ || !inferred_declaration_types_.contains(location))) {
+    inferred_declaration_types_.insert_or_assign(location, DescribeType(type));
+  }
+}
+
+TypeChecker::Type TypeChecker::CheckInferredDeclarationType(const Expression& initializer,
+                                                            const Type& type) {
+  if (type.kind == Type::Kind::Null) {
+    AddDiagnostic(initializer.location, "cannot infer a value type from " + TypeNameFor(type) +
+                                            "; add a type annotation");
+    return InvalidType();
+  }
+  return CheckDeclarationValueType(initializer, type);
+}
+
+TypeChecker::Type TypeChecker::CheckDeclarationValueType(const Expression& initializer,
+                                                         const Type& type) {
+  if (type.kind == Type::Kind::Void) {
+    AddDiagnostic(initializer.location, "void is not a value type");
+    return InvalidType();
+  }
+  return type;
+}
+
+void TypeChecker::DeclareReceiver(const Function& function, const ClassInfo& owner) {
+  // 接收者身份跨默认值检查和函数体检查保持稳定。
+  const auto* body = function.body.get();
+  const auto binding_id = body == nullptr ? next_binding_id_++ : BindingIdentity(body);
+  scopes_.back().try_emplace(kReceiverName, LocalBinding{
+                                                .type = owner.type,
+                                                .kind = BindingKind::Constant,
+                                                .id = binding_id,
+                                                .scope = scopes_.size() - 1,
+                                            });
+}
+
+void TypeChecker::BindFunctionParameter(const Function& function,
+                                        const Parameter& parameter,
+                                        const Type& type,
+                                        BindingKind kind) {
+  if (const auto* binding =
+          DeclareLocal(parameter.name, type, parameter.location, kind, &parameter);
+      binding != nullptr && function.body) {
+    parameter_usage_.Declare(parameter, binding->id);
+  }
+}
+
+void TypeChecker::QueueParameterInference(const Function& function,
+                                          FunctionInfo& signature,
+                                          const ClassInfo* owner) {
+  if (function.HasInferredDefaults()) {
+    pending_parameters_.emplace(&signature, PendingParameters{
+                                                .function = &function,
+                                                .owner = owner,
+                                            });
+  }
+}
+
+TypeChecker::Type TypeChecker::InferDefaultType(const Parameter& parameter) {
+  if (const auto cached = inferred_parameters_.find(&parameter);
+      cached != inferred_parameters_.end()) {
+    return cached->second;
+  }
+  if (!inferring_parameters_.insert(&parameter).second) {
+    AddDiagnostic(parameter.location, "cyclic parameter type inference requires a type annotation");
+    return InvalidType();
+  }
+  const auto& initializer = *parameter.initializer;
+  const auto type =
+      CheckInferredDeclarationType(initializer, CheckParameterDefault(initializer, nullptr));
+  inferred_parameters_.emplace(&parameter, type);
+  RecordInferredDeclarationType(parameter.location, type);
+  inferring_parameters_.erase(&parameter);
+  return type;
+}
+
+TypeChecker::Type TypeChecker::CheckParameterDefault(const Expression& initializer,
+                                                     const Type* expected) {
+  // 调用者可以提供该实参。默认表达式内部的写入不能单独证明后续参数或函数体的收窄。
+  const auto branch = refinements_.BeginBranch();
+  const auto type = CheckExpression(initializer, expected);
+  auto changes = refinements_.Capture(branch);
+  refinements_.MergeAlternatives(changes, {},
+                                 {.first = ExpressionCanComplete(initializer), .second = true});
+  return type;
+}
+
+void TypeChecker::CompleteParameterInference(const FunctionInfo& signature) {
+  const auto found = pending_parameters_.find(&signature);
+  if (found == pending_parameters_.end()) {
+    return;
+  }
+  const auto [target, pending] = *found;
+  pending_parameters_.erase(found);
+  InferDefaultParameters(*pending.function, *target, pending.owner);
+}
+
+TypeChecker::FunctionInfo TypeChecker::ResolveSignatureWithDefaults(const Function& function,
+                                                                    const ClassInfo* owner) {
+  auto signature = ResolveSignature(function);
+  InferDefaultParameters(function, signature, owner);
+  return signature;
+}
+
+void TypeChecker::InferDefaultParameters(const Function& function,
+                                         FunctionInfo& signature,
+                                         const ClassInfo* owner) {
+  bool needs_scope = false;
+  for (const auto& parameter : function.parameters) {
+    if (!parameter.HasInferredDefault()) {
+      continue;
+    }
+    auto& type = signature.parameters.at(signature.parameter_indices.at(parameter.name)).type;
+    if (!IsValid(type)) {
+      const auto cached = inferred_parameters_.find(&parameter);
+      if (cached == inferred_parameters_.end()) {
+        needs_scope = true;
+        break;
+      }
+      type = cached->second;
+    }
+  }
+  if (!needs_scope) {
+    return;
+  }
+  std::optional<FunctionContext> context;
+  if (!function.name.empty()) {
+    context.emplace(*this);
+    if (owner == nullptr) {
+      const auto found = method_default_owners_.find(&function);
+      if (found != method_default_owners_.end()) {
+        owner = found->second;
+      }
+    }
+    owner_ = owner;
+    in_async_function_ = function.is_async;
+    in_constructor_ = function.name == kConstructorName;
+  }
+  BeginScope();
+  if (owner != nullptr && function.storage == MemberStorage::Instance && !in_constructor_) {
+    DeclareReceiver(function, *owner);
+  }
+  for (const auto& parameter : function.parameters) {
+    if (parameter.binding != Parameter::Binding::Local) {
+      continue;
+    }
+    auto& type = signature.parameters.at(signature.parameter_indices.at(parameter.name)).type;
+    if (parameter.HasInferredDefault() && !IsValid(type)) {
+      type = InferDefaultType(parameter);
+    }
+    BindFunctionParameter(function, parameter, type, BindingKind::Mutable);
+  }
+  EndScope();
+}
+
 void TypeChecker::DeclareFunctionParameters(const Function& function,
                                             const FunctionInfo& signature,
                                             BindingKind kind) {
+  CompleteParameterInference(signature);
   for (const auto& parameter : function.parameters) {
     if (parameter.binding != Parameter::Binding::Local) {
       continue;
     }
     const auto& type = signature.parameters.at(signature.parameter_indices.at(parameter.name)).type;
-    if (parameter.initializer) {
+    if (parameter.initializer && !(inferred_parameters_.contains(&parameter) &&
+                                   facts_.expression_types.contains(parameter.initializer.get()))) {
       const auto& initializer = *parameter.initializer;
-      const auto actual = CheckExpression(initializer, &type);
+      const auto actual = CheckParameterDefault(initializer, &type);
       RecordConversion(initializer, type, actual);
       if (IsValid(actual) && !CanAssign(type, actual)) {
         AddDiagnostic(initializer.location, "parameter default does not match its declared type");
       }
     }
-    if (const auto* binding =
-            DeclareLocal(parameter.name, type, parameter.location, kind, &parameter);
-        binding != nullptr && function.body) {
-      parameter_usage_.Declare(parameter, binding->id);
-    }
+    BindFunctionParameter(function, parameter, type, kind);
   }
 }
 
@@ -294,6 +450,15 @@ const TypeChecker::Type* TypeChecker::ProjectReactiveReadContext(ReactiveReadExp
   return read.payload;
 }
 
+TypeChecker::Refinements::Checkpoint TypeChecker::BeginClosureRefinements() {
+  const auto checkpoint = refinements_.BeginBranch();
+  // 闭包执行时，共享绑定可能已被重新赋值，响应式读取也可能产生新值。
+  refinements_.Erase(assigned_bindings_);
+  refinements_.Erase(signal_bindings_);
+  refinements_.Erase(computed_bindings_);
+  return checkpoint;
+}
+
 TypeChecker::Type TypeChecker::CheckReactiveRead(const Expression& expression,
                                                  ReactiveReadExpectation read) {
   if (const auto existing = facts_.reactive_reads.find(&expression);
@@ -304,11 +469,7 @@ TypeChecker::Type TypeChecker::CheckReactiveRead(const Expression& expression,
   if (HasKnownReaderResult(expression, expected)) {
     return CheckExpressionCore(expression, expected);
   }
-  // 检查读取表达式只沿用不会随捕获值变化而失效的外层收窄。
-  const auto checkpoint = refinements_.BeginBranch();
-  refinements_.Erase(assigned_bindings_);
-  refinements_.Erase(signal_bindings_);
-  refinements_.Erase(computed_bindings_);
+  const auto checkpoint = BeginClosureRefinements();
   lambda_scopes_.push_back({
       .scope = scopes_.size(),
       .kind = LambdaScope::Kind::ReactiveRead,
@@ -413,6 +574,7 @@ void TypeChecker::TrackMutableCapture(std::uint32_t binding,
 
 TypeChecker::Type TypeChecker::FunctionValueType(const FunctionInfo& signature,
                                                  const Type* expected) {
+  CompleteParameterInference(signature);
   const auto narrowed = ResolvePredicate(signature, ConditionTruth::AlwaysTrue);
   const auto false_narrowed = ResolvePredicate(signature, ConditionTruth::AlwaysFalse);
   if (expected == nullptr || expected->kind != Type::Kind::Function) {
@@ -493,11 +655,12 @@ TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const T
   facts_.closures.push_back(
       {.body = &function, .signature = signature, .captures = {}, .type = {}});
   lambda_scopes_.push_back({.scope = scopes_.size(), .captured_bindings = {}, .captures = {}});
-  auto previous_facts = std::move(refinements_);
+  const auto checkpoint = BeginClosureRefinements();
   const auto previous_predicate = std::exchange(predicate_scope_, std::nullopt);
-  refinements_.Clear();
   const auto previous_loop = std::exchange(loop_depth_, 0);
   const auto previous_switch = std::exchange(switch_depth_, 0);
+  InferDefaultParameters(function, signature);
+  facts_.closures.at(index).signature = signature;
   BeginScope();
   DeclareFunctionParameters(function, signature, BindingKind::Mutable);
   checking_function_bodies_.insert(function.body.get());
@@ -524,7 +687,7 @@ TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const T
   EndScope();
   loop_depth_ = previous_loop;
   switch_depth_ = previous_switch;
-  refinements_ = std::move(previous_facts);
+  refinements_.Discard(checkpoint);
   predicate_scope_ = previous_predicate;
   auto captures = std::move(lambda_scopes_.back().captures);
   lambda_scopes_.pop_back();

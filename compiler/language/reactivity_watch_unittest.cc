@@ -70,6 +70,30 @@ func verify(): int { return delivered == 42 && previous == 0 ? 42 : -1; }
   EXPECT_EQ(scheduler.PumpOne(runtime::FuturePumpMode::ReadyWork), runtime::FuturePumpStep::Idle);
 }
 
+TEST(ReactiveWatchTest, DeliversPreviousAndCurrentComputedEnumMembers) {
+  runtime::Isolate isolate;
+  const auto instance = test::CompileSource(R"(
+enum Action { close, confirm }
+signal source = Action.confirm;
+computed action: Action = source;
+let subscription: WatchSubscription? = null;
+let notified = false;
+func main(): int {
+  subscription = Reactive.watch(action, (current, previous) => {
+    notified = current == Action.close && previous == Action.confirm;
+  });
+  Reactive.update(() => { source = Action.close; });
+  return action == Action.close ? 42 : -1;
+}
+func verify(): int { return notified ? 42 : -1; }
+)",
+                                            isolate);
+  ASSERT_TRUE(instance.Succeeded()) << frontend::DiagnosticsText(instance.diagnostics);
+  test::ExpectAnswer(*instance.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  test::ExpectInteger(*instance.instance, kAnswer, "verify");
+}
+
 TEST(ReactiveWatchTest, PreparesEveryCandidateBeforeCallbacksAndKeepsNextWaveInvalidations) {
   runtime::Isolate isolate;
   const auto instance = test::CompileSource(R"(

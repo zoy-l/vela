@@ -324,14 +324,10 @@ Lowerer::LoweredValue Lowerer::LowerBuiltin(const frontend::Expression& expressi
   const bool method = kind == frontend::Expression::Kind::Call &&
                       expression.callee->kind == frontend::Expression::Kind::Member;
   const std::size_t receiver_count = indexed || property || method ? 1 : 0;
-  std::optional<std::size_t> null_jump;
   if (receiver_count != 0) {
     const auto& object = method ? *expression.callee->object : *expression.object;
     const auto receiver = LowerExpression(object);
     Emit({.opcode = Opcode::Move, .dst = base, .lhs = receiver.reg, .location = object.location});
-    if ((method && expression.callee->null_safe) || (!method && expression.null_safe)) {
-      null_jump = BeginNullSafe(base, expression.location);
-    }
   }
   LowerBuiltinDefaults(builtin, base, expression.location);
   if (builtin == Builtin::ReactiveListSplice) {
@@ -362,7 +358,6 @@ Lowerer::LoweredValue Lowerer::LowerBuiltin(const frontend::Expression& expressi
   EmitBuiltinArrayLayoutArgument(builtin, base, result_type, expression.location);
   const auto result = AllocateRegister(expression.location);
   EmitBuiltinCall(builtin, result, base, expression.location);
-  FinishNullSafe(null_jump, result, expression.location);
   return {.reg = result, .type = result_type};
 }
 

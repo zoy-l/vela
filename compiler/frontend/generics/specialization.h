@@ -23,6 +23,7 @@
 
 namespace vela::frontend {
 
+struct SemanticModel;
 struct GenericSpecialization final {
   std::string name;
   std::vector<TypeName> arguments;
@@ -61,6 +62,7 @@ class Specializer final : public AstCloneTransform {
   };
 
   explicit Specializer(Program& program) : program_(program) {}
+  void CompleteSignatures(const SemanticModel& model);
   ~Specializer() override = default;
   Specializer(const Specializer&) = delete;
   Specializer& operator=(const Specializer&) = delete;
@@ -153,8 +155,24 @@ class Specializer final : public AstCloneTransform {
   void DescribeClassTemplate(const Class& owner);
   void DescribeInterfaceTemplate(const Interface& owner);
   void DescribeParameters(DeclarationOrigin& origin, std::span<const TypeParameter> parameters);
-  DeclarationOrigin::Member DescribeMethod(const Function& method, DeclarationKind kind);
-  std::string DescribeFunctionContract(const Function& function);
+  DeclarationOrigin::Member DescribeMethod(const Function& method,
+                                           DeclarationKind kind,
+                                           const std::string& owner,
+                                           std::size_t member);
+  std::optional<std::string> DescribeFunctionContract(const Function& function,
+                                                      const std::string& owner,
+                                                      std::optional<std::size_t> member);
+  std::string FormatFunctionContract(TypeName signature,
+                                     const std::string& parameter_owner,
+                                     const std::string& defaults);
+  struct DeferredSignature final {
+    std::string owner;
+    std::optional<std::size_t> member;
+    TypeName type;
+    std::string parameter_owner;
+    std::string defaults;
+  };
+  std::vector<DeferredSignature> deferred_signatures_;
   void NormalizeAliases();
   void Error(SourceLocation location, std::string message);
   void ReportNestingLimit(SourceLocation location);

@@ -65,8 +65,11 @@ available members and static relations. Locals, fields, closures, returns, async
 and flow analysis use the normal checker. A concrete application cannot supply
 capabilities missing from the declaration.
 
-Unbounded T can be passed, captured, stored in legal parameterized types, and
-returned. Operations need a suitable bound or an ordinary function argument.
+An unbounded T can be passed, captured, stored, returned, and compared for
+equality. `a == b` and `a != b` accept two values of the same type parameter,
+including its nullable form, and use the concrete type's equality rules.
+Member access, arithmetic, and ordering still require a suitable bound or an
+ordinary function argument.
 An upper bound does not grant construction capability: use `() => T` rather
 than `T()` when a factory is needed. A bound value cannot be returned as an
 arbitrary caller-selected T.

@@ -50,6 +50,7 @@ void TypeParameters(std::ostream& output, const std::vector<frontend::TypeParame
 
 void Parameters(std::ostream& output,
                 const std::vector<frontend::Parameter>& parameters,
+                const frontend::SemanticModel& model,
                 std::span<const std::string> optional = {}) {
   ParameterList list;
   for (const auto& parameter : parameters) {
@@ -65,13 +66,16 @@ void Parameters(std::ostream& output,
     } else if (std::ranges::find(optional, parameter.name) != optional.end()) {
       default_value = "null";
     }
-    list.Add(parameter.name, parameter.type.ToString(), {.default_value = default_value});
+    list.Add(parameter.name, DeclarationTypeText(model, parameter.type),
+             {.default_value = default_value});
   }
   output << list.ToString();
 }
 
-void Signature(std::ostream& output, const frontend::Function& function) {
-  output << frontend::ReflectedMethodName(function) << FunctionSignature(function);
+void Signature(std::ostream& output,
+               const frontend::Function& function,
+               const frontend::SemanticModel& model) {
+  output << frontend::ReflectedMethodName(function) << FunctionSignature(function, model);
 }
 
 struct Declaration final {
@@ -166,7 +170,7 @@ void Documentation::Method(const frontend::Function& method) {
   if (method.storage == frontend::MemberStorage::Static) {
     output_ << "static ";
   }
-  Signature(output_, method);
+  Signature(output_, method, *model_);
   output_ << ";\n```\n\n";
 }
 
@@ -209,7 +213,7 @@ void Documentation::ClassDeclaration(const frontend::Class& declaration) {
     }
     output_ << "constructor";
     if (declaration.constructor_kind == frontend::ConstructorKind::Explicit) {
-      Parameters(output_, constructor->parameters);
+      Parameters(output_, constructor->parameters, *model_);
     }
     output_ << (native_key.empty() ? " { … }\n" : ";\n");
   }
@@ -251,8 +255,11 @@ void Documentation::Class(const frontend::Class& declaration) {
 
 std::string Documentation::FieldType(const frontend::Class& owner,
                                      const frontend::Field& field) const {
+  if (field.type.kind == frontend::TypeName::Kind::Inferred) {
+    return DeclarationTypeText(*model_, field.type);
+  }
   if (const auto* descriptor = model_->FindClassDescriptor(owner)) {
-    if (const auto* member = descriptor->FindField(field.name)) {
+    if (const auto* member = descriptor->FindField(field.name, field.storage)) {
       return DisplayType(*model_, member->type);
     }
   }
@@ -348,7 +355,7 @@ void Documentation::Emit(Declaration declaration) {
         output_ << "async ";
       }
       output_ << (function.native_symbol.empty() ? "func " : "external func ");
-      Signature(output_, function);
+      Signature(output_, function, *model_);
       output_ << ";\n";
       break;
     }
@@ -363,7 +370,7 @@ void Documentation::Emit(Declaration declaration) {
       for (const auto& method : interface.methods) {
         Attributes(method.attributes, "  ");
         output_ << "  ";
-        Signature(output_, method);
+        Signature(output_, method, *model_);
         output_ << ";\n";
       }
       output_ << "}\n```\n\n";
@@ -433,10 +440,11 @@ std::string Documentation::Generate() {
 
 }  // namespace
 
-std::string FunctionSignature(const frontend::Function& function) {
+std::string FunctionSignature(const frontend::Function& function,
+                              const frontend::SemanticModel& model) {
   std::ostringstream output;
   TypeParameters(output, function.type_parameters);
-  Parameters(output, function.parameters, function.optional_parameters);
+  Parameters(output, function.parameters, model, function.optional_parameters);
   output << ": " << function.return_type.ToString();
   return std::move(output).str();
 }

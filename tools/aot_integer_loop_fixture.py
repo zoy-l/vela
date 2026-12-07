@@ -155,6 +155,7 @@ export func calculate(operation: int, start: int, bound: int, initial: int, term
 """
 
 HOST_TESTS = r'''
+#include "runtime/heap/array_storage.h"
 extern "C" const NativeImage* INTEGER_LOOP_IMAGE() noexcept;
 using NativeIntegerLoopTest = NativeImageTest<INTEGER_LOOP_IMAGE>;
 using NativeIntegerLoopGcTest = NativeImageTest<INTEGER_LOOP_IMAGE, 1>;
@@ -453,6 +454,10 @@ TEST_F(NativeIntegerLoopGcTest, WeightedArrayKeepsChunkResultsAndExactOverflowSi
   const auto addition_line = execution.ExceptionDiagnostic().stack_trace.front().line;
   ASSERT_TRUE(heap.SetElement(*array, kCount - 1, Value::Integer(-2)));
   ASSERT_NO_FATAL_FAILURE(expect_sum(7, kExpected + 7 - 5LL * kCount));
+  ASSERT_TRUE(heap.SetElement(*array, 0, Value::Integer(-1)));
+  ASSERT_NO_FATAL_FAILURE(ExpectArrayOverflow(execution, function, retained, minimum));
+  EXPECT_EQ(execution.ExceptionDiagnostic().stack_trace.front().line, addition_line);
+  ASSERT_TRUE(heap.SetElement(*array, 0, Value::Integer(3)));
   ASSERT_TRUE(heap.SetElement(*array, kCount - 1, Value::Integer(maximum)));
   ASSERT_NO_FATAL_FAILURE(ExpectArrayOverflow(execution, function, retained, 0));
   const auto multiplication_line = execution.ExceptionDiagnostic().stack_trace.front().line;
@@ -484,10 +489,22 @@ TEST_F(NativeIntegerLoopGcTest, ParameterArrayRangesInvalidateAtEveryMutableBoun
     ASSERT_TRUE(function);
     {
       NativeExecution execution(*instance);
-      const std::array arguments{EncodeNativeValue(input), Integer(maximum)};
       NativeValue result;
-      ASSERT_EQ(Execute(instance->image().function(*function).entry, execution, arguments, result),
-                ExecutionStatus::Returned);
+      std::array arguments{EncodeNativeValue(input), Integer(0)};
+      const auto& range = vela::runtime::internal::ArrayBuffer(*input.AsObject()).integer_range;
+      using Range = vela::runtime::internal::IntegerArrayRange;
+      for (const auto& [value, expected] : std::array{
+               std::pair{std::int64_t{7}, Range::Nonnegative31},
+               std::pair{std::int64_t{-2}, Range::Signed32},
+               std::pair{std::int64_t{2}, Range::Signed32},
+               std::pair{maximum, Range::Unknown},
+           }) {
+        SCOPED_TRACE(value);
+        arguments.back() = Integer(value);
+        ASSERT_EQ(Execute(instance->image().function(*function).entry, execution, arguments, result),
+                  ExecutionStatus::Returned);
+        EXPECT_EQ(range, expected);
+      }
     }
     for (const auto reader : {"assignArray", "callArray"}) {
       ASSERT_NO_FATAL_FAILURE(expect_overflow(input, 1, reader));

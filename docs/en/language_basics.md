@@ -115,9 +115,14 @@ supertype for both arms, such as `Widget?` for `null` and a `Text` widget.
 
 Fields and indexed elements are not promoted because another operation may
 change their contents. For a non-null value, copy the value to a local and check
-it, or use null-safe operators: `?.` skips member access or a method call when
-the receiver is null, and `?.[index]` also skips evaluation of the index when
-the array is null.
+it, or use `?.` for a member and `?.[index]` for an indexed element. A null
+receiver skips the rest of the continuous chain, including call arguments
+and indices, and yields `null`. For example, `node?.committed.label` works
+when `committed` is a non-nullable field. If the field itself is nullable,
+use `node?.committed?.label`. Parentheses end the chain, so the result of
+`(node?.committed)` needs a null check before ordinary member access.
+When a chain ends in an assignment or an increment, a null receiver skips
+the write and any right-hand operand.
 
 `left ?? right` evaluates the left operand once and evaluates the right operand
 only when the left result is null. It returns the selected value without
@@ -132,8 +137,14 @@ const result: int = value ?? 42; // result is 42; value remains null.
 Null comparisons are allowed for value types. Null equals only null. Equality
 allows matching underlying types, plus class and interface types where one is a
 subtype of the other. Non-null strings compare by contents, primitives by their
-typed equality, and objects, arrays, maps, and sets by identity. String
-builders and functions support comparison with null.
+typed equality, and structs by their fields. Class instances, collections,
+function values of the same type, and string builders compare by identity.
+For example, `const callback = work` saves one function value, so
+`callback == callback` is true. Evaluating a named function as a value twice
+creates two function objects.
+Non-null `Reactive.read<T>` operands read their payloads in value comparisons.
+When comparing two handles of the same reader type and either is nullable,
+`==` and `!=` compare handle identity.
 
 Statically typed array, Map, and Set `==` and `!=` require matching collection kinds and type arguments;
 either operand may be nullable. Separately created collections remain unequal

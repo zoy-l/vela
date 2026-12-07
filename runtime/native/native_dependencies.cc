@@ -18,6 +18,7 @@
 #include <absl/container/flat_hash_set.h>
 
 #include "base/declaration.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_version.h"
 

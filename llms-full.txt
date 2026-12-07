@@ -334,9 +334,14 @@ supertype for both arms, such as `Widget?` for `null` and a `Text` widget.
 
 Fields and indexed elements are not promoted because another operation may
 change their contents. For a non-null value, copy the value to a local and check
-it, or use null-safe operators: `?.` skips member access or a method call when
-the receiver is null, and `?.[index]` also skips evaluation of the index when
-the array is null.
+it, or use `?.` for a member and `?.[index]` for an indexed element. A null
+receiver skips the rest of the continuous chain, including call arguments
+and indices, and yields `null`. For example, `node?.committed.label` works
+when `committed` is a non-nullable field. If the field itself is nullable,
+use `node?.committed?.label`. Parentheses end the chain, so the result of
+`(node?.committed)` needs a null check before ordinary member access.
+When a chain ends in an assignment or an increment, a null receiver skips
+the write and any right-hand operand.
 
 `left ?? right` evaluates the left operand once and evaluates the right operand
 only when the left result is null. It returns the selected value without
@@ -351,8 +356,14 @@ const result: int = value ?? 42; // result is 42; value remains null.
 Null comparisons are allowed for value types. Null equals only null. Equality
 allows matching underlying types, plus class and interface types where one is a
 subtype of the other. Non-null strings compare by contents, primitives by their
-typed equality, and objects, arrays, maps, and sets by identity. String
-builders and functions support comparison with null.
+typed equality, and structs by their fields. Class instances, collections,
+function values of the same type, and string builders compare by identity.
+For example, `const callback = work` saves one function value, so
+`callback == callback` is true. Evaluating a named function as a value twice
+creates two function objects.
+Non-null `Reactive.read<T>` operands read their payloads in value comparisons.
+When comparing two handles of the same reader type and either is nullable,
+`==` and `!=` compare handle identity.
 
 Statically typed array, Map, and Set `==` and `!=` require matching collection kinds and type arguments;
 either operand may be nullable. Separately created collections remain unequal
@@ -482,7 +493,9 @@ ordinary integer string output remains decimal.
 
 ## Functions, function values, and closures
 
-Script functions, methods, lambdas, and explicit constructors can declare parameter defaults:
+Script functions, methods, lambdas, and explicit constructors can declare parameter defaults.
+See [type inference](type_inference.md#field-initializers-and-parameter-defaults)
+for annotation requirements and default-based parameter inference.
 
 ```vela
 func update(action: (() => void)?): void {
@@ -768,6 +781,12 @@ func requireRectangle(value: Measurable): Rectangle {
 `as` checks the type and reports a runtime cast failure on mismatch. Neither
 performs a numeric conversion. Numeric conversions remain explicit
 `toInt()`/`toDouble()` operations.
+
+In `value is T ? a : b`, the expression after `?` starts the true branch.
+`value is T?` tests a nullable target, and `value is T? ? a : b` uses that
+test as a condition. The same rule applies after `as`. For an empty array,
+`value is T?[]` tests an array of nullable elements, while
+`value is T ? [] : other` selects an empty array on a match.
 
 ## Struct values and inline layout
 
@@ -1223,8 +1242,33 @@ incremental collector does not guarantee a hard maximum pause time.
 Vela checks expressions in two directions: an expression synthesizes its type,
 and an enclosing declaration or operation may supply an expected type. This is
 compile-time inference; it does not introduce `any`, runtime type discovery, or
-numeric conversions. Named functions, methods, and external declarations retain
-explicit parameter and return annotations.
+numeric conversions.
+
+## Field initializers and parameter defaults
+
+A class or struct field can infer its static type from its initializer. Script
+parameters can infer theirs from a default expression. Inference takes place
+in the declaration's scope and applies to exported declarations as well.
+
+```vela
+class AxisSize { static grow(): AxisSize { return AxisSize(); } }
+export class Style {
+  width = AxisSize.grow();
+  height: double?;
+}
+func scale(factor = 1.0): double { return factor; }
+func pad(left: int, right = left): int { return right; }
+```
+
+Here `width` has type `AxisSize`, `factor` has type `double`, and `right` has
+type `int`. Omission selects the default. Passing `null` requires a type that
+accepts it, such as `factor: double? = 1.0`. Use an explicit annotation when
+the only evidence is `null`, `[]`, or `{}`, and for fields without initializers.
+A contextual lambda parameter gets its type from the expected signature first.
+External parameters and named function return types require annotations.
+Named script functions, methods, and explicit constructors also require a type
+annotation for every ordinary parameter without a default expression. Constructor
+bindings such as `this.field` and `super.parameter` inherit the target's type.
 
 ## Flow narrowing
 
@@ -1242,8 +1286,9 @@ represented.
 
 An initializer supplies the type of an unannotated local. Access to members of a
 more specific nominal type requires a type test or cast. Reassignment
-invalidates dependent condition aliases. Proofs belong to the function body
-that establishes them. Virtual dispatch uses the declared method contract.
+invalidates dependent condition aliases. A lambda inherits refinements of
+captured locals and parameters that are never reassigned. Reactive bindings
+are checked afresh in its body. Virtual dispatch uses the declared method contract.
 See [nullable types](language_basics.md#nullable-types) for the effects of
 assignments, calls and suspension on flow facts.
 
@@ -1363,10 +1408,11 @@ func main(): void {
 }
 ```
 
-A single unannotated parameter may omit parentheses. Multiple parameters and
-annotated parameters require parentheses. Parameter counts must match exactly.
-Without a function type context, parameter annotations remain necessary:
-`const twice = (value: int) => value * 2` is valid, while
+A single parameter can use the shorthand `value => ...`. Multiple parameters,
+annotations, and defaults require parentheses.
+Without a function type context, a parameter needs an annotation or a default value.
+`const twice = (value: int) => value * 2` is valid, and
+`const twice = (value = 1) => value * 2` infers `int` from the default.
 `const twice = value => value * 2` reports that `value` needs an annotation or
 function type context. The checker does not guess parameter types from operators
 or later calls.
@@ -1496,8 +1542,11 @@ available members and static relations. Locals, fields, closures, returns, async
 and flow analysis use the normal checker. A concrete application cannot supply
 capabilities missing from the declaration.
 
-Unbounded T can be passed, captured, stored in legal parameterized types, and
-returned. Operations need a suitable bound or an ordinary function argument.
+An unbounded T can be passed, captured, stored, returned, and compared for
+equality. `a == b` and `a != b` accept two values of the same type parameter,
+including its nullable form, and use the concrete type's equality rules.
+Member access, arithmetic, and ordering still require a suitable bound or an
+ordinary function argument.
 An upper bound does not grant construction capability: use `() => T` rather
 than `T()` when a factory is needed. A bound value cannot be returned as an
 arbitrary caller-selected T.

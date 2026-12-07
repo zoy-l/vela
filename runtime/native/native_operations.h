@@ -35,6 +35,12 @@ extern "C" std::uint8_t vela_native_v10_new_callable(NativeExecution* execution,
 extern "C" HeapObject* vela_native_v10_new_array(NativeExecution* execution,
                                                  NativeArrayLayoutIndex index,
                                                  std::uint64_t length) noexcept;
+extern "C" HeapObject* vela_native_v1_new_reserved_array(NativeExecution* execution,
+                                                         NativeArrayLayoutIndex index,
+                                                         std::uint64_t capacity) noexcept;
+extern "C" HeapObject* vela_native_v1_new_map_result_array(NativeExecution* execution,
+                                                           NativeArrayLayoutIndex index,
+                                                           std::uint64_t length) noexcept;
 extern "C" HeapObject* vela_native_v1_slice_array(NativeExecution* execution,
                                                   HeapObject* array,
                                                   std::int64_t first,
@@ -42,6 +48,9 @@ extern "C" HeapObject* vela_native_v1_slice_array(NativeExecution* execution,
 extern "C" void vela_native_v1_release_frame_array(NativeExecution* execution,
                                                    HeapObject* array,
                                                    std::uint64_t observation_epoch) noexcept;
+extern "C" void vela_native_v1_release_array_result(NativeExecution* execution,
+                                                    HeapObject* array,
+                                                    std::uint64_t observation_epoch) noexcept;
 extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* execution,
                                                         NativeArrayLayoutIndex index,
                                                         std::uint64_t length) noexcept;
@@ -49,9 +58,10 @@ extern "C" std::uint8_t vela_native_v1_push_record(NativeExecution* execution,
                                                    HeapObject* array,
                                                    HeapObject* value,
                                                    NativeValue* result) noexcept;
-extern "C" std::uint8_t vela_native_v1_new_collection(NativeExecution* execution,
+extern "C" std::uint8_t vela_native_v2_new_collection(NativeExecution* execution,
                                                       std::uint32_t index,
-                                                      NativeValue* result) noexcept;
+                                                      NativeValue* result,
+                                                      std::uint32_t capacity) noexcept;
 extern "C" void vela_native_v1_write_barrier(NativeExecution* execution,
                                              HeapObject* object,
                                              const NativeValue* value) noexcept;
@@ -153,6 +163,15 @@ extern "C" std::uint8_t vela_native_v1_struct_collection_has(const NativeProgram
                                                              std::uint32_t type,
                                                              const Value* fields,
                                                              std::uint32_t field_count) noexcept;
+extern "C" std::uint8_t vela_native_v1_integer_struct_has(const HeapObject* collection,
+                                                          std::int64_t first,
+                                                          std::int64_t last,
+                                                          std::uint32_t field_count) noexcept;
+extern "C" std::uint8_t vela_native_v1_struct_collection_delete(const NativeProgramState* program,
+                                                                HeapObject* collection,
+                                                                std::uint32_t type,
+                                                                const Value* fields,
+                                                                std::uint32_t field_count) noexcept;
 extern "C" std::uint8_t vela_native_v1_string_int_map_get(HeapObject* map,
                                                           StringObject* key,
                                                           std::int64_t* result,

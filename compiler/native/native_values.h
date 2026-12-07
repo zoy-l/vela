@@ -19,6 +19,10 @@
 #include "compiler/native/compile_options.h"
 #include "runtime/native/native_function.h"
 
+namespace vela::runtime::internal {
+enum class IntegerArrayRange : std::uint8_t;
+}
+
 namespace llvm {
 class Type;
 class LLVMContext;
@@ -117,7 +121,12 @@ llvm::Value* HasNativeStackBudget(Builder& builder,
 llvm::Value* NativeRequestAddress(Builder& builder, llvm::Value* control);
 llvm::Value* LoadNativeRequestBits(Builder& builder, llvm::Value* requests_address);
 llvm::Value* LoadNativeRequests(Builder& builder, llvm::Value* control);
+llvm::Value* LoadArrayIntegerRange(Builder& builder, llvm::Value* array);
+llvm::ConstantInt* IntegerArrayRangeConstant(llvm::Value* range,
+                                             runtime::internal::IntegerArrayRange value);
+llvm::Value* IsNonnegative31Range(Builder& builder, llvm::Value* range);
 llvm::Value* HasNonnegative31ArrayRange(Builder& builder, llvm::Value* array);
+llvm::Value* CanSumNonnegative31Array(llvm::Value* array, Builder& builder, llvm::Value* initial);
 llvm::Value* EncodeValue(Builder& builder, llvm::Value* value, const SourceType& type);
 llvm::Type* NativeWideResultType(const llvm::Module& module);
 llvm::Value* EncodeNullaryResult(Builder& builder, llvm::Value* record, llvm::Value* status);

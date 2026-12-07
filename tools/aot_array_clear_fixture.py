@@ -5,6 +5,21 @@ struct Item { text: string; value: int; }
 let words: string?[] = [];
 let numbers: int?[] = [];
 let items: Item?[] = [];
+external func collectResult(): void;
+func privateMap(collectAfter: bool): int {
+  const result = numbers.map(value => value ?? 0);
+  const count = result.length;
+  if (collectAfter) { collectResult(); }
+  return count == 129 ? 42 : 0;
+}
+func privateFilter(): int {
+  const result = numbers.filter(value => value != null);
+  return result.length == 65 ? 42 : 0;
+}
+func removed(): int {
+  const result = numbers.slice(); result.reverse();
+  return result.shift() == 42 && result.pop() == 42 && result.length == 127 ? 42 : 0;
+}
 func clearWords(): int {
   const result = words.slice(); const capacity = result.capacity;
   const alias = result; result.clear(); result.clear();
@@ -20,6 +35,17 @@ func clearItems(): int {
 }
 func invalidate(): int {
   const result = words.slice(); result.map(value => { result.clear(); return value; }); return 0;
+}
+func spliceCopy(): int {
+  const result = words.slice();
+  result.unshift('prefix', null);
+  const removed = result.splice(2, 1, 'first', 'second');
+  if (removed.length != 1 || removed[0] != 'retained') { return 0; }
+  return result.length == 132 && result[2] == 'first' && result[3] == 'second' ? 42 : 0;
+}
+func reserveCopy(): int {
+  const result = words.slice(); result.reserve(300);
+  return result.capacity >= 300 && result.length == words.length && result[0] == 'retained' ? 42 : 0;
 }
 func observe(rounds: int): int {
   const result = words.slice(); let count = 0;
@@ -41,6 +67,12 @@ export func calculate(mode: int): int {
   if (mode == 3) { return clearItems(); }
   if (mode == 4) { return invalidate(); }
   if (mode == 5) { return observe(100000); }
+  if (mode == 7) { return privateMap(false); }
+  if (mode == 8) { return privateFilter(); }
+  if (mode == 9) { return privateMap(true); }
+  if (mode == 10) { return removed(); }
+  if (mode == 11) { return spliceCopy(); }
+  if (mode == 12) { return reserveCopy(); }
   const item = items[0];
   if (words.length != 129) { return 1; }
   if (words[0] != 'retained') { return 2; }
@@ -67,9 +99,11 @@ HOST_TESTS = r'''
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_control.h"
+#include "runtime/native/native_context.h"
 #include "runtime/native/native_debugger.h"
 #include "runtime/native/native_execution.h"
 #include "runtime/native/native_image.h"
+#include "runtime/native/native_function.h"
 #include "runtime/native/native_instance.h"
 #include "runtime/value/value.h"
 
@@ -80,7 +114,9 @@ namespace {
 
 class ArrayClearAotTest : public testing::Test {
  protected:
+  static void CollectResult(NativeContext& context) noexcept { context.isolate().heap().Collect(); }
   void SetUp() override {
+    ASSERT_TRUE(isolate_.RegisterNative(NativeFunction::Bind<CollectResult>("collectResult")));
     auto created = NativeInstance::Instantiate(isolate_, *ARRAY_CLEAR_IMAGE());
     ASSERT_TRUE(created) << created.error().message;
     instance_ = std::move(*created);
@@ -160,6 +196,34 @@ TEST_F(ArrayClearAotTest, CollectionAtAnObservedSafepointKeepsOrdinaryGcOwnershi
   heap.FinishCollection(); heap.Collect();
   EXPECT_EQ(Run(6).value.AsInteger(), 42);
   EXPECT_EQ(Run(1).value.AsInteger(), 42);
+}
+
+TEST_F(ArrayClearAotTest, PrivateOutputsReleaseBuffersAtSuccessfulExit) {
+  auto& heap = isolate_.heap();
+  const auto baseline = heap.allocated_bytes();
+  const auto objects = heap.object_count();
+  // 这里验证返回后的即时回收；map 元素初始化与异常发布由 AOT 语言用例覆盖。
+  for (const std::int64_t mode : {7, 8, 9, 10, 12}) {
+    SCOPED_TRACE(mode);
+    const auto result = Run(mode);
+    ASSERT_TRUE(result.Succeeded()) << result.message;
+    EXPECT_EQ(result.value.AsInteger(), 42);
+    EXPECT_EQ(heap.allocated_bytes(), baseline);
+    EXPECT_EQ(heap.object_count(), objects);
+  }
+}
+
+TEST_F(ArrayClearAotTest, SplicedSliceReturnsItsExternalBufferBeforeCollection) {
+  auto& heap = isolate_.heap();
+  const auto before = heap.allocated_bytes();
+  const auto result = Run(11);
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  EXPECT_EQ(result.value.AsInteger(), 42);
+  // 写入后至少含 132 个带标签的值。仍在链中的头部与小参数数组不应持有该缓冲区。
+  EXPECT_LT(heap.allocated_bytes(), before + 132U * sizeof(Value));
+  heap.Collect();
+  EXPECT_EQ(heap.allocated_bytes(), before);
+  EXPECT_EQ(Run(6).value.AsInteger(), 42);
 }
 
 }  // namespace

@@ -42,7 +42,10 @@ const Instruction* FindBuiltinCall(const Function& function, Builtin builtin) {
 }
 
 template <class Verify>
-void WithPreparedModes(std::string_view source, const Verify& verify) {
+void WithPreparedModes(
+    std::string_view source,
+    const Verify& verify,
+    ArrayReductionOptimization reductions = ArrayReductionOptimization::Disabled) {
   const frontend::SourceInput input{.path = "main.vela", .text = source};
   auto parsed = frontend::LoadSources(std::span(&input, 1), input.path);
   ASSERT_TRUE(parsed.diagnostics.empty()) << frontend::DiagnosticsText(parsed.diagnostics);
@@ -50,8 +53,9 @@ void WithPreparedModes(std::string_view source, const Verify& verify) {
   ASSERT_TRUE(checked.Succeeded()) << frontend::DiagnosticsText(checked.diagnostics);
   for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
     frontend::DeclarationIds identities;
-    const auto prepared = PrepareProgram(parsed.program, checked.model,
-                                         {.declarations = &identities, .native_mode = mode});
+    const auto prepared = PrepareProgram(
+        parsed.program, checked.model,
+        {.declarations = &identities, .native_mode = mode, .array_reductions = reductions});
     ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
     ASSERT_NO_FATAL_FAILURE(verify(prepared.program, mode));
   }
@@ -452,6 +456,173 @@ TEST(PreparationTest, SpecializesOnlyProvenClosedIntegerSortOrders) {
           EXPECT_GT(callbacks, 0U);
         }));
   }
+}
+
+TEST(PreparationTest, IntegerSearchUsesOnlyStableNeedlesInClosedCode) {
+  WithPreparedModes(
+      R"(
+let globalKey = 42;
+func capture(values: int[], input: int): int {
+  const key = input; return values.findIndex(value => key == value);
+}
+func negative(values: int[]): bool { return values.every(value => value != -3); }
+func mutableKey(values: int[]): bool {
+  let key = 3; const first = values.some(value => value == key);
+  key = 4; return first && values.some(value => value == key);
+}
+func globalNeedle(values: int[]): bool { return values.some(value => value == globalKey); }
+func selfCompare(values: int[]): bool { return values.some(value => value == value); }
+)",
+      [](const Program& program, NativeProgramMode mode) {
+        for (const auto* name :
+             {"capture", "negative", "mutableKey", "globalNeedle", "selfCompare"}) {
+          SCOPED_TRACE(name);
+          const auto source = std::ranges::find(program.functions, name, &Function::name);
+          ASSERT_NE(source, program.functions.end());
+          const auto eligible =
+              std::string_view(name) == "capture" || std::string_view(name) == "negative";
+          EXPECT_EQ(FindBuiltinCall(*source, Builtin::ArrayFindInt) != nullptr,
+                    mode == NativeProgramMode::Closed && eligible);
+          EXPECT_EQ(FindBuiltinCall(*source, Builtin::ArrayPredicateCanInline) != nullptr,
+                    mode == NativeProgramMode::Closed && eligible);
+          EXPECT_GT(
+              std::ranges::count(source->instructions, Opcode::CallIndirect, &Instruction::opcode),
+              0);
+        }
+      },
+      ArrayReductionOptimization::Enabled);
+}
+
+TEST(PreparationTest, ClosedForEachSumsOnlyAnOrdinaryCapturedInteger) {
+  WithPreparedModes(
+      R"(
+let shared = 0;
+func localSum(values: int[]): int {
+  let sum = 0; values.forEach(value => { sum += value; }); return sum;
+}
+func globalSum(values: int[]): int {
+  values.forEach(value => { shared += value; }); return shared;
+}
+func indexed(values: int[]): int {
+  let sum = 0; values.forEach((value, index) => { sum += index; }); return sum;
+}
+func writes(values: int[]): int {
+  let sum = 0; values.forEach(value => { sum += value; shared++; }); return sum;
+}
+)",
+      [](const Program& program, NativeProgramMode mode) {
+        for (const auto* name : {"localSum", "globalSum", "indexed", "writes"}) {
+          SCOPED_TRACE(name);
+          const auto found = std::ranges::find(program.functions, name, &Function::name);
+          ASSERT_NE(found, program.functions.end());
+          EXPECT_EQ(FindBuiltinCall(*found, Builtin::ArrayTrySumInt) != nullptr,
+                    mode == NativeProgramMode::Closed && std::string_view(name) == "localSum");
+          EXPECT_GT(
+              std::ranges::count(found->instructions, Opcode::CallIndirect, &Instruction::opcode),
+              0);
+        }
+      },
+      ArrayReductionOptimization::Enabled);
+}
+
+TEST(PreparationTest, CheckedSubtractionSortGuardsThePrivateSnapshotBeforeNativeOrdering) {
+  WithPreparedModes(
+      R"(
+func ascending(values: int[]): int[] { return values.sort((a, b) => a - b); }
+func descending(values: int[]): int[] { return values.sort((a, b) => b - a); }
+)",
+      [](const Program& program, NativeProgramMode mode) {
+        for (const auto& [name, order] : std::array{
+                 std::pair{"ascending", Builtin::ArraySortIntAscending},
+                 std::pair{"descending", Builtin::ArraySortIntDescending},
+             }) {
+          SCOPED_TRACE(name);
+          const auto source = std::ranges::find(program.functions, name, &Function::name);
+          ASSERT_NE(source, program.functions.end());
+          const auto* fits = FindBuiltinCall(*source, Builtin::ArrayIntegerDifferencesFit);
+          const auto* sort = FindBuiltinCall(*source, order);
+          if (mode == NativeProgramMode::Reloadable) {
+            EXPECT_EQ(fits, nullptr);
+            EXPECT_EQ(sort, nullptr);
+            continue;
+          }
+          ASSERT_NE(fits, nullptr);
+          ASSERT_NE(sort, nullptr);
+          const auto* slice = FindBuiltinCall(*source, Builtin::ArraySlice);
+          ASSERT_NE(slice, nullptr);
+          EXPECT_EQ(fits->lhs, slice->dst);
+          EXPECT_EQ(sort->lhs, slice->dst);
+          EXPECT_EQ(sort->dst, slice->dst);
+          const auto& code = source->instructions;
+          const auto guard = std::ranges::find_if(code, [fits](const Instruction& instruction) {
+            return instruction.opcode == Opcode::JumpIfFalse && instruction.lhs == fits->dst;
+          });
+          ASSERT_NE(guard, code.end());
+          EXPECT_LT(&*guard, sort);
+          EXPECT_GT(guard->index, static_cast<std::uint32_t>(sort - code.data()));
+        }
+      },
+      ArrayReductionOptimization::Enabled);
+}
+
+TEST(PreparationTest, OnlyOptimizedClosedMapAllocatesAnUnexposedResultForOverwriting) {
+  WithPreparedModes(
+      "func run(input: double[]): double[] { return input.map(x => x * 2.0); }",
+      [](const Program& program, NativeProgramMode mode) {
+        const auto found = std::ranges::find(program.functions, "run", &Function::name);
+        ASSERT_NE(found, program.functions.end());
+        EXPECT_EQ(std::ranges::find(found->instructions, Opcode::NewMapResultArray,
+                                    &Instruction::opcode) != found->instructions.end(),
+                  mode == NativeProgramMode::Closed);
+      },
+      ArrayReductionOptimization::Enabled);
+}
+
+TEST(PreparationTest, MapLiteralsReserveDistinctScalarKeysWithoutMovingUserEffects) {
+  const auto prepared = Prepare(R"(
+func effect(): int { return 1; }
+export func literal(): Map<dynamic, int> { return {1: 2, 1.0: 3, 1: 4, true: 5}; }
+export func ordered(): Map<int, int> { return {1: 2, 2: effect()}; }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  for (const auto& [name, expected] :
+       std::array{std::pair{"literal", 3}, std::pair{"ordered", 0}}) {
+    const auto function = std::ranges::find(prepared.program.functions, name, &Function::name);
+    ASSERT_NE(function, prepared.program.functions.end());
+    const auto allocation =
+        std::ranges::find(function->instructions, Opcode::NewCollection, &Instruction::opcode);
+    ASSERT_NE(allocation, function->instructions.end());
+    EXPECT_EQ(allocation->immediate, expected) << name;
+  }
+}
+
+TEST(PreparationTest, IntegerFilterBatchesOnlyOrderedPurePredicates) {
+  WithPreparedModes(
+      R"(
+func less(values: int[], input: int): int[] {
+  const key = input; return values.filter(value => value < key);
+}
+func reversed(values: int[]): int[] { return values.filter(value => 2 < value); }
+func observed(values: int[]): int[] {
+  let reads = 0; return values.filter(value => { reads++; return value < 0; });
+}
+)",
+      [](const Program& program, NativeProgramMode mode) {
+        for (const auto* name : {"less", "reversed", "observed"}) {
+          SCOPED_TRACE(name);
+          const auto found = std::ranges::find(program.functions, name, &Function::name);
+          ASSERT_NE(found, program.functions.end());
+          EXPECT_GT(std::ranges::count(found->instructions, Opcode::NewReservedArray,
+                                       &Instruction::opcode),
+                    0);
+          EXPECT_EQ(FindBuiltinCall(*found, Builtin::ArrayFilterIntLess) != nullptr,
+                    mode == NativeProgramMode::Closed && std::string_view(name) == "less");
+          EXPECT_GT(
+              std::ranges::count(found->instructions, Opcode::CallIndirect, &Instruction::opcode),
+              0);
+        }
+      },
+      ArrayReductionOptimization::Enabled);
 }
 
 TEST(PreparationTest, FieldIdentitiesApplyOnlyToReloadableInstances) {

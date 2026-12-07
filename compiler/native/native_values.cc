@@ -31,9 +31,11 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <llvm/Support/AtomicOrdering.h>
+#include <llvm/Support/Casting.h>
 #include <llvm/Support/ModRef.h>
 #include <yyjson.h>
 
+#include "base/builtin.h"
 #include "base/execution_limits.h"
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
@@ -106,12 +108,11 @@ llvm::Value* NativeRequestAddress(Builder& builder, llvm::Value* control) {
 llvm::Value* LoadNativeRequestBits(Builder& builder, llvm::Value* requests_address) {
   auto& context = builder.getContext();
   auto* byte = builder.getInt8Ty();
-  auto* external = builder.CreateConstGEP1_64(
-      byte, requests_address, offsetof(runtime::NativeSafepointRequests, external));
+  auto* external = builder.CreateConstGEP1_64(byte, requests_address,
+                                              offsetof(runtime::NativeSafepointRequests, external));
   auto* requests = builder.CreateLoad(byte, external);
   auto* request_tag = llvm::MDNode::get(context, {});
-  auto* ready_tag =
-      llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(builder.getInt8(0)));
+  auto* ready_tag = llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(builder.getInt8(0)));
   requests->setMetadata(kNativePollRequestMetadata, request_tag);
   requests->setMetadata(kNativePollReadyStateMetadata, ready_tag);
   // 慢路径用 acquire 消费请求；零值探测不读取跨线程发布的数据。
@@ -129,17 +130,37 @@ llvm::Value* LoadNativeRequests(Builder& builder, llvm::Value* control) {
   return LoadNativeRequestBits(builder, NativeRequestAddress(builder, control));
 }
 
-llvm::Value* HasNonnegative31ArrayRange(Builder& builder, llvm::Value* array) {
+llvm::Value* LoadArrayIntegerRange(Builder& builder, llvm::Value* array) {
   auto* address = builder.CreateConstGEP1_64(builder.getInt8Ty(), array,
                                              runtime::NativeMemoryLayout::kArrayIntegerRange);
   auto* range = builder.CreateLoad(
       builder.getIntNTy(runtime::NativeMemoryLayout::kArrayIntegerRangeBits), address);
   range->setMetadata(llvm::LLVMContext::MD_tbaa,
                      NativeMemoryTag(builder.getContext(), MemoryRegion::ArrayIntegerRange));
+  return range;
+}
+
+llvm::ConstantInt* IntegerArrayRangeConstant(llvm::Value* range,
+                                             runtime::internal::IntegerArrayRange value) {
+  return llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(range->getType()),
+                                static_cast<unsigned>(value));
+}
+
+llvm::Value* IsNonnegative31Range(Builder& builder, llvm::Value* range) {
   return builder.CreateICmpEQ(
-      range, llvm::ConstantInt::get(
-                 range->getType(),
-                 static_cast<std::uint64_t>(runtime::internal::IntegerArrayRange::Nonnegative31)));
+      range, IntegerArrayRangeConstant(range, runtime::internal::IntegerArrayRange::Nonnegative31));
+}
+
+llvm::Value* HasNonnegative31ArrayRange(Builder& builder, llvm::Value* array) {
+  return IsNonnegative31Range(builder, LoadArrayIntegerRange(builder, array));
+}
+
+llvm::Value* CanSumNonnegative31Array(llvm::Value* array, Builder& builder, llvm::Value* initial) {
+  auto* narrow = HasNonnegative31ArrayRange(builder, array);
+  auto* safe_initial =
+      builder.CreateICmpULE(initial, builder.getInt64(runtime::internal::kNonnegative31Mask));
+  // uint32 长度加一个同域初值的所有非负前缀均落在 int64 范围内。
+  return builder.CreateAnd(narrow, safe_initial);
 }
 
 std::optional<llvm::CmpInst::Predicate> IntegerComparison(Opcode opcode) {
@@ -182,16 +203,11 @@ void AssumeNonNull(Builder& builder, llvm::Value* value, const SourceType& type)
 
 llvm::Value* LoadProgramData(Builder& builder, llvm::Value* execution) {
   using runtime::NativeMemoryLayout;
-  auto* instance_address = builder.CreateConstGEP1_64(builder.getInt8Ty(), execution,
-                                                      NativeMemoryLayout::kExecutionInstance);
-  auto* instance = builder.CreateLoad(builder.getPtrTy(), instance_address);
-  instance->setMetadata(llvm::LLVMContext::MD_tbaa,
-                        NativeMemoryTag(builder.getContext(), MemoryRegion::Execution));
-  auto* data_address =
-      builder.CreateConstGEP1_64(builder.getInt8Ty(), instance, NativeMemoryLayout::kInstanceData);
+  auto* data_address = builder.CreateConstGEP1_64(builder.getInt8Ty(), execution,
+                                                  NativeMemoryLayout::kExecutionProgram);
   auto* data = builder.CreateLoad(builder.getPtrTy(), data_address);
   data->setMetadata(llvm::LLVMContext::MD_tbaa,
-                    NativeMemoryTag(builder.getContext(), MemoryRegion::InstanceHeader));
+                    NativeMemoryTag(builder.getContext(), MemoryRegion::Execution));
   return data;
 }
 
@@ -1085,6 +1101,43 @@ bool IsSmallJSONInitializer(const ir::Function& source,
          });
 }
 
+bool IsShortArraySearch(const ir::Function& source) {
+  return source.instructions.size() <= kMaximumInlineInstructions &&
+         std::ranges::any_of(source.instructions, [](const ir::Instruction& operation) {
+           return ir::IsBuiltinCall(operation, Builtin::ArrayFindInt) ||
+                  ir::IsBuiltinCall(operation, Builtin::ArrayIncludes);
+         });
+}
+
+void EmitExternalAdapterCall(llvm::Module& module,
+                             const ir::Program& program,
+                             const ir::Function& source,
+                             const GeneratedFunction& function) {
+  auto* adapter = ExternalAdapter(module, program, source, function);
+  auto* entry = function.entry;
+  Builder builder(llvm::BasicBlock::Create(module.getContext(), "entry", entry));
+  std::vector<llvm::Value*> arguments;
+  for (auto& argument : entry->args()) {
+    arguments.push_back(&argument);
+  }
+  arguments.push_back(function.body);
+  auto* status = builder.CreateCall(adapter, arguments);
+  status->setTailCallKind(llvm::CallInst::TCK_Tail);
+  builder.CreateRet(status);
+}
+
+llvm::Function* EntryForContract(const GeneratedFunction& function, NativeEntryContract contract) {
+  switch (contract) {
+    case NativeEntryContract::External:
+      return function.entry;
+    case NativeEntryContract::Reflection:
+      return function.reflection_entry;
+    case NativeEntryContract::Nullary:
+      return function.nullary_entry;
+  }
+  std::unreachable();
+}
+
 }  // namespace
 
 void EmitWrapper(llvm::Module& module,
@@ -1107,32 +1160,12 @@ void EmitWrapper(llvm::Module& module,
   }
   if (contract == NativeEntryContract::External && linked && source.native_symbol.empty() &&
       !json_constructor) {
-    auto* adapter = ExternalAdapter(module, program, source, function);
-    auto* entry = function.entry;
-    Builder builder(llvm::BasicBlock::Create(module.getContext(), "entry", entry));
-    std::vector<llvm::Value*> arguments;
-    for (auto& argument : entry->args()) {
-      arguments.push_back(&argument);
-    }
-    arguments.push_back(function.body);
-    auto* status = builder.CreateCall(adapter, arguments);
-    status->setTailCallKind(llvm::CallInst::TCK_Tail);
-    builder.CreateRet(status);
+    EmitExternalAdapterCall(module, program, source, function);
     return;
   }
   const auto bounded = !external && function.scalar_field_body != nullptr;
   auto* body = bounded ? function.scalar_field_body : function.body;
-  auto* entry = function.reflection_entry;
-  switch (contract) {
-    case NativeEntryContract::External:
-      entry = function.entry;
-      break;
-    case NativeEntryContract::Reflection:
-      break;
-    case NativeEntryContract::Nullary:
-      entry = function.nullary_entry;
-      break;
-  }
+  auto* entry = EntryForContract(function, contract);
   auto& context = module.getContext();
   Builder builder(llvm::BasicBlock::Create(context, "entry", entry));
   if (bounded) {
@@ -1190,7 +1223,12 @@ void EmitWrapper(llvm::Module& module,
     outcome->addIncoming(stable, baseline);
     status = outcome;
   } else {
-    status = builder.CreateCall(body, arguments);
+    auto* call = builder.CreateCall(body, arguments);
+    // 零参短数组读取的循环本身很小。把包装的结果槽与函数体合并，冷异常路径仍可调用运行时。
+    if (nullary && linked && IsShortArraySearch(source)) {
+      call->addFnAttr(llvm::Attribute::AlwaysInline);
+    }
+    status = call;
   }
   llvm::Value* destination = nullptr;
   if (!nullary) {

@@ -40,6 +40,7 @@
 #include "compiler/ir/layout_description.h"
 #include "compiler/native/field_access.h"
 #include "runtime/native/host_callback.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native_build_identity.h"
 

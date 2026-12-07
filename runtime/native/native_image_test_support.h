@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "runtime/heap/heap.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
 #include "runtime/native/native_program_state.h"

@@ -682,7 +682,7 @@ Diagnostics AddStandardEnvironment(Program& program) {
                                                      .arguments = {},
                                                      .type_parameters = {},
                                                      .members = {},
-                                                     .generic_signature = {},
+                                                     .generic_signature = std::string(),
                                                  });
       }
     };

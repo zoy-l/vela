@@ -575,12 +575,12 @@ llvm::Value* CopyGuardInput(llvm::Value* value,
   return clone;
 }
 
-llvm::Value* WeightedPrefixBudget(llvm::IRBuilder<>& builder, llvm::Value* initial) {
-  auto* nonnegative =
-      builder.CreateBinaryIntrinsic(llvm::Intrinsic::smax, initial, builder.getInt64(0));
+llvm::Value* WeightedPrefixBudget(llvm::IRBuilder<>& builder,
+                                  llvm::Value* magnitude,
+                                  std::uint64_t maximum_element) {
   auto* headroom =
-      builder.CreateSub(builder.getInt64(std::numeric_limits<std::int64_t>::max()), nonnegative);
-  return builder.CreateUDiv(headroom, builder.getInt64(runtime::internal::kNonnegative31Mask));
+      builder.CreateSub(builder.getInt64(std::numeric_limits<std::int64_t>::max()), magnitude);
+  return builder.CreateUDiv(headroom, builder.getInt64(maximum_element));
 }
 
 void EmitTrials(const ArrayReduction& reduction) {
@@ -627,21 +627,36 @@ void EmitTrials(const ArrayReduction& reduction) {
     select.CreateBr(scanned);
     return;
   }
-  auto* narrow = HasNonnegative31ArrayRange(select, reduction.array);
   if (reduction.product) {
-    // 距离和终点均在 uint32 长度内，权重上界的乘积不会超出 uint64。
-    // 每项非负且权重至多为终点，用正向余量同时证明乘法和所有求和前缀安全。
+    using runtime::internal::IntegerArrayRange;
+    auto* range = LoadArrayIntegerRange(select, reduction.array);
+    auto* nonnegative = IsNonnegative31Range(select, range);
     auto* weight = select.CreateMul(distance, reduction.bound);
-    auto* fits = select.CreateICmpULE(weight, WeightedPrefixBudget(select, initial));
-    select.CreateCondBr(select.CreateAnd(narrow, fits), certified, header);
+    auto* positive_initial =
+        select.CreateBinaryIntrinsic(llvm::Intrinsic::smax, initial, select.getInt64(0));
+    auto* positive_fits = select.CreateICmpULE(
+        weight,
+        WeightedPrefixBudget(select, positive_initial, runtime::internal::kNonnegative31Mask));
+    // 每个有符号项的绝对值至多为 2^31。取累加器到较近端点的距离可证明每个前缀安全，
+    // 包括先溢出后抵消的情况。距离与最大权重均为 uint32，二者的乘积在 uint64 内。
+    constexpr auto kSignBit = std::numeric_limits<std::int64_t>::digits;
+    constexpr auto kElementBits =
+        static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::digits);
+    auto* magnitude = select.CreateXor(initial, select.CreateAShr(initial, kSignBit));
+    auto* signed_fits = select.CreateICmpULE(
+        weight, WeightedPrefixBudget(select, magnitude, std::uint64_t{1} << kElementBits));
+    auto* certified_range =
+        select.CreateICmpNE(range, IntegerArrayRangeConstant(range, IntegerArrayRange::Unknown));
+    select.CreateCondBr(
+        select.CreateAnd(certified_range,
+                         select.CreateSelect(nonnegative, positive_fits, signed_fits)),
+        certified, header);
     reduction.index->addIncoming(start, dispatch);
     reduction.total->addIncoming(initial, dispatch);
     return;
   }
-  // 总项数不超过 uint32 length 加一个初值，31 位非负项的全部 int64 前缀均安全。
-  auto* safe_initial =
-      select.CreateICmpULE(initial, select.getInt64(runtime::internal::kNonnegative31Mask));
-  select.CreateCondBr(select.CreateAnd(narrow, safe_initial), certified, scanned);
+  select.CreateCondBr(CanSumNonnegative31Array(reduction.array, select, initial), certified,
+                      scanned);
 }
 
 bool HasConsecutiveLanes(llvm::Value* value,

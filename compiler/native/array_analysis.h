@@ -67,8 +67,15 @@ struct ProgramArrayAccessFacts final {
 [[nodiscard]] ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program,
                                                          ArrayAnalysisMode mode);
 
-// 返回入口块内不逃逸的最后一个切片；其后成功路径不分配、不发布引用或改写元素。
-[[nodiscard]] std::optional<std::size_t> FindFrameLocalArray(
+enum class FrameArrayLifetime : std::uint8_t { LastAllocation, RootedResult };
+
+struct FrameLocalArray final {
+  std::size_t instruction;
+  FrameArrayLifetime lifetime;
+};
+
+// 成功返回时释放独占数组。跨越分配的结果必须一直保根，回收器可在此期间改变对象链。
+[[nodiscard]] std::optional<FrameLocalArray> FindFrameLocalArray(
     const ir::Function& function,
     std::span<const ir::Function> functions);
 

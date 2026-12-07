@@ -134,7 +134,6 @@ class Initialization final {
   void Error(SourceLocation location, std::string message);
   bool Walk(const Expression* expression, Initialized& initialized);
   bool WalkSuper(const Expression& expression, Initialized& initialized);
-  bool WalkNullSafeCall(const Expression& expression, Initialized& initialized);
   bool WalkMatch(const Expression& expression, Initialized& initialized);
   bool WalkConditional(const Expression& expression, Initialized& initialized);
   bool WalkShortCircuit(const Expression& expression, Initialized& initialized);
@@ -284,8 +283,8 @@ std::optional<bool> Initialization::WalkSpecial(const Expression& expression,
     }
     return true;
   }
-  if (expression.kind == Expression::Kind::Call && expression.callee->null_safe) {
-    return WalkNullSafeCall(expression, initialized);
+  if (expression.kind == Expression::Kind::NullSafeChain) {
+    return WalkShortCircuit(expression, initialized);
   }
   if (expression.kind == Expression::Kind::Match) {
     return WalkMatch(expression, initialized);
@@ -317,20 +316,6 @@ std::optional<bool> Initialization::WalkSpecial(const Expression& expression,
     return WalkShortCircuit(expression, initialized);
   }
   return std::nullopt;
-}
-
-bool Initialization::WalkNullSafeCall(const Expression& expression, Initialized& initialized) {
-  if (!Walk(expression.callee.get(), initialized)) {
-    return false;
-  }
-  auto called = initialized;
-  // 接收者可能为 null，因此实参写入不能成为调用后的确定初始化事实。
-  for (const auto& argument : expression.arguments) {
-    if (!Walk(argument.value.get(), called)) {
-      break;
-    }
-  }
-  return true;
 }
 
 bool Initialization::WalkMatch(const Expression& expression, Initialized& initialized) {

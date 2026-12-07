@@ -1,5 +1,7 @@
 #include "compiler/ir/lowerer.h"
 
+#include <absl/container/flat_hash_set.h>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -10,6 +12,36 @@
 #include "compiler/ir/ir.h"
 
 namespace vela::ir {
+namespace {
+
+std::size_t ScalarMapLiteralSize(const frontend::Expression& expression) {
+  using Kind = frontend::Expression::Kind;
+  absl::flat_hash_set<frontend::ConstantValue> keys;
+  for (const auto& entry : expression.entries) {
+    const auto value_kind = entry.value->kind;
+    if (value_kind != Kind::IntegerLiteral && value_kind != Kind::DoubleLiteral &&
+        value_kind != Kind::BooleanLiteral && value_kind != Kind::NullLiteral) {
+      return 0;
+    }
+    const auto& key = *entry.key;
+    if (key.kind == Kind::IntegerLiteral) {
+      const auto integer = key.IntegerValue();
+      if (!integer) {
+        return 0;
+      }
+      keys.emplace(*integer);
+    } else if (key.kind == Kind::DoubleLiteral) {
+      keys.emplace(key.double_value);
+    } else if (key.kind == Kind::BooleanLiteral) {
+      keys.emplace(key.boolean_value);
+    } else {
+      return 0;
+    }
+  }
+  return keys.size();
+}
+
+}  // namespace
 
 std::uint32_t Lowerer::RegisterCollectionType(frontend::TypeDescriptor type) {
   if (type.nullable) {
@@ -46,6 +78,13 @@ Lowerer::LoweredValue Lowerer::LowerCollectionConstruction(const frontend::Expre
 
 Lowerer::LoweredValue Lowerer::LowerMapLiteral(const frontend::Expression& expression) {
   const auto map = LowerCollectionConstruction(expression);
+  const auto& key_type = model_.generic_arguments.at(map.type.name).front();
+  using Kind = frontend::TypeDescriptor::Kind;
+  if (key_type.kind == Kind::Int || key_type.kind == Kind::Dynamic) {
+    // 只提前预留全为标量常量的字面量；动态键的整数和浮点数保留不同标签。
+    current_function_->instructions.back().immediate =
+        static_cast<std::int64_t>(ScalarMapLiteralSize(expression));
+  }
   for (const auto& entry : expression.entries) {
     const auto location = entry.key->location;
     const auto base = AllocateRegisterWindow(BuiltinArity(Builtin::MapSet), location);

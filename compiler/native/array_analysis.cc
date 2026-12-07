@@ -202,41 +202,70 @@ bool IsIntegerArray(const ir::Instruction& instruction, const ir::Program& progr
   return element.kind == layout::Type::Kind::Int && !element.nullable;
 }
 
+bool IsPrivateArrayAllocation(Opcode opcode) {
+  return opcode == Opcode::NewReservedArray || opcode == Opcode::NewMapResultArray;
+}
+
+bool IsArrayAllocationOpcode(Opcode opcode) {
+  return opcode == Opcode::NewArray || opcode == Opcode::NewDynamicArray ||
+         IsPrivateArrayAllocation(opcode);
+}
+
 bool HasLocalArrayDefinition(const ir::Instruction& instruction, const ir::Program& program) {
-  return (instruction.opcode == Opcode::NewArray ||
-          instruction.opcode == Opcode::NewDynamicArray) &&
-         IsIntegerArray(instruction, program);
+  return IsArrayAllocationOpcode(instruction.opcode) && IsIntegerArray(instruction, program);
 }
 
 struct ArrayAccess final {
   ir::RegisterId reg;
   ArrayAccessUse use;
+  bool private_result = false;
 };
 
 std::optional<ArrayAccess> ClassifyArrayAccess(const ir::Instruction& instruction) {
   switch (instruction.opcode) {
     case Opcode::Move:
     case Opcode::GetIndex:
+      return ArrayAccess{
+          .reg = instruction.lhs,
+          .use = ArrayAccessUse::Both,
+          .private_result = true,
+      };
     case Opcode::CheckRecordIndex:
     case Opcode::GetRecordField:
       return ArrayAccess{.reg = instruction.lhs, .use = ArrayAccessUse::Both};
     case Opcode::SetIndex:
+      return ArrayAccess{
+          .reg = instruction.dst,
+          .use = ArrayAccessUse::Both,
+          .private_result = instruction.dst != instruction.rhs,
+      };
     case Opcode::SetRecordField:
       return ArrayAccess{.reg = instruction.dst, .use = ArrayAccessUse::Both};
     case Opcode::PushRecord:
       return ArrayAccess{.reg = instruction.lhs, .use = ArrayAccessUse::Elements};
     case Opcode::BuiltinCall:
       if (IsArrayMetadataRead(static_cast<Builtin>(instruction.index))) {
-        return ArrayAccess{.reg = instruction.lhs, .use = ArrayAccessUse::Both};
+        return ArrayAccess{
+            .reg = instruction.lhs,
+            .use = ArrayAccessUse::Both,
+            .private_result = true,
+        };
       }
       switch (static_cast<Builtin>(instruction.index)) {
         case Builtin::ArrayReserve:
         case Builtin::ArrayClear:
         case Builtin::ArrayPush:
-          return ArrayAccess{.reg = instruction.lhs, .use = ArrayAccessUse::Elements};
+          return ArrayAccess{
+              .reg = instruction.lhs,
+              .use = ArrayAccessUse::Elements,
+              .private_result = true,
+          };
         case Builtin::ArraySlice:
         case Builtin::ArrayIncludes:
         case Builtin::ArrayFindInt:
+        case Builtin::ArrayTrySumInt:
+        case Builtin::ArrayIntegerDifferencesFit:
+        case Builtin::ArrayPredicateCanInline:
           return ArrayAccess{.reg = instruction.lhs, .use = ArrayAccessUse::FixedStorage};
         default:
           return std::nullopt;
@@ -489,8 +518,7 @@ class ArrayDomainAnalysis final {
 
 void RecordArrayDefinition(ArrayStorageState& array, const ir::Instruction& instruction) {
   // slice 创建独立固定存储，但会读取来源元素；元素位分析不能把它当作已知 int[] 构造。
-  const auto allocation = instruction.opcode == Opcode::NewArray ||
-                          instruction.opcode == Opcode::NewDynamicArray ||
+  const auto allocation = IsArrayAllocationOpcode(instruction.opcode) ||
                           ir::IsBuiltinCall(instruction, Builtin::ArraySlice);
   if (!allocation) {
     array.escaped |= instruction.opcode != Opcode::Move;
@@ -670,21 +698,42 @@ ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program, ArrayAnal
 
 namespace {
 
+std::optional<ir::RegisterId> PrivateArrayOperand(const ir::Instruction& instruction,
+                                                  const ir::RegisterFlow& flow,
+                                                  FrameArrayLifetime lifetime) {
+  if (instruction.opcode == Opcode::Move && flow.definitions[instruction.dst].count != 1) {
+    return std::nullopt;
+  }
+  const auto access = ClassifyArrayAccess(instruction);
+  if (access && (lifetime == FrameArrayLifetime::LastAllocation || access->private_result)) {
+    return access->reg;
+  }
+  if (lifetime == FrameArrayLifetime::RootedResult && instruction.opcode == Opcode::BuiltinCall) {
+    switch (static_cast<Builtin>(instruction.index)) {
+      case Builtin::ArrayFilterIntLess:
+        return instruction.lhs + 1;
+      case Builtin::ArrayPushMany:
+      case Builtin::ArrayUnshift:
+      case Builtin::ArraySplice:
+        return instruction.lhs;
+      default:
+        break;
+    }
+  }
+  return std::nullopt;
+}
+
 bool IsFrameArrayUse(const ir::Instruction& instruction,
-                     const ir::RegisterFlow& values,
+                     const ir::RegisterFlow& flow,
                      std::size_t candidate,
-                     const ir::RegisterAccess& access) {
-  const auto array_access = ClassifyArrayAccess(instruction);
+                     const ir::RegisterAccess& access,
+                     FrameArrayLifetime lifetime) {
+  const auto operand = PrivateArrayOperand(instruction, flow, lifetime);
   bool escapes = false;
   ir::ForEachUse(instruction, access, [&](ir::RegisterId reg) {
-    if (values.OriginDefinition(reg) != candidate) {
-      return;
+    if (operand != reg && flow.OriginDefinition(reg) == candidate) {
+      escapes = true;
     }
-    if (array_access && array_access->reg == reg &&
-        (instruction.opcode != Opcode::Move || values.definitions[instruction.dst].count == 1)) {
-      return;
-    }
-    escapes = true;
   });
   return !escapes;
 }
@@ -700,24 +749,42 @@ bool HasFrameArrayEffects(const ir::Function& function, const ir::Instruction& i
          (!effects.writes_state || ir::IsBuiltinCall(instruction, Builtin::ArrayClear));
 }
 
-}  // namespace
-
-std::optional<std::size_t> FindFrameLocalArray(const ir::Function& function,
-                                               std::span<const ir::Function> functions) {
-  if (!ir::CanAnalyzeSynchronousFunction(function) || function.struct_receiver) {
-    return std::nullopt;
-  }
-  const auto& code = function.instructions;
+std::optional<std::size_t> FindEntryArray(std::span<const ir::Instruction> code) {
   std::optional<std::size_t> candidate;
   for (std::size_t index = 0; index < code.size(); ++index) {
     const auto& instruction = code[index];
     if (IsJumpOpcode(instruction.opcode) || instruction.opcode == Opcode::Return) {
       break;
     }
-    if (ir::IsBuiltinCall(instruction, Builtin::ArraySlice)) {
+    if (ir::IsBuiltinCall(instruction, Builtin::ArraySlice) ||
+        IsPrivateArrayAllocation(instruction.opcode)) {
       candidate = index;
     }
   }
+  return candidate;
+}
+
+bool IsPrivateSliceMutation(const ir::Function& function,
+                            const ir::Instruction& instruction,
+                            std::span<const ir::RegisterUse> uses) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto builtin = static_cast<Builtin>(instruction.index);
+  const auto& result = function.value_types[instruction.dst];
+  // pop/shift 的标量结果不装箱。reverse 返回 receiver，只有结果未被使用才能直接消费所有权。
+  return ((builtin == Builtin::ArrayPop || builtin == Builtin::ArrayShift) &&
+          (result.kind == Kind::Int || result.kind == Kind::Double || result.kind == Kind::Bool)) ||
+         (builtin == Builtin::ArrayReverse && uses[instruction.dst].count == 0);
+}
+
+}  // namespace
+
+std::optional<FrameLocalArray> FindFrameLocalArray(const ir::Function& function,
+                                                   std::span<const ir::Function> functions) {
+  if (!ir::CanAnalyzeSynchronousFunction(function) || function.struct_receiver) {
+    return std::nullopt;
+  }
+  const auto& code = function.instructions;
+  const auto candidate = FindEntryArray(code);
   if (!candidate) {
     return std::nullopt;
   }
@@ -727,17 +794,31 @@ std::optional<std::size_t> FindFrameLocalArray(const ir::Function& function,
   if (values.definitions[reference].count != 1) {
     return std::nullopt;
   }
+  const auto uses = ir::FindRegisterUses(function, accesses);
+  auto lifetime = code[*candidate].opcode == Opcode::BuiltinCall
+                      ? FrameArrayLifetime::LastAllocation
+                      : FrameArrayLifetime::RootedResult;
   for (std::size_t index = *candidate + 1; index < code.size(); ++index) {
     const auto& instruction = code[index];
     if (IsJumpOpcode(instruction.opcode) && instruction.index <= *candidate) {
       return std::nullopt;
     }
-    if (!HasFrameArrayEffects(function, instruction) ||
-        !IsFrameArrayUse(instruction, values, *candidate, accesses[index])) {
+    if (instruction.opcode == Opcode::BuiltinCall &&
+        values.OriginDefinition(instruction.lhs) == candidate &&
+        IsPrivateSliceMutation(function, instruction, uses)) {
+      continue;
+    }
+    if (lifetime == FrameArrayLifetime::LastAllocation &&
+        HasFrameArrayEffects(function, instruction) &&
+        IsFrameArrayUse(instruction, values, *candidate, accesses[index], lifetime)) {
+      continue;
+    }
+    lifetime = FrameArrayLifetime::RootedResult;
+    if (!IsFrameArrayUse(instruction, values, *candidate, accesses[index], lifetime)) {
       return std::nullopt;
     }
   }
-  return candidate;
+  return FrameLocalArray{.instruction = *candidate, .lifetime = lifetime};
 }
 
 }  // namespace vela::compiler::native

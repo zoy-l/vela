@@ -2,19 +2,76 @@
 #include "compiler/native/function_emitter.h"
 
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constant.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/Alignment.h>
 #include <cstdint>
 
 #include "base/builtin.h"
+#include "base/execution_limits.h"
 #include "compiler/frontend/typing/type_names.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/native/native_memory_layout.h"
 
 namespace vela::compiler::native {
+
+void FunctionEmitter::EmitGuardedArrayScan(const ir::Instruction& instruction, Builtin builtin) {
+  using runtime::NativeMemoryLayout;
+  auto* array = CheckedReference(instruction.lhs);
+  auto* mutation = ReadArrayStorage(array, instruction.lhs, ArrayStorageField::Mutation);
+  auto* stable = builder_.CreateICmpEQ(mutation, Payload(instruction.lhs + 1));
+  auto* depth = builder_.CreateAdd(entry_depth_, builder_.getInt64(1));
+  auto* ready = builder_.CreateAnd(stable, HasStackBudget(depth, kMaximumNativeStackBytes));
+  ready = builder_.CreateAnd(ready,
+                             builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0)));
+  if (builtin == Builtin::ArrayPredicateCanInline) {
+    Store(instruction.dst, ready, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    return;
+  }
+  auto* word = builder_.getInt64Ty();
+  auto* length = builder_.CreateZExt(LoadArrayStorageField(array, ArrayStorageField::Length), word);
+  auto* initial = Payload(instruction.lhs + 2);
+  auto* first = Payload(instruction.lhs + 3);
+  ready = builder_.CreateAnd(ready, builder_.CreateICmpULT(first, length));
+  // 每项非负且不超过 31 位；限制初值即可证明所有前缀不会溢出。失败前不能写捕获单元。
+  ready = builder_.CreateAnd(ready, CanSumNonnegative31Array(array, builder_, initial));
+  auto& context = module_.getContext();
+  auto* entry = builder_.GetInsertBlock();
+  auto* start = llvm::BasicBlock::Create(context, "array.sum.start", body_);
+  auto* loop = llvm::BasicBlock::Create(context, "array.sum.values", body_);
+  auto* done = llvm::BasicBlock::Create(context, "array.sum.done", body_);
+  builder_.CreateCondBr(ready, start, done);
+  builder_.SetInsertPoint(start);
+  auto* limit = builder_.CreateBinaryIntrinsic(
+      llvm::Intrinsic::umin, length,
+      builder_.CreateAdd(first, builder_.getInt64(kNativeMaximumUnpolledIterations)));
+  auto* data = LoadMemory(builder_.getPtrTy(), ByteAddress(array, NativeMemoryLayout::kArrayData),
+                          MemoryRegion::HeapHeader);
+  builder_.CreateBr(loop);
+  builder_.SetInsertPoint(loop);
+  auto* index = builder_.CreatePHI(word, 2);
+  auto* total = builder_.CreatePHI(word, 2);
+  index->addIncoming(first, start);
+  total->addIncoming(initial, start);
+  auto* item =
+      LoadMemory(word, builder_.CreateInBoundsGEP(word, data, index), MemoryRegion::Elements);
+  auto* sum = builder_.CreateNUWAdd(total, item);
+  auto* next = builder_.CreateNUWAdd(index, builder_.getInt64(1));
+  index->addIncoming(next, loop);
+  total->addIncoming(sum, loop);
+  builder_.CreateCondBr(builder_.CreateICmpULT(next, limit), loop, done);
+  builder_.SetInsertPoint(done);
+  auto* value = builder_.CreatePHI(word, 2);
+  value->addIncoming(builder_.getInt64(0), entry);
+  value->addIncoming(sum, loop);
+  const auto& type = source_.value_types[instruction.dst];
+  Store(instruction.dst, MakeOptional(builder_, ready, value, type), type);
+}
 
 void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction, Builtin builtin) {
   using runtime::NativeMemoryLayout;
@@ -41,10 +98,11 @@ void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction,
                           MemoryRegion::HeapHeader);
   auto& context = module_.getContext();
   auto* word = builder_.getInt64Ty();
-  constexpr unsigned kLanes = 4;
+  constexpr unsigned kLanes = 8;
   auto* vector_type = llvm::FixedVectorType::get(word, kLanes);
   auto* needle = builder_.CreateVectorSplat(kLanes, key);
   auto* entry = builder_.GetInsertBlock();
+  auto* scan = llvm::BasicBlock::Create(context, "array.search.range", body_);
   auto* header = llvm::BasicBlock::Create(context, "array.search", body_);
   auto* vector = llvm::BasicBlock::Create(context, "array.search.block", body_);
   auto* block_hit = llvm::BasicBlock::Create(context, "array.search.block.hit", body_);
@@ -52,11 +110,28 @@ void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction,
   auto* scalar = llvm::BasicBlock::Create(context, "array.search.element", body_);
   auto* advance = llvm::BasicBlock::Create(context, "array.search.next", body_);
   auto* done = llvm::BasicBlock::Create(context, "array.searched", body_);
-  builder_.CreateBr(header);
+  // 已证明所有元素都是非负 31 位整数时，域外的查询值必然缺失。
+  auto* outside =
+      builder_.CreateICmpUGT(key, builder_.getInt64(runtime::internal::kNonnegative31Mask));
+  builder_.CreateCondBr(builder_.CreateAnd(outside, HasNonnegative31ArrayRange(builder_, array)),
+                        done, scan);
+  builder_.SetInsertPoint(scan);
+  llvm::BasicBlock* first_element = nullptr;
+  if (includes) {
+    first_element = llvm::BasicBlock::Create(context, "array.search.first", body_);
+    builder_.CreateCondBr(builder_.CreateICmpULT(start, limit), first_element, done);
+    builder_.SetInsertPoint(first_element);
+    auto* address = builder_.CreateInBoundsGEP(word, data, start);
+    auto* initial = LoadMemory(word, address, MemoryRegion::Elements);
+    // 短路命中无需构造向量掩码。长扫描仍从原起点读取完整块。
+    builder_.CreateCondBr(builder_.CreateICmpEQ(initial, key), done, header);
+  } else {
+    builder_.CreateBr(header);
+  }
 
   builder_.SetInsertPoint(header);
   auto* index = builder_.CreatePHI(word, 2);
-  index->addIncoming(start, entry);
+  index->addIncoming(start, first_element != nullptr ? first_element : scan);
   auto* next_block = builder_.CreateNUWAdd(index, builder_.getInt64(kLanes));
   builder_.CreateCondBr(builder_.CreateICmpULE(next_block, limit), vector, tail);
   builder_.SetInsertPoint(vector);
@@ -90,13 +165,17 @@ void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction,
 
   builder_.SetInsertPoint(done);
   if (includes) {
-    auto* found = builder_.CreatePHI(builder_.getInt1Ty(), 3);
+    auto* found = builder_.CreatePHI(builder_.getInt1Ty(), llvm::pred_size(done));
+    found->addIncoming(builder_.getFalse(), entry);
+    found->addIncoming(builder_.getFalse(), scan);
+    found->addIncoming(builder_.getTrue(), first_element);
     found->addIncoming(builder_.getFalse(), tail);
     found->addIncoming(builder_.getTrue(), block_hit);
     found->addIncoming(builder_.getTrue(), scalar);
     Store(instruction.dst, found, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
   } else {
-    auto* found = builder_.CreatePHI(word, 3);
+    auto* found = builder_.CreatePHI(word, 4);
+    found->addIncoming(llvm::ConstantInt::getSigned(word, -1), entry);
     found->addIncoming(llvm::ConstantInt::getSigned(word, -1), tail);
     found->addIncoming(hit, block_hit);
     found->addIncoming(remainder, scalar);

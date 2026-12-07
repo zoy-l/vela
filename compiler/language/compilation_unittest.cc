@@ -122,6 +122,78 @@ func main(): int {
   EXPECT_EQ(*result, kExpectedSum);
 }
 
+TEST(CompilerTest, NullSafeChainSkipsTheWholeSuffixAndEvaluatesEachReceiverOnce) {
+  test::ExpectRunAnswer(R"(
+struct Point { x: int; }
+class State {
+  values: Point[];
+  callback: (int) => int;
+  read(index: int): Point { return this.values[index]; }
+}
+class Node { committed: State; pending: State?; }
+let receivers = 0;
+let arguments = 0;
+func load(value: Node?): Node? { receivers++; return value; }
+func next(): int { arguments++; return 0; }
+func value(node: Node?): Point? { return load(node)?.committed.values[next()]; }
+func main(): int {
+  const state = State(values: [Point(x: 42)], callback: i => i + 1);
+  const node = Node(committed: state, pending: null);
+  const missing: Node? = null;
+  if (value(missing) != null || arguments != 0 || receivers != 1) return -1;
+  if (missing?.committed.read(next()).x != null || missing?.committed.callback(next()) != null) return -2;
+  if (node?.pending?.values[next()].x != null || arguments != 0) return -3;
+  const point = value(node);
+  if (point == null || receivers != 2 || arguments != 1) return -4;
+  if (node?.committed.callback(next()) != 1 || arguments != 2) return -5;
+  return point.x;
+}
+)");
+}
+
+TEST(CompilerTest, DynamicNullSafeChainPreservesGetterEffectsAndStructWriteback) {
+  test::ExpectRunAnswer(R"(
+struct Counter { value: int; advance(): void { this.value++; } }
+class Holder {
+  counter: Counter;
+  child: Holder?;
+  get current(): Holder? { reads++; return this.child; }
+}
+let reads = 0;
+func main(): int {
+  const child = Holder(counter: Counter(value: 40));
+  const parent = Holder(counter: Counter(value: 0), child: child);
+  const erased: dynamic = parent;
+  erased.current?.counter.advance();
+  if (child.counter.value != 41 || reads != 1) return -1;
+  erased.child.counter?.advance();
+  if (child.counter.value != 42) return -2;
+  parent.child = null;
+  if (erased.current?.counter.value != null || reads != 2) return -3;
+  try { erased?.child.counter; return -4; }
+  catch (error: dynamic) { return child.counter.value; }
+}
+)");
+}
+
+TEST(CompilerTest, NullSafeChainWritesReachStorageOnlyOnTheNonNullPath) {
+  test::ExpectRunAnswer(R"(
+struct Counter { value: int; }
+class Node { counter: Counter?; }
+let writes = 0;
+func next(): int { writes++; return 40; }
+func set(node: Node?): int? { return node?.counter?.value = next(); }
+func main(): int {
+  const node = Node(counter: Counter(value: 1));
+  if (set(null) != null || set(Node()) != null || writes != 0) return -1;
+  if (set(node) != 40 || writes != 1) return -2;
+  const previous = node?.counter?.value++;
+  if (previous != 40) return -3;
+  return ++node?.counter?.value ?? -4;
+}
+)");
+}
+
 TEST(CompilerTest, CoalescePreservesStorageAndSkipsUnneededDefaults) {
   constexpr std::string_view source = R"(
 let fallback_calls: int = 0;

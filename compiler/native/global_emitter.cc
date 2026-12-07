@@ -63,8 +63,8 @@ void FunctionEmitter::CacheGlobals() {
   global_owner_ = builder_.CreateLoad(
       pointer,
       ByteAddress(data, NativeMemoryLayout::kProgramGlobals + NativeMemoryLayout::kValuePayload));
-  global_values_ = builder_.CreateLoad(
-      pointer, ByteAddress(global_owner_, NativeMemoryLayout::kObjectNativePayload));
+  global_values_ =
+      builder_.CreateLoad(pointer, ByteAddress(data, NativeMemoryLayout::kProgramGlobalValues));
   global_states_ =
       builder_.CreateLoad(pointer, ByteAddress(data, NativeMemoryLayout::kProgramGlobalStates));
   if (kind_ == NativeEntryKind::HostLeaf) {

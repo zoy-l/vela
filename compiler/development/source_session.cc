@@ -8,6 +8,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -61,9 +62,42 @@ SourceCandidateError ContractError(DeclarationId declaration,
   };
 }
 
+using OriginEntry = decltype(frontend::Program::origins)::value_type;
+
+struct DeferredContract final {
+  const ir::Declaration* previous;
+  std::string owner;
+  std::optional<std::size_t> member;
+};
+
+std::optional<SourceCandidateError> CheckSignature(const ir::Declaration& previous,
+                                                   const frontend::DeclarationOrigin& origin,
+                                                   std::optional<std::size_t> member) {
+  if (previous.generic_signature == origin.SignatureFor(member)) {
+    return std::nullopt;
+  }
+  return ContractError(
+      previous.identity, origin.module_uri,
+      member ? origin.name + '.' + origin.members[*member].name : origin.name,
+      member ? "generic method signature changed" : "generic declaration signature changed");
+}
+
+std::optional<SourceCandidateError> CheckOrDeferSignature(const ir::Declaration& previous,
+                                                          const OriginEntry& entry,
+                                                          std::optional<std::size_t> member,
+                                                          std::vector<DeferredContract>& deferred) {
+  const auto& [name, origin] = entry;
+  if (origin.SignatureFor(member)) {
+    return CheckSignature(previous, origin, member);
+  }
+  // 类型检查会插入新的特化 origin；跨阶段只保留名称和成员序号。
+  deferred.push_back({.previous = &previous, .owner = name, .member = member});
+  return std::nullopt;
+}
+
 struct MemberContract final {
-  const frontend::DeclarationOrigin* origin;
-  const frontend::DeclarationOrigin::Member* member;
+  const OriginEntry* owner;
+  std::size_t index;
 };
 using MemberContracts =
     absl::flat_hash_map<std::tuple<DeclarationId, DeclarationKind, std::string_view>,
@@ -76,7 +110,8 @@ struct PreviousMemberContract final {
 
 std::expected<void, SourceCandidateError> CheckMemberContracts(
     std::span<const PreviousMemberContract> previous,
-    const MemberContracts& contracts) {
+    const MemberContracts& contracts,
+    std::vector<DeferredContract>& deferred) {
   for (const auto& entry : previous) {
     const auto& key = *entry.key;
     const auto& declaration = *entry.declaration;
@@ -85,30 +120,31 @@ std::expected<void, SourceCandidateError> CheckMemberContracts(
       continue;
     }
     const auto& contract = found->second;
-    const auto& member = *contract.member;
-    std::string message;
+    const auto& origin = contract.owner->second;
+    const auto& member = origin.members[contract.index];
     if (declaration.type_parameters != member.type_parameters) {
-      message = "generic method parameter list changed";
-    } else if (declaration.generic_signature != member.generic_signature) {
-      message = "generic method signature changed";
-    }
-    if (!message.empty()) {
-      const auto& origin = *contract.origin;
       return std::unexpected(ContractError(declaration.identity, origin.module_uri,
-                                           origin.name + '.' + member.name, message));
+                                           origin.name + '.' + member.name,
+                                           "generic method parameter list changed"));
+    }
+    if (auto error =
+            CheckOrDeferSignature(declaration, *contract.owner, contract.index, deferred)) {
+      return std::unexpected(std::move(*error));
     }
   }
   return {};
 }
 
-std::expected<void, SourceCandidateError> CheckDeclarationContracts(
+std::expected<std::vector<DeferredContract>, SourceCandidateError> CheckDeclarationContracts(
     const CompiledSourceSnapshot& previous,
     const frontend::Program& source) {
   using Key = std::tuple<std::string_view, DeclarationKind, std::string_view>;
-  absl::flat_hash_map<Key, const frontend::DeclarationOrigin*> origins;
-  for (const auto& [name, origin] : source.origins) {
+  absl::flat_hash_map<Key, const OriginEntry*> origins;
+  std::vector<DeferredContract> deferred;
+  for (const auto& entry : source.origins) {
+    const auto& origin = entry.second;
     if (origin.arguments.empty()) {
-      origins.emplace(Key{origin.module_uri, origin.kind, origin.name}, &origin);
+      origins.emplace(Key{origin.module_uri, origin.kind, origin.name}, &entry);
     }
   }
   MemberContracts members;
@@ -128,28 +164,33 @@ std::expected<void, SourceCandidateError> CheckDeclarationContracts(
     const auto nominal = key.kind == DeclarationKind::Class ||
                          key.kind == DeclarationKind::Interface ||
                          key.kind == DeclarationKind::Enum;
-    std::string message;
     if (found == origins.end()) {
       if (nominal) {
-        message = "nominal type was deleted or changed kind";
+        return std::unexpected(ContractError(declaration.identity, owner.name, key.name,
+                                             "nominal type was deleted or changed kind"));
       }
-    } else if (declaration.type_parameters != frontend::DescribeTypeParameterContracts(
-                                                  found->second->type_parameters, source.origins)) {
-      message = "generic parameter list changed";
-    } else if (declaration.generic_signature != found->second->generic_signature) {
-      message = "generic declaration signature changed";
+      continue;
     }
-    if (!message.empty()) {
-      return std::unexpected(ContractError(declaration.identity, owner.name, key.name, message));
+    const auto& entry = *found->second;
+    const auto& origin = entry.second;
+    if (declaration.type_parameters !=
+        frontend::DescribeTypeParameterContracts(origin.type_parameters, source.origins)) {
+      return std::unexpected(ContractError(declaration.identity, owner.name, key.name,
+                                           "generic parameter list changed"));
     }
-    if (found != origins.end()) {
-      for (const auto& member : found->second->members) {
-        members.emplace(MemberContracts::key_type{declaration.identity, member.kind, member.name},
-                        MemberContract{.origin = found->second, .member = &member});
-      }
+    if (auto error = CheckOrDeferSignature(declaration, entry, std::nullopt, deferred)) {
+      return std::unexpected(std::move(*error));
+    }
+    for (std::size_t index = 0; index < origin.members.size(); ++index) {
+      const auto& member = origin.members[index];
+      members.emplace(MemberContracts::key_type{declaration.identity, member.kind, member.name},
+                      MemberContract{.owner = &entry, .index = index});
     }
   }
-  return CheckMemberContracts(previous_members, members);
+  if (auto checked = CheckMemberContracts(previous_members, members, deferred); !checked) {
+    return std::unexpected(std::move(checked.error()));
+  }
+  return deferred;
 }
 
 std::expected<void, SourceCandidateError> CheckGlobalReactivity(
@@ -372,6 +413,12 @@ std::expected<SourceCandidate, SourceCandidateError> SourceSession::Prepare(
       frontend::TypeChecker(options_).CheckPrepared(parsed.program, specializer, *requests);
   if (!checked.Succeeded()) {
     return std::unexpected(SourceError(std::move(checked.diagnostics)));
+  }
+  for (const auto& contract : *contracts) {
+    const auto& origin = parsed.program.origins.at(contract.owner);
+    if (auto error = CheckSignature(*contract.previous, origin, contract.member)) {
+      return std::unexpected(std::move(*error));
+    }
   }
   candidate->timings.checking = Clock::now() - checking;
   const auto lowering = Clock::now();

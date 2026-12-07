@@ -84,6 +84,8 @@ struct NativeProgramState final {
   const ClassLayout** direct_field_layouts = nullptr;
   // 数量由不可变 image 确定；Heap 核算并由本状态独占的定长存储供生成代码直接读取。
   GlobalState* global_states = nullptr;
+  // 封闭实例的固定槽缓冲区由 values[kGlobals] 保活，生成代码可直接借用。
+  Value* global_values = nullptr;
   NativeGlobalCache* global_caches = nullptr;
   std::array<Value, kStateSlots> values;
   // 动态映像使用别名 shared_ptr 保活其代码、重定位及借用元数据；静态 AOT 映像无需所有者。

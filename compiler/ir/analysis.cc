@@ -223,6 +223,8 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::IsType:
     case Opcode::CheckedCast:
     case Opcode::NewDynamicArray:
+    case Opcode::NewReservedArray:
+    case Opcode::NewMapResultArray:
     case Opcode::ExceptionValue:
     case Opcode::NewFuture:
     case Opcode::Await:
@@ -890,6 +892,8 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
     case Opcode::SlicePrivateAscii:
     case Opcode::NewArray:
     case Opcode::NewDynamicArray:
+    case Opcode::NewReservedArray:
+    case Opcode::NewMapResultArray:
     case Opcode::NewCollection:
     case Opcode::NewInstance:
     case Opcode::NewFuture:
@@ -912,6 +916,8 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
         };
       }
       switch (builtin) {
+        case Builtin::CollectionDelete:
+        case Builtin::ArrayFilterIntLess:
         case Builtin::ArrayClear:
           return {.may_fail = true, .reads_state = true, .writes_state = true};
         case Builtin::JsonPrivateErrorCompare:
@@ -928,6 +934,9 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
         case Builtin::CollectionHas:
         case Builtin::ArrayIncludes:
         case Builtin::ArrayFindInt:
+        case Builtin::ArrayTrySumInt:
+        case Builtin::ArrayIntegerDifferencesFit:
+        case Builtin::ArrayPredicateCanInline:
         case Builtin::CollectionSize:
         case Builtin::StringLength:
         case Builtin::StringByteLength:
@@ -1060,10 +1069,16 @@ bool RequiresValueBox(const Function& function, const Instruction& instruction) 
 }  // namespace
 
 bool HasBorrowedCollectionKey(const Function& function, const Instruction& instruction) {
-  return !function.value_types.empty() &&
-         (IsBuiltinCall(instruction, Builtin::CollectionHas) ||
-          IsBuiltinCall(instruction, Builtin::MapGet)) &&
-         function.value_types.at(instruction.lhs + 1).value_layout != nullptr;
+  if (function.value_types.empty() || instruction.opcode != Opcode::BuiltinCall) {
+    return false;
+  }
+  const auto builtin = static_cast<Builtin>(instruction.index);
+  if (builtin != Builtin::CollectionHas && builtin != Builtin::MapGet &&
+      builtin != Builtin::CollectionDelete) {
+    return false;
+  }
+  const auto& key = function.value_types.at(instruction.lhs + 1);
+  return key.value_layout != nullptr && (builtin != Builtin::CollectionDelete || !key.nullable);
 }
 
 bool HasInlineArraySearchKey(const Function& function, const Instruction& instruction) {

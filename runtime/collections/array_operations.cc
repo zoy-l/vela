@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -69,11 +70,18 @@ bool IncludesValues(std::span<const Value> values, Value searched) {
     }
     case ValueKind::Double: {
       const auto target = searched.AsDouble();
-      return std::isnan(target)
-                 ? IncludesTagged(values, kind,
-                                  [](Value value) { return std::isnan(value.AsDouble()); })
-                 : IncludesTagged(values, kind,
-                                  [target](Value value) { return value.AsDouble() == target; });
+      if (std::isnan(target)) {
+        return IncludesTagged(values, kind,
+                              [](Value value) { return std::isnan(value.AsDouble()); });
+      }
+      if (target == 0.0) {
+        return IncludesTagged(values, kind, [](Value value) { return value.AsDouble() == 0.0; });
+      }
+      const auto bits = std::bit_cast<std::uint64_t>(target);
+      // 普通非零 double 的位模式唯一；载荷相同时才需区分同位模式的其他标签。
+      return std::ranges::any_of(values, [bits](Value value) {
+        return std::bit_cast<std::uint64_t>(value.AsDouble()) == bits && value.IsDouble();
+      });
     }
     case ValueKind::String: {
       const auto* target = searched.AsString();
@@ -246,6 +254,21 @@ std::expected<Value, ExecutionStatus> SortIntegers(Builtin builtin, HeapObject& 
   return Value::Object(&array);
 }
 
+std::expected<Value, ExecutionStatus> IntegerDifferencesFit(HeapObject& array) {
+  const auto borrowed = internal::BorrowIntegerElements(array);
+  if (!borrowed) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  if (borrowed->empty() ||
+      internal::ArrayBuffer(array).integer_range != internal::IntegerArrayRange::Unknown) {
+    return Value::Boolean(true);
+  }
+  // 快照上任意两项的有符号减法都必须可表示；无符号差可以精确表示整个 int64 跨度。
+  const auto [minimum, maximum] = std::ranges::minmax(*borrowed);
+  const auto span = static_cast<std::uint64_t>(maximum) - static_cast<std::uint64_t>(minimum);
+  return Value::Boolean(span <= std::numeric_limits<std::int64_t>::max());
+}
+
 std::expected<Value, ExecutionStatus> SortByDefault(HeapObject& array, Heap& heap) {
   const auto* layout = Heap::ArrayTypeOf(array);
   if (layout == nullptr) {
@@ -346,6 +369,18 @@ std::expected<Value, ExecutionStatus> ExecuteArrayBuiltin(Builtin builtin,
     case Builtin::ArraySortIntAscending:
     case Builtin::ArraySortIntDescending:
       return SortIntegers(builtin, array);
+    case Builtin::ArrayIntegerDifferencesFit:
+      return IntegerDifferencesFit(array);
+    case Builtin::ArrayFilterIntLess: {
+      auto* output = arguments[1].AsObjectOrNull();
+      if (output == nullptr || !arguments[2].IsInteger() || !arguments[3].IsInteger()) {
+        return std::unexpected(ExecutionStatus::TypeError);
+      }
+      return Heap::FilterIntegerRange(array, static_cast<std::size_t>(arguments[3].AsInteger()),
+                                      *output, arguments[2].AsInteger())
+          .transform(integer)
+          .transform_error(ArrayExecutionStatus);
+    }
     case Builtin::ArrayLength:
       return Heap::ArrayLength(array).transform(integer).transform_error(ArrayExecutionStatus);
     case Builtin::ArraySlice:

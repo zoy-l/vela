@@ -26,22 +26,23 @@ TEST(ArrayAnalysisTest, FrameArrayKeepsOnlyPrivateEntryAllocationsWithoutLaterPu
            R"(export func run(input: string?[]): int {
   const values = input.slice(); values.clear(); return values.length;
 })",
+           R"(export func run(input: int[]): int {
+  const values = input.slice(); values.reverse(); values.shift(); values.pop(); return values.length;
+})",
        }) {
     const auto prepared = ir::test::Prepare(source);
     ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
     const auto& functions = prepared.program.functions;
     const auto function = std::ranges::find(functions, "run", &ir::Function::name);
     ASSERT_NE(function, functions.end());
-    EXPECT_TRUE(FindFrameLocalArray(*function, functions).has_value()) << source;
+    const auto plan = FindFrameLocalArray(*function, functions);
+    ASSERT_TRUE(plan) << source;
+    EXPECT_EQ(plan->lifetime, FrameArrayLifetime::LastAllocation);
   }
 }
 
-TEST(ArrayAnalysisTest, FrameArrayRejectsEscapesAllocationMutationAndRepeatedConstruction) {
+TEST(ArrayAnalysisTest, FrameArrayRetainsPrivateSlicesAcrossMutationsAndAllocations) {
   for (const std::string_view source : {
-           R"(export func run(input: int[]): int[] { return input.slice(); })",
-           R"(let saved: int[] = []; export func run(input: int[]): int {
-  const values = input.slice(); saved = values; return values.length;
-})",
            R"(export func run(input: int[]): int {
   const values = input.slice(); values[0] = 42; return values[0];
 })",
@@ -49,12 +50,47 @@ TEST(ArrayAnalysisTest, FrameArrayRejectsEscapesAllocationMutationAndRepeatedCon
   const values = input.slice(); const extra = [42]; return values.length + extra[0];
 })",
            R"(export func run(input: int[]): int {
-  if (input.length > 0) { const values = input.slice(); values.clear(); } return 42;
+  const values = input.slice(); values.unshift(-1, -2); return values.length;
 })",
-           R"(export func run(input: int[], choose: bool): int[] {
-  let alias = input; const values = input.slice(); if (choose) { alias = values; } return alias;
+           R"(export func run(input: int[]): int {
+  const values = input.slice(); values.reserve(input.length * 2); return values.capacity;
+})",
+           R"(export func run(input: int[]): int {
+  const values = input.slice(); const removed = values.splice(1, 1, -2, -1); return removed.length;
 })",
        }) {
+    const auto prepared = ir::test::Prepare(source);
+    ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+    const auto& functions = prepared.program.functions;
+    const auto function = std::ranges::find(functions, "run", &ir::Function::name);
+    ASSERT_NE(function, functions.end());
+    const auto plan = FindFrameLocalArray(*function, functions);
+    ASSERT_TRUE(plan) << source;
+    EXPECT_EQ(plan->lifetime, FrameArrayLifetime::RootedResult);
+  }
+}
+
+TEST(ArrayAnalysisTest, FrameArrayRejectsEscapesBoxedRemovalAndRepeatedConstruction) {
+  for (
+      const std::string_view source : {
+          R"(export func run(input: int[]): int[] { return input.slice(); })",
+          R"(export func run(input: int[]): int[] { const values = input.slice(); return values.reverse(); })",
+          R"(struct Pair { x:int; } export func run(input: Pair[]): int {
+  const values = input.slice(); const item = values.pop(); return item?.x ?? 0;
+})",
+          R"(let saved: int[] = []; export func run(input: int[]): int {
+  const values = input.slice(); saved = values; return values.length;
+})",
+          R"(export func run(input: int[]): int {
+  if (input.length > 0) { const values = input.slice(); values.clear(); } return 42;
+})",
+          R"(export func run(input: dynamic[]): int {
+  const values = input.slice(); values[0] = values; return values.length;
+})",
+          R"(export func run(input: int[], choose: bool): int[] {
+  let alias = input; const values = input.slice(); if (choose) { alias = values; } return alias;
+})",
+      }) {
     const auto prepared = ir::test::Prepare(source);
     ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
     const auto& functions = prepared.program.functions;

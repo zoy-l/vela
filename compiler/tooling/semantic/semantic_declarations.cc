@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -57,8 +58,8 @@ std::string TypeText(const TypeName& type) {
   return DisplaySymbolName(type.ToString());
 }
 
-std::string Signature(const frontend::Function& function) {
-  return DisplaySymbolName(FunctionSignature(function));
+std::string Signature(const frontend::Function& function, const frontend::SemanticModel& model) {
+  return DisplaySymbolName(FunctionSignature(function, model));
 }
 
 CompletionKind MethodKind(const frontend::Function& method) {
@@ -104,14 +105,14 @@ Completion StandardClassCompletion(const frontend::Class& declaration) {
   };
 }
 
-std::string MethodDetail(const frontend::Function& method) {
+std::string MethodDetail(const frontend::Function& method, const frontend::SemanticModel& model) {
   if (method.is_getter) {
     return TypeText(method.return_type);
   }
   if (method.is_setter && !method.parameters.empty()) {
     return TypeText(method.parameters.front().type);
   }
-  return Signature(method);
+  return Signature(method, model);
 }
 
 std::string GenericName(std::string_view source_name,
@@ -137,10 +138,16 @@ std::size_t SemanticIndex::DeclareSourceSymbol(const Declaration& declaration,
                                                CompletionKind kind,
                                                Detail detail) {
   const auto existing = declarations_.find(KeyAt(declaration.location));
-  const auto documentation = DocumentationLocation(declaration);
-  return existing == declarations_.end()
-             ? AddSymbol(declaration.location, kind, detail(), documentation)
-             : existing->second;
+  if (existing == declarations_.end()) {
+    return AddSymbol(declaration.location, kind, detail(), DocumentationLocation(declaration));
+  }
+  const auto symbol = existing->second;
+  if constexpr (std::is_same_v<Declaration, frontend::Function>) {
+    if (phase_ == IndexPhase::Checked && declaration.HasInferredDefaults()) {
+      symbols_[symbol].completion.detail = detail();
+    }
+  }
+  return symbol;
 }
 
 template <class Declaration, class Detail>
@@ -174,7 +181,7 @@ void SemanticIndex::CollectDeclarations() {
        {std::span(program_.functions), std::span(program_.templates.functions)}) {
     for (const auto& declaration : declarations) {
       const auto symbol = DeclareSymbol(declaration, CompletionKind::Function,
-                                        [&] { return Signature(declaration); });
+                                        [&] { return Signature(declaration, model_); });
       CollectParameters(symbol, declaration);
     }
   }
@@ -292,7 +299,7 @@ void SemanticIndex::CollectClassFields(const frontend::Class& declaration,
     auto& symbol = symbols_[field_symbol];
     symbol.reactivity = field.reactivity;
     if (checked != nullptr) {
-      if (const auto* member = checked->FindField(field.name)) {
+      if (const auto* member = checked->FindField(field.name, field.storage)) {
         symbol.completion.detail = DisplayType(member->type);
       }
     }
@@ -336,7 +343,7 @@ void SemanticIndex::CollectClass(const frontend::Class& declaration) {
        {std::span(declaration.methods), std::span(declaration.method_templates)}) {
     for (const auto& method : methods) {
       const auto method_symbol = DeclareMember(declaration.name, method, MethodKind(method),
-                                               [&] { return MethodDetail(method); });
+                                               [&] { return MethodDetail(method, model_); });
       symbols_[method_symbol].is_overload = method.overload_name.has_value();
       BindIntrinsicSignature(method_symbol, declaration, method);
       CollectParameters(method_symbol, method);
@@ -358,7 +365,7 @@ void SemanticIndex::CollectInterface(const frontend::Interface& declaration) {
        {std::span(declaration.methods), std::span(declaration.method_templates)}) {
     for (const auto& method : methods) {
       const auto method_symbol = DeclareMember(declaration.name, method, MethodKind(method),
-                                               [&] { return MethodDetail(method); });
+                                               [&] { return MethodDetail(method, model_); });
       CollectParameters(method_symbol, method);
     }
   }
@@ -401,7 +408,7 @@ void SemanticIndex::CollectParameters(std::size_t symbol,
       return checked != nullptr
                  ? DisplayType(
                        checked->parameters.at(checked->parameter_indices.at(parameter.name)).type)
-                 : TypeText(parameter.type);
+                 : DeclarationTypeText(model_, parameter.type);
     };
     bool created = false;
     const auto parameter_id = DeclareSourceSymbol(parameter, CompletionKind::Variable, [&] {
@@ -409,7 +416,7 @@ void SemanticIndex::CollectParameters(std::size_t symbol,
       return detail();
     });
     auto& parameter_symbol = symbols_[parameter_id];
-    if (checked != nullptr && !created) {
+    if (!created && (checked != nullptr || parameter.HasInferredDefault())) {
       parameter_symbol.completion.detail = detail();
     }
     if (declared == nullptr) {

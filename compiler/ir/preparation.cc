@@ -133,7 +133,9 @@ void DescribeDeclarations(Program& program,
     const auto identity = TopLevelDeclaration(bindings, origin, name);
     type_parameters.emplace(
         identity, frontend::DescribeTypeParameterContracts(origin.type_parameters, source.origins));
-    signatures.emplace(identity, origin.generic_signature);
+    if (origin.generic_signature) {
+      signatures.emplace(identity, *origin.generic_signature);
+    }
     for (const auto& member : origin.members) {
       member_contracts.emplace(std::tuple(identity, member.kind, std::string_view(member.name)),
                                &member);
@@ -150,7 +152,9 @@ void DescribeDeclarations(Program& program,
         member_contracts.find({record.key.owner, record.key.kind, record.key.name});
     if (record.key.arguments.empty() && contract != member_contracts.end()) {
       parameters = type_parameters.emplace(identity, contract->second->type_parameters).first;
-      signatures.emplace(identity, contract->second->generic_signature);
+      if (const auto& signature = contract->second->generic_signature) {
+        signatures.emplace(identity, *signature);
+      }
     }
     const auto signature = signatures.find(identity);
     const auto members = enum_members.find(identity);

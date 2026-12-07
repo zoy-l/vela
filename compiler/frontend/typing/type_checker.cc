@@ -62,8 +62,12 @@ TypeCheckResult TypeChecker::CheckPrepared(Program& program,
   RegisterTemplateParameters(program);
   ResolveInterfaces(program);
   ResolveDeclarations(program);
+  DeclareGlobals(program);
   // 全局初始化可能调用继承构造或方法；先完成类契约，再检查初始化表达式。
   CheckImplementations(program);
+  while (!pending_parameters_.empty()) {
+    CompleteParameterInference(*pending_parameters_.begin()->first);
+  }
   ResolveGlobals(program);
   for (const auto& alias : program.aliases) {
     static_cast<void>(ResolveType(alias.name, alias.location, VoidTypePolicy::Allowed));
@@ -113,6 +117,8 @@ TypeCheckResult TypeChecker::CheckPrepared(Program& program,
     }
   }
   SemanticModel model;
+  model.inferred_declaration_types = std::move(inferred_declaration_types_);
+  specializer.CompleteSignatures(model);
   for (const auto& [identity, parameter] : type_parameters_) {
     if (parameter.bound) {
       model.parameter_bounds.emplace(identity, *parameter.bound);
@@ -187,6 +193,31 @@ void TypeChecker::ApplyIntrinsicDefaults(const Function& function, FunctionInfo&
   }
 }
 
+TypeChecker::Type TypeChecker::ResolveParameterType(const Parameter& parameter,
+                                                    std::size_t index,
+                                                    const FunctionInfo* context) {
+  if (parameter.type.kind != TypeName::Kind::Inferred) {
+    return ResolveType(parameter.type, VoidTypePolicy::Forbidden);
+  }
+  if (context != nullptr) {
+    if (parameter.binding != Parameter::Binding::Local) {
+      return context->parameters.at(context->parameter_indices.at(parameter.name)).type;
+    }
+    if (index < context->parameters.size()) {
+      return context->parameters[index].type;
+    }
+  }
+  if (const auto inferred = inferred_parameters_.find(&parameter);
+      inferred != inferred_parameters_.end()) {
+    return inferred->second;
+  }
+  if (!parameter.initializer) {
+    AddDiagnostic(parameter.location, "cannot infer lambda parameter '" + parameter.name +
+                                          "'; add a type annotation or function type context");
+  }
+  return InvalidType();
+}
+
 TypeChecker::FunctionInfo TypeChecker::ResolveSignature(const Function& function,
                                                         const FunctionInfo* context) {
   FunctionInfo info;
@@ -214,17 +245,7 @@ TypeChecker::FunctionInfo TypeChecker::ResolveSignature(const Function& function
   info.parameter_indices.reserve(function.parameters.size());
   for (std::size_t index = 0; index < function.parameters.size(); ++index) {
     const auto& parameter = function.parameters.at(index);
-    Type type;
-    if (parameter.type.kind != TypeName::Kind::Inferred) {
-      type = ResolveType(parameter.type, VoidTypePolicy::Forbidden);
-    } else if (context != nullptr && parameter.binding != Parameter::Binding::Local) {
-      type = context->parameters.at(context->parameter_indices.at(parameter.name)).type;
-    } else if (context != nullptr && index < context->parameters.size()) {
-      type = context->parameters.at(index).type;
-    } else {
-      AddDiagnostic(parameter.location, "cannot infer lambda parameter '" + parameter.name +
-                                            "'; add a type annotation or function type context");
-    }
+    const auto type = ResolveParameterType(parameter, index, context);
     const auto* initializer = parameter.initializer.get();
     const auto default_kind = function.DefaultFor(parameter);
     const auto has_default = default_kind == Function::ParameterDefault::Expression;
@@ -292,14 +313,7 @@ void TypeChecker::CheckFunctionBody(const Function& function,
     DeclareFunctionParameters(function, function_info, BindingKind::Mutable);
   }
   if (owner != nullptr && function.storage == MemberStorage::Instance) {
-    scopes_.back().try_emplace(kReceiverName, LocalBinding{
-                                                  .type = owner->type,
-                                                  .kind = BindingKind::Constant,
-                                                  .id = next_binding_id_++,
-                                                  .scope = scopes_.size() - 1,
-                                              });
-    // 方法节点在发布泛型方法应用时可能移动；接收者绑定以函数体节点为键。
-    facts_.bindings.emplace(body, LookupLocal(kReceiverName)->id);
+    DeclareReceiver(function, *owner);
   }
   if (!in_constructor_) {
     DeclareFunctionParameters(function, function_info, BindingKind::Mutable);
@@ -370,10 +384,14 @@ TypeChecker::Type TypeChecker::ReadReactiveValue(const Expression& expression, c
   if (!capability || capability->nullable) {
     return type;
   }
-  const auto& payload =
-      facts_.reactive_loads.try_emplace(&expression, ReactiveReadPayload(*capability))
-          .first->second;
   InvalidateCapturedRefinements();
+  return RecordReactiveLoad(expression, *capability);
+}
+
+TypeChecker::Type TypeChecker::RecordReactiveLoad(const Expression& expression,
+                                                  const Type& reader) {
+  const auto& payload =
+      facts_.reactive_loads.try_emplace(&expression, ReactiveReadPayload(reader)).first->second;
   if (payload.kind == Type::Kind::Never) {
     expression_flows_.at(&expression).can_complete = false;
     facts_.non_completing_expressions.insert(&expression);
@@ -471,6 +489,10 @@ TypeChecker::Type TypeChecker::CheckExpressionType(const Expression& expression,
       return {.kind = Type::Kind::Bool, .name = kBoolTypeName};
     case Expression::Kind::Name:
       return LookupName(expression, expected);
+    case Expression::Kind::NullSafeChain:
+      return CheckNullSafeChain(expression, expected);
+    case Expression::Kind::GuardedReceiver:
+      return facts_.expression_types.at(&expression);
     case Expression::Kind::Unary:
       return CheckUnary(expression);
     case Expression::Kind::Binary:
@@ -650,12 +672,7 @@ TypeChecker::Type TypeChecker::CheckMethodCall(const Expression& expression, con
   if (receiver.kind == Expression::Kind::Name && receiver.text == kSuperName) {
     return CheckSuperMethodCall(expression, expected);
   }
-  Type context;
-  if (receiver.kind == Expression::Kind::ArrayLiteral && receiver.elements.empty() &&
-      expression.callee->text == kArrayJoinName) {
-    context = ArrayType({.kind = Type::Kind::String, .name = kStringTypeName});
-  }
-  auto object = CheckMemberReceiver(*expression.callee, IsValid(context) ? &context : nullptr);
+  const auto object = CheckMemberReceiver(*expression.callee);
   if (!IsValid(object)) {
     return InvalidType();
   }
@@ -672,11 +689,7 @@ TypeChecker::Type TypeChecker::CheckMethodCall(const Expression& expression, con
   if (CheckReceiverNullability(*expression.callee, object) == CheckStatus::Failed) {
     return InvalidType();
   }
-  Type result = CheckMethodReceiver(expression, object, expected);
-  if (expression.callee->null_safe && IsValid(result) && result.kind != Type::Kind::Void) {
-    result = NullableType(result);
-  }
-  return result;
+  return CheckMethodReceiver(expression, object, expected);
 }
 
 TypeChecker::Type TypeChecker::CheckSuperMethodCall(const Expression& expression,
@@ -752,11 +765,14 @@ TypeChecker::Type TypeChecker::CheckInstanceCall(const Expression& expression,
       return *method;
     }
     const auto* field = owner.FindField(expression.callee->text);
-    if (field != nullptr && (field->type.kind == Type::Kind::Dynamic ||
-                             (field->type.kind == Type::Kind::Function && !field->type.nullable))) {
-      CheckAccess(field->visibility, object.name, expression.location);
-      RecordExpressionType(*expression.callee, field->type);
-      return CheckIndirectCall(expression, field->type);
+    if (field != nullptr) {
+      const auto type = FieldValueType(*field);
+      if (type.kind == Type::Kind::Dynamic ||
+          (type.kind == Type::Kind::Function && !type.nullable)) {
+        CheckAccess(field->visibility, object.name, expression.location);
+        RecordExpressionType(*expression.callee, type);
+        return CheckIndirectCall(expression, type);
+      }
     }
   }
   AddDiagnostic(expression.location, "expression is not callable");
@@ -817,6 +833,13 @@ TypeChecker::Type TypeChecker::CheckFunctionCall(
     const Expression& expression,
     std::span<const std::optional<Type>> checked_arguments,
     CallArgumentNames argument_names) {
+  CompleteParameterInference(function);
+  ClassInfo* constructing = nullptr;
+  if (const auto pending = incomplete_constructors_.find(&function);
+      pending != incomplete_constructors_.end()) {
+    constructing = pending->second.owner;
+    pending->second.calls.push_back(&expression);
+  }
   facts_.call_targets.insert_or_assign(
       &expression, CallDescriptor{.signature = function, .argument_names = argument_names});
   const auto& arguments = expression.arguments;
@@ -844,6 +867,9 @@ TypeChecker::Type TypeChecker::CheckFunctionCall(
     }
     const auto index = *parameter_index;
     const auto& parameter = function.parameters.at(index);
+    if (constructing != nullptr && !IsValid(parameter.type)) {
+      ResolveConstructorArgumentType(*constructing, index);
+    }
     if (assigned.at(index) && !parameter.rest) {
       AddDiagnostic(argument.location, "call argument is specified more than once");
       continue;
@@ -955,6 +981,14 @@ void TypeChecker::EndScope() {
   scopes_.pop_back();
 }
 
+std::uint32_t TypeChecker::BindingIdentity(const void* declaration) {
+  const auto [entry, inserted] = facts_.bindings.try_emplace(declaration, next_binding_id_);
+  if (inserted) {
+    ++next_binding_id_;
+  }
+  return entry->second;
+}
+
 const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name,
                                                            const Type& type,
                                                            SourceLocation location,
@@ -966,7 +1000,8 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
     AddDiagnostic(location, "'this' is reserved for the method receiver");
     return nullptr;
   }
-  const auto binding_id = next_binding_id_++;
+  const auto binding_id =
+      declaration == nullptr ? next_binding_id_++ : BindingIdentity(declaration);
   const bool assigned = captured_declarations_.assigned.contains(declaration);
   const auto [binding, inserted] = scope.try_emplace(name, LocalBinding{
                                                                .type = type,
@@ -984,9 +1019,6 @@ const TypeChecker::LocalBinding* TypeChecker::DeclareLocal(std::string_view name
   }
   if (captured_declarations_.mutables.contains(declaration)) {
     TrackMutableCapture(binding_id, type, reactivity);
-  }
-  if (declaration != nullptr) {
-    facts_.bindings.emplace(declaration, binding_id);
   }
   if (reactivity != Reactivity::None) {
     facts_.reactive_bindings.emplace(binding_id, reactivity);
@@ -1026,9 +1058,7 @@ void TypeChecker::CheckVariableDeclaration(const Statement& statement) {
   if (inferred) {
     type = payload;
   }
-  if (type.kind == Type::Kind::Void) {
-    AddDiagnostic(statement.location, "void is not a value type");
-  }
+  type = CheckDeclarationValueType(*statement.expression, type);
   const bool valid = IsValid(type) && IsValid(payload);
   const bool assignable = valid && CanAssign(type, payload);
   if (valid && !assignable) {
@@ -1141,24 +1171,19 @@ TypeChecker::Type TypeChecker::CheckIndex(const Expression& expression) {
   }
   if (object.kind == Type::Kind::String) {
     facts_.builtin_calls.insert_or_assign(&expression, Builtin::StringIndex);
-    return expression.null_safe ? NullableType(object) : object;
+    return object;
   }
   if (object.kind == Type::Kind::RegExpMatch) {
     facts_.builtin_calls.insert_or_assign(&expression, Builtin::RegExpMatchGroup);
     return NullableType(Type{.kind = Type::Kind::String, .name = kStringTypeName});
   }
   if (object.kind == Type::Kind::ByteArray) {
-    Type result{.kind = Type::Kind::Int, .name = kIntTypeName};
-    return expression.null_safe ? NullableType(result) : result;
+    return {.kind = Type::Kind::Int, .name = kIntTypeName};
   }
   if (object.kind != Type::Kind::Array && object.kind != Type::Kind::ReactiveList) {
     return InvalidType();
   }
-  auto result = array_elements_.at(object.name);
-  if (expression.null_safe) {
-    result = NullableType(result);
-  }
-  return result;
+  return array_elements_.at(object.name);
 }
 
 void TypeChecker::PreferReactiveListLiterals(const Expression& expression) {
@@ -1480,15 +1505,34 @@ std::optional<TypeChecker::Type> TypeChecker::NullableReaderType(const LocalBind
 TypeChecker::Type TypeChecker::CheckEqualityOperands(const Expression& expression) {
   const auto& lhs = *expression.left;
   const auto& rhs = *expression.right;
-  const auto check_operand = [this](const Expression& operand, const Expression& other) {
+  const auto reader_for = [this](const Expression& operand, const Expression& other,
+                                 const Type& type) -> std::optional<Type> {
     if (other.kind == Expression::Kind::NullLiteral && operand.kind == Expression::Kind::Name &&
         NullableReaderType(LookupLocal(operand.text))) {
-      return CheckExpressionCore(operand, nullptr);
+      return std::nullopt;
     }
-    return CheckValueExpression(operand);
+    return ReactiveReadCapability(type);
   };
-  const auto left = check_operand(lhs, rhs);
-  const auto right = check_operand(rhs, lhs);
+  auto left = CheckExpressionCore(lhs, nullptr);
+  const auto left_reader = reader_for(lhs, rhs, left);
+  const bool read_left = left_reader && !left_reader->nullable;
+  if (read_left) {
+    // 左操作数的 getter 可以改写捕获变量，右操作数只能依赖跨调用稳定的事实。
+    InvalidateCapturedRefinements();
+  }
+  auto right = CheckExpressionCore(rhs, nullptr);
+  const auto right_reader = reader_for(rhs, lhs, right);
+  if (left_reader && right_reader && (left_reader->nullable || right_reader->nullable) &&
+      NonNullableTypeName(*left_reader) == NonNullableTypeName(*right_reader)) {
+    return CheckBinaryTypes(expression, left, right);
+  }
+  if (read_left) {
+    left = RecordReactiveLoad(lhs, *left_reader);
+  }
+  if (right_reader && !right_reader->nullable) {
+    InvalidateCapturedRefinements();
+    right = RecordReactiveLoad(rhs, *right_reader);
+  }
   return CheckBinaryTypes(expression, left, right);
 }
 
@@ -1503,22 +1547,16 @@ TypeChecker::Type TypeChecker::CheckEqualityTypes(const Expression& expression,
   if (null_comparison) {
     return {.kind = Type::Kind::Bool, .name = kBoolTypeName};
   }
+  const auto lhs = NonNullable(left);
+  const auto rhs = NonNullable(right);
+  if (IsSameType(lhs, rhs)) {
+    return {.kind = Type::Kind::Bool, .name = kBoolTypeName};
+  }
   if (left.kind == Type::Kind::Parameter || right.kind == Type::Kind::Parameter) {
     return CheckBoundBinaryTypes(expression, left, right);
   }
   if (left.kind == Type::Kind::Dynamic || right.kind == Type::Kind::Dynamic) {
     static_cast<void>(RecordDynamicOperands(expression, left, right));
-    return {.kind = Type::Kind::Bool, .name = kBoolTypeName};
-  }
-  if (left.kind == Type::Kind::MutableString || right.kind == Type::Kind::MutableString ||
-      left.kind == Type::Kind::Function || right.kind == Type::Kind::Function ||
-      left.kind == Type::Kind::ReactiveRead || right.kind == Type::Kind::ReactiveRead) {
-    AddDiagnostic(expression.location, "equality is not defined for this type");
-    return InvalidType();
-  }
-  const auto lhs = NonNullable(left);
-  const auto rhs = NonNullable(right);
-  if (IsSameType(lhs, rhs)) {
     return {.kind = Type::Kind::Bool, .name = kBoolTypeName};
   }
   const auto is_object = [](const Type& type) {
@@ -1722,21 +1760,10 @@ std::optional<TypeChecker::LocalBinding> TypeChecker::CheckAssignedBinding(
 }
 
 TypeChecker::CheckStatus TypeChecker::CheckReceiverNullability(const Expression& access,
-                                                               Type& receiver) {
-  if (receiver.kind == Type::Kind::Null && access.null_safe &&
-      access.object->kind == Expression::Kind::Name) {
-    if (const auto* binding = LookupLocal(access.object->text);
-        binding != nullptr && binding->type.nullable) {
-      receiver = NonNullable(binding->type);
-      return CheckStatus::Succeeded;
-    }
-  }
+                                                               const Type& receiver) {
   if (receiver.nullable) {
-    if (!access.null_safe) {
-      AddDiagnostic(access.object->location, "nullable receiver requires a non-null check");
-      return CheckStatus::Failed;
-    }
-    receiver = NonNullable(receiver);
+    AddDiagnostic(access.object->location, "nullable receiver requires a non-null check");
+    return CheckStatus::Failed;
   }
   return CheckStatus::Succeeded;
 }

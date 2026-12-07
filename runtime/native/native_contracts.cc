@@ -13,6 +13,7 @@
 
 #include "base/declaration.h"
 #include "base/layout_description.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 
 namespace vela::runtime {

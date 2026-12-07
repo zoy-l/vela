@@ -267,6 +267,10 @@ class Heap final {
   void SetValueSlot(HeapObject& object, std::size_t index, Value value) noexcept;
   // 非空引用数组的初始空槽只供构建使用；交给脚本或宿主前必须完成所有元素初始化。
   [[nodiscard]] HeapObject* AllocateArray(const ArrayLayout& layout, std::size_t length) noexcept;
+  [[nodiscard]] HeapObject* AllocateReservedArray(const ArrayLayout& layout,
+                                                  std::size_t capacity) noexcept;
+  [[nodiscard]] HeapObject* AllocateMapResultArray(const ArrayLayout& layout,
+                                                   std::size_t length) noexcept;
   [[nodiscard]] HeapObject* AllocateReactiveList(const ArrayLayout& layout,
                                                  std::size_t length) noexcept;
   [[nodiscard]] ReactiveDependencyBlock* AllocateReactiveDependencyBlock(
@@ -295,7 +299,8 @@ class Heap final {
   // 借用对象的固定原始存储；调用者先验证对象种类并在借用期间保根。
   [[nodiscard]] static std::span<std::uint8_t> ByteArrayBytes(HeapObject& object) noexcept;
   [[nodiscard]] static std::span<std::uint8_t> ByteDataBytes(HeapObject& object) noexcept;
-  [[nodiscard]] HeapObject* AllocateCollection(const CollectionLayout& layout) noexcept;
+  [[nodiscard]] HeapObject* AllocateCollection(const CollectionLayout& layout,
+                                               std::uint32_t capacity = 0) noexcept;
   // 输入在整个运算期间须保根；结果独立分配并保持插入顺序。
   [[nodiscard]] std::expected<HeapObject*, ExecutionStatus>
   CombineSets(const HeapObject& left, const HeapObject& right, SetOperation operation) noexcept;
@@ -334,6 +339,11 @@ class Heap final {
   [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
                                                   const ClassLayout& type,
                                                   std::span<const Value> fields) noexcept;
+  // Typed IR 已验证名义键类型，展开后只有一或两个非空整数字段。
+  [[nodiscard]] static bool HasIntegerStructKey(const HeapObject& object,
+                                                std::int64_t first,
+                                                std::int64_t last,
+                                                std::uint32_t field_count) noexcept;
   struct MapLookup final {
     std::size_t hash;
     std::uint32_t bucket;
@@ -360,6 +370,9 @@ class Heap final {
       Value key) noexcept;
   [[nodiscard]] static std::expected<Removal, ExecutionStatus> RemoveCollection(HeapObject& object,
                                                                                 Value key) noexcept;
+  [[nodiscard]] static Removal RemoveCollection(HeapObject& object,
+                                                const ClassLayout& type,
+                                                std::span<const Value> fields) noexcept;
   [[nodiscard]] static std::expected<void, ExecutionStatus> ClearCollection(
       HeapObject& object) noexcept;
   [[nodiscard]] static std::expected<std::uint32_t, ExecutionStatus> CollectionLength(
@@ -422,6 +435,11 @@ class Heap final {
     }
     return array.length;
   }
+  [[nodiscard]] static std::expected<std::uint32_t, ArrayAccessError> FilterIntegerRange(
+      const HeapObject& source,
+      std::size_t start,
+      HeapObject& output,
+      std::int64_t limit) noexcept;
   [[nodiscard]] static std::expected<std::uint32_t, ArrayAccessError> ArrayCapacity(
       const HeapObject& array) noexcept;
   [[nodiscard]] static std::expected<std::uint64_t, ArrayAccessError> ArrayMutation(
@@ -444,6 +462,7 @@ class Heap final {
   [[nodiscard]] static std::expected<void, ArrayAccessError> ClearArray(HeapObject& array) noexcept;
   // 原生帧已撤销所有根；array 不逃逸，且发布后没有成功分配、引用写入或宿主观察。
   void ReleaseFrameArray(HeapObject& array) noexcept;
+  void ReleasePrivateArrayResult(HeapObject& array) noexcept;
   [[nodiscard]] std::expected<HeapObject*, ArrayAccessError> SliceArray(HeapObject& array,
                                                                         std::uint32_t start,
                                                                         std::uint32_t end) noexcept;
@@ -713,6 +732,7 @@ class Heap final {
   template <class Initialize>
   [[nodiscard]] HeapObject* AllocateArrayStorage(const ArrayLayout& layout,
                                                  std::size_t length,
+                                                 std::size_t capacity,
                                                  const Initialize& initialize) noexcept;
   [[nodiscard]] std::expected<void, ArrayAccessError> ReserveArrayStorage(
       HeapObject& array,
@@ -728,7 +748,8 @@ class Heap final {
   ReadArrayElement(HeapObject& array, const ArrayLayout& layout, std::uint32_t index) noexcept;
   void MarkCollection(HeapObject& object) noexcept;
   void ReleaseCollection(HeapObject& object) noexcept;
-  std::expected<void, ExecutionStatus> GrowCollection(HeapObject& object) noexcept;
+  std::expected<void, ExecutionStatus> ResizeCollection(HeapObject& object,
+                                                        std::uint32_t capacity) noexcept;
   void StoreCollectionEntry(HeapObject& object, std::uint32_t entry, Value value) noexcept;
   template <class Key>
   std::expected<Insertion, ExecutionStatus> InsertTypedSetKey(HeapObject& object,
@@ -771,7 +792,7 @@ class Heap final {
   std::size_t pooled_live_bytes_ = 0;
 
   // 独立分配的中型块按原请求大小复用，避免改变活跃字节及分配限额的口径。
-  static constexpr auto kLargestCachedBlock = std::size_t{32} * 1024U;
+  static constexpr auto kLargestCachedBlock = kDefaultGcThreshold;
   static constexpr auto kLargeBlockBinBytes = kSizeClasses.back();
   static constexpr std::size_t LargeBlockBin(std::size_t bytes) noexcept {
     return ((bytes - 1U) / kLargeBlockBinBytes) - 1U;

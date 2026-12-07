@@ -383,14 +383,15 @@ std::optional<Field> Parser::ParseField(const Token& name, MemberModifiers modif
     AddDiagnostic(name.location, "reactive declarations require an instance field");
   }
   TypeName type;
+  type.location = name.location;
   if (Match(TokenKind::Colon)) {
     auto parsed = ParseType();
     if (!parsed) {
       return std::nullopt;
     }
     type = std::move(*parsed);
-  } else if (modifiers.reactivity == Reactivity::None) {
-    AddDiagnostic(Peek().location, "expected ':' after field name");
+  } else if (modifiers.reactivity == Reactivity::None && !Check(TokenKind::Equal)) {
+    AddDiagnostic(name.location, "field requires a type annotation or an initializer");
     return std::nullopt;
   }
   std::unique_ptr<Expression> initializer;
@@ -495,7 +496,7 @@ std::optional<Interface> Parser::ParseInterface() {
   return declaration;
 }
 
-std::optional<Function> Parser::ParseInterfaceMethod() {
+std::optional<Function> Parser::ParseInterfaceMethod(SignatureContext context) {
   const auto member = Peek();
   if (!IsMemberName(member.kind) || member.kind == TokenKind::PrivateIdentifier) {
     AddDiagnostic(Peek().location, "expected interface method name");
@@ -505,7 +506,7 @@ std::optional<Function> Parser::ParseInterfaceMethod() {
   Function method;
   method.name = member.lexeme;
   method.location = member.location;
-  auto signature = ParseSignature(std::move(method), SignatureContext::Interface);
+  auto signature = ParseSignature(std::move(method), context);
   if (!signature ||
       Expect(TokenKind::Semicolon, "expected ';' after interface method") == nullptr) {
     return std::nullopt;
@@ -514,7 +515,7 @@ std::optional<Function> Parser::ParseInterfaceMethod() {
 }
 
 std::optional<Function> Parser::ParseSignature(Function function, SignatureContext context) {
-  const bool interface = context == SignatureContext::Interface;
+  const bool interface = context != SignatureContext::Function;
   auto type_parameters = ParseTypeParameters();
   if (!type_parameters ||
       Expect(TokenKind::LeftParen, interface ? "expected '(' after interface method name"
@@ -531,7 +532,10 @@ std::optional<Function> Parser::ParseSignature(Function function, SignatureConte
     AddDiagnostic(function.location, "external functions cannot declare generic parameters");
     return std::nullopt;
   }
-  auto parameters = ParseParameters();
+  auto parameters =
+      ParseParameters(function.native_symbol.empty() && context != SignatureContext::NativeMember
+                          ? ParameterTyping::Defaulted
+                          : ParameterTyping::Required);
   if (!parameters) {
     return std::nullopt;
   }
@@ -671,8 +675,11 @@ std::optional<Parameter> Parser::ParseParameter(ParameterTyping typing) {
     return parameter;
   }
   if (!Match(TokenKind::Colon)) {
-    if (typing != ParameterTyping::Inferred) {
-      AddDiagnostic(Peek().location, "expected ':' after parameter name");
+    if (typing == ParameterTyping::Required ||
+        (typing != ParameterTyping::Inferred && !Check(TokenKind::Equal))) {
+      AddDiagnostic(location, typing == ParameterTyping::Required
+                                  ? "expected ':' after parameter name"
+                                  : "parameter requires a type annotation or a default value");
       return std::nullopt;
     }
   } else {

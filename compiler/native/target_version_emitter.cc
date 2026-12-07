@@ -19,6 +19,7 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
+#include "base/builtin.h"
 #include "base/opcode.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
@@ -43,10 +44,15 @@ bool CanSeedWideVersion(const ir::Function& function) {
   std::size_t last_array_read = 0;
   for (std::size_t index = 0; index < function.instructions.size(); ++index) {
     const auto& instruction = function.instructions[index];
+    if (ir::IsBuiltinCall(instruction, Builtin::ArrayIncludes) &&
+        ir::HasInlineArraySearchKey(function, instruction)) {
+      return true;
+    }
     if (instruction.opcode == Opcode::GetIndex &&
         function.value_types[instruction.lhs].kind == Kind::Array) {
       const auto& type = function.value_types[instruction.dst];
-      if (!type.nullable && type.kind == Kind::Int) {
+      if (!type.nullable &&
+          (type.kind == Kind::Int || type.kind == Kind::Double || type.value_layout != nullptr)) {
         last_array_read = index + 1;
       }
     }
@@ -134,7 +140,7 @@ std::vector<NativeTargetGroup> PlanTargetVersions(const ir::Program& program,
     const auto& function = program.functions[index];
     ForEachDirectCallee(function, calls.direct_calls[index],
                         [&](std::size_t callee) { callers[callee].push_back(index); });
-    // 只由非空整数结果的数组循环播种；混合返回值构造不凭数组读取推断宽向量收益。
+    // 数组扫描和数值元素循环可用宽向量，保留完整调用的整数结果契约。
     if (CanSeedWideVersion(function)) {
       needed[index] = 1;
       pending.push_back(index);
@@ -164,6 +170,7 @@ std::vector<NativeTargetGroup> PlanTargetVersions(const ir::Program& program,
       AddFunctions(group, specialized[index]);
     }
     group.entry = declarations.baseline[index].entry;
+    group.nullary_entry = declarations.baseline[index].nullary_entry;
   }
   return result;
 }
@@ -198,13 +205,14 @@ void EmitTargetVersions(llvm::Module& module,
     symbols[version.source].push_back(version.wide->getName().str());
   }
   for (std::size_t index = 0; index < groups.size(); ++index) {
-    auto* entry = groups[index].entry;
-    if (entry == nullptr || (values.count(entry) == 0U)) {
-      continue;
+    for (auto* entry : {groups[index].entry, groups[index].nullary_entry}) {
+      if (entry == nullptr || (values.count(entry) == 0U)) {
+        continue;
+      }
+      llvm::Value* mapped = values[entry];
+      EmitDispatch(module, *entry, *llvm::cast<llvm::Function>(mapped));
+      symbols[index].push_back(entry->getName().str());
     }
-    llvm::Value* mapped = values[entry];
-    EmitDispatch(module, *entry, *llvm::cast<llvm::Function>(mapped));
-    symbols[index].push_back(entry->getName().str());
   }
 }
 

@@ -243,6 +243,67 @@ async func main(): Future<int> {
                            test::kExpectedAnswer);
 }
 
+TEST(DeclarationInferenceTest, InitializersSupplyFieldConstructorAndParameterTypes) {
+  test::ExpectRunAnswer(R"(
+let calls = 0;
+class AxisSize { units: int; static grow(): AxisSize { calls++; return AxisSize(units: 20); } }
+class PaintColor {}
+export class ProgressBarStyle {
+  width = AxisSize.grow();
+  height: double?;
+  fill: PaintColor?;
+  static defaultScale = scale();
+  measure(units = this.width.units): int { return units; }
+}
+func scale(factor = 1.0): double { return factor; }
+func pad(left: int, right = left): int { return right; }
+func main(): int {
+  const custom = ProgressBarStyle(width: AxisSize(units: 22));
+  if (calls != 0 || ProgressBarStyle.defaultScale != 1.0 || scale(0.5) != 0.5) return -1;
+  const style = ProgressBarStyle();
+  if (calls != 1 || style.height != null || style.fill != null) return -2;
+  return pad(custom.measure()) + style.measure();
+}
+)");
+}
+
+TEST(DeclarationInferenceTest, FieldClosureCanCallItsOwningConstructor) {
+  test::ExpectRunAnswer(R"(
+class Item {
+  make = (): Child => Child(count: 42);
+  read = (): int => Item().callback();
+  callback = (): int => 42;
+  count = 1;
+}
+class Child extends Item {}
+func main(): int {
+  const child = Item().make();
+  return child.count == 42 ? child.read() : -1;
+}
+)");
+}
+
+TEST(DeclarationInferenceTest, GenericAndCapturedDefaultsUseTheirDeclarationScope) {
+  test::ExpectRestoredAnswer(R"(
+struct Settings { count = 20; }
+interface Source { read<T>(a: T, b = a): T; }
+class Store<U> implements Source {
+  value: U;
+  read<T>(a: T, b = a): T { return b; }
+  pick<T>(_tag: T, chosen = this.value): U { return chosen; }
+}
+class Base { n: int; constructor(a = Settings().count, b = a) { this.n = b; } }
+class Child extends Base { constructor(super.a, super.b) {} }
+func run<T>(x: T, fn = (): T => x): T { return fn(); }
+func main(): int {
+  const store = Store<int>(value: 22);
+  const source: Source = store;
+  const two = (x = 2) => x;
+  return run(Child().n) + source.read(store.pick(two(2)));
+}
+)");
+}
+
 class InvalidDefaultParameterTest : public testing::TestWithParam<std::string_view> {};
 
 TEST_P(InvalidDefaultParameterTest, RejectsInvalidDefaultContracts) {
@@ -253,6 +314,16 @@ INSTANTIATE_TEST_SUITE_P(
     TypesAndVisibility,
     InvalidDefaultParameterTest,
     testing::Values("func read(value: int = null): int { return value; }",
+                    "func f(x = 1.0): double { return x; } func main(): double { return f(null); }",
+                    "class Box { width = 1; } func main(): void { Box(width: 'wrong'); }",
+                    "class Box { width; }",
+                    "class Box { width = null; }",
+                    "class Box { static x = Box.y; static y = Box.x; }",
+                    "func f(x = []): void {}",
+                    "func f(x = {}): void {}",
+                    "interface Invalid { read<T>(value = null): int; }",
+                    "func f(x = y, y = 1): void {}",
+                    "func f(x: int?, _set = (x = 1), y = x + 1): int { return y; }",
                     "class Box { const value: int?; constructor() { this.value = 1; } }",
                     "func read(first: int = second, second: int = 1): int { return first; }",
                     "external func read(value: int = 1): int;",

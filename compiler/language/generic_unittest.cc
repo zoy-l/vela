@@ -15,6 +15,40 @@
 namespace vela::compiler {
 namespace {
 
+TEST(GenericTest, EqualityUsesTheConcreteValueAndReferenceRules) {
+  test::ExpectRunAnswer(R"(
+enum Action { close, confirm }
+struct Point { x: int; }
+class Box { value: int; }
+func same<T>(a: T, b: T): bool { return a == b; }
+func sameOptional<T>(a: T, b: T?): bool { return a == b && b == a; }
+func different<T>(a: T?, b: T?): bool { return a != b; }
+func capture(value: int): () => int { return () => value; }
+func main(): int {
+  if (!same(1, 1) || !different<int>(null, 1) || different<int>(null, null)) return -1;
+  if (!same('a' + 'b', 'ab') || same(Action.close, Action.confirm)) return -2;
+  if (!same(Point(x: 2), Point(x: 2)) || !different(Point(x: 1), Point(x: 2))) return -3;
+  const box = Box(value: 3);
+  if (!same(box, box) || same(box, Box(value: 3))) return -4;
+  const values = [1];
+  if (!same(values, values) || same(values, [1])) return -5;
+  const first = capture(1);
+  const second = capture(1);
+  if (first != first || first == second || !same(first, first) || !different(first, second)) return -6;
+  const builder = String();
+  if (!same(builder, builder) || same(builder, String())) return -7;
+  const f = Future.value(2);
+  if (!same(f, f) || same(f, Future.value(2))) return -8;
+  const nan = Math.pow(-1.0, 0.5);
+  if (same(nan, nan) || !different(nan, nan)) return -9;
+  const reader: Reactive.read<int> = 42;
+  if (!sameOptional<Reactive.read<int>>(reader, reader) ||
+      sameOptional<Reactive.read<int>>(reader, null)) return -10;
+  return 42;
+}
+)");
+}
+
 TEST(GenericTest, SpecializesFunctionsClassesAliasesAndCapturedPrimitives) {
   runtime::Isolate isolate(1);
   const auto compiled = test::CompileCleanSource(R"(

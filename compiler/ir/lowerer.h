@@ -250,6 +250,7 @@ class Lowerer final {
   [[nodiscard]] LoweredValue LowerConversion(LoweredValue value,
                                              const frontend::TypeDescriptor& target,
                                              frontend::SourceLocation location);
+  void EmitEnumOrdinal(RegisterId result, RegisterId boxed, frontend::SourceLocation location);
   [[nodiscard]] LoweredValue SnapshotBefore(LoweredValue value, const frontend::Expression& later);
   [[nodiscard]] LoweredValue LowerAssignment(const frontend::Expression& expression);
   [[nodiscard]] LoweredValue LowerNameAssignment(const frontend::Expression& expression);
@@ -313,6 +314,11 @@ class Lowerer final {
   [[nodiscard]] LoweredValue LowerDynamicAssignment(const frontend::Expression& expression);
   [[nodiscard]] RegisterId LowerDynamicPlace(const frontend::Expression& expression);
   [[nodiscard]] bool HasDynamicPlace(const frontend::Expression& expression) const;
+  struct DynamicReceiver final {
+    RegisterId value = 0;
+    std::optional<RegisterId> place;
+  };
+  [[nodiscard]] DynamicReceiver LowerDynamicReceiver(const frontend::Expression& expression);
   [[nodiscard]] LoweredValue LowerDynamicCompoundAssignment(const frontend::Expression& expression,
                                                             Opcode operation);
   [[nodiscard]] std::pair<RegisterId, RegisterId> LowerDynamicArguments(
@@ -387,6 +393,10 @@ class Lowerer final {
   };
   [[nodiscard]] std::optional<ReactiveField> ReactiveFieldFor(const Instruction& instruction) const;
   void EmitReactiveField(const Instruction& instruction, ReactiveField field, FieldWrite write);
+  void EmitComputedRead(Builtin builtin,
+                        RegisterId result,
+                        std::span<const RegisterId> arguments,
+                        frontend::SourceLocation location);
   [[nodiscard]] std::optional<DeclarationId> ReceiverDeclaration(
       const frontend::TypeDescriptor& type) const;
   [[nodiscard]] std::optional<DeclarationId> FieldDeclaration(const frontend::TypeDescriptor& type,
@@ -421,9 +431,7 @@ class Lowerer final {
   };
   LoopCondition LowerLoopCondition(const frontend::Statement& statement);
   std::size_t BeginNullSafe(RegisterId receiver, frontend::SourceLocation location);
-  void FinishNullSafe(std::optional<std::size_t> null_jump,
-                      RegisterId result,
-                      frontend::SourceLocation location);
+  LoweredValue LowerNullSafeChain(const frontend::Expression& expression);
   void LowerWhile(const frontend::Statement& statement);
 
   void LowerFor(const frontend::Statement& statement);
@@ -505,22 +513,48 @@ class Lowerer final {
     const frontend::FunctionDescriptor* signature = nullptr;
     std::optional<RegisterId> validation_plan = std::nullopt;
   };
+  std::optional<RegisterId> LowerIntegerSearchNeedle(const frontend::Expression& expression,
+                                                     const frontend::FunctionDescriptor& signature,
+                                                     ArrayAlgorithm algorithm);
+  std::optional<LoweredValue> LowerClosedIntegerTraversal(const ArrayAlgorithmRegisters& inputs,
+                                                          ArrayAlgorithm algorithm,
+                                                          const frontend::Expression& callback,
+                                                          const frontend::TypeDescriptor& receiver,
+                                                          const frontend::TypeDescriptor& result,
+                                                          frontend::SourceLocation location);
+  std::size_t BeginArrayPredicate(const ArrayAlgorithmRegisters& inputs,
+                                  frontend::SourceLocation location);
+  RegisterId EmitObservedArrayPredicate(const ArrayAlgorithmRegisters& inputs,
+                                        RegisterId element,
+                                        frontend::SourceLocation location);
   LoweredValue LowerIntArraySearch(const ArrayAlgorithmRegisters& inputs,
                                    ArrayAlgorithm algorithm,
                                    const frontend::TypeDescriptor& result_type,
-                                   std::int64_t needle,
+                                   RegisterId key,
                                    frontend::SourceLocation location);
+  LoweredValue LowerIntegerFilter(const ArrayAlgorithmRegisters& inputs,
+                                  const frontend::TypeDescriptor& result_type,
+                                  RegisterId key,
+                                  frontend::SourceLocation location);
+  std::optional<LoweredValue> LowerCapturedIntegerSum(const ArrayAlgorithmRegisters& inputs,
+                                                      const frontend::Expression& callback,
+                                                      const frontend::TypeDescriptor& receiver,
+                                                      const frontend::TypeDescriptor& result,
+                                                      frontend::SourceLocation location);
+  struct ArrayTraversalState final {
+    std::optional<RegisterId> output = std::nullopt;
+    std::optional<RegisterId> start = std::nullopt;
+  };
   LoweredValue LowerArrayTraversal(const ArrayAlgorithmRegisters& inputs,
                                    ArrayAlgorithm algorithm,
                                    const frontend::TypeDescriptor& receiver_type,
                                    const frontend::TypeDescriptor& result_type,
                                    frontend::SourceLocation location,
-                                   std::optional<RegisterId> output_array = std::nullopt);
+                                   ArrayTraversalState state);
   RegisterId InitializeArrayAlgorithmResult(const ArrayAlgorithmRegisters& inputs,
                                             ArrayAlgorithm algorithm,
                                             const frontend::TypeDescriptor& result_type,
                                             std::optional<RegisterId> output,
-                                            RegisterId zero,
                                             frontend::SourceLocation location);
   void EmitArrayFilterValue(const ArrayAlgorithmRegisters& inputs,
                             const LoweredValue& result,
@@ -538,7 +572,11 @@ class Lowerer final {
                                                        frontend::SourceLocation location);
   LoweredValue LowerArraySortTraversal(const ArrayAlgorithmRegisters& inputs,
                                        const frontend::TypeDescriptor& result_type,
-                                       frontend::SourceLocation location);
+                                       frontend::SourceLocation location,
+                                       std::optional<Builtin> difference_order = std::nullopt);
+  void EmitOrderedIntegerSort(const ArrayAlgorithmRegisters& inputs,
+                              Builtin order,
+                              frontend::SourceLocation location);
   RegisterId CheckArrayCallbackResult(RegisterId value,
                                       const ArrayAlgorithmRegisters& inputs,
                                       ArrayAlgorithm algorithm,
@@ -584,6 +622,12 @@ class Lowerer final {
     RegisterId index = 0;
     std::unique_ptr<MutationTarget> parent;
   };
+  struct GuardedReceiver final {
+    LoweredValue value;
+    MutationTarget target;
+    std::optional<RegisterId> dynamic_place;
+  };
+  GuardedReceiver* guarded_receiver_ = nullptr;
   enum class MutationAccess : std::uint8_t { Read, Write };
   [[nodiscard]] MutationTarget LowerGlobalMutationTarget(const frontend::GlobalDescriptor& global,
                                                          frontend::SourceLocation location,
@@ -602,7 +646,8 @@ class Lowerer final {
                       RegisterId value,
                       frontend::SourceLocation location,
                       const StructReceiver* place = nullptr);
-  [[nodiscard]] static Opcode SelectEqualityOpcode(const frontend::TypeDescriptor& type);
+  [[nodiscard]] static Opcode SelectEqualityOpcode(frontend::TokenKind operation,
+                                                   const frontend::TypeDescriptor& type);
 
   [[nodiscard]] bool HasAssignments(const frontend::Expression& expression);
   LoweredValue LowerBinary(const frontend::Expression& expression);

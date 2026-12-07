@@ -47,6 +47,21 @@ void PrepareInheritedConstructors(benchmark::State& state) {
   PrepareContracts(state, source);
 }
 
+void PrepareGenericImplementations(benchmark::State& state) {
+  std::string source =
+      "interface Operation { apply<T>(first: T, second: T, third: T, fourth: T, step = 1): T; }";
+  for (std::int64_t index = 0; index < state.range(0); ++index) {
+    source.append("class Implementation")
+        .append(std::to_string(index))
+        .append(
+            " implements Operation {"
+            "apply<U>(first: U, second: U, third: U, fourth: U, step = 1): U {"
+            "return first; } }");
+  }
+  source.append("export func main(): int { return 42; }");
+  PrepareContracts(state, source);
+}
+
 void PreparePredicates(benchmark::State& state) {
   std::string source =
       "class Base { value: int = 42; } class First extends Base {} class Second extends Base {}";
@@ -179,6 +194,10 @@ void CompileStructProtocol(benchmark::State& state) {
 
 BENCHMARK(PrepareInheritedConstructors)
     ->Name("compiler/contracts/inherited_constructors")
+    ->Arg(64)
+    ->UseRealTime();
+BENCHMARK(PrepareGenericImplementations)
+    ->Name("compiler/contracts/generic_implementations")
     ->Arg(64)
     ->UseRealTime();
 BENCHMARK(PreparePredicates)->Name("compiler/contracts/predicates")->Arg(32)->UseRealTime();

@@ -11,6 +11,7 @@
 #include "base/execution_status.h"
 #include "runtime/heap/heap.h"
 #include "runtime/heap/instance_storage.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 #include "runtime/value/value.h"
 

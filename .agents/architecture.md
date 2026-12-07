@@ -342,9 +342,9 @@ range. Reusing an empty page discards its obsolete free-slot chain and decommits
 live slots never move or lose their backing storage. Page growth reports allocation failure before
 publishing a slot, and incremental collection continues to budget complete page retirement.
 
-Independent Heap blocks above the pooled size range and through 32 KiB are reusable by exact
-allocation size. Managed objects and external buffers share the same free blocks. Those blocks
-remain committed, while their byte count leaves the live allocation budget when they are freed.
+Independent Heap blocks above the pooled size range and through the default GC threshold are
+reusable by exact allocation size. Managed objects and external buffers share the same free blocks.
+Those blocks remain committed, while their byte count leaves the live allocation budget when freed.
 Each Heap can retain up to twice the smaller of its minimum and the default GC threshold. A
 collection cycle without an eligible allocation retires the cached blocks incrementally, and Heap
 destruction releases all remaining cached storage.
@@ -376,6 +376,11 @@ GC roots, async state or host arguments. Checkpoints retain the borrowed descrip
 original caller frame is alive. Const receivers and rvalues use defensive copies; async receivers
 are value copies. Struct layout changes require Reload; method replacement uses ordinary code
 version and recovery lifetimes.
+
+Dynamic member access retains both the receiver value evaluated at that source position and its
+writeback location. Null-safe access reuses that snapshot, so getters execute once and mutation
+during argument evaluation cannot replace the selected receiver. Struct writes resolve the retained
+location to preserve sibling changes.
 
 ### Instance dispatch
 
@@ -559,14 +564,12 @@ Each kernel preserves the same work budget, error and observation contracts;
 an entry whose complete graph cannot be inlined is removed before publication.
 
 Release closed linked x86-64 code also versions ordinary synchronous functions without handlers
-when they return a non-null integer and read integer-array elements inside a loop, together with
-their synchronous handler-free callers. Other result types do not independently seed a wide family.
+when they return a non-null integer and scan a typed array or traverse integer, double or inline
+struct elements inside a loop, together with their synchronous handler-free callers.
 Every version retains the complete `NativeExecution` ABI, roots, error positions, logical
-frames and existing safepoints. The one canonical entry selects a portable or x86-64-v4 function
-family from the program state's immutable target, detected during instantiation; calls within the
-wide family remain direct. Dynamic code, unoptimized code and functions selected only by floating
-array or field work retain their existing target. Target choice never changes the offline image's
-portable deployment requirement.
+frames and existing safepoints. The ordinary and nullary entries both select the function family
+using the program state's immutable target, detected during instantiation. The wide family uses
+direct internal calls. Every offline image includes the portable entry.
 
 This entry receives a distinct `NativeHostContext`, never a borrowed or simulated `NativeExecution`.
 Successful unobserved execution cannot collect; its unchanged input/global reference graphs retain
@@ -717,6 +720,10 @@ retain an ordinary comparator entry to check logical call depth and control requ
 empty and single-element arrays do not invoke the comparator. Equal integers have no distinct
 identity, so their in-place reordering preserves the stable-sort contract. Other comparators retain
 the snapshot, mutation-detection and failure behavior of the general sorting path.
+For a comparator that subtracts its two integer parameters, closed code with safepoint observation
+checks the private snapshot's range. A certified nonnegative 31-bit domain or an actual maximum
+minus minimum within signed 64-bit range permits native ordering. Wider ranges run the original
+checked comparisons. The result is published only after the snapshot sort succeeds.
 
 Reloadable optimized JIT may inline small pure scalar functions, readonly array kernels and bounded
 scalar receiver-field methods called inside loops. Scalar leaves are statically bounded; readonly
@@ -843,7 +850,12 @@ their element conversion and validation.
 Typed Set insertion reuses the ordered table insertion and failure paths. Integer and string keys
 can enter with their native representation. Typed membership compares ordinary object keys by
 identity and uses value semantics for structs, enums and reflection handles. Borrowed struct
-queries inspect the stored field buffer without materializing a key.
+queries and non-null struct deletion inspect the stored field buffer without materializing a key.
+Membership in a collection with a matching nominal key can pass one or two required integer
+fields in registers. Boxed and borrowed keys use the same hash and equality rules. Pure numeric
+Map literals can reserve their count of distinct constant keys before inserting in source order.
+Snapshots of matching non-null structs containing only full-width integer or double leaves copy
+the consecutive boxed payloads into the independent inline array.
 
 Linked Release AOT imports selected integer/string Map reads, typed Map and Set writes, collection sizes,
 Map/Set membership queries, nullary callable dispatch, array slices, frame-owned array release,
@@ -862,39 +874,47 @@ Native array clear writes the logical length and increments the mutation version
 nonempty array. Capacity and the conservative integer-range certificate stay unchanged; GC traces
 only the logical prefix, including nullable references and inline struct leaves. Typed slices keep
 relative-index clamping, the rooted source, complete initialization before publication, ordinary
-allocation limits and Heap statistics. Their fixed-size copy chunks expose contiguous memory
-operations to the existing portable and host-target code generation.
+allocation limits and Heap statistics. The slice copies its initialized byte range into independent
+storage before publication.
 
-Closed linked synchronous frames may own their last entry-block slice when its single-definition
-aliases never escape and every later successful instruction avoids allocation, reference-graph
-writes and element mutation. Reads, metadata access and clear preserve this ownership proof.
-Successful frame exit unlinks the slice from the object and gray chains after restoring frame roots,
-then releases its header and buffer through normal Heap accounting. Failure exits leave ownership
-with GC. A host action or debugger callback increments the control observation epoch; a frame whose
-epoch changed also leaves its slice with GC because observation can collect or retain values.
-Debug-register snapshots, async frames and reloadable code do not use this ownership plan.
+Closed linked synchronous frames may own an entry-block slice or private map/filter result whose
+single-definition aliases never escape. A slice that stays at the head of the allocation chain
+can release its header and buffer together at successful frame exit. When later allocations or
+callbacks can collect, the frame keeps the result rooted through its last successful return.
+It can release the external buffer at that point even when GC owns the header or later allocations
+precede it. An observed frame or failed call leaves the complete array under ordinary GC ownership.
+Debug-register snapshots, async frames and reloadable code use the ordinary lifetime.
 
 Closed linked code with safepoint-only observation gives scalar Map queries without a located
 get/set cache a separate frame-planned result span. Decoding copies the result into its typed local
 before subsequent collecting operations. This temporary follows the ordinary auxiliary storage
 budget and heap-frame path; it is not shared with lazy initialization or failure envelopes.
 
-Untagged integer arrays carry a conservative storage fact when every element is a nonnegative
-31-bit integer. Zero-initialized arrays and `codePoints()` snapshots establish this fact. Native
+Untagged integer arrays track nonnegative 31-bit, signed 32-bit or unknown element ranges.
+Zero-initialized arrays and `codePoints()` snapshots establish the nonnegative range. Native
 code and the host API decode code points directly into a new array before publishing it. Slices and
 splices transfer only facts already held by their sources. Exposing a mutable
 `Heap::IntegerElements` view permanently makes that array's fact unknown, including after clearing
-or later narrow writes. Generated element writes and inline pushes invalidate the fact unless the
-complete alias group's static element proof already guarantees the same range.
+or later narrow writes. Generated writes and inline pushes widen the range when needed. A static
+proof of the entire alias group's range elides that check. An integer equality search can reject a
+needle outside a certified range before scanning elements.
 
 Bounded integer reductions validate `0 <= start < bound <= length` against the same array's current
 length. A certified array sum uses the initial value's range to prove that every prefix fits.
 A certified sum weighted by the one-based index checks the remaining accumulator capacity against
-the maximum weight and the chunk length. The original checked loop handles unproven weighted sums.
+the maximum weight and the chunk length. Signed 32-bit elements use the distance to the nearer
+signed endpoint to prove every prefix fits, including prefixes before later cancellation.
+The original checked loop handles unproven weighted sums.
 Unweighted sums may try a bounded scan when the certified path is unavailable. Later passes cannot
 repeat a scan within the same polling budget. Proven-safe reductions commit final field writes and
 invariant root or execution descriptors after validation. The checked paths preserve completed
 field-write prefixes and report overflow at the original instruction.
+
+Closed code can sum a nonnegative integer array in bounded segments when a `forEach` callback
+only adds its element to an ordinary captured integer. Each segment validates the mutation
+version, call depth, native stack, pending requests and accumulator range before committing the
+new total. If a guard fails, ordinary callbacks resume at the segment's first element and
+preserve the accumulator at the first failing add.
 
 Closed linked AOT may stage scalar double field writes within an innermost loop that has one normal
 iteration path and no successful calls, collection or observation. Runtime disjointness guards cover
@@ -962,10 +982,12 @@ its nullable refined type. Both check structural mutation after every callback a
 short-circuit return. Includes scans the existing element representation without allocation,
 using language equality with NaN matching NaN.
 
-For closed code with safepoint-only observation, non-null integer equality predicates with constant
-keys can scan directly. Each bounded segment enters the original callback once to check stack depth,
-control requests and structural mutation. The rest of that segment searches blocks of integer
-elements and returns the first matching index. Empty input calls no predicate.
+For closed code with safepoint-only observation, non-null integer equality predicates may scan for
+a literal or a captured immutable integer. A pure less-than predicate may compact matching integers
+into a fresh reserved result. Each bounded segment checks logical depth, physical stack space,
+control requests and the source mutation version. A failed guard enters the original callback
+with the element already read and checks structural mutation after its return. Empty inputs call
+no predicate. Filter reserves the input length and publishes only initialized elements.
 
 String grapheme snapshots segment the rooted input once and retain both byte and code-point
 boundaries until the result array is populated. Each segment is an owned immutable string.

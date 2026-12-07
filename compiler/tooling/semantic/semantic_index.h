@@ -134,6 +134,8 @@ struct ArgumentCompletionQuery final {
 [[nodiscard]] std::string CompletionSource(const frontend::SourceSnapshot& snapshot,
                                            std::size_t offset);
 [[nodiscard]] std::string DisplaySymbolName(std::string_view name);
+[[nodiscard]] std::string DeclarationTypeText(const frontend::SemanticModel& model,
+                                              const frontend::TypeName& type);
 [[nodiscard]] std::string DisplayType(const frontend::SemanticModel& model,
                                       frontend::TypeDescriptor type);
 

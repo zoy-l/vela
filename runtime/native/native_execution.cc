@@ -36,7 +36,7 @@ NativeExecution NativeExecution::ResumeInScheduler(NativeInstance& instance) noe
 [[clang::always_inline]] NativeExecution::NativeExecution(NativeInstance& instance,
                                                           const NativeExecution* parent,
                                                           Registration registration) noexcept
-    : instance_(&instance),
+    : binding_(instance),
       context_(instance.isolate(), *this),
       control_state_(&isolate().native_control().state()),
       barrier_state_(&isolate().heap().barrier_state()),

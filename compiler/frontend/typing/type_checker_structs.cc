@@ -90,6 +90,11 @@ void TypeChecker::CheckStructWriteTarget(const Expression& target) {
         return;
       case Expression::Kind::Index:
         return;
+      case Expression::Kind::GuardedReceiver:
+        if (IsMutableStructPlace(target)) {
+          return;
+        }
+        break;
       case Expression::Kind::Member:
         if (FindStructMemberField(target)) {
           CheckMemberAssignment(target);
@@ -104,6 +109,9 @@ void TypeChecker::CheckStructWriteTarget(const Expression& target) {
 }
 
 bool TypeChecker::IsMutableStructPlace(const Expression& expression) const {
+  if (expression.kind == Expression::Kind::GuardedReceiver) {
+    return facts_.mutable_struct_places.contains(&expression);
+  }
   if (facts_.reactive_loads.contains(&expression)) {
     return false;
   }

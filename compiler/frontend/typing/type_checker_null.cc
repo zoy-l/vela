@@ -10,10 +10,50 @@
 
 #include <absl/container/flat_hash_map.h>
 
+#include "compiler/frontend/builtins/builtins.h"
 #include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/syntax/ast.h"
 
 namespace vela::frontend {
+
+TypeChecker::Refinements::Checkpoint TypeChecker::BeginGuardedAccess(const Expression& receiver,
+                                                                     Type type,
+                                                                     const Expression& access) {
+  if (type.kind == Type::Kind::Null && receiver.kind == Expression::Kind::Name) {
+    if (const auto* declared_type = LookupValueBinding(receiver.text).declared_type()) {
+      type = *declared_type;
+    }
+  }
+  const auto& guarded = *access.object;
+  RecordExpressionType(guarded, NonNullable(type));
+  if (facts_.mutable_struct_places.contains(&receiver)) {
+    facts_.mutable_struct_places.insert(&guarded);
+  }
+  return refinements_.BeginBranch();
+}
+
+TypeChecker::Type TypeChecker::CheckAccessReceiver(const Expression& receiver,
+                                                   const Expression& access) {
+  if (receiver.kind == Expression::Kind::ArrayLiteral && receiver.elements.empty() &&
+      access.text == kArrayJoinName) {
+    const auto context = ArrayType({.kind = Type::Kind::String, .name = kStringTypeName});
+    return CheckOperandCapability(receiver, &context);
+  }
+  return CheckOperandCapability(receiver);
+}
+
+TypeChecker::Type TypeChecker::CheckNullSafeChain(const Expression& expression,
+                                                  const Type* expected) {
+  const auto& receiver = *expression.left;
+  const auto& access = expression.GuardedAccess();
+  const auto branch = BeginGuardedAccess(receiver, CheckAccessReceiver(receiver, access), access);
+  const auto& suffix = *expression.right;
+  const auto result = CheckExpressionCore(suffix, expected);
+  auto changes = refinements_.Capture(branch);
+  refinements_.MergeAlternatives(changes, {},
+                                 {.first = ExpressionCanComplete(suffix), .second = true});
+  return IsValid(result) && result.kind != Type::Kind::Void ? NullableType(result) : result;
+}
 
 void TypeChecker::RefineAssignedLocal(const LocalBinding& binding, const Type& value) {
   if (predicate_scope_ && predicate_scope_->binding == binding.id) {
@@ -67,7 +107,7 @@ void TypeChecker::RefineCondition(const Expression& condition, ConditionTruth ou
     const auto alias = binding == nullptr ? nullptr : refinements_.FindCondition(binding->id);
     if (alias) {
       const auto& types = outcome == Truth::AlwaysTrue ? alias->when_true : alias->when_false;
-      refinements_.Apply({.types = types, .conditions = {}});
+      refinements_.Apply({.types = types, .conditions = {}, .invalidated = {}});
     }
     return;
   }

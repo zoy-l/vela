@@ -30,7 +30,7 @@ func require(value: int?): int {
 
 ## 函数、函数值与闭包
 
-脚本函数、方法、lambda 和显式构造函数可以声明默认参数：
+脚本函数、方法、lambda 和显式构造函数可以声明默认参数。类型标注要求和默认值推导规则见[类型推导](type_inference.md#字段初始值与参数默认值)。
 
 ```vela
 func update(action: (() => void)?): void {
@@ -238,6 +238,8 @@ func requireRectangle(value: Measurable): Rectangle {
 ```
 
 `is` 运算符测试运行时对象类型，并在匹配的分支路径上对稳定的变量绑定进行类型细化。`as` 运算符强制检查对象类型并在类型不匹配时报告运行时类型转换失败。二者均不执行任何数值类型转换。数值转换始终为显式的 `toInt()`/`toDouble()` 操作。
+
+在 `value is T ? a : b` 中，问号后面的表达式是真分支。`value is T?` 测试可空目标，`value is T? ? a : b` 使用该测试选择分支。`as` 后也使用这条规则。遇到空方括号时，`value is T?[]` 测试元素可空的数组，`value is T ? [] : other` 在测试成功时返回空数组。
 
 ## struct 值类型与内联布局
 

@@ -34,6 +34,40 @@ namespace {
 using test::EmptyImage;
 using test::Table;
 
+TEST(NativeAbiTest, NestedInstanceScopesRestoreTheMatchingFunctionTable) {
+  Isolate isolate;
+  std::array<NativeFunctionDescription, 1> first_functions{};
+  std::array<NativeFunctionDescription, 1> second_functions{};
+  first_functions.front().name = test::Text("first");
+  second_functions.front().name = test::Text("second");
+  auto first_image = EmptyImage();
+  auto second_image = EmptyImage();
+  first_image.functions = Table(first_functions);
+  second_image.functions = Table(second_functions);
+  const auto first = NativeInstance::Instantiate(isolate, first_image);
+  const auto second = NativeInstance::Instantiate(isolate, second_image);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  NativeExecution execution(**first);
+  const auto expect_bound = [&](NativeInstance& instance) {
+    EXPECT_EQ(&execution.instance(), &instance);
+    const auto& functions = execution.bound_functions();
+    EXPECT_EQ(functions.data, instance.image().functions.data);
+    EXPECT_EQ(functions.size, instance.image().functions.size);
+  };
+  expect_bound(**first);
+  {
+    const NativeInstanceScope outer(execution, **second);
+    expect_bound(**second);
+    {
+      const NativeInstanceScope inner(execution, **first);
+      expect_bound(**first);
+    }
+    expect_bound(**second);
+  }
+  expect_bound(**first);
+}
+
 TEST(NativeAbiTest, StackBoundsAreStableWithinEachThreadAndContainItsCurrentFrame) {
   const auto main_bounds = CurrentNativeStackBounds();
   ASSERT_TRUE(main_bounds);

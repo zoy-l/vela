@@ -568,7 +568,7 @@ INSTANTIATE_TEST_SUITE_P(
                     R"(func main(): void { const value: string = String(); })",
                     R"(func main(): void { const value: String = "immutable"; })",
                     R"(func main(): string { return String().append("x"); })",
-                    R"(func main(): bool { const b = String(); return b == b; })",
+                    R"(func main(): bool { const b = String(); return b == ''; })",
                     R"(func main(): string { return true.toString(1); })",
                     R"(import "a\0b"; func main(): void {})",
                     R"(import "${"path"}"; func main(): void {})"));

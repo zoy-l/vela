@@ -11,11 +11,13 @@
 
 namespace vela::frontend {
 struct Function;
+struct SemanticModel;
 }
 
 namespace vela::tooling {
 
-[[nodiscard]] std::string FunctionSignature(const frontend::Function& function);
+[[nodiscard]] std::string FunctionSignature(const frontend::Function& function,
+                                            const frontend::SemanticModel& model);
 [[nodiscard]] std::string DocumentationComment(std::string_view source,
                                                std::span<const frontend::SourceComment> comments,
                                                SourceLocation location);

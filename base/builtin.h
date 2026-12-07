@@ -217,8 +217,16 @@ enum class Builtin : std::uint8_t {
   ReactiveOnDispose,
   ReactiveScopeOnDispose,
   ReactiveUntrack,
+  ArrayIntegerDifferencesFit,
+  ArrayPredicateCanInline,
+  ArrayFilterIntLess,
+  ArrayTrySumInt,
   Count,
 };
+
+[[nodiscard]] constexpr bool IsGuardedArrayScan(Builtin builtin) noexcept {
+  return builtin == Builtin::ArrayPredicateCanInline || builtin == Builtin::ArrayTrySumInt;
+}
 
 [[nodiscard]] constexpr bool IsArrayMetadataRead(Builtin builtin) noexcept {
   switch (builtin) {
@@ -301,6 +309,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::ArraySortDefault:
     case Builtin::ArraySortIntAscending:
     case Builtin::ArraySortIntDescending:
+    case Builtin::ArrayIntegerDifferencesFit:
     case Builtin::ReactiveListLength:
     case Builtin::ReactiveListCapacity:
     case Builtin::ReactiveListPop:
@@ -319,7 +328,6 @@ enum class Builtin : std::uint8_t {
     case Builtin::DynamicMemberGet:
     case Builtin::DynamicIndexPlace:
     case Builtin::DynamicMemberPlace:
-    case Builtin::DynamicProjectPlace:
     case Builtin::DynamicPlaceWrite:
     case Builtin::DynamicArrayValidate:
     case Builtin::DynamicArrayAppend:
@@ -364,6 +372,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::ArrayPush:
     case Builtin::ArrayPushMany:
     case Builtin::ArrayUnshift:
+    case Builtin::ArrayPredicateCanInline:
     case Builtin::ArrayReserve:
     case Builtin::ArrayCheckMutation:
     case Builtin::ReactiveListGet:
@@ -390,6 +399,7 @@ enum class Builtin : std::uint8_t {
     case Builtin::DynamicCall:
     case Builtin::DynamicMemberSet:
     case Builtin::DynamicPlaceMemberGet:
+    case Builtin::DynamicProjectPlace:
     case Builtin::DynamicPlaceResolveCall:
     case Builtin::DynamicMethodCall:
     case Builtin::DynamicIndexWrite:
@@ -418,6 +428,8 @@ enum class Builtin : std::uint8_t {
       return 3;
     case Builtin::ArrayFill:
     case Builtin::ArrayFindInt:
+    case Builtin::ArrayTrySumInt:
+    case Builtin::ArrayFilterIntLess:
     case Builtin::ReactiveWriteField:
     case Builtin::ReactiveInitializeField:
     case Builtin::StringReplaceBytes:

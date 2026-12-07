@@ -18,6 +18,7 @@
 #include <llvm/Support/ModRef.h>
 
 #include "base/builtin.h"
+#include "base/layout_description.h"
 #include "base/native_program_mode.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/frontend/typing/type_names.h"
@@ -226,20 +227,50 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
   const auto& type = source_.value_types.at(key_reg);
   const auto owner =
       std::ranges::find(program_.classes, frontend::NonNullableTypeName(type), &ir::Class::name);
-  auto* index = builder_.getInt32(static_cast<std::uint32_t>(owner - program_.classes.begin()));
-  auto* fields = BorrowStructKey(key_reg);
-  // 字段窗口与其静态打包形状来自同一值布局；保留长度使导入实现可展开固定结构体。
-  auto* count = builder_.getInt32(static_cast<std::uint32_t>(type.value_layout->slots.size()));
+  const auto owner_index = static_cast<std::uint32_t>(owner - program_.classes.begin());
+  auto* index = builder_.getInt32(owner_index);
+  const auto& slots = type.value_layout->slots;
+  auto* count = builder_.getInt32(static_cast<std::uint32_t>(slots.size()));
   auto* pointer = builder_.getPtrTy();
   if (builtin == Builtin::CollectionHas) {
-    auto has = module_.getOrInsertFunction(runtime::kNativeStructCollectionHasSymbol,
-                                           builder_.getInt8Ty(), pointer, pointer,
-                                           builder_.getInt32Ty(), pointer, builder_.getInt32Ty());
-    llvm::cast<llvm::Function>(has.getCallee())->setMemoryEffects(llvm::MemoryEffects::readOnly());
-    auto* found = builder_.CreateICmpNE(
-        builder_.CreateCall(has, {ProgramData(), collection, index, fields, count}),
-        builder_.getInt8(0));
+    const auto& collections = program_.layouts.collections;
+    const auto receiver = frontend::NonNullableTypeName(source_.value_types[instruction.lhs]);
+    const auto layout = std::ranges::find(collections, receiver, &layout::Collection::name);
+    const auto integers = layout != collections.end() && layout->key.kind == Kind::Class &&
+                          layout->key.index == owner_index && !type.nullable && !slots.empty() &&
+                          slots.size() <= 2 && std::ranges::all_of(slots, [](const auto& field) {
+                            return field.kind == Kind::Int && !field.nullable;
+                          });
+    llvm::CallInst* membership = nullptr;
+    if (integers) {
+      auto* value = Load(key_reg);
+      auto* first = builder_.CreateExtractValue(value, 0);
+      auto* last = slots.size() == 1 ? first : builder_.CreateExtractValue(value, 1);
+      auto* integer = builder_.getInt64Ty();
+      auto has =
+          module_.getOrInsertFunction(runtime::kNativeIntegerStructHasSymbol, builder_.getInt8Ty(),
+                                      pointer, integer, integer, builder_.getInt32Ty());
+      membership = builder_.CreateCall(has, {collection, first, last, count});
+    } else {
+      auto* fields = BorrowStructKey(key_reg);
+      auto has = module_.getOrInsertFunction(runtime::kNativeStructCollectionHasSymbol,
+                                             builder_.getInt8Ty(), pointer, pointer,
+                                             builder_.getInt32Ty(), pointer, builder_.getInt32Ty());
+      membership = builder_.CreateCall(has, {ProgramData(), collection, index, fields, count});
+    }
+    membership->getCalledFunction()->setMemoryEffects(llvm::MemoryEffects::readOnly());
+    auto* found = builder_.CreateICmpNE(membership, builder_.getInt8(0));
     Store(instruction.dst, found, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    return;
+  }
+  auto* fields = BorrowStructKey(key_reg);
+  if (builtin == Builtin::CollectionDelete) {
+    auto remove = module_.getOrInsertFunction(
+        runtime::kNativeStructCollectionDeleteSymbol, builder_.getInt8Ty(), pointer, pointer,
+        builder_.getInt32Ty(), pointer, builder_.getInt32Ty());
+    auto* removed = builder_.CreateCall(remove, {ProgramData(), collection, index, fields, count});
+    Store(instruction.dst, builder_.CreateICmpNE(removed, builder_.getInt8(0)),
+          {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
     return;
   }
   auto get = module_.getOrInsertFunction(runtime::kNativeStructMapGetSymbol, builder_.getVoidTy(),
@@ -258,6 +289,11 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
 }
 
 void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin) {
+  const auto borrowed = ir::HasBorrowedCollectionKey(source_, instruction);
+  if (builtin == Builtin::CollectionDelete && !borrowed) {
+    EmitRuntimeBuiltin(instruction);
+    return;
+  }
   auto* map = CheckedReference(instruction.lhs);
   if (builtin == Builtin::CollectionSize) {
     auto size = module_.getOrInsertFunction(runtime::kNativeCollectionSizeSymbol,
@@ -267,7 +303,7 @@ void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, 
     Store(instruction.dst, length, {.kind = Kind::Int, .name = frontend::kIntTypeName});
     return;
   }
-  if (ir::HasBorrowedCollectionKey(source_, instruction)) {
+  if (borrowed) {
     EmitBorrowedCollectionBuiltin(instruction, builtin, map);
     return;
   }

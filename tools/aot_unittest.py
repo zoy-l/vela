@@ -1032,6 +1032,165 @@ export func calculate(): int {
         host = COLLECTED_CALCULATION_TESTS.replace("CALCULATION_IMAGE", manifest["image"])
         self.check_object_host(object_file, host)
 
+    def test_bounded_foreach_sum_preserves_chunk_limits_and_overflow_prefix(self) -> None:
+        self.check_collected_calculation("bounded_foreach_sum", """
+func sum(values: int[], initial: int): int {
+  let total = initial;
+  try { values.forEach(value => { total += value; }); }
+  catch (error: Error) { return total; }
+  return total;
+}
+export func calculate(): int {
+  const values: int[] = [];
+  if (sum(values, -3) != -3) { return 0; }
+  for (let index = 0; index < 1025; index++) {
+    values.push(1);
+    if (index == 63 || index == 1023 || index == 1024) {
+      if (sum(values, 7) != index + 8) { return 0; }
+    }
+  }
+  const wide: int[] = [];
+  for (let index = 0; index < 2051; index++) { wide.push(2147483647); }
+  if (sum(wide, 0) != 2147483647 * 2051) { return 0; }
+  if (sum([1, 2, -2], 9223372036854775805) != 9223372036854775806) { return 0; }
+  if (sum([-1, 2], -3) != -2) { return 0; }
+  return 42;
+}
+""")
+
+    def test_integer_search_and_subtraction_sort_preserve_checked_array_semantics(self) -> None:
+        self.check_collected_calculation("integer_array_search_sort", """
+func find(values: int[], input: int): int {
+  const key = input;
+  return values.findIndex(value => key == value);
+}
+export func calculate(): int {
+  const values: int[] = [];
+  for (let i = 0; i < 1031; i++) { values.push(i); }
+  if (find(values, -3) != -1 || values.includes(4294967296)) { return 0; }
+  values.push(1025); values.push(-3);
+  if (find(values, 1025) != 1025 || find(values, 3000) != -1 ||
+      values.find(v => v == -3) != -3 || values.every(v => v != -3)) { return 0; }
+  const mixed = [6, -7, 12, 6, -7];
+  const alias = mixed;
+  mixed.sort((a, b) => a - b);
+  if (alias.join() != '-7,-7,6,6,12') { return 0; }
+  alias.sort((a, b) => b - a);
+  if (mixed.join() != '12,6,6,-7,-7') { return 0; }
+  const empty: int[] = [];
+  empty.sort((a, b) => a - b);
+  if (find(empty, 0) != -1) { return 0; }
+  const wide = [0, 9223372036854775807, -9223372036854775808];
+  try { wide.sort((a, b) => b - a); return 0; }
+  catch (error: Error) { if (error.code != 'IntegerOverflow') { return 0; } }
+  return wide[0] == 0 && wide[1] == 9223372036854775807 && wide[2] == -9223372036854775808 ? 42 : 0;
+}
+""")
+
+    def test_collection_queries_share_boxed_borrowed_and_identity_key_semantics(self) -> None:
+        self.check_collected_calculation("collection_key_queries", """
+external func collect(): void;
+struct Key { first: int; second: int; }
+struct Other { first: int; second: int; }
+class Item { id: int; }
+export func calculate(): int {
+  const set = Set<Key>(); const map = Map<Key, int>(); const mixed = Set<dynamic>();
+  const objects = Set<Item>(); const first = Item(id: 1); const second = Item(id: 1);
+  objects.add(first);
+  for (let i = 0; i < 128; i++) {
+    const key = Key(first: i, second: -i);
+    set.add(key); map.set(key, i); mixed.add(key);
+  }
+  mixed.add(42); mixed.add(42.0); mixed.add(first);
+  collect();
+  for (let i = 0; i < 128; i++) {
+    const copy = Key(first: i, second: -i);
+    const miss = Key(first: i, second: -i - 1);
+    if (!set.has(copy) || !mixed.has(copy) || map.get(copy) != i ||
+        set.has(miss) || map.has(miss) || mixed.has(Other(first: i, second: -i))) { return 0; }
+  }
+  const key = Key(first: 0, second: 0);
+  if (!set.delete(key) || set.delete(key) || set.has(key) || !set.add(key) ||
+      !set.has(key) || !map.delete(key) || map.delete(key)) { return 0; }
+  return mixed.delete(42.0) && mixed.has(42) && !mixed.has(42.0) &&
+         objects.has(first) && !objects.has(second) && mixed.has(first) && !mixed.has(second) ? 42 : 0;
+}
+""")
+
+    def test_collection_snapshots_copy_word_fields_in_insertion_order(self) -> None:
+        self.check_collected_calculation("word_field_snapshots", """
+external func collect(): void;
+struct Sample { id: int; weight: double; }
+export func calculate(): int {
+  const first = Sample(id: -17, weight: -0.5);
+  const second = Sample(id: 9223372036854775807, weight: 3.25);
+  const set = Set<Sample>();
+  set.add(first); set.add(second); set.delete(first); set.add(first);
+  const snapshot = set.values();
+  if (snapshot.length != 2 || snapshot[0] != second || snapshot[1] != first) { return 0; }
+  snapshot[1].id = 42;
+  if (!set.has(first) || set.has(snapshot[1])) { return 0; }
+  const map = Map<int, Sample>(); map.set(0, second); map.set(1, first);
+  const projected = map.values(); map.clear(); set.clear(); collect();
+  return projected[0].id == 9223372036854775807 && projected[0].weight == 3.25 &&
+         projected[1] == first && snapshot[1].weight == -0.5 && snapshot[1].id == 42 ? 42 : 0;
+}
+""")
+
+    def test_integer_filter_keeps_order_capacity_and_callback_effects_across_chunks(self) -> None:
+        self.check_collected_calculation("integer_filter_chunks", """
+external func collect(): void;
+func below(values: int[], threshold: int): int[] {
+  const limit = threshold; return values.filter(value => value < limit);
+}
+export func calculate(): int {
+  const values: int[] = [];
+  for (let i = 0; i < 2051; i++) { values.push((i % 5) - 2); }
+  const matches = below(values, 0);
+  if (matches.capacity < values.length || matches.length != 821) { return 0; }
+  for (let i = 0; i < matches.length; i++) {
+    if (matches[i] != (i % 2) - 2) { return 0; }
+  }
+  const none = below(values, -2); const all = below(values, 3);
+  if (none.length != 0 || all.length != values.length || all[2050] != -2) { return 0; }
+  values[0] = 42; collect();
+  if (matches[0] != -2 || all[0] != -2) { return 0; }
+  let visits = 0;
+  const mutated = [1, 2];
+  try { mutated.filter(x => { visits++; mutated.push(x); return true; }); return 0; }
+  catch (error: Error) { if (error.code != 'ConcurrentModification') { return 0; } }
+  return visits == 1 && mutated.length == 3 && below([], 1).length == 0 ? 42 : 0;
+}
+""")
+
+    def test_map_initialization_preserves_values_and_failure_publication(self) -> None:
+        self.check_collected_calculation("private_map_result", """
+external func collect(): void;
+struct Pair { first: int; second: double; }
+class Item { value: int; }
+struct Record { item: Item; }
+class Failure {}
+let visits = 0;
+export func calculate(): int {
+  const input = [1, 2, 3, 4, 5];
+  const values = input.map(x => Pair(first: x, second: x.toDouble() + 0.5));
+  const references = input.map(x => { collect(); return Record(item: Item(value: x)); });
+  let saved = [42.0];
+  try {
+    saved = input.map(x => {
+      visits++;
+      if (x == 3) { collect(); throw Failure(); }
+      return x.toDouble();
+    });
+    return 0;
+  } catch (error: Failure) {}
+  collect();
+  return visits == 3 && saved.length == 1 && saved[0] == 42.0 &&
+         values[0].first == 1 && values[4].second == 5.5 &&
+         references[0].item.value == 1 && references[4].item.value == 5 ? 42 : 0;
+}
+""")
+
     def test_materialized_arguments_share_mutable_captures(self) -> None:
         self.check_collected_calculation("shared_captures", """
 func retain(first: () => int, second: () => int): (() => int)[] {
@@ -1341,7 +1500,7 @@ TEST(ArraySearchAotTest, RetainsPredicateTypesAcrossCollection) {
     def test_frame_local_array_copies_preserve_nullable_storage_and_observed_gc(self) -> None:
         object_file, manifest = self.emit("array_clear", ARRAY_CLEAR_SOURCE)
         host = ARRAY_CLEAR_TESTS.replace("ARRAY_CLEAR_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 3 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 5 tests.")
 
     def test_statically_linked_optimized_native_contracts_without_vm(self) -> None:
         fixtures = {

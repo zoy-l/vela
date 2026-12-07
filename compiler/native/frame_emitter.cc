@@ -1,3 +1,5 @@
+#include "base/builtin.h"
+#include "compiler/native/array_analysis.h"
 #include "compiler/native/compile_options.h"
 #include "compiler/native/function_emitter.h"
 #include "runtime/native/native_symbols.h"
@@ -143,20 +145,29 @@ bool FunctionEmitter::CanDeferRoots() const {
 }
 
 bool FunctionEmitter::CanDelayRootRegistration() const {
-  if ((tier_ != NativeCodeTier::Optimized &&
-       !IsClosedLinkedProgram(program_.native_mode, placement_)) ||
+  const auto closed = IsClosedLinkedProgram(program_.native_mode, placement_);
+  if ((tier_ != NativeCodeTier::Optimized && !closed) ||
       (kind_ != NativeEntryKind::Initial && kind_ != NativeEntryKind::ScalarField) ||
       !roots_.bounded_polls || !CanUseSynchronousStackFrame()) {
     return false;
   }
-  // 封闭 AOT 与优化 JIT 共用边界协议；无循环帧在首次可观察边界统一挂链。
-  // 循环仍在入口登记，保持其根链不变量。
+  // 只读定型搜索的冷分支和循环轮询都经过 PrepareTraceFrame，首次观察时才登记。
+  // 入口即短路的搜索无需清零并挂上一个从未被观察的根链。
+  bool has_back_jump = false;
   for (std::size_t index = 0; index < source_.instructions.size(); ++index) {
-    if (ir::IsBackJump(source_.instructions[index], index)) {
-      return false;
+    const auto& instruction = source_.instructions[index];
+    if (closed && instruction.opcode == Opcode::BuiltinCall &&
+        IsGuardedArrayScan(static_cast<Builtin>(instruction.index))) {
+      return true;
+    }
+    if (ir::IsBackJump(instruction, index)) {
+      if (!closed) {
+        return false;
+      }
+      has_back_jump = true;
     }
   }
-  return true;
+  return !has_back_jump;
 }
 
 bool FunctionEmitter::CanExecuteWithoutCollection(std::size_t index) const {
@@ -343,7 +354,7 @@ void FunctionEmitter::EmitFrameEntry() {
   cleanup_ = llvm::BasicBlock::Create(context, "cleanup", body_);
   Builder cleanup(cleanup_);
   status_ = cleanup.CreatePHI(builder_.getInt8Ty(), 0, "status");
-  if (frame_array_instruction_) {
+  if (frame_array_plan_) {
     released_array_ = cleanup.CreatePHI(pointer, 0, "released.array");
     released_array_epoch_ = cleanup.CreatePHI(cleanup.getInt64Ty(), 0, "released.array.epoch");
   }
@@ -363,10 +374,12 @@ void FunctionEmitter::EmitFrameEntry() {
                                                cleanup.getVoidTy(), pointer);
     cleanup.CreateCall(release, {resources});
   }
-  if (released_array_ != nullptr) {
+  if (frame_array_plan_) {
+    const auto private_result = frame_array_plan_->lifetime == FrameArrayLifetime::RootedResult;
     auto release =
-        module_.getOrInsertFunction(runtime::kNativeReleaseFrameArraySymbol, cleanup.getVoidTy(),
-                                    pointer, pointer, cleanup.getInt64Ty());
+        module_.getOrInsertFunction(private_result ? runtime::kNativeReleaseArrayResultSymbol
+                                                   : runtime::kNativeReleaseFrameArraySymbol,
+                                    cleanup.getVoidTy(), pointer, pointer, cleanup.getInt64Ty());
     cleanup.CreateCall(release, {execution, released_array_, released_array_epoch_});
   }
   cleanup.CreateRet(status_);

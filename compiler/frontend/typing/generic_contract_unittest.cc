@@ -58,6 +58,8 @@ func futures(values: dynamic[], flag: bool): Future<Base>[] {
         "func apply<F extends (int)=>int>(operation:F):int{return operation(1);}",
         "func forward<U extends T,T>(value:U):T{return value;}",
         "func same<T extends int>(left:T,right:T):bool{return left==right;}",
+        "func same<T>(left:T,right:T?):bool{return left==right;}",
+        "func different<T>(left:T,right:T):bool{return left!=right;}",
         "func format<T extends int>(value:T):string{return '${value}';}",
         "func joined<T extends string>(values:T[]):string{return values.join(',');}",
         "func sorted<T extends string>(values:T[]):void{values.sort();}",
@@ -73,6 +75,12 @@ func futures(values: dynamic[], flag: bool): Future<Base>[] {
         "if(value!=null){return value.read();} return 0;}",
         "interface Mapper{map<T extends int>(value:T):T;} "
         "class Service implements Mapper{map<U extends int>(value:U):U{return value;}}",
+        "type Values<T> = T[]; "
+        "interface Mapper{map<T>(value:Values<T>):Values<T>;} "
+        "class Service implements Mapper{map<U>(value:U[]):U[]{return value;}}",
+        "type Callback<T> = (T?) => T[]; "
+        "interface Mapper{map<T>(operation:Callback<T>):Callback<T>;} "
+        "class Service implements Mapper{map<U>(operation:(U?)=>U[]):(U?)=>U[]{return operation;}}",
         "class Base{map<T extends int>(value:T):T{return value;}} "
         "class Derived extends Base{override map<U extends int>(value:U):U{return value;}}"));
 
@@ -102,7 +110,7 @@ INSTANTIATE_TEST_SUITE_P(
         InvalidContract{"type A = B; type B = A;", "cyclic or expanding type alias"},
         InvalidContract{"type A<T> = A<T[]>; func main(value: A<int>): void {}",
                         "type nesting exceeds"},
-        InvalidContract{"func bad<T>(a:T,b:T):bool{return a==b;}", "needs an 'extends'"},
+        InvalidContract{"func bad<T,U>(a:T,b:U):bool{return a==b;}", "needs an 'extends'"},
         InvalidContract{"func bad<T extends int,U extends int>(value:T):U{return value;}",
                         "cannot return"},
         InvalidContract{"class Base{} func bad<T extends Base>():T{return T();}", "is not a value"},
@@ -142,6 +150,9 @@ INSTANTIATE_TEST_SUITE_P(
                         "missing generic interface method"},
         InvalidContract{"interface Mapper{map<T>(value:T):T;} "
                         "class Bad implements Mapper{map<T extends int>(value:T):T{return value;}}",
+                        "generic interface method implementation does not match"},
+        InvalidContract{"interface Mapper{map<T>(value:T,step=1):T;} "
+                        "class Bad implements Mapper{map<U>(value:U,step:int):U{return value;}}",
                         "generic interface method implementation does not match"},
         InvalidContract{
             "class Base{map<T>(value:T):T{return value;}} "

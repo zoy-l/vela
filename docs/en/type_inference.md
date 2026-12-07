@@ -6,8 +6,33 @@
 Vela checks expressions in two directions: an expression synthesizes its type,
 and an enclosing declaration or operation may supply an expected type. This is
 compile-time inference; it does not introduce `any`, runtime type discovery, or
-numeric conversions. Named functions, methods, and external declarations retain
-explicit parameter and return annotations.
+numeric conversions.
+
+## Field initializers and parameter defaults
+
+A class or struct field can infer its static type from its initializer. Script
+parameters can infer theirs from a default expression. Inference takes place
+in the declaration's scope and applies to exported declarations as well.
+
+```vela
+class AxisSize { static grow(): AxisSize { return AxisSize(); } }
+export class Style {
+  width = AxisSize.grow();
+  height: double?;
+}
+func scale(factor = 1.0): double { return factor; }
+func pad(left: int, right = left): int { return right; }
+```
+
+Here `width` has type `AxisSize`, `factor` has type `double`, and `right` has
+type `int`. Omission selects the default. Passing `null` requires a type that
+accepts it, such as `factor: double? = 1.0`. Use an explicit annotation when
+the only evidence is `null`, `[]`, or `{}`, and for fields without initializers.
+A contextual lambda parameter gets its type from the expected signature first.
+External parameters and named function return types require annotations.
+Named script functions, methods, and explicit constructors also require a type
+annotation for every ordinary parameter without a default expression. Constructor
+bindings such as `this.field` and `super.parameter` inherit the target's type.
 
 ## Flow narrowing
 
@@ -25,8 +50,9 @@ represented.
 
 An initializer supplies the type of an unannotated local. Access to members of a
 more specific nominal type requires a type test or cast. Reassignment
-invalidates dependent condition aliases. Proofs belong to the function body
-that establishes them. Virtual dispatch uses the declared method contract.
+invalidates dependent condition aliases. A lambda inherits refinements of
+captured locals and parameters that are never reassigned. Reactive bindings
+are checked afresh in its body. Virtual dispatch uses the declared method contract.
 See [nullable types](language_basics.md#nullable-types) for the effects of
 assignments, calls and suspension on flow facts.
 
@@ -146,10 +172,11 @@ func main(): void {
 }
 ```
 
-A single unannotated parameter may omit parentheses. Multiple parameters and
-annotated parameters require parentheses. Parameter counts must match exactly.
-Without a function type context, parameter annotations remain necessary:
-`const twice = (value: int) => value * 2` is valid, while
+A single parameter can use the shorthand `value => ...`. Multiple parameters,
+annotations, and defaults require parentheses.
+Without a function type context, a parameter needs an annotation or a default value.
+`const twice = (value: int) => value * 2` is valid, and
+`const twice = (value = 1) => value * 2` infers `int` from the default.
 `const twice = value => value * 2` reports that `value` needs an annotation or
 function type context. The checker does not guess parameter types from operators
 or later calls.

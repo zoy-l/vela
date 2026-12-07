@@ -64,7 +64,9 @@ ordinary integer string output remains decimal.
 
 ## Functions, function values, and closures
 
-Script functions, methods, lambdas, and explicit constructors can declare parameter defaults:
+Script functions, methods, lambdas, and explicit constructors can declare parameter defaults.
+See [type inference](type_inference.md#field-initializers-and-parameter-defaults)
+for annotation requirements and default-based parameter inference.
 
 ```vela
 func update(action: (() => void)?): void {
@@ -350,6 +352,12 @@ func requireRectangle(value: Measurable): Rectangle {
 `as` checks the type and reports a runtime cast failure on mismatch. Neither
 performs a numeric conversion. Numeric conversions remain explicit
 `toInt()`/`toDouble()` operations.
+
+In `value is T ? a : b`, the expression after `?` starts the true branch.
+`value is T?` tests a nullable target, and `value is T? ? a : b` uses that
+test as a condition. The same rule applies after `as`. For an empty array,
+`value is T?[]` tests an array of nullable elements, while
+`value is T ? [] : other` selects an empty array on a match.
 
 ## Struct values and inline layout
 

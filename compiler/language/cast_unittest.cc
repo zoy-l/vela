@@ -56,6 +56,17 @@ func main(): bool {
   EXPECT_TRUE(result.value.AsBoolean());
 }
 
+TEST(TypeOperationTest, TypeTestsSelectConditionalBranchesWithNullableTargets) {
+  test::ExpectRunAnswer(R"(
+class Widget {}
+class Label extends Widget { value: int; }
+func select(widget: Widget?): int {
+  return widget is Label ? widget.value : (widget is Label? ? 2 : 0);
+}
+func main(): int { return select(Label(value: 40)) + select(null) + select(Widget()); }
+)");
+}
+
 TEST(TypeOperationTest, ReportsCheckedCastFailure) {
   runtime::Isolate isolate;
   const auto entry = test::CompileCleanSource(R"(

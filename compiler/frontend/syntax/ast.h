@@ -124,7 +124,7 @@ struct DeclarationOrigin final {
     std::string name;
     bool has_initializer = false;
     std::vector<std::string> type_parameters;
-    std::string generic_signature;
+    std::optional<std::string> generic_signature;
   };
   std::string module_uri;
   std::string name;
@@ -133,7 +133,10 @@ struct DeclarationOrigin final {
   // 模板离开 AST 后仍保留声明结构；具体特化暂时不可达不代表这些声明已删除。
   std::vector<TypeParameter> type_parameters;
   std::vector<Member> members;
-  std::string generic_signature;
+  std::optional<std::string> generic_signature;
+  [[nodiscard]] auto& SignatureFor(this auto& origin, std::optional<std::size_t> member) {
+    return member ? origin.members.at(*member).generic_signature : origin.generic_signature;
+  }
 };
 
 struct Expression;
@@ -187,6 +190,8 @@ struct Expression final {
     CompoundAssignment,
     Call,
     Member,
+    NullSafeChain,
+    GuardedReceiver,
     ArrayLiteral,
     MapLiteral,
     Index,
@@ -203,7 +208,6 @@ struct Expression final {
   TokenKind operation = TokenKind::EndOfFile;
   SourceLocation location;
   std::string text;
-  bool null_safe = false;
   bool postfix = false;
   double double_value = 0.0;
   bool boolean_value = false;
@@ -223,6 +227,8 @@ struct Expression final {
 
   // 文本语法由 lexer/parser 保证，各阶段共用有符号范围检查。
   [[nodiscard]] std::optional<std::int64_t> IntegerValue() const noexcept;
+  // 空安全链的 left 是只求值一次的接收者，right 中的首个后缀使用它的非空值。
+  [[nodiscard]] const Expression& GuardedAccess() const;
 };
 
 // 特性保留类型及有序具名实参；绑定、特化和工具共用这些源码节点。
@@ -283,6 +289,9 @@ struct Parameter final {
   std::unique_ptr<Expression> initializer;
   Binding binding = Binding::Local;
   std::string member_name;
+  [[nodiscard]] bool HasInferredDefault() const {
+    return binding == Binding::Local && type.kind == TypeName::Kind::Inferred && initializer;
+  }
 };
 
 using ::vela::Reactivity;
@@ -438,6 +447,8 @@ struct Function final {
   enum class ParameterDefault : std::uint8_t { Required, Null, Expression };
   [[nodiscard]] const std::string& binding_name() const noexcept;
   [[nodiscard]] ParameterDefault DefaultFor(const Parameter& parameter) const;
+  [[nodiscard]] bool HasInferredDefaults() const;
+  [[nodiscard]] const Statement* SingleStatement() const;
 
   [[nodiscard]] bool IsVirtualMethod() const {
     return storage == MemberStorage::Instance && visibility == Visibility::Public &&

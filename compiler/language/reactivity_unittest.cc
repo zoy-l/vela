@@ -539,6 +539,32 @@ func main(): int {
   test::ExpectInteger(*compiled.instance);
 }
 
+TEST(ReactiveComputedTest, EnumReadsKeepTheirOrdinalAndDynamicIdentityAcrossUpdates) {
+  test::ExpectRunAnswer(R"(
+enum Action { close, confirm }
+enum Other { close, confirm }
+signal source: Action? = Action.confirm;
+computed globalAction: Action? = source;
+[Reflect]
+class Model { computed action: Action? { return globalAction; } }
+func main(): int {
+  const model = Model();
+  const erased: dynamic = model;
+  const field = Reflect.typeInfo<Model>().findField('action');
+  if (field == null) return -1;
+  computed local: Action = model.action ?? Action.close;
+  const read = () => local;
+  if (read() != Action.confirm || globalAction != Action.confirm) return -2;
+  const boxed = field.getValue(model);
+  if (boxed is Other || !(boxed is Action) || (erased.action as Action) != Action.confirm) return -3;
+  Reactive.update(() => { source = null; });
+  if (model.action != null || erased.action != null || read() != Action.close) return -4;
+  Reactive.update(() => { source = Action.close; });
+  return globalAction == Action.close && model.action == Action.close && read() == Action.close ? 42 : -5;
+}
+)");
+}
+
 TEST(ReactiveUpdateTest, NestedCallbacksRestoreUpdateDepthAfterCaughtFailure) {
   runtime::Isolate isolate;
   const auto instance = test::CompileSource(R"(

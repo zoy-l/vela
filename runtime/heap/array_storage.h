@@ -24,7 +24,8 @@ std::expected<std::span<const std::int64_t>, ArrayAccessError> BorrowIntegerElem
 
 inline constexpr std::uint32_t kInlineArrayCapacity = 4;
 
-enum class IntegerArrayRange : std::uint8_t { Unknown, Nonnegative31 };
+// 按证明强度递增；合并两个数组取较弱的范围。宿主可写借用始终降为 Unknown。
+enum class IntegerArrayRange : std::uint8_t { Unknown, Signed32, Nonnegative31 };
 inline constexpr std::uint64_t kNonnegative31Mask = std::numeric_limits<std::int32_t>::max();
 
 // 数组身份与 GC 链接保持稳定；只有 data 指向的连续元素缓冲区在扩容时迁移。

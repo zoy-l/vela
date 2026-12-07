@@ -22,6 +22,24 @@
 
 namespace vela::frontend {
 
+const Expression& Expression::GuardedAccess() const {
+  const auto* access = right.get();
+  for (;;) {
+    if (access->kind == Kind::Call) {
+      access = access->callee.get();
+    } else if (access->kind == Kind::Unary) {
+      access = access->operand.get();
+    } else if (access->kind == Kind::NullSafeChain || access->kind == Kind::Binary ||
+               access->kind == Kind::CompoundAssignment) {
+      access = access->left.get();
+    } else if (access->object->kind == Kind::GuardedReceiver) {
+      return *access;
+    } else {
+      access = access->object.get();
+    }
+  }
+}
+
 std::string_view ReactivityKeyword(Reactivity reactivity) {
   switch (reactivity) {
     case Reactivity::None:
@@ -53,6 +71,16 @@ Function::ParameterDefault Function::DefaultFor(const Parameter& parameter) cons
   // native 与 intrinsic 不运行脚本默认表达式；可空参数仍由调用端补齐 null。
   return initializer->kind == Expression::Kind::NullLiteral ? ParameterDefault::Null
                                                             : ParameterDefault::Required;
+}
+
+bool Function::HasInferredDefaults() const {
+  return std::ranges::any_of(parameters, &Parameter::HasInferredDefault);
+}
+
+const Statement* Function::SingleStatement() const {
+  return body != nullptr && body->kind == Statement::Kind::Block && body->statements.size() == 1
+             ? body->statements.front().get()
+             : nullptr;
 }
 
 namespace {

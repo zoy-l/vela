@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "compiler/frontend/syntax/ast.h"
+#include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/ir.h"
 
@@ -51,7 +52,7 @@ std::size_t Lowerer::LowerLabelMismatch(const LoweredValue& selector,
                                         frontend::SourceLocation location) {
   const auto equal = AllocateRegister(location);
   Emit({
-      .opcode = SelectEqualityOpcode(selector.type),
+      .opcode = SelectEqualityOpcode(frontend::TokenKind::EqualEqual, selector.type),
       .dst = equal,
       .lhs = selector.reg,
       .rhs = label,

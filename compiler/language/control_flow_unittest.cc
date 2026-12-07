@@ -163,6 +163,54 @@ func main(): int { return read(42, false); }
 )");
 }
 
+TEST(ControlFlowCompilerTest, EscapingClosuresRetainStableNullableAndInterfaceRefinements) {
+  test::ExpectRunAnswer(R"(
+interface Handler { result(): int; }
+class Widget {}
+class Button extends Widget implements Handler { result(): int { return 40; } }
+func callback(widget: Widget?, count: int?): () => int {
+  const target = widget;
+  if (target is Handler && count != null) {
+    return () => target.result() + count;
+  }
+  return () => 0;
+}
+func main(): int { return callback(Button(), 2)() + callback(null, null)(); }
+)");
+}
+
+TEST(ControlFlowCompilerTest, CompoundLoopExitPreservesTheCommonNonNullReceiver) {
+  test::ExpectRunAnswer(R"(
+interface Selectable { isSelected(): bool; }
+class Node { next: Node?; }
+class Branch extends Node implements Selectable {
+  selected: bool;
+  value: int;
+  isSelected(): bool { return this.selected; }
+}
+func find(node: Node?): int {
+  while (node != null) {
+    if (node is Branch && node.selected) return node.value;
+    node = node.next;
+  }
+  return 0;
+}
+func findSelectable(node: Node?): int {
+  while (node != null) {
+    if (node is Selectable && node.isSelected()) return 1;
+    node = node.next;
+  }
+  return 0;
+}
+func main(): int {
+  const end = Branch(selected: true, value: 41);
+  const skip = Branch(selected: false, value: 1, next: end);
+  const start = Node(next: skip);
+  return find(start) + findSelectable(start) + find(null);
+}
+)");
+}
+
 TEST(ControlFlowCompilerTest, CapturedWritesInvalidateConditionAliasesAfterCalls) {
   const auto compiled = ir::test::Prepare(R"(
 func read(): int {

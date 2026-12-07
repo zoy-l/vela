@@ -18,6 +18,21 @@ class DocumentationTest : public test::DirectoryTest {
   }
 };
 
+TEST_F(DocumentationTest, PublishesInferredDeclarationTypesAcrossImports) {
+  Write("axis.vela", "export class AxisSize { static grow(): AxisSize { return AxisSize(); } }");
+  const auto result = Generate(R"(
+import './axis.vela' as ui;
+export class Style { width = ui.AxisSize.grow(); static scale = 1.0; }
+export func width(style = Style()): int { return 42; }
+export func choose<T>(a: T, b = a): T { return b; }
+)");
+  ASSERT_TRUE(result.Succeeded()) << frontend::DiagnosticsText(result.diagnostics);
+  EXPECT_NE(result.markdown.find("width: AxisSize = "), std::string::npos);
+  EXPECT_NE(result.markdown.find("static scale: double = "), std::string::npos);
+  EXPECT_NE(result.markdown.find("width(style: Style = "), std::string::npos);
+  EXPECT_NE(result.markdown.find("choose<T>(a: T, b: T = "), std::string::npos);
+}
+
 TEST_F(DocumentationTest, StructDeclarationsKeepValueKindsAndGenericFieldSignatures) {
   const auto result = Generate(R"(
 /// Coordinates stored together.

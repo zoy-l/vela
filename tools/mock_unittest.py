@@ -17,7 +17,7 @@ class MockCommandTest(CommandTestCase):
 export func initial(): int { return 21; }
 export class Box<T> { value: T; }
 export interface Repository {
-  read(value: int = initial()): int;
+  read(value = initial()): int;
   load(value: Box<int>=Box<int>(value: initial())): int;
 }
 """)

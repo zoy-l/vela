@@ -82,7 +82,6 @@ std::unique_ptr<Expression> AstCloner::CloneExpression(const Expression* source)
   result->operation = source->operation;
   result->location = Relocate(source->location);
   result->text = source->text;
-  result->null_safe = source->null_safe;
   result->postfix = source->postfix;
   result->double_value = source->double_value;
   result->boolean_value = source->boolean_value;

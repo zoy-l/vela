@@ -103,12 +103,13 @@ TEST(AnalysisTest, ByteStorageAccessKeepsFailureAndMutationWithoutSuccessfulColl
   EXPECT_TRUE(AnalyzeEffects(function, allocate).MayCollectOnSuccess());
 }
 
-TEST(AnalysisTest, ReadonlyStructCollectionKeysBorrowFieldsButInsertionStillBoxes) {
+TEST(AnalysisTest, StructCollectionQueriesAndDeletionBorrowFieldsWhileInsertionBoxes) {
   Function function;
   function.register_count = 4;
   function.value_types.resize(function.register_count);
   function.value_types[1].value_layout = std::make_shared<frontend::StructLayout>();
-  for (const auto builtin : {Builtin::CollectionHas, Builtin::MapGet, Builtin::MapSet}) {
+  for (const auto builtin :
+       {Builtin::CollectionHas, Builtin::MapGet, Builtin::CollectionDelete, Builtin::MapSet}) {
     const Instruction instruction{
         .opcode = Opcode::BuiltinCall,
         .dst = 3,
@@ -122,6 +123,12 @@ TEST(AnalysisTest, ReadonlyStructCollectionKeysBorrowFieldsButInsertionStillBoxe
     EXPECT_EQ(effects.MayCollectOnSuccess(), !borrowed);
     EXPECT_TRUE(effects.may_fail);
     EXPECT_TRUE(effects.reads_state);
+    if (builtin == Builtin::CollectionDelete) {
+      EXPECT_TRUE(effects.writes_state);
+      function.value_types[1].nullable = true;
+      EXPECT_FALSE(HasBorrowedCollectionKey(function, instruction));
+      function.value_types[1].nullable = false;
+    }
   }
   const Function untyped;
   EXPECT_FALSE(HasBorrowedCollectionKey(

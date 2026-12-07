@@ -72,7 +72,7 @@ class Parser final {
   bool Match(TokenKind kind);
   enum class NameContext : std::uint8_t { Declaration, Member };
   const Token* TakeName(NameContext context = NameContext::Declaration);
-  enum class SignatureContext : std::uint8_t { Function, Interface };
+  enum class SignatureContext : std::uint8_t { Function, Interface, NativeMember };
   std::optional<Function> ParseSignature(Function function, SignatureContext context);
   const Token* Expect(TokenKind kind, std::string_view message);
   void AnnotatePrevious(TokenRole role);
@@ -116,23 +116,28 @@ class Parser final {
   const Token* ParseNativeClassKey(SourceLocation location);
   std::optional<Class> ParseClass(ClassKind kind = ClassKind::Script);
   std::optional<Interface> ParseInterface();
-  std::optional<Function> ParseInterfaceMethod();
+  std::optional<Function> ParseInterfaceMethod(
+      SignatureContext context = SignatureContext::Interface);
   std::optional<Function> ParseFunction(NameContext context = NameContext::Declaration);
   std::unique_ptr<Statement> ParseTry();
   std::unique_ptr<Statement> ParseThrow();
   std::optional<Function> ParseFunctionBody(const Token& name,
                                             std::string native_symbol = {},
                                             bool is_async = false);
-  enum class ParameterTyping : std::uint8_t { Required, Inferred, Constructor };
+  enum class ParameterTyping : std::uint8_t { Required, Defaulted, Inferred, Constructor };
   std::optional<Parameter::Binding> ParseParameterBinding(ParameterTyping typing);
   std::optional<Parameter> ParseParameter(ParameterTyping typing = ParameterTyping::Required);
   std::optional<std::vector<Parameter>> ParseParameters(
       ParameterTyping typing = ParameterTyping::Required);
-  std::optional<TypeName> ParseType();
-  std::optional<TypeName> ParseTypeBody();
-  std::optional<TypeName> ParseTypeSuffixes(TypeName result, std::size_t depth);
+  enum class TypeContext : std::uint8_t { Annotation, ExpressionOperand };
+  std::optional<TypeName> ParseType(TypeContext context = TypeContext::Annotation);
+  std::optional<TypeName> ParseTypeBody(TypeContext context);
+  std::optional<TypeName> ParseTypeSuffixes(TypeName result,
+                                            std::size_t depth,
+                                            TypeContext context);
+  [[nodiscard]] bool IsQuestionOperatorAfterType() const;
   std::optional<std::string> ParseQualifiedTypeName(std::string name);
-  std::optional<TypeName> ParseParenthesizedType();
+  std::optional<TypeName> ParseParenthesizedType(TypeContext context);
   std::optional<Program::TypeAlias> ParseTypeAlias();
   std::optional<std::vector<TypeParameter>> ParseTypeParameters();
   std::vector<TypeName> ParseTypeArguments();
@@ -162,7 +167,24 @@ class Parser final {
                                           std::vector<std::size_t>* logical_operators = nullptr);
   std::unique_ptr<Expression> ParseRelational();
   std::unique_ptr<Expression> ParseUnary();
-  std::unique_ptr<Expression> ParsePostfix();
+  enum class ExpressionStart : std::uint8_t {
+    None,
+    Prefix,
+    Await,
+    Async,
+    Match,
+    Null,
+    Integer,
+    Double,
+    String,
+    Array,
+    Map,
+    Boolean,
+    Name,
+    Parenthesis,
+  };
+  [[nodiscard]] static ExpressionStart ClassifyExpressionStart(TokenKind kind);
+  std::unique_ptr<Expression> ParsePostfix(ExpressionStart start);
   enum class PostfixStatus : std::uint8_t { Unmatched, Parsed, Failed };
   PostfixStatus ParsePostfixTypeApplication(std::unique_ptr<Expression>& expression);
   PostfixStatus ParsePostfixCall(std::unique_ptr<Expression>& expression);
@@ -171,7 +193,7 @@ class Parser final {
   enum class IndexAccess : std::uint8_t { Ordinary, NullSafe };
   PostfixStatus ParseBracketIndex(std::unique_ptr<Expression>& expression, IndexAccess access);
   PostfixStatus ParsePostfixIncrement(std::unique_ptr<Expression>& expression);
-  std::unique_ptr<Expression> ParsePrimary();
+  std::unique_ptr<Expression> ParsePrimary(ExpressionStart start);
   [[nodiscard]] bool IsLambda() const;
   [[nodiscard]] bool IsLambdaReturnType(std::size_t begin) const;
   std::unique_ptr<Expression> ParseArrayLiteral();

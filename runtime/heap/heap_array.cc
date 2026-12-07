@@ -15,6 +15,7 @@
 #include <span>
 #include <utility>
 
+#include "base/execution_limits.h"
 #include "base/utf8.h"
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
@@ -40,27 +41,15 @@ ExecutionStatus ArrayExecutionStatus(ArrayAccessError error) {
 }
 namespace {
 
-void CopyArrayStorage(std::span<std::byte> destination,
-                      std::span<const std::byte> source) noexcept {
-  // 小块常量复制让编译器生成连续向量访存，避免中型数组进入 CRT 的 rep movsb 路径。
-  constexpr std::size_t kCopyChunkBytes = 128;
-  std::size_t offset = 0;
-  for (; source.size() - offset >= kCopyChunkBytes; offset += kCopyChunkBytes) {
-    std::memcpy(destination.subspan(offset).data(), source.subspan(offset).data(), kCopyChunkBytes);
-  }
-  if (offset != source.size()) {
-    std::memcpy(destination.subspan(offset).data(), source.subspan(offset).data(),
-                source.size() - offset);
-  }
-}
-
 void UpdateIntegerRange(HeapObject& array, Value value) noexcept {
   auto& range = internal::ArrayBuffer(array).integer_range;
   // 仅无标签 int 数组能持有窄域事实，调用方已通过 ValueLayout/IsValueOfType 验证写入。
-  // 按无符号位模式比较才能同时排除负数，不能替换成 signed/unsigned 的数学大小比较。
-  if (range != internal::IntegerArrayRange::Unknown &&
-      std::bit_cast<std::uint64_t>(value.AsInteger()) > internal::kNonnegative31Mask) {
-    range = internal::IntegerArrayRange::Unknown;
+  if (range != internal::IntegerArrayRange::Unknown) {
+    const auto integer = value.AsInteger();
+    if (std::bit_cast<std::uint64_t>(integer) > internal::kNonnegative31Mask) {
+      range = std::in_range<std::int32_t>(integer) ? internal::IntegerArrayRange::Signed32
+                                                   : internal::IntegerArrayRange::Unknown;
+    }
   }
 }
 
@@ -90,19 +79,69 @@ std::expected<const ArrayLayout*, ArrayAccessError> Heap::ValueLayout(const Heap
   return layout;
 }
 
+std::expected<std::uint32_t, ArrayAccessError> Heap::FilterIntegerRange(
+    const HeapObject& source,
+    std::size_t start,
+    HeapObject& output,
+    std::int64_t limit) noexcept {
+  const auto* layout = ArrayTypeOf(source);
+  if (layout == nullptr || layout->element.kind != ValueKind::Integer ||
+      layout->HasTaggedElements() || layout->record_fields != 0 || &output == &source ||
+      ArrayTypeOf(output) != layout) {
+    return std::unexpected(ArrayAccessError::ElementTypeMismatch);
+  }
+  if (start > source.length) {
+    return std::unexpected(ArrayAccessError::OutOfBounds);
+  }
+  const auto count = std::min<std::size_t>(source.length - start, kNativeMaximumUnpolledIterations);
+  auto& buffer = internal::ArrayBuffer(output);
+  if (count > buffer.capacity - output.length) {
+    return std::unexpected(ArrayAccessError::OutOfBounds);
+  }
+  const auto range = internal::ArrayBuffer(source).integer_range;
+  const auto values =
+      ElementSlots<std::int64_t>(internal::ElementBytes(source, *layout, source.length));
+  const auto target = ElementSlots<std::int64_t>(internal::ArrayBytes(output, *layout));
+  auto length = output.length;
+  // 结果独占且已预留源长度。每个有界片段只发布一次逻辑长度与修改版本，保持元素次序。
+  if (limit > 0 || range != internal::IntegerArrayRange::Nonnegative31) {
+    for (const auto value : values.subspan(start, count)) {
+      if (value < limit) {
+        target[length++] = value;
+      }
+    }
+  }
+  if (length != output.length) {
+    buffer.integer_range = std::min(buffer.integer_range, range);
+    buffer.mutation += length - output.length;
+    output.length = length;
+  }
+  return static_cast<std::uint32_t>(start + count);
+}
+
 HeapObject* Heap::AllocateArray(const ArrayLayout& layout, std::size_t length) noexcept {
-  return AllocateArrayStorage(layout, length, [&](HeapObject& array, std::span<std::byte> storage) {
-    if (layout.element.kind == ValueKind::Integer && !layout.HasTaggedElements()) {
-      internal::ArrayBuffer(array).integer_range = internal::IntegerArrayRange::Nonnegative31;
-    }
-    if (layout.record_fields != 0 || layout.value_layout != nullptr) {
-      std::uninitialized_value_construct_n(storage.data(), storage.size());
-    } else {
-      VisitElementStorage(layout, storage, [](auto elements) {
-        std::uninitialized_value_construct_n(elements.data(), elements.size());
+  return AllocateArrayStorage(
+      layout, length, length, [&](HeapObject&, std::span<std::byte> storage) {
+        if (layout.record_fields != 0 || layout.value_layout != nullptr) {
+          std::uninitialized_value_construct_n(storage.data(), storage.size());
+        } else {
+          VisitElementStorage(layout, storage, [](auto elements) {
+            std::uninitialized_value_construct_n(elements.data(), elements.size());
+          });
+        }
       });
-    }
-  });
+}
+
+HeapObject* Heap::AllocateMapResultArray(const ArrayLayout& layout, std::size_t length) noexcept {
+  if (layout.HasReferences() || layout.element.kind == ValueKind::Integer) {
+    return AllocateArray(layout, length);
+  }
+  // map 的私有结果在成功返回前逐项写满。没有 GC 引用的存储可跨回调与异常保留未写后缀。
+  return AllocateArrayStorage(layout, length, length, [](HeapObject&, std::span<std::byte>) {});
+}
+
+HeapObject* Heap::AllocateReservedArray(const ArrayLayout& layout, std::size_t capacity) noexcept {
+  return AllocateArrayStorage(layout, 0, capacity, [](HeapObject&, std::span<std::byte>) {});
 }
 
 HeapObject* Heap::AllocateCodePoints(const ArrayLayout& layout,
@@ -110,31 +149,34 @@ HeapObject* Heap::AllocateCodePoints(const ArrayLayout& layout,
   assert(layout.element.kind == ValueKind::Integer && !layout.HasTaggedElements() &&
          layout.record_fields == 0 && layout.value_layout == nullptr);
   static_assert(kUnicodeMaximum <= internal::kNonnegative31Mask);
-  const auto initialize = [&](HeapObject& array, std::span<std::byte> storage) {
+  const auto initialize = [&](HeapObject&, std::span<std::byte> storage) {
     const auto points = ElementSlots<std::int64_t>(storage);
     std::size_t index = 0;
     ForEachUtf8CodePoint(string.value(), [&](std::uint32_t point) {
       std::construct_at(&points[index++], static_cast<std::int64_t>(point));
     });
-    internal::ArrayBuffer(array).integer_range = internal::IntegerArrayRange::Nonnegative31;
   };
-  return AllocateArrayStorage(layout, string.length(), initialize);
+  return AllocateArrayStorage(layout, string.length(), string.length(), initialize);
 }
 
 template <class Initialize>
 HeapObject* Heap::AllocateArrayStorage(const ArrayLayout& layout,
                                        std::size_t length,
+                                       std::size_t capacity,
                                        const Initialize& initialize) noexcept {
   const auto element_size = layout.element_size();
-  if (element_size == 0 || length > std::numeric_limits<std::uint32_t>::max() ||
-      length > std::numeric_limits<std::size_t>::max() / element_size) {
+  if (element_size == 0 || capacity > std::numeric_limits<std::uint32_t>::max() ||
+      capacity > std::numeric_limits<std::size_t>::max() / element_size) {
     return nullptr;
   }
-  const auto inline_capacity =
-      length <= internal::kInlineArrayCapacity ? internal::kInlineArrayCapacity : 0;
-  const auto header_bytes =
-      sizeof(HeapObject) + sizeof(internal::ArrayStorage) + (inline_capacity * element_size);
-  const auto external_bytes = inline_capacity == 0 ? length * element_size : 0;
+  constexpr auto header = sizeof(HeapObject) + sizeof(internal::ArrayStorage);
+  const auto pooled_reserve =
+      length == 0 && capacity <= (kSizeClasses.back() - header) / element_size;
+  const auto inline_capacity = capacity <= internal::kInlineArrayCapacity || pooled_reserve
+                                   ? std::max<std::size_t>(capacity, internal::kInlineArrayCapacity)
+                                   : 0;
+  const auto header_bytes = header + (inline_capacity * element_size);
+  const auto external_bytes = inline_capacity == 0 ? capacity * element_size : 0;
   if (external_bytes > std::numeric_limits<std::size_t>::max() - header_bytes) {
     return nullptr;
   }
@@ -154,8 +196,11 @@ HeapObject* Heap::AllocateArrayStorage(const ArrayLayout& layout,
   object->SetTypeMetadata(&layout);
   object->length = static_cast<std::uint32_t>(length);
   auto& buffer = *std::construct_at(&internal::ArrayBuffer(*object));
-  buffer.capacity = inline_capacity == 0 ? object->length : inline_capacity;
+  buffer.capacity = static_cast<std::uint32_t>(inline_capacity == 0 ? capacity : inline_capacity);
   buffer.data = inline_capacity == 0 ? memory : internal::InlineArrayData(buffer);
+  if (layout.element.kind == ValueKind::Integer && !layout.HasTaggedElements()) {
+    buffer.integer_range = internal::IntegerArrayRange::Nonnegative31;
+  }
   // 初始化必须完整且不分配，GC 只能观察已经填充的数组。
   initialize(*object, internal::ElementBytes(*object, layout, length));
   Publish(*object, allocation);
@@ -406,9 +451,9 @@ std::expected<void, ArrayAccessError> Heap::ReplaceArrayRange(HeapObject& array,
       return grown;
     }
   }
-  if (inserted != 0 &&
-      internal::ArrayBuffer(items).integer_range == internal::IntegerArrayRange::Unknown) {
-    buffer.integer_range = internal::IntegerArrayRange::Unknown;
+  if (inserted != 0) {
+    buffer.integer_range =
+        std::min(buffer.integer_range, internal::ArrayBuffer(items).integer_range);
   }
   SpliceArrayStorage(array, start, count, internal::ElementBytes(items, layout, inserted));
   ++buffer.mutation;
@@ -475,6 +520,22 @@ void Heap::MarkArray(HeapObject& array) noexcept {
   MarkElements(layout, internal::ElementBytes(array, layout, array.length));
 }
 
+void Heap::ReleasePrivateArrayResult(HeapObject& array) noexcept {
+  if (!IsCollecting() && objects_ == &array) {
+    ReleaseFrameArray(array);
+    return;
+  }
+  // 活跃回收或后续分配仍拥有对象链。独占缓冲可立即归还，空头部留给普通 GC。
+  auto& buffer = internal::ArrayBuffer(array);
+  auto* inline_data = internal::InlineArrayData(buffer);
+  if (buffer.data != inline_data) {
+    const auto bytes = buffer.capacity * array.array_layout()->element_size();
+    ReleaseExternalStorage(std::exchange(buffer.data, inline_data), bytes);
+    buffer.capacity = 0;
+    array.length = 0;
+  }
+}
+
 void Heap::ReleaseFrameArray(HeapObject& array) noexcept {
   assert(array.kind == ObjectKind::Array && objects_ == &array);
   objects_ = array.next;
@@ -536,10 +597,12 @@ std::expected<HeapObject*, ArrayAccessError> Heap::SliceArray(HeapObject& array,
                          .subspan(static_cast<std::size_t>(start) * element_size,
                                   static_cast<std::size_t>(end - start) * element_size);
   const auto initialize = [&](HeapObject& target, std::span<std::byte> storage) {
-    CopyArrayStorage(storage, input);
+    if (!storage.empty()) {
+      std::memcpy(storage.data(), input.data(), storage.size());
+    }
     internal::ArrayBuffer(target).integer_range = internal::ArrayBuffer(array).integer_range;
   };
-  auto* copy = AllocateArrayStorage(layout, end - start, initialize);
+  auto* copy = AllocateArrayStorage(layout, end - start, end - start, initialize);
   if (copy == nullptr) {
     return std::unexpected(ArrayAccessError::OutOfMemory);
   }

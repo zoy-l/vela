@@ -18,6 +18,17 @@
 
 namespace vela::frontend {
 
+const TypeName& SemanticModel::DeclarationType(const TypeName& written
+                                               [[clang::lifetimebound]]) const {
+  if (written.kind == TypeName::Kind::Inferred) {
+    if (const auto found = inferred_declaration_types.find(written.location);
+        found != inferred_declaration_types.end()) {
+      return found->second;
+    }
+  }
+  return written;
+}
+
 const ClassDescriptor* SemanticModel::FindClassDescriptor(const Class& declaration) const {
   const auto find = [&](std::string_view name) -> const ClassDescriptor* {
     const auto found = classes.find(name);
@@ -65,9 +76,13 @@ std::string ClassDescriptor::FieldKey(std::string_view name) const {
   return ClassFieldKey(type.name, name);
 }
 
-const ClassDescriptor::Field* ClassDescriptor::FindField(std::string_view name) const {
-  const auto found = IsPrivateName(name) ? fields.find(FieldKey(name)) : fields.find(name);
-  return found == fields.end() ? nullptr : &found->second;
+const ClassDescriptor::Field* ClassDescriptor::FindField(std::string_view name,
+                                                         MemberStorage storage) const {
+  const auto& members = storage == MemberStorage::Static ? static_fields : fields;
+  const auto found = storage == MemberStorage::Instance && IsPrivateName(name)
+                         ? members.find(FieldKey(name))
+                         : members.find(name);
+  return found == members.end() ? nullptr : &found->second;
 }
 
 bool ClassDescriptor::UsesFieldConstructor() const {

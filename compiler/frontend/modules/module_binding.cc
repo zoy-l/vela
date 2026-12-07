@@ -144,7 +144,7 @@ void ModuleBinding::Declare(const Declaration& declaration,
                                              .arguments = {},
                                              .type_parameters = {},
                                              .members = {},
-                                             .generic_signature = {},
+                                             .generic_signature = std::string(),
                                          });
 }
 

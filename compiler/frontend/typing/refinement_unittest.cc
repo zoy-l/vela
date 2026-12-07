@@ -50,6 +50,33 @@ func main(): string {
   EXPECT_TRUE(checked.diagnostics.empty()) << DiagnosticsText(checked.diagnostics);
 }
 
+TEST(RefinementTest, NullSafeChainsRespectGroupingAndDeclaredNullableFields) {
+  const auto result = CheckTestSource(R"(
+class State { label: string; }
+class Node { committed: State; pending: State?; }
+func grouped(node: Node?): string { return (node?.committed).label; }
+func pending(node: Node?): string? { return node?.pending.label; }
+)");
+  const auto count = std::ranges::count_if(result.diagnostics, [](const auto& diagnostic) {
+    return diagnostic.message.contains("nullable receiver");
+  });
+  EXPECT_EQ(count, 2) << DiagnosticsText(result.diagnostics);
+}
+
+TEST(RefinementTest, SkippedChainArgumentsCannotEstablishNonNullFacts) {
+  const auto result = CheckTestSource(R"(
+class State { use(_value: int?): void {} }
+class Node { committed: State; }
+func read(node: Node?, value: int?): int {
+  node?.committed.use(value = 1);
+  return value + 1;
+}
+)");
+  EXPECT_TRUE(std::ranges::any_of(result.diagnostics, [](const auto& diagnostic) {
+    return diagnostic.message.contains("may be null");
+  })) << DiagnosticsText(result.diagnostics);
+}
+
 class NullableOperandDiagnosticTest : public testing::TestWithParam<std::string_view> {};
 
 TEST_P(NullableOperandDiagnosticTest, ReportsTheNullableOperandBeforeNumericTypeMismatches) {
@@ -249,6 +276,61 @@ func inspectHolder(holder: Holder?): int {
   EXPECT_EQ(diagnostic.severity, DiagnosticSeverity::Warning);
   EXPECT_EQ(diagnostic.code, DiagnosticCode::UnusedParameter);
   EXPECT_EQ(diagnostic.message, "parameter 'value' is never read");
+}
+
+TEST(RefinementTest, ClosuresAndShortCircuitJoinsDiscardUnstableRefinements) {
+  for (const auto* const source : {
+           R"(func f(x: string?): int {
+                if (x == null) return 0;
+                const read = () => x.length;
+                x = null;
+                return read();
+              })",
+           R"(func f(x: string?): int {
+                const present = x != null;
+                const clear = () => { x = null; };
+                const read = () => present ? x.length : 0;
+                clear();
+                return read();
+              })",
+           R"(func f(input: string?): int {
+                signal x = input;
+                computed cached: string? = x;
+                if (cached == null) return 0;
+                const read = () => cached.length;
+                return read();
+              })",
+           R"(func f(x: string?, flag: bool): int {
+                if (x == null) return 0;
+                if (flag && (x = null) != null) return 0;
+                return x.length;
+              })",
+       }) {
+    SCOPED_TRACE(source);
+    const auto checked = CheckTestSource(source);
+    EXPECT_TRUE(std::ranges::any_of(checked.diagnostics, [](const Diagnostic& diagnostic) {
+      return diagnostic.message == "nullable receiver requires a non-null check";
+    })) << DiagnosticsText(checked.diagnostics);
+  }
+}
+
+TEST(RefinementTest, NestedJoinsKeepTheInvalidationWhenAWriteProvesANewType) {
+  const auto checked = CheckTestSource(R"(
+class Node {}
+class Branch extends Node {}
+func read(node: Node?, first: bool, second: bool): Branch {
+  if (node is Branch) {
+    if (first) {
+      if (second) node = Node();
+    }
+    return node;
+  }
+  return Branch();
+}
+)");
+  EXPECT_TRUE(std::ranges::any_of(checked.diagnostics, [](const Diagnostic& diagnostic) {
+    return diagnostic.message.contains("cannot return");
+  })) << DiagnosticsText(checked.diagnostics);
 }
 
 TEST(RefinementTest, NestedCapturedAssignmentsAndUpdatesInvalidateFactsAfterCalls) {

@@ -106,14 +106,11 @@ std::expected<Value, ExecutionStatus> CreateDynamicPlace(NativeExecution& execut
   };
   const RootRange roots(heap, retained.data(), retained.size(), std::nullopt);
   if (operation == Builtin::DynamicProjectPlace) {
-    const auto receiver = ReadDynamicPlace(execution, retained[0]);
-    if (!receiver) {
-      return receiver;
-    }
-    retained[2] = IsStruct(*receiver) && IsMutableDynamicPlace(execution, retained[0])
+    const auto receiver = arguments[2];
+    retained[2] = IsStruct(receiver) && IsMutableDynamicPlace(execution, retained[0])
                       ? retained[0]
                       : Value::Null();
-    retained[0] = *receiver;
+    retained[0] = receiver;
     heap.WriteRootBarrier(retained);
   }
   auto* place = heap.AllocateValueSlots(retained.size());

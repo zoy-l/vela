@@ -288,7 +288,7 @@ class Child extends Base {
 )",
                              "initialized before super"},
         RejectedConstruction{"class Counter { private value: int = 1; }",
-                             "expected ':' after field name"},
+                             "field requires a type annotation or an initializer"},
         RejectedConstruction{"class A { private: value: int; }",
                              "expected ';' after field declaration"},
         RejectedConstruction{"class A { public: value: int; }",

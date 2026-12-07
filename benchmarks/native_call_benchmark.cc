@@ -17,6 +17,7 @@
 #include "compiler/jit/source_compiler.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/native/native_abi.h"
 #include "runtime/native/native_execution.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_instance.h"
@@ -135,6 +136,31 @@ std::expected<void, std::string> RegisterNativeKernels(runtime::Isolate& isolate
   }
   return std::unexpected("Cannot register native benchmark function");
 }
+
+void SwitchNativeInstance(benchmark::State& state) {
+  runtime::Isolate isolate;
+  if (const auto registered = RegisterNativeKernels(isolate); !registered) {
+    state.SkipWithError(registered.error());
+    return;
+  }
+  const auto first = runtime::NativeInstance::Instantiate(isolate, *native_call::kImage);
+  const auto second = runtime::NativeInstance::Instantiate(isolate, *native_call::kImage);
+  if (!first || !second) {
+    state.SkipWithError("cannot instantiate native instance scope workload");
+    return;
+  }
+  runtime::NativeExecution execution(**first);
+  for (auto iteration : state) {
+    benchmark::DoNotOptimize(iteration);
+    const runtime::NativeInstanceScope scope(execution, **second);
+    benchmark::DoNotOptimize(execution.bound_functions().data);
+  }
+  if (&execution.instance() != first->get()) {
+    state.SkipWithError("native instance scope did not restore the caller");
+  }
+}
+
+BENCHMARK(SwitchNativeInstance)->Name("native/instance_scope")->UseRealTime();
 
 template <Workload Case>
 void Reloadable(benchmark::State& state, native_call::Case problem) {

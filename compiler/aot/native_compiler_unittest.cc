@@ -919,7 +919,7 @@ export func run(): int {
   const auto* body =
       module.getFunction("program_borrow_body_" + std::to_string(source - functions.begin()));
   ASSERT_NE(body, nullptr);
-  std::size_t instance_loads = 0;
+  std::size_t program_loads = 0;
   for (const auto& instruction : llvm::instructions(body)) {
     const auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
     if (load == nullptr) {
@@ -929,12 +929,12 @@ export func run(): int {
     const auto* base = llvm::GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset,
                                                               module.getDataLayout());
     if (base == body->getArg(0) &&
-        std::cmp_equal(offset, runtime::NativeMemoryLayout::kExecutionInstance)) {
-      ++instance_loads;
+        std::cmp_equal(offset, runtime::NativeMemoryLayout::kExecutionProgram)) {
+      ++program_loads;
       EXPECT_EQ(load->getMetadata(llvm::LLVMContext::MD_invariant_load), nullptr);
     }
   }
-  EXPECT_EQ(instance_loads, 1U);
+  EXPECT_EQ(program_loads, 1U);
 }
 
 TEST(NativeCompilerTest, ProvenMutableGlobalAccessesDoNotAllocateReadinessSlots) {
@@ -2454,10 +2454,14 @@ TEST(NativeCompilerTest, ImportsRuntimeCollectionHelpersOnlyIntoLinkedReleaseCod
   const auto prepared = Prepare(R"(
 export class ObjectKey { value: int; }
 export struct ValueKey { value: int; }
+export struct OptionalValueKey { value: int?; }
 export func hasInt(set: Set<int>, key: int): bool { return set.has(key); }
 export func hasString(set: Set<string>, key: string): bool { return set.has(key); }
 export func hasObject(set: Set<ObjectKey>, key: ObjectKey): bool { return set.has(key); }
 export func hasStruct(set: Set<ValueKey>, key: ValueKey): bool { return set.has(key); }
+export func hasOptionalField(set: Set<OptionalValueKey>, key: OptionalValueKey): bool {
+  return set.has(key);
+}
 export func hasDynamic(set: Set<dynamic>, key: dynamic): bool { return set.has(key); }
 export func addInt(set: Set<int>, key: int): bool { return set.add(key); }
 export func addString(set: Set<string>, key: string): bool { return set.add(key); }
@@ -2477,6 +2481,7 @@ export func size(set: Set<int>): int { return set.size; }
                                                               "hasString",
                                                               "hasObject",
                                                               "hasStruct",
+                                                              "hasOptionalField",
                                                               "hasDynamic",
                                                               "addInt",
                                                               "addString",
@@ -2500,6 +2505,7 @@ export func size(set: Set<int>): int { return set.size; }
              runtime::kNativeStringCollectionHasSymbol,
              runtime::kNativeObjectCollectionHasSymbol,
              runtime::kNativeStructCollectionHasSymbol,
+             runtime::kNativeIntegerStructHasSymbol,
              runtime::kNativeIntegerSetAddSymbol,
              runtime::kNativeStringSetAddSymbol,
              runtime::kNativeSetAddSymbol,
@@ -2723,6 +2729,8 @@ func sum(values: int[]): int {
   return total;
 }
 export func integer(values: int[]): int { return sum(values); }
+let sharedValues: int[] = [1, 2, 3];
+export func nullary(): int { return sum(sharedValues); }
 export func decimal(values: double[]): double {
   let total = 0.0;
   for (let index = 0; index < values.length; index++) { total += values[index]; }
@@ -2743,31 +2751,45 @@ export func formattedCaller(values: int[]): string { return '${sum(values)}'; }
 )");
   ASSERT_TRUE(prepared.Succeeded());
   for (const auto optimization : {NativeOptimization::None, NativeOptimization::Release}) {
-    const auto result =
-        Compile(prepared.program,
-                {
-                    .optimization = optimization,
-                    .exports = {"integer", "decimal", "unrelated", "formatted", "formattedCaller"},
-                    .preserve_ir = true,
-                });
+    const auto result = Compile(prepared.program, {
+                                                      .optimization = optimization,
+                                                      .exports =
+                                                          {
+                                                              "integer",
+                                                              "nullary",
+                                                              "decimal",
+                                                              "unrelated",
+                                                              "formatted",
+                                                              "formattedCaller",
+                                                          },
+                                                      .preserve_ir = true,
+                                                  });
     ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
     llvm::LLVMContext context;
     const auto module = ParseModule(result->llvm_ir, context);
     ASSERT_NE(module, nullptr);
     for (const auto& exported : result->exports) {
-      const auto name = "vela_aot_entry_" + std::to_string(exported.function);
-      const auto* entry = module->getFunction(name);
-      ASSERT_NE(entry, nullptr);
-      const auto* wide = module->getFunction(name + "_v4");
-      const auto expected = (exported.name == "integer" || exported.name == "formattedCaller") &&
+      const auto expected = (exported.name == "integer" || exported.name == "formattedCaller" ||
+                             exported.name == "nullary") &&
                             optimization == NativeOptimization::Release &&
                             module->getTargetTriple().getArch() == llvm::Triple::x86_64;
-      if (expected) {
-        ASSERT_NE(wide, nullptr) << result->llvm_ir;
-        EXPECT_EQ(entry->getFnAttribute("target-cpu").getValueAsString(), "generic");
-        ExpectWideProfile(*wide);
-      } else {
-        EXPECT_EQ(wide, nullptr);
+      const auto expect_family = [&](const std::string& name) {
+        SCOPED_TRACE(name);
+        const auto* entry = module->getFunction(name);
+        ASSERT_NE(entry, nullptr);
+        const auto* wide = module->getFunction(name + "_v4");
+        if (expected) {
+          ASSERT_NE(wide, nullptr) << result->llvm_ir;
+          EXPECT_EQ(entry->getFnAttribute("target-cpu").getValueAsString(), "generic");
+          ExpectWideProfile(*wide);
+        } else {
+          EXPECT_EQ(wide, nullptr);
+        }
+      };
+      const auto function = std::to_string(exported.function);
+      expect_family("vela_aot_entry_" + function);
+      if (exported.name == "nullary") {
+        expect_family("vela_aot_nullary_" + function);
       }
     }
   }
@@ -2872,11 +2894,9 @@ export func append(values: int[], value: int): void { values.push(value); }
     const auto invalidates =
         std::ranges::any_of(llvm::instructions(function), [&](const auto& instruction) {
           const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
-          const auto* value = store == nullptr
-                                  ? nullptr
-                                  : llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand());
-          if (value == nullptr || !value->isZero() ||
-              !value->getType()->isIntegerTy(runtime::NativeMemoryLayout::kArrayIntegerRangeBits) ||
+          if (store == nullptr ||
+              !store->getValueOperand()->getType()->isIntegerTy(
+                  runtime::NativeMemoryLayout::kArrayIntegerRangeBits) ||
               store->getMetadata(llvm::LLVMContext::MD_tbaa) !=
                   native::NativeMemoryTag(context, native::MemoryRegion::ArrayIntegerRange)) {
             return false;

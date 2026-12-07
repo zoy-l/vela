@@ -117,23 +117,23 @@ std::vector<TypeName> Parser::ParseTypeArguments() {
   return arguments;
 }
 
-std::optional<TypeName> Parser::ParseType() {
+std::optional<TypeName> Parser::ParseType(TypeContext context) {
   if (type_parse_depth_ >= kMaxTypeNesting) {
     AddDiagnostic(Peek().location, "type nesting exceeds the limit of 128");
     return std::nullopt;
   }
   ++type_parse_depth_;
-  auto result = ParseTypeBody();
+  auto result = ParseTypeBody(context);
   --type_parse_depth_;
   return result;
 }
 
-std::optional<TypeName> Parser::ParseTypeBody() {
+std::optional<TypeName> Parser::ParseTypeBody(TypeContext context) {
   TypeName result;
   std::size_t depth = 1;
   result.location = Peek().location;
   if (Match(TokenKind::LeftParen)) {
-    auto parenthesized = ParseParenthesizedType();
+    auto parenthesized = ParseParenthesizedType(context);
     if (!parenthesized) {
       return std::nullopt;
     }
@@ -158,12 +158,30 @@ std::optional<TypeName> Parser::ParseTypeBody() {
     AddDiagnostic(Peek().location, "expected type name");
     return std::nullopt;
   }
-  return ParseTypeSuffixes(std::move(result), depth);
+  return ParseTypeSuffixes(std::move(result), depth, context);
 }
 
-std::optional<TypeName> Parser::ParseTypeSuffixes(TypeName result, std::size_t depth) {
+bool Parser::IsQuestionOperatorAfterType() const {
+  const auto next = tokens_[current_ + 1].kind;
+  if (next == TokenKind::LeftBracket) {
+    // T?[] 是可空元素数组；分开的问号允许条件表达式以空数组作为真分支。
+    const auto& previous = Previous();
+    return Check(TokenKind::QuestionQuestion) ||
+           tokens_[current_ + 2].kind != TokenKind::RightBracket ||
+           previous.offset + previous.length != Peek().offset;
+  }
+  return ClassifyExpressionStart(next) != ExpressionStart::None;
+}
+
+std::optional<TypeName> Parser::ParseTypeSuffixes(TypeName result,
+                                                  std::size_t depth,
+                                                  TypeContext context) {
   while (Check(TokenKind::Question) || Check(TokenKind::QuestionQuestion) ||
          Check(TokenKind::LeftBracket)) {
+    if (context == TypeContext::ExpressionOperand && !Check(TokenKind::LeftBracket) &&
+        IsQuestionOperatorAfterType()) {
+      break;
+    }
     if (depth >= kMaxTypeNesting) {
       AddDiagnostic(Peek().location, "type nesting exceeds the limit of 128");
       return std::nullopt;
@@ -221,7 +239,7 @@ std::optional<std::string> Parser::ParseQualifiedTypeName(std::string name) {
   return name;
 }
 
-std::optional<TypeName> Parser::ParseParenthesizedType() {
+std::optional<TypeName> Parser::ParseParenthesizedType(TypeContext context) {
   TypeName result;
   result.location = Previous().location;
   std::size_t depth = 1;
@@ -241,7 +259,7 @@ std::optional<TypeName> Parser::ParseParenthesizedType() {
     return std::nullopt;
   }
   if (Match(TokenKind::Arrow)) {
-    auto returned = ParseType();
+    auto returned = ParseType(context);
     if (!returned) {
       return std::nullopt;
     }

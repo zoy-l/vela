@@ -130,15 +130,19 @@ class CapacityAnalysis final {
     const auto reg = code[push].lhs;
     const auto array = register_flow_.origins[reg];
     const auto* allocation = Definition(reg);
-    if (!array || allocation == nullptr || allocation->opcode != Opcode::NewArray ||
-        allocation->immediate != 0) {
+    if (!array || allocation == nullptr) {
+      return false;
+    }
+    const auto reserved_allocation = allocation->opcode == Opcode::NewReservedArray;
+    if (!reserved_allocation &&
+        (allocation->opcode != Opcode::NewArray || allocation->immediate != 0)) {
       return false;
     }
     const auto allocation_position = static_cast<std::size_t>(allocation - code.data());
     if (graph_.instruction_blocks[allocation_position] != loop.preheader_block) {
       return false;
     }
-    bool reserved = false;
+    bool reserved = reserved_allocation && register_flow_.origins[allocation->lhs] == loop.bound;
     for (auto index = allocation_position + 1; index < loop.header; ++index) {
       const auto& instruction = code[index];
       const auto reserve = ir::IsBuiltinCall(instruction, Builtin::ArrayReserve) &&

@@ -51,7 +51,7 @@ Parser::MemberParseResult Parser::ParseNativeClassMember(Class& declaration,
     }
     return ParseNativeConstructor(declaration, std::move(attributes));
   }
-  auto method = ParseInterfaceMethod();
+  auto method = ParseInterfaceMethod(SignatureContext::NativeMember);
   if (!method) {
     return MemberParseResult::Failed;
   }

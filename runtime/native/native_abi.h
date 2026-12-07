@@ -25,12 +25,20 @@ namespace vela::runtime {
 class Isolate;
 class NativeInstance;
 struct NativeImage;
+struct NativeFunctionDescription;
 struct FutureDiagnostic;
 struct FutureResult;
 struct NativeCheckpoint;
 struct NativeControlState;
 struct CodeIdentity;
 struct NativeProgramState;
+
+template <class T>
+struct NativeTable final {
+  const T* data = nullptr;
+  std::uint64_t size = 0;
+  [[nodiscard]] std::span<const T> values() const noexcept { return {data, size}; }
+};
 
 inline constexpr std::uint32_t kNativeAbiVersion = 34;
 inline constexpr std::size_t kNativeFrameAlignment = 16;
@@ -241,7 +249,10 @@ class NativeExecution final {
   void Exit() noexcept;
   // 替换当前逻辑帧；物理返回路径继续持有其根。
   [[nodiscard]] std::uint8_t Recover(NativeCheckpoint& checkpoint, void* result) noexcept;
-  [[nodiscard]] NativeInstance& instance() const noexcept { return *instance_; }
+  [[nodiscard]] NativeInstance& instance() const noexcept { return *binding_.instance; }
+  [[nodiscard]] const NativeTable<NativeFunctionDescription>& bound_functions() const noexcept {
+    return binding_.functions;
+  }
   [[nodiscard]] Isolate& isolate() const noexcept { return context_.isolate(); }
   [[nodiscard]] NativeContext& context() noexcept { return context_; }
   [[nodiscard]] std::uintptr_t stack_limit() const noexcept { return stack_limit_; }
@@ -290,7 +301,14 @@ class NativeExecution final {
   NativeExecution(NativeInstance& instance,
                   const NativeExecution* parent,
                   Registration registration) noexcept;
-  NativeInstance* instance_;
+  // 一个执行可以临时进入另一闭包所属的实例。程序状态和函数表随实例一起绑定和恢复。
+  struct Binding final {
+    explicit Binding(NativeInstance& owner) noexcept;
+    NativeInstance* instance;
+    NativeProgramState* program;
+    NativeTable<NativeFunctionDescription> functions;
+  };
+  Binding binding_;
   NativeContext context_;
   NativeControlState* control_state_;
   const GcBarrierState* barrier_state_;

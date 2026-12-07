@@ -161,58 +161,30 @@ std::pair<RegisterId, RegisterId> Lowerer::LowerDynamicArguments(
 
 Lowerer::LoweredValue Lowerer::LowerDynamicMember(const frontend::Expression& expression,
                                                   Builtin operation) {
-  if (operation == Builtin::DynamicMemberGet && HasDynamicPlace(*expression.object)) {
-    const auto location = expression.location;
-    const auto place = LowerDynamicPlace(*expression.object);
-    const auto name = EmitStringConstant(expression.text, location);
-    const auto nullable = EmitTemporary({
-        .opcode = Opcode::LoadBool,
-        .immediate = expression.null_safe ? 1 : 0,
-        .location = location,
-    });
-    const auto result = AllocateRegister(location);
-    const std::array arguments{place, name.reg, nullable};
-    EmitBuiltinCall(Builtin::DynamicPlaceMemberGet, result, arguments, location);
-    return {.reg = result, .type = model_.expression_types.at(&expression)};
-  }
-  const auto receiver = LowerExpression(*expression.object);
+  const auto receiver = LowerDynamicReceiver(*expression.object);
   const auto location = expression.location;
+  const auto name = EmitStringConstant(expression.text, location);
   const auto result = AllocateRegister(location);
-  std::optional<std::size_t> null_jump;
-  if (expression.null_safe) {
-    null_jump = BeginNullSafe(receiver.reg, location);
+  if (receiver.place) {
+    const std::array arguments{*receiver.place, name.reg, receiver.value};
+    EmitBuiltinCall(operation == Builtin::DynamicMemberGet ? Builtin::DynamicPlaceMemberGet
+                                                           : Builtin::DynamicPlaceResolveCall,
+                    result, arguments, location);
+  } else {
+    const std::array arguments{receiver.value, name.reg};
+    EmitBuiltinCall(operation, result, arguments, location);
   }
-  const auto text = EmitStringConstant(expression.text, location);
-  const std::array values{receiver.reg, text.reg};
-  EmitBuiltinCall(operation, result, values, location);
-  FinishNullSafe(null_jump, result, location);
   return {.reg = result, .type = model_.expression_types.at(&expression)};
 }
 
 Lowerer::LoweredValue Lowerer::LowerDynamicMethodCall(const frontend::Expression& expression) {
   const auto& callee = *expression.callee;
   const auto location = expression.location;
-  LoweredValue plan;
-  if (HasDynamicPlace(*callee.object)) {
-    const auto place = LowerDynamicPlace(*callee.object);
-    const auto name = EmitStringConstant(callee.text, callee.location);
-    const auto nullable = EmitTemporary(
-        {.opcode = Opcode::LoadBool, .immediate = callee.null_safe ? 1 : 0, .location = location});
-    plan.reg = AllocateRegister(location);
-    const std::array arguments{place, name.reg, nullable};
-    EmitBuiltinCall(Builtin::DynamicPlaceResolveCall, plan.reg, arguments, location);
-  } else {
-    plan = LowerDynamicMember(callee, Builtin::DynamicResolveCall);
-  }
+  const auto plan = LowerDynamicMember(callee, Builtin::DynamicResolveCall);
   const auto result = AllocateRegister(location);
-  std::optional<std::size_t> null_jump;
-  if (callee.null_safe) {
-    null_jump = BeginNullSafe(plan.reg, location);
-  }
   const auto [arguments, names] = LowerDynamicArguments(expression);
   const std::array values{plan.reg, arguments, names};
   EmitBuiltinCall(Builtin::DynamicMethodCall, result, values, location);
-  FinishNullSafe(null_jump, result, location);
   return {.reg = result, .type = model_.expression_types.at(&expression)};
 }
 
@@ -236,30 +208,45 @@ Lowerer::LoweredValue Lowerer::LowerDynamicAssignment(const frontend::Expression
 }
 
 bool Lowerer::HasDynamicPlace(const frontend::Expression& expression) const {
+  if (expression.kind == frontend::Expression::Kind::GuardedReceiver) {
+    return guarded_receiver_->dynamic_place.has_value();
+  }
   return expression.kind == frontend::Expression::Kind::Index || IsDynamicMember(expression);
+}
+
+Lowerer::DynamicReceiver Lowerer::LowerDynamicReceiver(const frontend::Expression& expression) {
+  if (expression.kind == frontend::Expression::Kind::GuardedReceiver) {
+    return {.value = guarded_receiver_->value.reg, .place = guarded_receiver_->dynamic_place};
+  }
+  if (!HasDynamicPlace(expression)) {
+    return {.value = LowerExpression(expression).reg, .place = std::nullopt};
+  }
+  const auto place = LowerDynamicPlace(expression);
+  const auto value = AllocateRegister(expression.location);
+  const std::array arguments{place};
+  EmitBuiltinCall(Builtin::DynamicPlaceRead, value, arguments, expression.location);
+  return {.value = value, .place = place};
 }
 
 RegisterId Lowerer::LowerDynamicPlace(const frontend::Expression& expression) {
   const auto location = expression.location;
-  Builtin operation = Builtin::DynamicMemberPlace;
-  LoweredValue receiver;
-  LoweredValue key;
-  if (expression.kind == frontend::Expression::Kind::Index) {
-    receiver = SnapshotBefore(LowerExpression(*expression.object), *expression.index);
-    key = LowerExpression(*expression.index);
-    operation = Builtin::DynamicIndexPlace;
-  } else {
-    if (HasDynamicPlace(*expression.object)) {
-      receiver.reg = LowerDynamicPlace(*expression.object);
-      operation = Builtin::DynamicProjectPlace;
-    } else {
-      receiver = LowerExpression(*expression.object);
-    }
-    key = EmitStringConstant(expression.text, location);
-  }
   const auto result = AllocateRegister(location);
-  const std::array arguments{receiver.reg, key.reg};
-  EmitBuiltinCall(operation, result, arguments, location);
+  if (expression.kind == frontend::Expression::Kind::Index) {
+    const auto receiver = SnapshotBefore(LowerExpression(*expression.object), *expression.index);
+    const auto key = LowerExpression(*expression.index);
+    const std::array arguments{receiver.reg, key.reg};
+    EmitBuiltinCall(Builtin::DynamicIndexPlace, result, arguments, location);
+  } else {
+    const auto receiver = LowerDynamicReceiver(*expression.object);
+    const auto key = EmitStringConstant(expression.text, location);
+    if (receiver.place) {
+      const std::array arguments{*receiver.place, key.reg, receiver.value};
+      EmitBuiltinCall(Builtin::DynamicProjectPlace, result, arguments, location);
+    } else {
+      const std::array arguments{receiver.value, key.reg};
+      EmitBuiltinCall(Builtin::DynamicMemberPlace, result, arguments, location);
+    }
+  }
   return result;
 }
 

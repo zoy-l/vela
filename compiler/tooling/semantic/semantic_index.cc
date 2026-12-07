@@ -71,6 +71,11 @@ std::string DisplaySymbolName(std::string_view name) {
   return text;
 }
 
+std::string DeclarationTypeText(const frontend::SemanticModel& model,
+                                const frontend::TypeName& type) {
+  return DisplaySymbolName(model.DeclarationType(type).ToString());
+}
+
 void AppendClosingDelimiters(std::string& text,
                              std::span<const frontend::TokenKind> closing,
                              CompletionBrace brace) {
@@ -243,8 +248,8 @@ SemanticIndex::SemanticIndex(frontend::ParseResult loaded, frontend::DiagnosticO
   // 特化初始化失败时尚未创建类型环境，不能进入受检索引阶段。
   if (!checked.model.types.empty()) {
     model_ = std::move(checked.model);
-    CollectDeclarations();
     phase_ = IndexPhase::Checked;
+    CollectDeclarations();
     VisitProgram();
   }
   CollectImports();
@@ -496,7 +501,7 @@ void SemanticIndex::VisitFunction(const frontend::Function& function,
     }
     VisitType(parameter.type);
     VisitExpression(parameter.initializer.get(), body);
-    auto detail = DisplaySymbolName(parameter.type.ToString());
+    auto detail = DeclarationTypeText(model_, parameter.type);
     if (signature != nullptr) {
       const auto parameter_index = signature->parameter_indices.find(parameter.name);
       if (parameter_index != signature->parameter_indices.end()) {
@@ -653,10 +658,6 @@ void SemanticIndex::IndexMemberExpression(const Expression& expression) {
   if (const auto found = facts.private_members.find(&expression);
       found != facts.private_members.end()) {
     receiver.type = model_.classes.at(found->second).type;
-  }
-  if (expression.null_safe && receiver.type.nullable) {
-    receiver.type.name = frontend::NonNullableTypeName(receiver.type);
-    receiver.type.nullable = false;
   }
   const auto key = KeyAt(expression.location);
   auto symbol = FindStaticMemberSymbol(expression);

@@ -15,6 +15,7 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_loader.h"
 #include "compiler/frontend/typing/checker.h"
+#include "compiler/frontend/typing/type_checker.h"
 #include "compiler/project/project_config.h"
 
 namespace vela::tooling {
@@ -140,6 +141,10 @@ int Publish(const std::filesystem::path& path,
 }  // namespace
 
 int MockCommand(std::span<char*> arguments, std::ostream& output, std::ostream& errors) {
+  const auto diagnostic_exit = [&errors](const frontend::Diagnostics& diagnostics) {
+    frontend::WriteDiagnostics(errors, diagnostics);
+    return DiagnosticExit(diagnostics);
+  };
   const auto options = ParseOptions(arguments);
   if (!options) {
     errors << "vela mock: " << options.error() << '\n';
@@ -162,8 +167,7 @@ int MockCommand(std::span<char*> arguments, std::ostream& output, std::ostream& 
   cache.imports = configuration->imports;
   auto parsed = frontend::LoadProgram(options->input, cache, {});
   if (!parsed.diagnostics.empty()) {
-    frontend::WriteDiagnostics(errors, parsed.diagnostics);
-    return DiagnosticExit(parsed.diagnostics);
+    return diagnostic_exit(parsed.diagnostics);
   }
   const auto& program = parsed.program;
   const bool output_exists = std::filesystem::exists(destination, error);
@@ -185,25 +189,26 @@ int MockCommand(std::span<char*> arguments, std::ostream& output, std::ostream& 
     }
   }
   // 同一个不可变模块缓存分别提供检查用 AST 和保留公开别名的生成用 AST。
-  const auto checked = frontend::CheckParsed(frontend::LoadProgram(options->input, cache, {}),
-                                             configuration->diagnostics);
-  frontend::WriteDiagnostics(errors, checked.diagnostics);
-  if (!checked.Succeeded()) {
-    return DiagnosticExit(checked.diagnostics);
+  auto bound = frontend::LoadProgram(options->input, cache, {});
+  if (!bound.diagnostics.empty()) {
+    return diagnostic_exit(bound.diagnostics);
   }
-  const auto generated = GenerateMocks(program, options->interfaces, destination);
+  const auto checked = frontend::TypeChecker(configuration->diagnostics).Check(bound.program);
+  const auto checked_exit = diagnostic_exit(checked.diagnostics);
+  if (!checked.Succeeded()) {
+    return checked_exit;
+  }
+  const auto generated = GenerateMocks(program, checked.model, options->interfaces, destination);
   if (!generated) {
-    frontend::WriteDiagnostics(errors, generated.error());
-    return DiagnosticExit(generated.error());
+    return diagnostic_exit(generated.error());
   }
   const auto output_path = PathText(destination);
   const frontend::SourceInput overlay{.path = output_path, .text = *generated};
   const auto artifact = frontend::CheckParsed(
       frontend::LoadProgram(output_path, cache, {&overlay, 1}), configuration->diagnostics);
   if (!artifact.Succeeded()) {
-    frontend::WriteDiagnostics(errors, artifact.diagnostics);
-    return DiagnosticExit(artifact.diagnostics) == kIoErrorExitCode ? kIoErrorExitCode
-                                                                    : kRuntimeErrorExitCode;
+    return diagnostic_exit(artifact.diagnostics) == kIoErrorExitCode ? kIoErrorExitCode
+                                                                     : kRuntimeErrorExitCode;
   }
   return Publish(destination, *generated, *options, output, errors);
 }

@@ -122,6 +122,21 @@ TEST(GenericMethodTest, DefersWrappedMethodValuesAndPreservesMatchBindingIdentit
   test::ExpectRestoredAnswer(test::kWrappedGenericMethodValuesSource);
 }
 
+TEST(GenericMethodTest, InfersMethodValuesAndResultsAcrossNullSafeChains) {
+  test::ExpectRunAnswer(R"(
+class Factory {
+  identity<T>(value: T): T { return value; }
+  maybe<T>(): T? { return null; }
+}
+func apply<T>(f: ((T) => T)?, x: T): T { return f == null ? x : f(x); }
+func choose<T>(x: T?, y: T): T { return x ?? y; }
+func test(factory: Factory?): int {
+  return apply(factory?.identity, 20) + choose(factory?.maybe(), 22);
+}
+func main(): int { return test(null) == test(Factory()) ? test(Factory()) : -1; }
+)");
+}
+
 TEST(GenericMethodTest, PrefixCallbacksInferThroughConditionalAndCoalescingValues) {
   test::ExpectRunAnswer(R"(
 class Operations { identity<T>(value: T): T { return value; } }

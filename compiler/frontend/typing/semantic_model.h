@@ -169,7 +169,8 @@ struct ClassDescriptor final {
 
   [[nodiscard]] bool UsesFieldConstructor() const;
   [[nodiscard]] std::string FieldKey(std::string_view name) const;
-  [[nodiscard]] const Field* FindField(std::string_view name) const;
+  [[nodiscard]] const Field* FindField(std::string_view name,
+                                       MemberStorage storage = MemberStorage::Instance) const;
 };
 
 [[nodiscard]] std::string ClassFieldKey(std::string_view owner, std::string_view name);
@@ -293,6 +294,10 @@ struct NodeFacts {
 };
 
 struct SemanticModel final : NodeFacts {
+  // 工具读取未特化的源码声明时，以原位置取得推导出的类型并保留显式别名。
+  absl::flat_hash_map<SourceLocation, TypeName> inferred_declaration_types;
+  [[nodiscard]] const TypeName& DeclarationType(const TypeName& written
+                                                [[clang::lifetimebound]]) const;
   [[nodiscard]] const ClassDescriptor* FindClassDescriptor(const Class& declaration) const;
   absl::flat_hash_map<std::string, GlobalDescriptor> globals;
   absl::flat_hash_map<std::string, TypeDescriptor> types;

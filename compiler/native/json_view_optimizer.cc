@@ -51,7 +51,6 @@ class JsonReads final {
     const auto count = function_->instructions.size();
     nodes_.resize(count);
     projections_.resize(count);
-    dereferences_.resize(count);
     removed_.resize(count);
     nodes_[*parse] = Node::Root;
     for (std::size_t index = *parse + 1; index < count; ++index) {
@@ -120,6 +119,16 @@ class JsonReads final {
 
   bool AnalyzeUses(std::size_t index) {
     const auto& instruction = Code(index);
+    if (ir::IsBuiltinCall(instruction, Builtin::DynamicPlaceResolveCall) &&
+        NodeOf(instruction.lhs) == Node::Place) {
+      // 方法解析同时消费位置及刚从该位置读出的值，必须证明两者对应同一次读取。
+      const auto place = instruction.lhs;
+      const auto value = place + 2;
+      const auto read = Origin(value);
+      return read && ir::IsBuiltinCall(Code(*read), Builtin::DynamicPlaceRead) &&
+             Origin(Code(*read).lhs) == Origin(place) && StringConstant(place + 1) == "get" &&
+             Add(index, Read::RequireObject, value, 0, Node::Method);
+    }
     return CheckJsonBorrow(
         instruction, flow_, index,
         [&](Reg reg) -> std::optional<Node> {
@@ -204,19 +213,9 @@ class JsonReads final {
         !Index(index, kind, source, subscript, Node::Place)) {
       return false;
     }
-    // 位置只捕获数组和下标；实际读取留在方法解析处，保留越界错误与中间副作用的顺序。
+    // 位置只捕获数组和下标；显式读取位置时才检查下标并提取元素。
     removed_[index] = true;
     return true;
-  }
-
-  bool ResolvePlace(std::size_t index, Node kind, Reg source) {
-    const auto* nullable = Producer(source + 2, Opcode::LoadBool);
-    if (kind != Node::Place || StringConstant(source + 1) != "get" || nullable == nullptr ||
-        nullable->immediate != 0) {
-      return false;
-    }
-    dereferences_[index] = Origin(source);
-    return Add(index, Read::RequireObject, Code(index).dst, 0, Node::Method);
   }
 
   bool CompareString(std::size_t index, Node kind, Reg source) {
@@ -270,8 +269,13 @@ class JsonReads final {
                Add(index, Read::RequireObject, source, 0, Node::Method);
       case Builtin::DynamicIndexPlace:
         return Place(index, kind, source);
-      case Builtin::DynamicPlaceResolveCall:
-        return ResolvePlace(index, kind, source);
+      case Builtin::DynamicPlaceRead:
+        if (const auto place = Origin(source); place && nodes_[*place] == Node::Place) {
+          projections_[index] = projections_[*place];
+          nodes_[index] = Node::Value;
+          return true;
+        }
+        return false;
       case Builtin::DynamicMethodCall:
         return kind == Node::Method && Field(index, source);
       default:
@@ -315,7 +319,7 @@ class JsonReads final {
       if (removed_[index]) {
         continue;
       }
-      const auto& projection = projections_[dereferences_[index].value_or(index)];
+      const auto& projection = projections_[index];
       index_root |= projection && projection->read == Read::RootIndex;
     }
     const auto project = [](ir::Instruction& instruction, const Projection& projection) {
@@ -332,11 +336,6 @@ class JsonReads final {
         instruction.opcode = Opcode::BuiltinCall;
         instruction.index = static_cast<std::uint32_t>(Builtin::JsonPrivateParse);
       } else if (const auto projection = projections_[index]) {
-        if (const auto dereference = dereferences_[index]) {
-          auto indexed = instruction;
-          project(indexed, *projections_[*dereference]);
-          code.push_back(std::move(indexed));
-        }
         project(instruction, *projection);
       }
       if (!removed_[index]) {
@@ -351,7 +350,6 @@ class JsonReads final {
   std::vector<std::vector<ir::OriginUse>> uses_;
   std::vector<Node> nodes_;
   std::vector<std::optional<Projection>> projections_;
-  std::vector<std::optional<std::size_t>> dereferences_;
   std::vector<bool> removed_;
 };
 

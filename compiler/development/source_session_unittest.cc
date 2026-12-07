@@ -157,6 +157,29 @@ TEST(SourceSessionTest, FailedCandidateDoesNotConsumeIdentitiesOrReplaceAccepted
   EXPECT_EQ(baseline->identities.records().size(), valid->snapshot().identities.records().size());
 }
 
+TEST(SourceSessionTest, GenericDefaultTypesParticipateInReloadContracts) {
+  SourceSession session("main.vela");
+  const auto initial = session.Prepare({
+      .changes = {{.path = "main.vela", .text = "func read<T>(_value = 1): int { return 42; }"}},
+      .added_roots = {},
+  });
+  ASSERT_TRUE(initial);
+  ASSERT_TRUE(session.Commit(*initial));
+  const auto compatible = session.Prepare({
+      .base_revision = 1,
+      .changes = {{.path = "main.vela", .text = "func read<T>(_value = 2): int { return 42; }"}},
+      .added_roots = {},
+  });
+  EXPECT_TRUE(compatible);
+  const auto changed = session.Prepare({
+      .base_revision = 1,
+      .changes = {{.path = "main.vela", .text = "func read<T>(_value = 2.0): int { return 42; }"}},
+      .added_roots = {},
+  });
+  ASSERT_FALSE(changed);
+  EXPECT_EQ(changed.error().status, SourceCandidateStatus::RequiresReload);
+}
+
 TEST(SourceSessionTest, GenericContractChangesAreReportedBeforeRetainedSpecializationRequests) {
   SourceSession session("main.vela");
   const auto first = session.Prepare({
@@ -218,6 +241,14 @@ TEST(SourceSessionTest, UninstantiatedBoundsAndMethodSignaturesRequireReloadWhen
            Scenario{
                .before = "interface Mapper<A> { map<T>(): T[]; }",
                .after = "interface Mapper<A> { map<T>(): T?; }",
+           },
+           Scenario{
+               .before = "interface Reader<T> { read(_count = 1): T; }",
+               .after = "interface Reader<T> { read(_count = 1.0): T; }",
+           },
+           Scenario{
+               .before = "class Box<A> { map<T>(_count = 1): int { return 42; } }",
+               .after = "class Box<A> { map<T>(_count = 1.0): int { return 42; } }",
            },
            Scenario{
                .before = "interface Reader<T> { read(): T; }",

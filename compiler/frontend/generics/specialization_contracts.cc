@@ -1,6 +1,8 @@
 #include "compiler/frontend/generics/specialization.h"
 #include "compiler/frontend/syntax/names.h"
 
+#include <cstddef>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -8,6 +10,7 @@
 #include "base/declaration.h"
 #include "compiler/frontend/modules/declaration_ids.h"
 #include "compiler/frontend/syntax/ast.h"
+#include "compiler/frontend/typing/semantic_model.h"
 
 namespace vela::frontend {
 
@@ -21,7 +24,10 @@ void Specializer::DescribeParameters(DeclarationOrigin& origin,
   }
 }
 
-std::string Specializer::DescribeFunctionContract(const Function& function) {
+std::optional<std::string> Specializer::DescribeFunctionContract(
+    const Function& function,
+    const std::string& owner,
+    std::optional<std::size_t> member) {
   TypeName signature{
       .name = {},
       .location = function.location,
@@ -33,19 +39,50 @@ std::string Specializer::DescribeFunctionContract(const Function& function) {
     signature.arguments.push_back(parameter.type);
   }
   signature.arguments.push_back(function.return_type);
-  const auto owner = function.type_parameters.empty()
-                         ? std::string()
-                         : function.type_parameters.front().identity.owner;
-  auto contract = DescribeTypeContract(ExpandAlias(std::move(signature)), owner, program_.origins);
-  contract += "|defaults:";
+  auto parameter_owner = function.type_parameters.empty()
+                             ? std::string()
+                             : function.type_parameters.front().identity.owner;
+  std::string defaults = "|defaults:";
   for (const auto& parameter : function.parameters) {
-    contract += parameter.initializer ? '1' : '0';
+    defaults += parameter.initializer ? '1' : '0';
   }
-  return contract;
+  if (function.HasInferredDefaults()) {
+    deferred_signatures_.push_back({
+        .owner = owner,
+        .member = member,
+        .type = std::move(signature),
+        .parameter_owner = std::move(parameter_owner),
+        .defaults = std::move(defaults),
+    });
+    return std::nullopt;
+  }
+  return FormatFunctionContract(std::move(signature), parameter_owner, defaults);
+}
+
+std::string Specializer::FormatFunctionContract(TypeName signature,
+                                                const std::string& parameter_owner,
+                                                const std::string& defaults) {
+  return DescribeTypeContract(ExpandAlias(std::move(signature)), parameter_owner,
+                              program_.origins) +
+         defaults;
+}
+
+void Specializer::CompleteSignatures(const SemanticModel& model) {
+  for (auto& signature : deferred_signatures_) {
+    for (auto& type : signature.type.arguments) {
+      type = model.DeclarationType(type);
+    }
+    auto& origin = program_.origins.at(signature.owner);
+    origin.SignatureFor(signature.member) = FormatFunctionContract(
+        std::move(signature.type), signature.parameter_owner, signature.defaults);
+  }
+  deferred_signatures_.clear();
 }
 
 DeclarationOrigin::Member Specializer::DescribeMethod(const Function& method,
-                                                      DeclarationKind kind) {
+                                                      DeclarationKind kind,
+                                                      const std::string& owner,
+                                                      std::size_t member) {
   DeclarationOrigin parameters;
   DescribeParameters(parameters, method.type_parameters);
   return {
@@ -56,7 +93,7 @@ DeclarationOrigin::Member Specializer::DescribeMethod(const Function& method,
           DescribeTypeParameterContracts(parameters.type_parameters, program_.origins),
       .generic_signature = method.type_parameters.empty() && kind != DeclarationKind::Selector
                                ? std::string()
-                               : DescribeFunctionContract(method),
+                               : DescribeFunctionContract(method, owner, member),
   };
 }
 
@@ -69,7 +106,7 @@ void Specializer::DescribeClassTemplate(const Class& owner) {
       .kind = DeclarationKind::Constructor,
       .name = std::string(kConstructorName),
       .type_parameters = {},
-      .generic_signature = {},
+      .generic_signature = std::string(),
   });
   for (const auto& field : owner.fields) {
     std::string reactive_signature;
@@ -94,12 +131,14 @@ void Specializer::DescribeClassTemplate(const Class& owner) {
     } else if (method.storage == MemberStorage::Static) {
       kind = DeclarationKind::StaticMethod;
     }
-    members.push_back(DescribeMethod(method, kind));
+    members.push_back(DescribeMethod(method, kind, owner.name, members.size()));
   }
   for (const auto& method : owner.method_templates) {
-    members.push_back(DescribeMethod(method, method.storage == MemberStorage::Static
-                                                 ? DeclarationKind::StaticMethod
-                                                 : DeclarationKind::Method));
+    members.push_back(DescribeMethod(method,
+                                     method.storage == MemberStorage::Static
+                                         ? DeclarationKind::StaticMethod
+                                         : DeclarationKind::Method,
+                                     owner.name, members.size()));
   }
 }
 
@@ -109,10 +148,12 @@ void Specializer::DescribeInterfaceTemplate(const Interface& owner) {
   auto& members = description.members;
   members.clear();
   for (const auto& method : owner.methods) {
-    members.push_back(DescribeMethod(method, DeclarationKind::Selector));
+    members.push_back(
+        DescribeMethod(method, DeclarationKind::Selector, owner.name, members.size()));
   }
   for (const auto& method : owner.method_templates) {
-    members.push_back(DescribeMethod(method, DeclarationKind::Selector));
+    members.push_back(
+        DescribeMethod(method, DeclarationKind::Selector, owner.name, members.size()));
   }
 }
 

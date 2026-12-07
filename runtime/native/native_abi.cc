@@ -55,14 +55,17 @@ bool CanReenterNativeProgram(const NativeExecution* parent, const CodeIdentity& 
   return parent == nullptr || &parent->instance().code_identity() == &identity;
 }
 
+NativeExecution::Binding::Binding(NativeInstance& owner) noexcept
+    : instance(&owner), program(&owner.program()), functions(owner.image().functions) {}
+
 NativeInstanceScope::NativeInstanceScope(NativeExecution& execution,
                                          NativeInstance& instance) noexcept
-    : execution_(&execution), previous_(execution.instance_) {
-  execution.instance_ = &instance;
+    : execution_(&execution), previous_(&execution.instance()) {
+  execution.binding_ = NativeExecution::Binding(instance);
 }
 
 NativeInstanceScope::~NativeInstanceScope() {
-  execution_->instance_ = previous_;
+  execution_->binding_ = NativeExecution::Binding(*previous_);
 }
 
 void NativeExecution::MaterializeFrame(NativeTraceFrame& frame, std::uint32_t function) noexcept {

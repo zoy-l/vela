@@ -6,7 +6,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -241,10 +240,7 @@ Lowerer::LoweredValue Lowerer::EmitFunctionValue(const frontend::Expression& exp
   const auto layout = CallableClass(plan.target, mode, captures, &signature,
                                     reader ? Class::Kind::ReactiveRead : Class::Kind::Instance);
   const auto object = AllocateRegister(expression.location);
-  if (reader) {
-    // LowerExpression 直接返回 reader，必须在定义处登记其类型。
-    RecordValueType(object, type);
-  }
+  RecordValueType(object, type);
   if (plan.shared_reader) {
     program_.classes.at(layout).shared_reader = true;
     Emit({
@@ -254,10 +250,6 @@ Lowerer::LoweredValue Lowerer::EmitFunctionValue(const frontend::Expression& exp
         .location = expression.location,
     });
     return {.reg = object, .type = type};
-  }
-  std::optional<std::size_t> null_jump;
-  if (receiver && expression.null_safe) {
-    null_jump = BeginNullSafe(receiver->reg, expression.location);
   }
   Emit({
       .opcode = Opcode::NewInstance,
@@ -295,7 +287,6 @@ Lowerer::LoweredValue Lowerer::EmitFunctionValue(const frontend::Expression& exp
     });
     offset += FieldSlotCount(capture_class.field_types[index]);
   }
-  FinishNullSafe(null_jump, object, expression.location);
   return {.reg = object, .type = type};
 }
 
@@ -330,17 +321,10 @@ Lowerer::LoweredValue Lowerer::LowerInterfaceCall(const frontend::Expression& ex
   const auto& member = model_.interface_members.at(&expression);
   const auto receiver = LowerExpression(*expression.callee->object);
   const auto& signature = model_.interfaces.at(member.owner).methods.at(member.member);
-  std::optional<std::size_t> null_jump;
-  if (expression.callee->null_safe) {
-    null_jump = BeginNullSafe(receiver.reg, expression.location);
-  }
-  auto result = LowerInvocation(
+  return LowerInvocation(
       expression, signature,
       method_selectors_.at(QualifiedMemberKey({.owner = member.owner, .name = member.member})),
       &receiver, Opcode::CallVirtual);
-  FinishNullSafe(null_jump, result.reg, expression.location);
-  result.type = model_.expression_types.at(&expression);
-  return result;
 }
 
 }  // namespace vela::ir

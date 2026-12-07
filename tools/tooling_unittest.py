@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import subprocess
 import unittest
@@ -328,18 +329,20 @@ func main(): int {
                       self.reply(messages, "0")["result"]["contents"]["value"])
 
     def test_hover_uses_flow_types_at_each_reference(self) -> None:
-        for binding, prefix in (("let", ""), ("const", "const ")):
-            with self.subTest(binding=binding):
-                source = ("func main(): void {\n"
+        bindings = (("let", ""), ("const", "const "))
+        initializers = (("input", "int?"), ("input ?? 1", "int"))
+        for (binding, prefix), (initializer, outside_type) in itertools.product(bindings, initializers):
+            with self.subTest(binding=binding, initializer=initializer):
+                source = ("func main(input: int?): void {\n"
                           "  /// The nullable value.\n"
-                          f"  {binding} value: int? = 1;\n"
+                          f"  {binding} value: int? = {initializer};\n"
                           "  if (value != null) { print(value); }\n"
                           "  print(value);\n"
                           "}\n")
                 declaration = source.index("value: int?")
                 inside = source.index("print(value)") + len("print(")
                 outside = source.rindex("print(value)") + len("print(")
-                queries = ((declaration, "int?"), (inside, "int"), (outside, "int?"))
+                queries = ((declaration, "int?"), (inside, "int"), (outside, outside_type))
                 messages = self.session([self.open(source), *[
                     self.symbol_query("hover", source, offset, str(index))
                     for index, (offset, _) in enumerate(queries)],
@@ -358,12 +361,24 @@ func main(): int {
                 self.assertEqual(self.reply(messages, "definition")["result"]["range"]["start"],
                                  {"line": 2, "character": len(f"  {binding} ")})
 
+    def test_default_arguments_and_field_initializers_publish_inferred_types(self) -> None:
+        source = ("class AxisSize { static grow(): AxisSize { return AxisSize(); } }\n"
+                  "class Style { width = AxisSize.grow(); static factor = 1.0; }\n"
+                  "func scale(amount = 1.0): double { return amount; }\n"
+                  "func main(): void { print(Style().width is AxisSize); print(scale()); }\n")
+        self.check_hovers(source, [
+            ("width =", "width: AxisSize"), ("factor =", "factor: double"),
+            ("amount =", "amount: double"), ("scale(", "scale(amount: double =")])
+
     def test_null_safe_results_keep_nullable_types_after_receiver_promotion(self) -> None:
         source = ("class Label { text: string; get display(): string { return this.text; } }\n"
+                  "class Node { committed: Label; }\n"
                   "func main(): void {\n"
                   "  const label: Label? = Label(text: 'Vela');\n"
                   "  const text: string? = 'Vela';\n"
                   "  const field = label?.text;\n"
+                  "  const node = Node(committed: label);\n"
+                  "  const chained = node?.committed.text;\n"
                   "  const getter = label?.display;\n"
                   "  const length = text?.length;\n"
                   "  const indexed = text?.[0];\n"
@@ -373,6 +388,7 @@ func main(): int {
         self.check_hovers(source, [
             ("field =", "const field: string?"),
             ("getter =", "const getter: string?"),
+            ("chained =", "const chained: string?"),
             ("length =", "const length: int?"),
             ("indexed =", "const indexed: string?")])
 

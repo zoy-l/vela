@@ -18,21 +18,6 @@
 
 namespace vela::frontend {
 
-void TypeChecker::SetInferenceParameters(const Function& function, InferenceSignature& signature) {
-  for (const auto& parameter : function.parameters) {
-    const auto default_kind = function.DefaultFor(parameter);
-    signature.parameters.push_back({
-        .type = parameter.type,
-        .name = parameter.name,
-        .location = parameter.location,
-        .has_default = default_kind == Function::ParameterDefault::Expression,
-    });
-    if (default_kind != Function::ParameterDefault::Required) {
-      signature.optional_parameters.insert(parameter.name);
-    }
-  }
-}
-
 TypeName TypeChecker::DescribeType(const Type& type) const {
   if (type.kind == Type::Kind::Invalid) {
     return {};
@@ -211,6 +196,8 @@ bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* e
     }
   }
   switch (expression.kind) {
+    case Expression::Kind::NullSafeChain:
+      return CanCheckExpression(*expression.right, expected);
     case Expression::Kind::Conditional:
       return CanCheckExpression(*expression.left, expected) ||
              CanCheckExpression(*expression.right, expected);
@@ -230,7 +217,7 @@ bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* e
     case Expression::Kind::Lambda:
       return (expected != nullptr && expected->kind == Type::Kind::Function) ||
              std::ranges::all_of(expression.function->parameters, [](const Parameter& parameter) {
-               return parameter.type.kind != TypeName::Kind::Inferred;
+               return parameter.type.kind != TypeName::Kind::Inferred || parameter.initializer;
              });
     case Expression::Kind::ArrayLiteral:
       return expected != nullptr ||

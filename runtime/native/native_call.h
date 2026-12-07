@@ -253,11 +253,11 @@ BoxNativeEnumResult(const NativeInstance& instance, std::uint32_t type, Value va
   return internal::DecodeNativeCallResult(instance, target, output, status);
 }
 
-[[nodiscard]] inline std::expected<Value, ExecutionStatus> InvokeNativeTarget(
+[[nodiscard, clang::always_inline]] inline std::expected<Value, ExecutionStatus> InvokeNativeTarget(
     NativeExecution& execution,
     std::uint32_t function,
     std::span<const NativeValue> arguments) {
-  return InvokeNativeTarget(execution, execution.instance().image().function(function), arguments);
+  return InvokeNativeTarget(execution, execution.bound_functions().values()[function], arguments);
 }
 
 namespace internal {

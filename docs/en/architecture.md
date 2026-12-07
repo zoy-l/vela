@@ -16,7 +16,8 @@ The source language uses C-style blocks, semicolons, and operators, with postfix
 type annotations. Top-level functions use `func name(parameter: Type): Return`;
 class methods omit `func`, and fields use `name: Type`. Locals use `let` or
 `const`, require an initializer, and may infer their exact type from that value.
-Parameters, return types, and class fields require annotations. `const` prevents
+See [type inference](type_inference.md#field-initializers-and-parameter-defaults)
+for class/struct field and parameter annotation rules. `const` prevents
 rebinding; mutation of an object's fields or array elements remains allowed.
 Const struct bindings reject direct field writes; method calls use a defensive copy.
 String contexts format primitive values and null automatically; other type

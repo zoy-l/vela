@@ -98,6 +98,7 @@ class TypeChecker final : private InferenceTypeRelations {
   struct RefinementDelta final {
     TypeRefinements types;
     absl::flat_hash_map<std::uint32_t, ConditionFacts> conditions;
+    absl::flat_hash_set<std::uint32_t> invalidated;
   };
   struct AlternativeCompletions final {
     bool first;
@@ -136,11 +137,16 @@ class TypeChecker final : private InferenceTypeRelations {
                            AlternativeCompletions completes);
 
    private:
+    enum class Effect : std::uint8_t { Refine, Invalidate };
     struct Change final {
       std::uint32_t binding{};
       std::optional<Type> previous;
+      Effect effect = Effect::Refine;
     };
-    void Save(std::uint32_t binding, const Type* previous);
+    void Save(std::uint32_t binding, const Type* previous, Effect effect);
+    [[nodiscard]] std::optional<Type> CommonType(std::uint32_t binding,
+                                                 const RefinementDelta& first,
+                                                 const RefinementDelta& second) const;
     void AssignCondition(std::uint32_t binding, const ConditionFacts& facts);
     absl::flat_hash_map<std::uint32_t, Type> facts_;
     std::vector<Change> undo_;
@@ -162,6 +168,7 @@ class TypeChecker final : private InferenceTypeRelations {
   };
   void RegisterTypeParameters(std::span<const TypeParameter> parameters);
   void RegisterMethodTemplates(std::span<const Function> methods);
+  void CheckInterfaceMethodDefaults(const Function& method);
   void RegisterTemplateParameters(const Program& program);
   [[nodiscard]] const TypeParameterInfo* FindTypeParameter(const Type& type) const;
   const Type* ResolveParameterBound(const TypeParameterInfo& parameter);
@@ -219,7 +226,6 @@ class TypeChecker final : private InferenceTypeRelations {
     FunctionInfo signature;
     std::vector<std::optional<Type>> arguments;
   };
-  static void SetInferenceParameters(const Function& function, InferenceSignature& signature);
   FunctionInfo ResolveAppliedSignature(const InferenceSignature& source,
                                        std::span<const TypeName> arguments,
                                        const Expression& callee);
@@ -462,6 +468,7 @@ class TypeChecker final : private InferenceTypeRelations {
   void CheckStructWriteTarget(const Expression& target);
   [[nodiscard]] bool IsMutableStructPlace(const Expression& expression) const;
   void ResolveDeclarations(const Program& program);
+  void DeclareGlobals(const Program& program);
   void ResolveGlobals(const Program& program);
   Type ResolveGlobal(const std::string& name);
   Type CheckGlobalInitializer(const Global& declaration, const Type* expected);
@@ -473,6 +480,15 @@ class TypeChecker final : private InferenceTypeRelations {
   void MergeAccessor(FunctionInfo& existing, const FunctionInfo& incoming, SourceLocation location);
   void CheckAccessor(const Function& method, const FunctionInfo& signature);
   void ResolveClassConstructor(const Class& declaration, ClassInfo& info);
+  struct IncompleteConstructor final {
+    ClassInfo* owner = nullptr;
+    std::vector<const Expression*> calls;
+    std::vector<ClassInfo*> derived;
+    bool check_interfaces = false;
+  };
+  void FinishClassContracts(ClassInfo& info, const ClassInfo* base);
+  absl::node_hash_map<const FunctionInfo*, IncompleteConstructor> incomplete_constructors_;
+  void ResolveConstructorArgumentType(ClassInfo& owner, std::size_t index);
   Diagnostics ConstructorDiagnostics(const ClassInfo& receiver,
                                      const Class& source,
                                      const ClassInfo& owner);
@@ -488,10 +504,15 @@ class TypeChecker final : private InferenceTypeRelations {
       const ClassInfo& owner,
       const ClassInfo* base);
   void ResolveField(const Field& field, ClassInfo& info);
-  Type InferReactiveField(const ClassInfo& owner, const Field& field);
+  Type InferFieldType(const ClassInfo& owner, const Field& field);
+  Type FieldValueType(const ClassInfo::Field& field);
+  Type CheckInferredDeclarationType(const Expression& initializer, const Type& type);
+  Type CheckDeclarationValueType(const Expression& initializer, const Type& type);
+  void RecordInferredDeclarationType(SourceLocation location, const Type& type);
+  absl::flat_hash_map<SourceLocation, TypeName> inferred_declaration_types_;
   Type CheckFieldInitializer(const ClassInfo& owner, const Field& field, const Type* expected);
-  absl::flat_hash_set<const Field*> resolving_reactive_fields_;
-  absl::flat_hash_set<const Field*> checked_reactive_fields_;
+  absl::flat_hash_set<const Field*> resolving_fields_;
+  absl::flat_hash_set<const Field*> inferred_fields_;
   absl::flat_hash_set<const Expression*> reactive_list_literals_;
   void ResolveInterfaces(const Program& program);
   void CheckImplementations(const Program& program);
@@ -549,6 +570,7 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckOperandCapability(const Expression& operand, const Type* expected = nullptr);
   [[nodiscard]] std::optional<Type> ReactiveReadCapability(const Type& type);
   Type ReadReactiveValue(const Expression& expression, const Type& type);
+  Type RecordReactiveLoad(const Expression& expression, const Type& reader);
   struct ReactiveReadExpectation final {
     const Type* type;
     const Type* payload;
@@ -737,7 +759,12 @@ class TypeChecker final : private InferenceTypeRelations {
                          const ClassInfo& owner,
                          const Type* expected);
   Type CheckObjectMember(const Expression& expression, const Type& object, const Type* expected);
-  Type CheckMemberReceiver(const Expression& member, const Type* expected = nullptr);
+  Type CheckMemberReceiver(const Expression& member);
+  Type CheckAccessReceiver(const Expression& receiver, const Expression& access);
+  Type CheckNullSafeChain(const Expression& expression, const Type* expected);
+  [[nodiscard]] Refinements::Checkpoint BeginGuardedAccess(const Expression& receiver,
+                                                           Type type,
+                                                           const Expression& access);
   Type ResolvePrivateReceiver(const Expression& member, Type receiver);
   Type CheckBuiltinMethodValue(const Expression& expression,
                                const Type& receiver,
@@ -786,6 +813,7 @@ class TypeChecker final : private InferenceTypeRelations {
                                  const Type& actual);
   [[nodiscard]] static Type NonNullable(Type type);
   void RefineCondition(const Expression& condition, ConditionTruth outcome);
+  Refinements::Checkpoint BeginClosureRefinements();
   Refinements::Checkpoint BeginRefinedBranch(const Expression& condition, ConditionTruth truth);
   template <typename Check>
   auto CaptureRefinedBranch(const Expression& condition, ConditionTruth truth, const Check& check) {
@@ -924,13 +952,41 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckEqualityTypes(const Expression& expression, const Type& left, const Type& right);
 
   FunctionInfo ResolveSignature(const Function& function, const FunctionInfo* context = nullptr);
+  FunctionInfo ResolveSignatureWithDefaults(const Function& function,
+                                            const ClassInfo* owner = nullptr);
+  Type ResolveParameterType(const Parameter& parameter,
+                            std::size_t index,
+                            const FunctionInfo* context);
+  void QueueParameterInference(const Function& function,
+                               FunctionInfo& signature,
+                               const ClassInfo* owner = nullptr);
+  void CompleteParameterInference(const FunctionInfo& signature);
+  void InferDefaultParameters(const Function& function,
+                              FunctionInfo& signature,
+                              const ClassInfo* owner = nullptr);
+  Type InferDefaultType(const Parameter& parameter);
+  Type CheckParameterDefault(const Expression& initializer, const Type* expected);
+  void DeclareReceiver(const Function& function, const ClassInfo& owner);
+  std::uint32_t BindingIdentity(const void* declaration);
+  void BindFunctionParameter(const Function& function,
+                             const Parameter& parameter,
+                             const Type& type,
+                             BindingKind kind);
+  struct PendingParameters final {
+    const Function* function = nullptr;
+    const ClassInfo* owner = nullptr;
+  };
+  absl::flat_hash_map<FunctionInfo*, PendingParameters> pending_parameters_;
+  absl::flat_hash_map<const Parameter*, Type> inferred_parameters_;
+  absl::flat_hash_map<const Function*, const ClassInfo*> method_default_owners_;
+  absl::flat_hash_set<const Parameter*> inferring_parameters_;
   [[nodiscard]] bool CanFallThrough(const Function& function, const Type& return_type) const;
   Type CheckMethodCall(const Expression& expression, const Type* expected);
   Type CheckBuiltinCall(const Expression& expression, Builtin builtin);
   Type CheckAssignment(const Expression& expression);
   CheckStatus CheckAssignmentTarget(const Expression& target);
   void CheckBuiltinAssignment(const Expression& target);
-  CheckStatus CheckReceiverNullability(const Expression& access, Type& receiver);
+  CheckStatus CheckReceiverNullability(const Expression& access, const Type& receiver);
   std::optional<LocalBinding> CheckAssignedBinding(const Expression& target);
   Type CheckCompoundAssignment(const Expression& expression);
   Type CheckCompoundAssignmentTypes(const Expression& expression,

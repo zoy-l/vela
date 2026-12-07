@@ -2,8 +2,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "base/execution_status.h"
 #include "base/inline_layout.h"
@@ -584,6 +586,45 @@ TEST(CollectionTest, BorrowedStructKeysPreserveHashEqualityAndReadHintsWithoutAl
     heap.SetAllocationCountLimit(std::numeric_limits<std::size_t>::max());
     ASSERT_EQ(Heap::RemoveCollection(map, roots[0]), Removal::Removed);
     EXPECT_FALSE(Heap::HasTypedCollectionKey(map, *type, fields));
+  }
+}
+
+TEST(CollectionTest, SmallIntegerStructMembershipUsesTheBoxedKeyContract) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  constexpr auto minimum = std::numeric_limits<std::int64_t>::min();
+  constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+  for (const auto count : {1U, 2U}) {
+    const auto* type = isolate.CreateClassLayout(
+        count, {},
+        {
+            .callable = {},
+            .interfaces = {},
+            .nominal = isolate.CreateNominalType(
+                {.kind = NominalKind::Struct, .interfaces = {}, .declaration = {}}),
+            .field_declarations = {},
+            .value_slots = std::vector(count, InlineSlotKind::Integer),
+        });
+    const auto* layout = isolate.CreateCollectionLayout({
+        .keys = {.element = {.kind = ValueKind::Object, .nominal = &type->nominal_type()}},
+        .values = std::nullopt,
+    });
+    std::array<Value, 2> roots;
+    const RootRange root_range(heap, roots.data(), roots.size());
+    roots[0] = Value::Object(heap.AllocateCollection(*layout));
+    roots[1] = Value::Object(heap.AllocateInstance(*type));
+    auto& set = *roots[0].AsObject();
+    auto& key = *roots[1].AsObject();
+    const std::array fields{Value::Integer(minimum), Value::Integer(maximum)};
+    for (std::uint32_t field = 0; field < count; ++field) {
+      ASSERT_TRUE(heap.SetField(key, field, fields[field]));
+    }
+    EXPECT_FALSE(Heap::HasIntegerStructKey(set, minimum, maximum, count));
+    ASSERT_EQ(heap.InsertCollection(set, roots[1]), Insertion::Inserted);
+    EXPECT_TRUE(Heap::HasTypedCollectionKey(set, *type, std::span(fields).first(count)));
+    EXPECT_TRUE(Heap::HasIntegerStructKey(set, minimum, maximum, count));
+    EXPECT_FALSE(Heap::HasIntegerStructKey(set, maximum, minimum, count));
+    EXPECT_EQ(Heap::HasIntegerStructKey(set, minimum, minimum, count), count == 1);
   }
 }
 

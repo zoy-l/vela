@@ -645,6 +645,7 @@ std::expected<void, NativeInstantiationError> NativeInstance::InitializeConstant
     }
     heap.SetNativeProgramSlot(*anchor_.AsObject(), NativeProgramState::kGlobals,
                               Value::Object(globals));
+    data_->global_values = Heap::ValueSlots(*globals).data();
   } else {
     const auto global_count = image.global_initializers.size;
     if (global_count > std::numeric_limits<std::size_t>::max() / sizeof(NativeGlobalCache)) {

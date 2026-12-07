@@ -98,6 +98,8 @@ enum class Opcode : std::uint8_t {
   AppendPrivateAscii,
   FindPrivateAsciiByte,
   SlicePrivateAscii,
+  NewReservedArray,
+  NewMapResultArray,
 };
 
 [[nodiscard]] constexpr bool IsJumpOpcode(Opcode opcode) noexcept {

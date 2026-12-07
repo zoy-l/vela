@@ -70,15 +70,19 @@ void Lowerer::RecordBuiltinValueType(const Instruction& instruction) {
       builtin == Builtin::StringToLowerCase || builtin == Builtin::StringToUpperCase ||
       IsByteBuiltin(builtin) || IsRegExpBuiltin(builtin)) {
     RecordValueType(instruction.dst, frontend::BuiltinSignature(builtin).return_type);
-  } else if (builtin == Builtin::ArrayFindInt || builtin == Builtin::ArrayMutation ||
-             builtin == Builtin::ArrayPush || builtin == Builtin::ArrayPushMany ||
-             builtin == Builtin::ArrayUnshift) {
+  } else if (builtin == Builtin::ArrayTrySumInt) {
+    RecordValueType(instruction.dst, frontend::MakeNullableType(
+                                         {.kind = Kind::Int, .name = frontend::kIntTypeName}));
+  } else if (builtin == Builtin::ArrayFindInt || builtin == Builtin::ArrayFilterIntLess ||
+             builtin == Builtin::ArrayMutation || builtin == Builtin::ArrayPush ||
+             builtin == Builtin::ArrayPushMany || builtin == Builtin::ArrayUnshift) {
     RecordValueType(instruction.dst, {.kind = Kind::Int, .name = frontend::kIntTypeName});
   } else if (builtin == Builtin::ArrayCheckMutation || builtin == Builtin::ArrayReserve ||
              builtin == Builtin::ArrayClear || builtin == Builtin::ReactiveWriteField ||
              builtin == Builtin::ReactiveInitializeField || builtin == Builtin::ReactiveDispose) {
     RecordValueType(instruction.dst, {.kind = Kind::Void, .name = frontend::kVoidTypeName});
-  } else if (builtin == Builtin::ArrayIncludes) {
+  } else if (builtin == Builtin::ArrayIncludes || builtin == Builtin::ArrayIntegerDifferencesFit ||
+             builtin == Builtin::ArrayPredicateCanInline) {
     RecordValueType(instruction.dst, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
   } else if (builtin == Builtin::CollectionKeys || builtin == Builtin::CollectionValues) {
     // 投影填充调用窗口中的目标数组，并返回同一个数组。
@@ -175,6 +179,8 @@ void Lowerer::RecordInstructionValueType(const Instruction& instruction) {
     }
     case Opcode::NewArray:
     case Opcode::NewDynamicArray:
+    case Opcode::NewReservedArray:
+    case Opcode::NewMapResultArray:
       RecordValueType(instruction.dst, program_.array_types.at(instruction.index));
       break;
     case Opcode::NewCollection:
