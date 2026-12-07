@@ -1669,17 +1669,35 @@ Module-level `signal` and `computed` sharing, initialization and update rules ar
 [Reactive state](../zh-CN/reactivity.md).
 
 `CompileModules` and `CheckModules` accept named `SourceInput` entries and an
-entry path. Relative imports resolve only among the supplied inputs. They do
-not silently read the disk. `CheckFile` accepts content overlays for unsaved
-editor buffers while retaining the file-backed dependency graph.
+entry path. Imports resolve only among the supplied inputs. `CheckFile` accepts
+content overlays for unsaved editor buffers while retaining the file-backed dependency graph.
 
-Use source files as compiler entry points. Import paths resolve relative to the
-importing file. An extensionless specifier such as `import 'math';` resolves
-directly to `math.vela`; an explicit extension remains valid. Resolution does not
-probe an extensionless file or an `index.vela` directory entry. The loader,
-compilation cache, editor navigation and import links share the same resolution.
-Standard objects such as `Math` and `Error` are available without
-imports; `std:` imports are no longer supported.
+Use source files as compiler entry points. Relative imports use the importing
+file's directory unless a project alias applies. An extensionless specifier
+such as `import 'math';` resolves directly to `math.vela`. An explicit extension
+is also valid. To import an `index.vela` file, include `index` in the specifier.
+The loader, compilation cache, editor navigation and import links share the same resolution.
+Standard objects such as `Math` and `Error` are available without imports.
+The `std:` prefix has been removed.
+
+Declare project-wide aliases in the `imports` object of `vela.json`.
+
+```json
+{
+  "imports": {
+    "ui/": "engine/ui/",
+    "ui/native": "generated/native_ui.vela"
+  }
+}
+```
+
+A key ending in `/` maps a prefix to a directory. `import 'ui/base/button';`
+loads `engine/ui/base/button.vela` relative to `vela.json`. An exact alias names a
+source file and takes precedence over directory prefixes, so `import 'ui/native';`
+loads `generated/native_ui.vela`. When multiple prefixes match, the longest one
+selects the directory. The remaining path must name a file within that directory.
+The compiler resolves imports as it follows the dependency graph. Adding a file
+under a mapped directory requires only an import where the file is used.
 
 `import 'sdk:test';` loads the testing library from immutable source embedded in
 the distribution. SDK modules follow ordinary export, privacy and prefix rules.
@@ -2183,6 +2201,11 @@ values.sort((left, right) => left - right);
 const sum = values.reduce((total, value) => total + value, 0);
 ```
 
+Standard static methods can declare multiple signatures. The compiler selects a
+single target from the explicit type arguments, call arguments, and callback
+signatures. Taking an overloaded method as a function value requires a concrete
+function type when multiple candidates remain. User declarations use unique names.
+
 ## Output
 
 Output uses `print(value)`, which writes to the
@@ -2270,12 +2293,20 @@ Tests verify independent reference vectors, reseeding and extreme bounds.
 
 ## Math
 
-All math inputs and numeric results are `double`; use explicit `toDouble()` or
-`toInt()` where needed. Static members of `Math` are `PI`, `E`, `random`, `sqrt`, `log`, `exp`, `sin`, `cos`,
-`tan`, `atan2`, `cbrt`, `hypot`, `remainder`, `floor`, `ceil`, `round`, `trunc`, `abs`, `pow`, `min`, `max`, `clamp`,
-`isFinite` and `isNaN`. Binary functions take two arguments; clamp takes
-`(value, lower, upper)`. `round` rounds halfway cases away from zero. Basic
-transcendentals use the platform C++ math library and may vary in their last bits.
+`Math.abs`, `Math.min`, `Math.max`, and `Math.clamp` have `int` and `double` signatures.
+All arguments use the same numeric type, which is also the result type.
+`Math.min(1, 2.0)` has no matching overload. Use
+`const min: (int, int) => int = Math.min` to take the integer function value.
+The absolute value of the minimum signed 64-bit integer throws `IntegerOverflow`.
+Integer `clamp` throws `Error` when its lower bound exceeds its upper bound.
+
+Other math functions use `double` for numeric inputs and results. Use
+`toDouble()` or `toInt()` for explicit conversions. Static members of `Math`
+are `PI`, `E`, `random`, `sqrt`, `log`, `exp`, `sin`, `cos`, `tan`, `atan2`,
+`cbrt`, `hypot`, `remainder`, `floor`, `ceil`, `round`, `trunc`, `abs`, `pow`,
+`min`, `max`, `clamp`, `isFinite`, and `isNaN`. `round` rounds halfway cases away
+from zero. Basic transcendentals use the platform C++ math library and may vary
+in their last bits.
 
 `atan2(y, x)` returns a quadrant-aware angle in radians and preserves signed zero.
 `cbrt(value)` computes a real cube root, including negative values.
@@ -5476,7 +5507,7 @@ T0–T5 包括本机原生执行中的单元测试与集成测试、配置、发
 
 ### 2.1 文件定位与共享读取
 
-`vela.json` 是项目通用配置，不创建 `vela_test.json`、独立测试配置或 YAML 兼容入口。当前设计只定义其中的 `test` 节，不借此增加包管理、构建配置或任意自定义顶层字段。
+`vela.json` 是项目通用配置，测试设置放在 `test` 节。源码导入使用 [`imports` 节](modules.md)。
 
 `vela test` 从当前工作目录向上查找最近的 `vela.json`，命中的配置文件所在目录是项目根目录。找到后不再合并父目录配置。`--config FILE` 直接指定配置文件，路径相对调用时的工作目录解析，不再执行向上查找。
 
@@ -7941,10 +7972,13 @@ compact empty blocks, a space after type/named-argument colons,
 spaces around binary operators and no spaces inside generic delimiters.
 Top-level declarations are separated by a blank line; consecutive imports stay
 together, and existing blank lines inside blocks are capped at one.
-Groups use a 100-column target with continuation lines at comma boundaries.
+Groups use a 100-column target and can break at commas. Long logical expressions
+break after `&&` and `||`. A call can keep a trailing block callback, array or map
+attached when the opening line fits and the preceding arguments stay on one line.
+Calls with multiple callbacks list each argument on its own line. A numeric array
+can stay compact on its own argument line.
 Multiline parameter, argument, array, map, enum and match lists have trailing commas.
-This is deterministic layout, not a maximum-width
-guarantee for indivisible tokens or long expressions.
+Indivisible tokens and expressions without a supported break can exceed the target.
 
 Comments remain in source order, including trailing line comments and comments
 inside interpolations. Formatting uses single quotes for ordinary literals,
@@ -8441,6 +8475,25 @@ Public `Local<Future<T>>` values provide `Read(scope)` and
 and a completion endpoint that can be retained across threads. Ordinary Local and
 Persistent operations remain confined to the Isolate thread. Closed endpoints
 report Closed and no longer retain the Isolate.
+
+To connect Vela to an existing event loop, call
+`isolate.scheduler().SetWakeupCallback(callback)` on the Isolate thread. The scheduler
+signals queued microtasks, cross-thread completions, reactive waves and timer changes.
+Installing the callback also signals any work already queued. The `noexcept` callback
+runs synchronously on the publishing thread and can run concurrently on multiple threads.
+It should post a wakeup to the host loop. During a microtask drain, the Isolate thread
+coalesces its own notifications and signals at the end if queued microtask work remains
+or a timer changed. The host can also coalesce wakeups.
+
+When handling a wakeup, clear the host's coalescing flag before calling
+`PumpOne(FuturePumpMode::ReadyWork)` on the Isolate thread until it returns
+`FuturePumpStep::Idle`. Use `NextTimerDeadline()` to update a
+one-shot host timer and pump again when it fires. The deadline uses
+`std::chrono::steady_clock`. An empty result disarms the host timer.
+`SetWakeupCallback({})` clears the callback. Clearing, replacing or shutting down
+the scheduler waits for all in-flight callbacks to return, so the callback must
+avoid reentering Vela or waiting for the Isolate thread.
+Register the callback on the replacement Isolate after a full Reload.
 
 A script callable retains its native program state. Invocation must use the same
 Isolate and compatible code identity or reloadable dispatch domain. Keeping the

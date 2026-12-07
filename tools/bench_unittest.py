@@ -682,7 +682,7 @@ class BenchmarkReportTest(unittest.TestCase):
                     self.assertIn("--benchmark_repetitions=7", command)
                     self.assertIn("--benchmark_min_time=0.2s", command)
                     self.assertIn("--benchmark_enable_random_interleaving=true", command)
-                    self.assertIn(f"--benchmark_out={report}", command)
+                    self.assertIn(f"--benchmark_out={report.resolve()}", command)
                     self.assertIn("--benchmark_out_format=json", command)
                     report.write_text(json.dumps(samples), encoding="utf-8")
                     return subprocess.CompletedProcess(command, 0)
