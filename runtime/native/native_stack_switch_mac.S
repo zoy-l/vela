@@ -1,7 +1,4 @@
-#include "runtime/native/native_stack_internal.h"
-
 // Darwin arm64：旧帧保持地址不变，x19 保留 SP，标准帧记录连接两段的展开链。
-asm(R"(
 .text
 .p2align 2
 .globl _vela_native_call_on_stack
@@ -27,4 +24,4 @@ ldp x29,x30,[sp],#32
 .cfi_def_cfa wsp,0
 ret
 .cfi_endproc
-)");
+.subsections_via_symbols

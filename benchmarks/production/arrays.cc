@@ -235,15 +235,16 @@ class ArrayReference final {
         values.reserve(count * 2);
         break;
       case ArrayOperation::Splice: {
-        const auto middle = static_cast<std::ptrdiff_t>(count / 2);
-        const Integers removed(values.begin() + middle, values.begin() + middle + 2);
-        if (removed[0] != static_cast<std::int64_t>(middle) ||
-            removed[1] != static_cast<std::int64_t>(middle + 1)) {
+        const auto middle = problem_.size / 2;
+        const auto first = values.begin() + static_cast<std::ptrdiff_t>(middle);
+        const auto last = first + 2;
+        const Integers removed(first, last);
+        if (removed[0] != middle || removed[1] != middle + 1) {
           return Mutation::Mismatched;
         }
-        values.erase(values.begin() + middle, values.begin() + middle + 2);
+        const auto position = values.erase(first, last);
         const std::array<std::int64_t, 3> inserted{-1, -2, -3};
-        values.insert(values.begin() + middle, inserted.begin(), inserted.end());
+        values.insert(position, inserted.begin(), inserted.end());
         benchmark::DoNotOptimize(removed.data());
         break;
       }

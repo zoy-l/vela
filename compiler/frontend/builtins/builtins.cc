@@ -274,8 +274,9 @@ std::span<const std::pair<std::string_view, Builtin>> ReactiveListMethods() noex
 std::optional<CollectionMethod> ResolveReactiveListBuiltin(const TypeDescriptor& receiver,
                                                            std::string_view name,
                                                            const TypeDescriptor& element) {
-  const auto method = std::ranges::find(kSequenceMethods, name, &PairedMethod::name);
-  if (method == kSequenceMethods.end() || method->second == Builtin::Count) {
+  const std::span methods(kSequenceMethods);
+  const auto method = std::ranges::find(methods, name, &PairedMethod::name);
+  if (method == methods.end() || method->second == Builtin::Count) {
     return std::nullopt;
   }
   const auto operation = method->second;

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -52,9 +53,10 @@ std::optional<Read> ResultGetter(std::string_view name, Read node) {
         {"offset", Read::Offset},
         {"message", Read::Message},
     });
+    const std::span error_fields(kErrorFields);
     const auto found = std::ranges::find_if(
-        kErrorFields, [field](const auto& entry) { return entry.first == field; });
-    if (found != kErrorFields.end()) {
+        error_fields, [field](const auto& entry) { return entry.first == field; });
+    if (found != error_fields.end()) {
       return found->second;
     }
   }
@@ -134,16 +136,17 @@ class PrivateJSONResult final {
     if (!operation) {
       return false;
     }
+    const auto read = *operation;
     auto replacement = instruction;
-    if (*operation >= Read::Code) {
+    if (read >= Read::Code) {
       replacement.opcode = Opcode::Move;
     } else {
       replacement.opcode = Opcode::BuiltinCall;
       replacement.index = static_cast<std::uint32_t>(Builtin::JsonPrivateResultRead);
-      replacement.immediate = static_cast<std::int64_t>(*operation);
+      replacement.immediate = static_cast<std::int64_t>(read);
     }
-    if (*operation >= Read::Error) {
-      nodes_[index] = *operation;
+    if (read >= Read::Error) {
+      nodes_[index] = operation;
     }
     replacements_[index] = replacement;
     return true;

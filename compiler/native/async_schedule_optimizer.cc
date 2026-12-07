@@ -515,11 +515,12 @@ class AsyncEvaluator final {
       case Opcode::GetIndex: {
         const auto& array = values[instruction.lhs];
         const auto& index = values[instruction.rhs];
-        if (array.kind != ValueKind::Array || index.kind != ValueKind::Integer ||
-            static_cast<std::uint64_t>(index.scalar) >= array.object->fields.size()) {
+        const auto position = index.scalar;
+        if (array.kind != ValueKind::Array || index.kind != ValueKind::Integer || position < 0 ||
+            std::cmp_greater_equal(position, array.object->fields.size())) {
           return std::nullopt;
         }
-        return array.object->fields[static_cast<std::size_t>(index.scalar)];
+        return array.object->fields[static_cast<std::size_t>(position)];
       }
       case Opcode::GetField: {
         const auto& left = values[instruction.lhs];
@@ -787,9 +788,10 @@ class AsyncEvaluator final {
     const auto& eager = arguments[1];
     const auto& cleanup = arguments[2];
     const auto& layout = arguments[3];
+    const auto layout_value = layout.scalar;
     if (source.kind != ValueKind::Array || eager.kind != ValueKind::Boolean ||
-        layout.kind != ValueKind::Integer ||
-        static_cast<std::uint64_t>(layout.scalar) >= program_->layouts.array_types.size()) {
+        layout.kind != ValueKind::Integer || layout_value < 0 ||
+        std::cmp_greater_equal(layout_value, program_->layouts.array_types.size())) {
       return std::nullopt;
     }
     const bool is_eager = eager.scalar != 0;
@@ -797,7 +799,7 @@ class AsyncEvaluator final {
                : !is_eager || Closure(cleanup) == nullptr) {
       return std::nullopt;
     }
-    const auto layout_index = static_cast<std::uint32_t>(layout.scalar);
+    const auto layout_index = static_cast<std::uint32_t>(layout_value);
     const auto& inputs = source.object->fields;
     if (inputs.empty() || !IsInteger(&ArrayLayout(layout_index).element) ||
         !std::ranges::all_of(inputs, [](const auto& value) {
@@ -938,12 +940,13 @@ class AsyncEvaluator final {
     const auto& array = frame.values[instruction.dst];
     const auto& index = frame.values[instruction.lhs];
     const auto& value = frame.values[instruction.rhs];
-    if (array.kind != ValueKind::Array || index.kind != ValueKind::Integer ||
-        static_cast<std::uint64_t>(index.scalar) >= array.object->fields.size() ||
+    const auto position = index.scalar;
+    if (array.kind != ValueKind::Array || index.kind != ValueKind::Integer || position < 0 ||
+        std::cmp_greater_equal(position, array.object->fields.size()) ||
         !CanStoreArrayElement(*array.object, value)) {
       return EvaluationStep::Unsupported;
     }
-    array.object->fields[static_cast<std::size_t>(index.scalar)] = value;
+    array.object->fields[static_cast<std::size_t>(position)] = value;
     return EvaluationStep::Advanced;
   }
 

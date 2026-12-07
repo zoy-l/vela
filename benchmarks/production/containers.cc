@@ -217,21 +217,21 @@ class ContainerReference final {
       const auto nan = std::numeric_limits<double>::quiet_NaN();
       const std::array keys{nan, 0.0, -0.0, nan, 1.0};
       for (std::size_t index = 0; index < keys.size(); ++index) {
-        map.Set(keys[index], static_cast<std::int64_t>(index + 1));
+        map.Set(keys[index], static_cast<std::int64_t>(index) + 1);
       }
       return MapChecksum(map, [](std::int64_t value) { return value; });
     } else if constexpr (Kernel == Kind::MapNested) {
       OrderedMap<std::string_view, Integers, Counted> map(count_);
       for (std::size_t index = 0; index < count_; ++index) {
-        map.Set(keys_[index], Integers{static_cast<std::int64_t>(index + 1)});
+        map.Set(keys_[index], Integers{static_cast<std::int64_t>(index) + 1});
       }
       return MapChecksum(map, [](const Integers& value) { return value[0]; });
     } else if constexpr (Kernel == Kind::MapDynamic) {
       OrderedMap<Tagged, Tagged, Counted> map(count_);
       for (std::size_t index = 0; index < count_; ++index) {
-        const auto key = (index & 1U) == 0 ? Tagged{static_cast<std::int64_t>(index)}
-                                           : Tagged{static_cast<double>(index)};
-        map.Set(key, Tagged{static_cast<std::int64_t>(index + 1)});
+        const auto integer = static_cast<std::int64_t>(index);
+        const auto key = (index & 1U) == 0 ? Tagged{integer} : Tagged{static_cast<double>(index)};
+        map.Set(key, Tagged{integer + 1});
       }
       return MapChecksum(map, [](const Tagged& value) { return std::get<std::int64_t>(value); });
     } else {
@@ -253,7 +253,7 @@ class ContainerReference final {
     OrderedMap<std::int64_t, std::int64_t, Counted> map(Count);
     for (std::size_t index = 0; index < Count; ++index) {
       const auto key = Kernel == Kind::MapDuplicates ? index % kDuplicateKeys : index;
-      map.Set(static_cast<std::int64_t>(key), static_cast<std::int64_t>(index + 1));
+      map.Set(static_cast<std::int64_t>(key), static_cast<std::int64_t>(index) + 1);
     }
     return MapChecksum(map, [](std::int64_t value) { return value; });
   }

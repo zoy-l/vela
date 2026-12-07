@@ -6,7 +6,7 @@
 #include <utility>
 
 #ifdef __APPLE__
-#include <strings.h>
+#include <cstddef>
 #endif
 
 #include <llvm/ADT/StringRef.h>
@@ -53,7 +53,7 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind("memcpy", &std::memcpy);
   bind("memmove", &std::memmove);
 #ifdef __APPLE__
-  bind("bzero", &::bzero);
+  bind("bzero", +[](void* destination, std::size_t size) { std::memset(destination, 0, size); });
 #endif
   using UnaryMath = double (*)(double);
   using BinaryMath = double (*)(double, double);

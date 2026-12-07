@@ -1,7 +1,4 @@
-#include "runtime/native/native_stack_internal.h"
-
 // System V x86-64：r12 保留旧 SP，rbp 保留跨段的展开链；回调遵守同一 ABI。
-asm(R"(
 .text
 .p2align 4
 .globl vela_native_call_on_stack
@@ -27,4 +24,4 @@ popq %rbp
 retq
 .cfi_endproc
 .size vela_native_call_on_stack,.-vela_native_call_on_stack
-)");
+.section .note.GNU-stack,"",@progbits

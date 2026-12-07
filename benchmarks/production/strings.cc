@@ -96,9 +96,9 @@ class StringReference final {
       points.push_back(point.value);
       remaining.remove_prefix(point.width);
     }
-    auto total = static_cast<std::int64_t>(text.size() + points.size());
+    auto total = static_cast<std::int64_t>(text.size()) + static_cast<std::int64_t>(points.size());
     for (std::size_t index = 0; index < points.size(); ++index) {
-      total += static_cast<std::int64_t>(index + 1) * points[index];
+      total += (static_cast<std::int64_t>(index) + 1) * points[index];
     }
     return total;
   }

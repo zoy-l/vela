@@ -326,14 +326,14 @@ source_set("runtime") {
       "heap/block_page_memory_posix.cc",
       "native/native_stack_mac.cc",
       "native/native_stack_segment_posix.cc",
-      "native/native_stack_switch_mac.cc",
+      "native/native_stack_switch_mac.S",
     ]
   } else {
     sources += [
       "heap/block_page_memory_posix.cc",
       "native/native_stack_linux.cc",
       "native/native_stack_segment_posix.cc",
-      "native/native_stack_switch_linux.cc",
+      "native/native_stack_switch_linux.S",
     ]
   }
 }
