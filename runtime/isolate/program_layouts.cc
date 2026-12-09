@@ -237,7 +237,7 @@ const TypeSignature* LayoutInstantiation::Signature(std::uint32_t index) {
   if (description.false_narrowed_parameter) {
     result.false_narrowed_parameter = Constraint(*description.false_narrowed_parameter);
   }
-  stored = isolate_->CreateTypeSignature(std::move(result));
+  stored = isolate_->CreateTypeSignature(result);
   if (!description.name.empty()) {
     cache_->signatures.emplace(description.name, stored);
   }

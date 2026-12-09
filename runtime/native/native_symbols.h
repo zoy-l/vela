@@ -44,12 +44,17 @@ inline constexpr std::string_view kNativeScalarToStringSymbol = "vela_native_v10
 inline constexpr std::string_view kNativeStoreGlobalSymbol = "vela_native_v10_store_global";
 inline constexpr std::string_view kNativeMapGetSymbol = "vela_native_v11_map_get";
 inline constexpr std::string_view kNativeIntegerMapGetSymbol = "vela_native_v1_integer_map_get";
+inline constexpr std::string_view kNativeDoubleMapGetSymbol = "vela_native_v1_double_map_get";
+inline constexpr std::string_view kNativeDoubleMapSetSymbol = "vela_native_v1_double_map_set";
 inline constexpr std::string_view kNativeStringMapGetSymbol = "vela_native_v1_string_map_get";
 inline constexpr std::string_view kNativeStructMapGetSymbol = "vela_native_v1_struct_map_get";
 inline constexpr std::string_view kNativeMapSetSymbol = "vela_native_v11_map_set";
 inline constexpr std::string_view kNativeSetAddSymbol = "vela_native_v1_set_add";
 inline constexpr std::string_view kNativeIntegerSetAddSymbol = "vela_native_v1_integer_set_add";
 inline constexpr std::string_view kNativeStringSetAddSymbol = "vela_native_v1_string_set_add";
+inline constexpr std::string_view kNativeObjectSetAddSymbol = "vela_native_v1_object_set_add";
+inline constexpr std::string_view kNativeObjectCollectionDeleteSymbol =
+    "vela_native_v1_object_collection_delete";
 inline constexpr std::string_view kNativeCollectionHasSymbol = "vela_native_v1_collection_has";
 inline constexpr std::string_view kNativeCollectionSizeSymbol = "vela_native_v1_collection_size";
 inline constexpr std::string_view kNativeIntegerCollectionHasSymbol =
@@ -58,6 +63,8 @@ inline constexpr std::string_view kNativeStringCollectionHasSymbol =
     "vela_native_v1_string_collection_has";
 inline constexpr std::string_view kNativeObjectCollectionHasSymbol =
     "vela_native_v1_object_collection_has";
+inline constexpr std::string_view kNativeIdentityCollectionHasSymbol =
+    "vela_native_v1_identity_collection_has";
 inline constexpr std::string_view kNativeStructCollectionHasSymbol =
     "vela_native_v1_struct_collection_has";
 inline constexpr std::string_view kNativeIntegerStructHasSymbol =
@@ -131,6 +138,11 @@ inline constexpr std::string_view kNativeSuspendSymbol = "vela_native_v1_suspend
 inline constexpr std::string_view kNativeSuspendSleepSymbol = "vela_native_v1_suspend_sleep";
 inline constexpr std::string_view kNativeSuspendManagedSymbol = "vela_native_v1_suspend_managed";
 inline constexpr std::string_view kNativeNewCompleterSymbol = "vela_native_v1_new_completer";
+inline constexpr std::string_view kNativeNewCancellationTokenSymbol =
+    "vela_native_v1_new_cancellation_token";
+inline constexpr std::string_view kNativeCancelTokenSymbol = "vela_native_v1_cancel_token";
+inline constexpr std::string_view kNativeTokenIsCancelledSymbol =
+    "vela_native_v1_token_is_cancelled";
 inline constexpr std::string_view kNativeCompleterFutureSymbol = "vela_native_v1_completer_future";
 inline constexpr std::string_view kNativeCompleteIntegerSymbol = "vela_native_v1_complete_integer";
 inline constexpr std::string_view kNativeResumeIntegerSymbol = "vela_native_v1_resume_integer";

@@ -688,6 +688,32 @@ void FunctionEmitter::EmitResumeDispatch() {
   }
 }
 
+void FunctionEmitter::EmitTypedCancellationToken(const ir::Instruction& instruction,
+                                                 AsyncOperation operation) {
+  auto* pointer = builder_.getPtrTy();
+  const auto& result_type = source_.value_types[instruction.dst];
+  if (operation == AsyncOperation::NewCancellationToken) {
+    auto create =
+        module_.getOrInsertFunction(runtime::kNativeNewCancellationTokenSymbol, pointer, pointer);
+    MarkHeapAllocation(*llvm::cast<llvm::Function>(create.getCallee()));
+    auto* object = builder_.CreateCall(create, {body_->getArg(0)});
+    Check(builder_.CreateIsNotNull(object), ExecutionStatus::OutOfMemory);
+    Store(instruction.dst, object, result_type);
+    return;
+  }
+  auto* object = CheckedReference(instruction.lhs);
+  if (operation == AsyncOperation::CancellationCancel) {
+    const auto cancel = module_.getOrInsertFunction(runtime::kNativeCancelTokenSymbol,
+                                                    builder_.getVoidTy(), pointer);
+    builder_.CreateCall(cancel, {object});
+    Store(instruction.dst, builder_.getFalse(), result_type);
+    return;
+  }
+  const auto cancelled = module_.getOrInsertFunction(runtime::kNativeTokenIsCancelledSymbol,
+                                                     builder_.getInt8Ty(), pointer);
+  StoreBoolean(instruction.dst, builder_.CreateCall(cancelled, {object}));
+}
+
 void FunctionEmitter::EmitTypedCompleter(const ir::Instruction& instruction,
                                          AsyncOperation operation) {
   auto* context = body_->getArg(0);
@@ -746,6 +772,13 @@ void FunctionEmitter::EmitAsyncInstruction(const ir::Instruction& instruction) {
     }
     case Opcode::AsyncCall: {
       const auto operation = static_cast<AsyncOperation>(instruction.index);
+      if (operation == AsyncOperation::NewCancellationToken ||
+          ((operation == AsyncOperation::CancellationCancel ||
+            operation == AsyncOperation::CancellationIsCancelled) &&
+           source_.value_types[instruction.lhs].kind == Kind::CancellationToken)) {
+        EmitTypedCancellationToken(instruction, operation);
+        return;
+      }
       if (operation == AsyncOperation::NewCompleter ||
           operation == AsyncOperation::CompleterFuture ||
           (operation == AsyncOperation::CompleterComplete &&

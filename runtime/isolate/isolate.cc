@@ -15,18 +15,28 @@
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/hash/hash.h>
 #include "runtime/exceptions/error.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/external_resources.h"
+#include "runtime/isolate/layout_buffer_pool.h"
 #include "runtime/library/date.h"
 #include "runtime/library/standard_library.h"
 #include "runtime/native/native_class.h"
 #include "runtime/native/native_function.h"
+#include "runtime/native/native_metadata_marks.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
 namespace {
+
+template <class T>
+void MarkCreatedMetadata(std::optional<NativeMetadataTracer>& tracer, const T* value) {
+  if (tracer) {
+    tracer->Mark(value);
+  }
+}
 
 template <class T>
 const T* InternLayout(T layout,
@@ -43,6 +53,14 @@ const T* InternLayout(T layout,
 
 }  // namespace
 
+template <class T>
+void Isolate::TrackCreatedFixedMetadata(const T* value, NativeMetadataMarks& entries) {
+  if (native_layout_transactions_ == 0) {
+    entries.Erase(value);
+    MarkCreatedMetadata(metadata_tracer_, value);
+  }
+}
+
 NativeBindings Isolate::FreezeBindings() {
   NativeBindings result;
   result.functions_ = natives_;
@@ -58,14 +76,14 @@ std::shared_ptr<const NativeFunction> Isolate::FindNative(std::string_view name)
   return found == natives_.end() ? FindStandardNative(name) : found->second;
 }
 
-Isolate::Isolate(std::size_t gc_threshold, GcScheduling scheduling) noexcept
+Isolate::Isolate(std::size_t gc_threshold, GcScheduling scheduling, GcStrategy strategy) noexcept
     : dynamic_array_layout_(
           CreateArrayLayout({.element = {.category = TypeConstraint::Category::Dynamic}})),
       dynamic_map_layout_(CreateCollectionLayout({
           .keys = {.element = {.kind = ValueKind::String}},
           .values = *dynamic_array_layout_,
       })),
-      heap_(*this, gc_threshold, scheduling),
+      heap_(*this, gc_threshold, scheduling, strategy),
       native_dispatch_(*this) {
   scheduler_.reactivity_ = &reactivity_;
   scheduler_.heap_ = &heap_;
@@ -76,8 +94,9 @@ Isolate::Isolate(std::size_t gc_threshold, GcScheduling scheduling) noexcept
 
 Isolate::Isolate(NativeBindings bindings,
                  std::size_t gc_threshold,
-                 GcScheduling scheduling) noexcept
-    : Isolate(gc_threshold, scheduling) {
+                 GcScheduling scheduling,
+                 GcStrategy strategy) noexcept
+    : Isolate(gc_threshold, scheduling, strategy) {
   natives_ = std::move(bindings.functions_);
   for (auto& [key, description] : bindings.classes_) {
     native_classes_.emplace(key, NativeClassBinding{
@@ -127,13 +146,12 @@ ClassLayout* Isolate::CreateClassLayout(std::uint32_t field_count,
                                         std::span<const std::uint32_t> reference_fields,
                                         ClassLayoutOptions options) {
   const auto* supplied_nominal = options.nominal;
+  auto* fixed_layout = supplied_nominal != nullptr ? supplied_nominal->fixed_layout_ : nullptr;
   if (supplied_nominal != nullptr &&
       (supplied_nominal->IsEnum() || supplied_nominal->IsStruct() || options.is_metadata) &&
-      supplied_nominal->fixed_layout_ != nullptr) {
-    if (native_layout_transactions_ == 0) {
-      native_metadata_.classes.erase(options.nominal->fixed_layout_);
-    }
-    return options.nominal->fixed_layout_;
+      fixed_layout != nullptr) {
+    TrackCreatedFixedMetadata(fixed_layout, native_metadata_.classes);
+    return fixed_layout;
   }
   std::vector<std::uint32_t> references(reference_fields.begin(), reference_fields.end());
   std::ranges::sort(references);
@@ -141,7 +159,7 @@ ClassLayout* Isolate::CreateClassLayout(std::uint32_t field_count,
   references.erase(duplicates.begin(), duplicates.end());
   assert(references.empty() || references.back() < field_count);
 
-  std::unique_ptr<ClassLayout> layout(new ClassLayout(field_count, std::move(references)));
+  auto layout = class_layout_pool_.Create(field_count, std::move(references));
   ClassLayout* result = layout.get();
   // 布局地址可被 GC 或回滚后的新分配复用；编号在本 Isolate 内单调递增。
   result->id_ = ++next_class_layout_id_;
@@ -172,37 +190,52 @@ ClassLayout* Isolate::CreateClassLayout(std::uint32_t field_count,
     nominal->fixed_layout_ = result;
   }
   class_layouts_.push_back(std::move(layout));
+  MarkCreatedMetadata(metadata_tracer_, result);
   return result;
 }
 
 NominalType* Isolate::CreateNominalType(NominalTypeOptions options) {
-  std::unique_ptr<NominalType> identity(new NominalType(std::move(options)));
+  auto identity = nominal_type_pool_.Create(std::move(options));
   auto* result = identity.get();
   nominal_types_.push_back(std::move(identity));
+  MarkCreatedMetadata(metadata_tracer_, result);
   return result;
 }
 
 const ArrayLayout* Isolate::CreateArrayLayout(ArrayLayout layout) {
   const auto* result = InternLayout(layout, array_layout_index_, array_layouts_);
-  if (native_layout_transactions_ == 0) {
-    native_metadata_.arrays.erase(result);
-  }
+  TrackCreatedFixedMetadata(result, native_metadata_.arrays);
   return result;
 }
 
 const CollectionLayout* Isolate::CreateCollectionLayout(CollectionLayout layout) {
   const auto* result = InternLayout(layout, collection_layout_index_, collection_layouts_);
-  if (native_layout_transactions_ == 0) {
-    native_metadata_.collections.erase(result);
-  }
+  TrackCreatedFixedMetadata(result, native_metadata_.collections);
   return result;
 }
 
-const TypeSignature* Isolate::CreateTypeSignature(TypeSignature signature) {
-  const auto* result = InternLayout(std::move(signature), type_signature_index_, type_signatures_);
-  if (native_layout_transactions_ == 0) {
-    native_metadata_.signatures.erase(result);
+const TypeSignature* Isolate::CreateTypeSignature(const TypeSignature& signature) {
+  const auto hash = absl::HashOf(signature);
+  const auto existing =
+      type_signature_index_.find(TypeSignatureEntry{.hash = hash, .signature = &signature});
+  const TypeSignature* result = nullptr;
+  if (existing == type_signature_index_.end()) {
+    auto owner = type_signature_pool_.Create(TypeSignature{
+        .parameters = TypeSignature::Parameters(
+            signature.parameters,
+            LayoutBufferAllocator<TypeSignature::Parameter>(layout_buffer_pool_)),
+        .result = signature.result,
+        .narrowed_parameter = signature.narrowed_parameter,
+        .false_narrowed_parameter = signature.false_narrowed_parameter,
+        .interned_hash = hash,
+    });
+    result = owner.get();
+    type_signature_index_.insert(TypeSignatureEntry{.hash = hash, .signature = result});
+    type_signatures_.push_back(std::move(owner));
+  } else {
+    result = existing->signature;
   }
+  TrackCreatedFixedMetadata(result, native_metadata_.signatures);
   return result;
 }
 
@@ -210,6 +243,7 @@ const InterfaceType* Isolate::CreateInterfaceType(DeclarationId declaration) {
   auto type = std::make_unique<InterfaceType>(declaration);
   const auto* result = type.get();
   interface_types_.push_back(std::move(type));
+  MarkCreatedMetadata(metadata_tracer_, result);
   return result;
 }
 
@@ -217,6 +251,7 @@ const CodeIdentity* Isolate::CreateCodeIdentity() {
   auto identity = std::make_unique<CodeIdentity>();
   const auto* result = identity.get();
   code_identities_.push_back(std::move(identity));
+  MarkCreatedMetadata(metadata_tracer_, result);
   return result;
 }
 

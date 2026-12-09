@@ -121,9 +121,9 @@ InputBody NormalizeBody(std::string_view source, const frontend::LexResult& lexe
       .declaration = frontend::IsDeclarationStart(declaration.front().kind),
       .terminated = last_kind == Token::Semicolon,
   };
-  const bool block_statement = first_kind == Token::LeftBrace || first_kind == Token::If ||
-                               first_kind == Token::While || first_kind == Token::For ||
-                               first_kind == Token::Switch || first_kind == Token::Try;
+  const bool block_statement = first_kind == Token::If || first_kind == Token::While ||
+                               first_kind == Token::For || first_kind == Token::Switch ||
+                               first_kind == Token::Try;
   const bool needs_semicolon = !body.terminated && !IsBlockDeclaration(declaration) &&
                                (last_kind != Token::RightBrace || !block_statement);
   if (needs_semicolon && lexed.tokens.size() > 1) {

@@ -1,3 +1,4 @@
+#include "base/type_kind.h"
 #include "compiler/frontend/typing/type_checker.h"
 
 #include <cstddef>
@@ -157,9 +158,7 @@ std::optional<TypeChecker::Type> TypeChecker::PredicateUpperBound(const Type& fi
     }
   }
   const auto is_upper_bound = [&](const Type& candidate) {
-    if (nominal &&
-        (candidate.kind == Type::Kind::Class || candidate.kind == Type::Kind::Interface ||
-         candidate.kind == Type::Kind::Parameter)) {
+    if (nominal && (IsNominalType(candidate.kind) || candidate.kind == Type::Kind::Parameter)) {
       const auto parent = ancestors.find(NonNullableTypeName(candidate));
       return (has_null && candidate.nullable) ||
              (parent != ancestors.end() && (candidate.nullable || parent->second));

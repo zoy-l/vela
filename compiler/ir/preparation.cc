@@ -221,9 +221,9 @@ void BindGlobalIdentities(Program& program,
 
 }  // namespace
 
-LoweringResult PrepareProgram(const frontend::Program& source,
-                              const frontend::SemanticModel& model,
-                              const PreparationOptions& options) {
+static LoweringResult LowerProgram(const frontend::Program& source,
+                                   const frontend::SemanticModel& model,
+                                   const PreparationOptions& options) {
   frontend::DeclarationIds local_identities;
   auto& identities = options.declarations == nullptr ? local_identities : *options.declarations;
   const auto declarations = BindDeclarations(source, model, identities, options.revision);
@@ -251,6 +251,17 @@ LoweringResult PrepareProgram(const frontend::Program& source,
   if (options.native_mode == NativeProgramMode::Reloadable) {
     BindTypeDependencies(program, model, declarations);
   }
+  return lowered;
+}
+
+LoweringResult PrepareProgram(const frontend::Program& source,
+                              const frontend::SemanticModel& model,
+                              const PreparationOptions& options) {
+  auto lowered = LowerProgram(source, model, options);
+  if (!lowered.Succeeded() || options.optimization == PreparationOptimization::Disabled) {
+    return lowered;
+  }
+  auto& program = lowered.program;
   for (auto& function : program.functions) {
     if (function.native_symbol.empty()) {
       Optimize(function, program.functions);

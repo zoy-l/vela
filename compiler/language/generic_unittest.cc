@@ -1,7 +1,6 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
-#include <tuple>
 
 #include "gtest/gtest.h"
 
@@ -191,23 +190,7 @@ func main(): int {
 )";
   const auto explicit_result = ir::test::Prepare(kExplicit);
   const auto inferred_result = ir::test::Prepare(kInferred);
-  ASSERT_TRUE(explicit_result.Succeeded());
-  ASSERT_TRUE(inferred_result.Succeeded());
-  const auto& expected = explicit_result.program.functions;
-  const auto& actual = inferred_result.program.functions;
-  ASSERT_EQ(actual.size(), expected.size());
-  for (std::size_t index = 0; index < expected.size(); ++index) {
-    const auto& left = expected.at(index);
-    const auto& right = actual.at(index);
-    EXPECT_EQ(left.name, right.name);
-    EXPECT_EQ(std::tie(left.register_count, left.parameter_count),
-              std::tie(right.register_count, right.parameter_count));
-    ASSERT_EQ(left.instructions.size(), right.instructions.size());
-    for (std::size_t position = 0; position < left.instructions.size(); ++position) {
-      EXPECT_EQ(ir::test::InstructionOperands(left.instructions.at(position)),
-                ir::test::InstructionOperands(right.instructions.at(position)));
-    }
-  }
+  ir::test::ExpectEquivalentFunctions(explicit_result, inferred_result);
 }
 
 TEST(GenericTest, PreservesNestedTypeStructureAndInfersGenericCallbackValues) {

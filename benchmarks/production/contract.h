@@ -136,9 +136,11 @@ struct JsonContract final {
 
 enum class Measurement : std::uint8_t { Throughput, Latency, Allocations, Soak };
 enum class Completion : std::uint8_t { Immediate, Future };
+enum class Collector : std::uint8_t { Incremental, Generational };
 
 struct Options final {
   Measurement measurement = Measurement::Throughput;
+  Collector collector = Collector::Incremental;
   std::uint64_t samples = kDefaultProfileSamples;
   std::uint64_t soak_seconds = kDefaultSoakSeconds;
   std::string timeline_directory;

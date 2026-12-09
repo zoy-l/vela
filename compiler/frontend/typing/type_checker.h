@@ -18,6 +18,7 @@
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/container/node_hash_map.h>
+#include <absl/functional/function_ref.h>
 
 #include "base/array_algorithm.h"
 #include "base/builtin.h"
@@ -410,6 +411,25 @@ class TypeChecker final : private InferenceTypeRelations {
   std::optional<TypeInference> CreateFutureInference(const Expression& expression,
                                                      const Type* expected);
   Type ResolveInferenceContext(const TypeName& pattern, const TypeInference& inference);
+  enum class OmittedLambdaContext : std::uint8_t { Absent, Present, Inferred };
+  OmittedLambdaContext VisitOmittedLambdaContexts(const Expression& expression,
+                                                  const TypeName& pattern,
+                                                  TypeInference* inference);
+  OmittedLambdaContext VisitOmittedLambdaBranches(const Expression& expression,
+                                                  const TypeName& pattern,
+                                                  TypeInference* inference);
+  void ConstrainOmittedLambdaReturn(const Expression& expression,
+                                    const TypeName& returned,
+                                    TypeInference& inference);
+  struct DeferredInferenceArgument final {
+    Refinements snapshot;
+    OmittedLambdaContext omitted = OmittedLambdaContext::Absent;
+  };
+  std::optional<Type> CheckDeferredInferenceArgument(const Expression& expression,
+                                                     const TypeName& pattern,
+                                                     TypeInference& inference,
+                                                     InferenceCallbacks callbacks,
+                                                     DeferredInferenceArgument& deferred);
   std::vector<std::optional<Type>> CheckInferenceArguments(
       std::span<const Expression* const> expressions,
       std::span<const TypeName> patterns,
@@ -438,7 +458,9 @@ class TypeChecker final : private InferenceTypeRelations {
   [[nodiscard]] Type InferenceReceiver(const Expression& expression);
   void PrepareInferenceReceiver(const Expression& expression);
   void PrepareInferenceMemberReceiver(const Expression& expression);
-  Type PrepareInferenceExpression(const Expression& expression);
+  enum class InferenceInput : std::uint8_t { Value, Reader };
+  Type PrepareInferenceExpression(const Expression& expression,
+                                  InferenceInput input = InferenceInput::Value);
   [[nodiscard]] std::optional<std::size_t> CallbackParameterCount(const Expression& expression);
   Type CheckCallback(const Expression& expression,
                      FunctionInfo context,
@@ -541,7 +563,13 @@ class TypeChecker final : private InferenceTypeRelations {
   void CheckAccess(Visibility visibility, std::string_view owner, SourceLocation location);
   [[nodiscard]] const ClassInfo* StaticOwner(const Expression& member) const;
   StatementFlow CheckStatement(const Statement& statement, const Type& return_type);
-  [[nodiscard]] ConditionTruth EvaluateCondition(const Expression& expression) const;
+  enum class ConditionEvaluation : std::uint8_t { Source, Specialized };
+  [[nodiscard]] ConditionTruth EvaluateCondition(
+      const Expression& expression,
+      ConditionEvaluation evaluation = ConditionEvaluation::Source) const;
+  [[nodiscard]] ConditionTruth EvaluateTypeTest(const Type& source, const Type& target) const;
+  [[nodiscard]] ConditionTruth EvaluateNonNullTypeTest(const Type& source,
+                                                       const Type& target) const;
   [[nodiscard]] bool ExpressionCanComplete(const Expression& expression) const;
   [[nodiscard]] bool BinaryExpressionCanComplete(const Expression& expression) const;
   void RecordExpressionType(const Expression& expression, const Type& type);
@@ -599,7 +627,10 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckExpressionType(const Expression& expression,
                            const Type* expected,
                            ReactiveReadExpectation read);
+  Type CompleteExpressionCheck(const Expression& expression, Type type);
   Type CheckLambda(const Expression& expression, const Type* expected);
+  Type CheckLambdaWithSignature(const Expression& expression, const FunctionInfo* context);
+  ClosureDescriptor& CheckLambdaBody(const Expression& expression, const FunctionInfo* context);
   void InferLambdaReturn(const Statement& statement);
   struct PredicateScope final {
     std::uint32_t binding;
@@ -625,7 +656,11 @@ class TypeChecker final : private InferenceTypeRelations {
   absl::flat_hash_map<const Statement*, const Function*> predicate_declarations_;
   absl::flat_hash_map<const Statement*, PredicateResult> function_predicates_;
   Type CheckTypeOperation(const Expression& expression);
+  std::optional<Type> CheckGenericTypeTest(const Expression& expression,
+                                           Type& source,
+                                           Type& target);
   enum class MatchPhase : std::uint8_t { Prepare, Complete };
+  void EnsurePreparedMatch(const Expression& expression);
   Type CheckMatch(const Expression& expression,
                   const Type* expected,
                   MatchPhase phase = MatchPhase::Complete,
@@ -654,11 +689,13 @@ class TypeChecker final : private InferenceTypeRelations {
                         Type& result);
   Type CompleteMatchResults(MatchResults& results);
   struct PreparedMatchArm;
+  Type EnterPreparedMatchArm(const Expression& selector, PreparedMatchArm prepared);
   Type EnterMatchArm(const Expression& selector_expression,
                      const MatchArm& arm,
                      const Type& selector,
                      MatchCoverage& coverage,
                      PreparedMatchArm* prepared);
+  void RefineMatchOperand(const Expression& selector, const Type& narrowed);
   Type CheckCollectionConstruction(const Expression& expression, const Type* expected);
   Type CheckCollectionMethod(const Expression& expression, const Type& receiver);
   std::optional<BuiltinMethod> ResolveCollectionMethod(const Type& receiver, std::string_view name);

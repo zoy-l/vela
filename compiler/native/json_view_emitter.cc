@@ -1,14 +1,21 @@
 #include "compiler/native/function_emitter.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Casting.h>
 #include <yyjson.h>
 
 #include "base/builtin.h"
@@ -20,6 +27,7 @@
 #include "compiler/ir/ir.h"
 #include "compiler/native/native_values.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_image.h"
 #include "runtime/native/native_json_result.h"
 #include "runtime/native/native_json_view.h"
 
@@ -39,6 +47,67 @@ llvm::Value* HasTag(Builder& builder,
 constexpr std::uint8_t kNumericMask = YYJSON_TYPE_MASK | YYJSON_SUBTYPE_REAL;
 
 }  // namespace
+
+std::vector<llvm::Constant*> EmitJSONConstructorTable(llvm::Module& module,
+                                                      const ir::Program& program,
+                                                      const runtime::NativeImage& image,
+                                                      std::span<const GeneratedFunction> generated) {
+  const auto& plans = program.json_decode_plans;
+  if (plans.empty()) {
+    return {};
+  }
+  std::vector<std::uint32_t> roots;
+  for (std::size_t index = 0; index < program.functions.size(); ++index) {
+    if (generated[index].body == nullptr) {
+      continue;
+    }
+    for (const auto& instruction : program.functions[index].instructions) {
+      if (ir::IsBuiltinCall(instruction, Builtin::JsonPrivateSafeParse)) {
+        roots.push_back(static_cast<std::uint32_t>(instruction.immediate));
+      }
+    }
+  }
+  std::ranges::sort(roots);
+  const auto repeated = std::ranges::unique(roots);
+  roots.erase(repeated.begin(), repeated.end());
+  auto* pointer = llvm::PointerType::getUnqual(module.getContext());
+  auto* absent = llvm::ConstantPointerNull::get(pointer);
+  std::vector<llvm::Constant*> by_root(plans.size(), absent);
+  std::vector<llvm::Constant*> constructors(plans.size(), absent);
+  llvm::GlobalVariable* table = nullptr;
+  const auto descriptions = image.json_decode_plans.values();
+  for (const auto root : roots) {
+    bool needs_table = false;
+    for (const auto index : ir::JSONDecodeClosure(program, root)) {
+      if (descriptions[index].scalar_parameters == 0) {
+        continue;
+      }
+      if (constructors[index] == absent) {
+        const auto& plan = plans[index];
+        constructors[index] =
+            EmitValidatedJSONConstructor(module, program, plan, generated[plan.constructor]);
+      }
+      if (table == nullptr) {
+        auto* type = llvm::ArrayType::get(pointer, plans.size());
+        table =
+            std::make_unique<llvm::GlobalVariable>(
+                module, type, true, llvm::GlobalValue::PrivateLinkage, nullptr, "json.constructors")
+                .release();
+        table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      }
+      needs_table = true;
+    }
+    if (needs_table) {
+      by_root[root] = table;
+    }
+  }
+  if (table != nullptr) {
+    // 根仍按自身的计划闭包决定是否传表，避免给无标量构造器的解析分配参数暂存区。
+    auto* type = llvm::cast<llvm::ArrayType>(table->getValueType());
+    table->setInitializer(llvm::ConstantArray::get(type, constructors));
+  }
+  return by_root;
+}
 
 std::size_t FunctionEmitter::PlanJsonViewStorage() {
   constexpr auto alignment = runtime::kNativeFrameAlignment;
@@ -85,44 +154,21 @@ void FunctionEmitter::EmitPrivateJSONResult(const ir::Instruction& instruction) 
   auto* pointer = builder_.getPtrTy();
   if (builtin == Builtin::JsonPrivateSafeParse) {
     CheckInlinedCallDepth();
-    const auto& plans = program_.json_decode_plans;
-    auto plan = static_cast<std::uint32_t>(instruction.immediate);
-    while (plans[plan].kind == JSONDecodeKind::Nullable) {
-      plan = plans[plan].element;
-    }
-    llvm::Value* constructor = llvm::ConstantPointerNull::get(pointer);
-    if (plans[plan].kind == JSONDecodeKind::Array) {
-      plan = plans[plan].element;
-      while (plans[plan].kind == JSONDecodeKind::Nullable) {
-        plan = plans[plan].element;
-      }
-      const auto scalar = plans[plan].kind == JSONDecodeKind::Class &&
-                          std::ranges::all_of(plans[plan].parameters, [&](const auto& parameter) {
-                            auto node = parameter.node;
-                            while (plans[node].kind == JSONDecodeKind::Nullable) {
-                              node = plans[node].element;
-                            }
-                            const auto kind = plans[node].kind;
-                            return kind >= JSONDecodeKind::Bool && kind <= JSONDecodeKind::String;
-                          });
-      if (scalar) {
-        const auto& description = plans[plan];
-        constructor = EmitValidatedJSONConstructor(module_, program_, description,
-                                                   generated_[description.constructor]);
-      }
-    }
+    const auto plan = static_cast<std::uint32_t>(instruction.immediate);
+    // 私有解析只属于建表后的 Closed 发射路径；按函数 baseline 编译不接收此指令。
+    assert(plan < json_constructors_.size());
+    auto* constructors = json_constructors_[plan];
     const auto parse = module_.getOrInsertFunction(runtime::kNativeJSONResultParseSymbol,
                                                    builder_.getInt8Ty(), pointer, pointer, pointer,
                                                    builder_.getInt32Ty(), pointer, pointer);
-    CheckStatus(builder_.CreateCall(
-        parse, {
-                   body_->getArg(0),
-                   image_,
-                   Reference(instruction.lhs),
-                   builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate)),
-                   constructor,
-                   json_result_,
-               }));
+    CheckStatus(builder_.CreateCall(parse, {
+                                               body_->getArg(0),
+                                               image_,
+                                               Reference(instruction.lhs),
+                                               builder_.getInt32(plan),
+                                               constructors,
+                                               json_result_,
+                                           }));
     Store(instruction.dst, builder_.CreatePtrToInt(json_result_, builder_.getInt64Ty()),
           {.kind = Kind::Int, .name = frontend::kIntTypeName});
     return;

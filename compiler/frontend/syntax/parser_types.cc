@@ -305,6 +305,10 @@ void Parser::IndexTypeApplications() {
   }
 }
 
+bool Parser::IsTrailingClosure(const Token& opening, const Token& previous) {
+  return opening.kind == TokenKind::LeftBrace && opening.location.line == previous.location.line;
+}
+
 bool Parser::IsTypeApplication() {
   if (!Check(TokenKind::Less)) {
     return false;
@@ -317,9 +321,11 @@ bool Parser::IsTypeApplication() {
   if (end == tokens_.size()) {
     return false;
   }
-  const auto next = tokens_[end + 1].kind;
-  return next == TokenKind::LeftParen || next == TokenKind::Dot || next == TokenKind::Is ||
-         next == TokenKind::As || next == TokenKind::Semicolon || next == TokenKind::Comma ||
+  const auto& after = tokens_[end + 1];
+  const auto next = after.kind;
+  return IsTrailingClosure(after, tokens_[end]) || next == TokenKind::LeftParen ||
+         next == TokenKind::Dot || next == TokenKind::Is || next == TokenKind::As ||
+         next == TokenKind::Semicolon || next == TokenKind::Comma ||
          next == TokenKind::RightParen || next == TokenKind::RightBracket;
 }
 

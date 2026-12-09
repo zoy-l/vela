@@ -98,7 +98,7 @@ TEST_F(NativeSourceCacheTest, HitsInFreshIsolateWithoutPersistingRuntimeState) {
 TEST_F(NativeSourceCacheTest, MapLiteralDependenciesInvalidateAndRestoreConcreteMetadata) {
   Write("main.vela",
         "import 'library.vela'; func main(): int { return values().get('answer') ?? 0; }");
-  Write("library.vela", "export func values(): Map<string,int> { return {'answer':42}; }");
+  Write("library.vela", "export func values(): Map<string,int> { return ['answer':42]; }");
   const auto first = Compile();
   ASSERT_TRUE(first.Succeeded()) << frontend::DiagnosticsText(first.diagnostics);
   ExpectRun(first, kAnswer);
@@ -106,7 +106,7 @@ TEST_F(NativeSourceCacheTest, MapLiteralDependenciesInvalidateAndRestoreConcrete
   ASSERT_TRUE(cached.Succeeded()) << frontend::DiagnosticsText(cached.diagnostics);
   EXPECT_EQ(cached.code.cache, jit::CodeCacheStatus::Hit);
   ExpectRun(cached, kAnswer);
-  Write("library.vela", "export func values(): Map<string,int> { return {'answer':43}; }");
+  Write("library.vela", "export func values(): Map<string,int> { return ['answer':43]; }");
   const auto changed = Compile();
   ASSERT_TRUE(changed.Succeeded()) << frontend::DiagnosticsText(changed.diagnostics);
   EXPECT_EQ(changed.code.cache, jit::CodeCacheStatus::Miss);
@@ -212,6 +212,32 @@ export class Operations {
   ASSERT_TRUE(previous.Succeeded()) << frontend::DiagnosticsText(previous.diagnostics);
   EXPECT_EQ(previous.code.cache, jit::CodeCacheStatus::Hit);
   ExpectRun(previous, kAnswer);
+}
+
+TEST_F(NativeSourceCacheTest, GenericTypeTestsRestoreTheirConcreteBodiesFromCache) {
+  Write("main.vela", R"(
+struct Packet { value: int; }
+class Tester<T> {
+  measure<K>(key: K): int { return key is string ? key.length : 0; }
+}
+func length<K>(key: K): int {
+  const packet = key is Packet;
+  if (packet) { return key.value; }
+  return 0;
+}
+func main(): int {
+  const tester = Tester<int>();
+  return tester.measure('vela') + tester.measure(42) + length(Packet(value: 38)) + length(42);
+}
+)");
+  const auto first = Compile();
+  ASSERT_TRUE(first.Succeeded()) << frontend::DiagnosticsText(first.diagnostics);
+  EXPECT_EQ(first.code.cache, jit::CodeCacheStatus::Miss);
+  ExpectRun(first, kAnswer);
+  const auto restored = Compile();
+  ASSERT_TRUE(restored.Succeeded()) << frontend::DiagnosticsText(restored.diagnostics);
+  EXPECT_EQ(restored.code.cache, jit::CodeCacheStatus::Hit);
+  ExpectRun(restored, kAnswer);
 }
 
 TEST_F(NativeSourceCacheTest, JsonAndDynamicDispatchRetainMetadataInFreshIsolateCacheHit) {

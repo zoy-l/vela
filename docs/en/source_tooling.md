@@ -52,9 +52,12 @@ temporarily inconsistent types can still be formatted because the formatter
 checks syntax only.
 
 Map literals keep short entries on one line and use multiple lines for existing
-line breaks or long entries. Empty maps remain `{}`. Colons
-separate key/value expressions with a following space. Required lambda parentheses,
-as in `value => ({'answer': value})`, remain intact.
+line breaks or long entries. Empty Maps use `[:]`. Colons separate key/value
+expressions with a following space. Lambdas can return Maps directly, as in
+`value => ['answer': value]`.
+Formatting preserves omitted parameter lists and keeps a trailing closure's opening
+`{` on the same line as the call. Ignored inputs introduce no completion, reference,
+or rename symbols and produce no unused-parameter diagnostics.
 
 ## API documentation
 

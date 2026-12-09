@@ -197,14 +197,15 @@ def configure(variant: str, *, cc_wrapper: str = "sccache") -> Path:
     args.update(clang_link_configuration())
     if platform.system() == "Darwin":
         args["vela_sysroot"] = tools["sysroot"].as_posix()
-    encoded_args = " ".join(
-        f"{key}={gn_value(value)}" for key, value in args.items()
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "args.gn").write_text(
+        "".join(f"{key} = {gn_value(value)}\n" for key, value in args.items()),
+        encoding="utf-8", newline="\n",
     )
     command = [
         str(tools["gn"]),
         "gen",
         str(output),
-        f"--args={encoded_args}",
         "--root-target=//:default",
         "--check=system",
         "--export-compile-commands",

@@ -296,9 +296,9 @@ void Documentation::Initializer(const frontend::Expression& expression) {
   auto end = start + 1;
   std::size_t depth = 1;
   while (depth != 0) {
-    if (end->kind == frontend::TokenKind::LeftBrace) {
+    if (end->kind == frontend::TokenKind::LeftBracket) {
       ++depth;
-    } else if (end->kind == frontend::TokenKind::RightBrace) {
+    } else if (end->kind == frontend::TokenKind::RightBracket) {
       --depth;
     }
     ++end;

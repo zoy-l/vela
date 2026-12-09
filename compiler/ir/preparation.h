@@ -12,12 +12,16 @@
 
 namespace vela::ir {
 
+enum class PreparationOptimization : std::uint8_t { Disabled, Enabled };
+
 struct PreparationOptions final {
   frontend::DeclarationIds* declarations = nullptr;
   std::uint64_t revision = 0;
   NativeProgramMode native_mode = NativeProgramMode::Closed;
   // 归约融合会删除回调边界；仅不按源码步进的编译请求可启用，规范 IR 默认关闭。
   ArrayReductionOptimization array_reductions = ArrayReductionOptimization::Disabled;
+  // 测试可检查未优化 IR；生产编译保持启用。
+  PreparationOptimization optimization = PreparationOptimization::Enabled;
 };
 
 // 返回的 IR 拥有全部布局描述和源码路径，不借用 AST、语义模型或运行时状态。

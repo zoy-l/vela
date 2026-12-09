@@ -46,7 +46,7 @@ TEST(CompilerStringGcTest, RootsConstantsDuringCompilationAndBetweenExecutions) 
     const auto values = runtime::test::InstanceConstants(*compiled.instance);
     ASSERT_EQ(constants.size(), kConstants);
     for (std::size_t index = 0; index < constants.size(); ++index) {
-      EXPECT_EQ(values[index].AsString()->value(), constants.subspan(index).front().text());
+      EXPECT_EQ(values[index].AsString()->value(), constants.subspan(index).front().bytes.text());
     }
     const auto result = test::Execute(*compiled.instance);
     ExpectStringResult(result, "literal0literal39");

@@ -353,6 +353,32 @@ void Specializer::TransformApplication(Expression& target, const Expression& sou
   NormalizeExpressionHead(target, *clone_substitutions_, source.object.get());
 }
 
+const Expression& Specializer::OriginalTypeTest(const Expression& expression) const {
+  const auto found = type_test_sources_.find(&expression);
+  return found == type_test_sources_.end() ? expression : *found->second;
+}
+
+bool Specializer::IsSpecializedTypeTest(const Expression& expression) const {
+  return type_tests_classified_ && type_test_sources_.contains(&expression);
+}
+
+void Specializer::MarkGenericTypeTest(const Expression& expression) {
+  generic_type_tests_.insert(&OriginalTypeTest(expression));
+}
+
+void Specializer::FinishTypeTestClassification() {
+  absl::erase_if(type_test_sources_,
+                 [&](const auto& test) { return !generic_type_tests_.contains(test.second); });
+  type_tests_classified_ = true;
+}
+
+void Specializer::RecordTypeTest(Expression& target, const Expression& source) {
+  const auto& origin = OriginalTypeTest(source);
+  if (!type_tests_classified_ || generic_type_tests_.contains(&origin)) {
+    type_test_sources_.emplace(&target, &origin);
+  }
+}
+
 void Specializer::BeginScope() {
   scopes_.emplace_back();
 }

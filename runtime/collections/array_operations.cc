@@ -400,7 +400,7 @@ std::expected<Value, ExecutionStatus> ExecuteArrayBuiltin(Builtin builtin,
       return receiver;
     }
     case Builtin::ArrayReverse: {
-      const auto reversed = Heap::ReverseArray(array);
+      const auto reversed = heap.ReverseArray(array);
       if (!reversed) {
         return std::unexpected(ArrayExecutionStatus(reversed.error()));
       }

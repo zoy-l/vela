@@ -320,7 +320,7 @@ INSTANTIATE_TEST_SUITE_P(
                     "class Box { width = null; }",
                     "class Box { static x = Box.y; static y = Box.x; }",
                     "func f(x = []): void {}",
-                    "func f(x = {}): void {}",
+                    "func f(x = [:]): void {}",
                     "interface Invalid { read<T>(value = null): int; }",
                     "func f(x = y, y = 1): void {}",
                     "func f(x: int?, _set = (x = 1), y = x + 1): int { return y; }",

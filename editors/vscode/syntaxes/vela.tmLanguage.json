@@ -247,8 +247,8 @@
     },
     "generic-application": {
       "name": "meta.generic.application.vela",
-      "comment": "Both branches share the balanced type arguments. An opening parenthesis distinguishes a call from a generic reference.",
-      "begin": "\\b(?:(?<call>[A-Za-z_][A-Za-z_0-9]*)[\\t ]*(?=\\g<arguments>[\\t ]*\\()|(?<reference>[A-Za-z_][A-Za-z_0-9]*)[\\t ]*(?=(?<arguments><(?:[A-Za-z_0-9\\t .,?\\[\\]()]++|=>|\\g<arguments>)+>)[\\t ]*(?:[.;,)\\]]|\\b(?:is|as)\\b)))",
+      "comment": "Both branches share balanced type arguments. Parentheses or a same-line closure distinguish a call from a generic reference.",
+      "begin": "\\b(?:(?<call>[A-Za-z_][A-Za-z_0-9]*)[\\t ]*(?=\\g<arguments>[\\t ]*[({])|(?<reference>[A-Za-z_][A-Za-z_0-9]*)[\\t ]*(?=(?<arguments><(?:[A-Za-z_0-9\\t .,?\\[\\]()]++|=>|\\g<arguments>)+>)[\\t ]*(?:[.;,)\\]]|\\b(?:is|as)\\b)))",
       "beginCaptures": {
         "1": { "patterns": [{ "include": "#callable-name" }] },
         "2": {
@@ -301,6 +301,12 @@
           "patterns": [{ "include": "#expression" }]
         },
         { "include": "#generic-application" },
+        {
+          "name": "meta.call.trailing.vela",
+          "begin": "\\b([A-Za-z_][A-Za-z_0-9]*)[\\t ]*(?=\\{)",
+          "beginCaptures": { "1": { "patterns": [{ "include": "#callable-name" }] } },
+          "end": "(?=\\{)"
+        },
         { "include": "#argument-list" },
         { "include": "#block" },
         {

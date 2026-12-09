@@ -46,16 +46,29 @@ TEST(FormatterTest, PreservesReactiveDeclarationsAndContextualIdentifierNames) {
   ExpectIdempotent(*formatted);
 }
 
-TEST(FormatterTest, FormatsMapEntriesAndPreservesLambdaParenthesesIdempotently) {
+TEST(FormatterTest, FormatsBracketMapsAndExpressionLambdaBodiesIdempotently) {
   const auto formatted = FormatSource(
-      "func main():void{const empty:Map<string,int>={};"
-      "const make:(int)=>Map<string,int>=x=>({'key':x});"
-      "const values={true?'a':'b':{'inner':[1,2]},'last':3,};"
+      "func main():void{const empty:Map<string,int>=[:];"
+      "const make:(int)=>Map<string,int>=x=>['key':x];"
+      "const values=[true?'a':'b':['inner':[1,2]],'last':3,];"
       "print(make(42).get('key'));}");
   ASSERT_TRUE(formatted) << frontend::DiagnosticsText(formatted.error());
-  EXPECT_TRUE(formatted->contains("= {};"));
-  EXPECT_TRUE(formatted->contains("x => ({'key': x})"));
-  EXPECT_TRUE(formatted->contains("true ? 'a' : 'b': {'inner': [1, 2]}"));
+  EXPECT_TRUE(formatted->contains("= [:];"));
+  EXPECT_TRUE(formatted->contains("x => ['key': x]"));
+  EXPECT_TRUE(formatted->contains("true ? 'a' : 'b': ['inner': [1, 2]]"));
+  ExpectIdempotent(*formatted);
+}
+
+TEST(FormatterTest, KeepsTrailingClosuresAttachedAndFormatsNestedCallbackBodies) {
+  const auto formatted = FormatSource(
+      "func main():void{ToolbarButton(menuIcon,{Reactive.update{menuOpen=!menuOpen;};});"
+      "const handler:(int,string)=>int={return 42;};"
+      "make(()=>{return handler;}){print('done');}/* next */{print('again');};}");
+  ASSERT_TRUE(formatted) << frontend::DiagnosticsText(formatted.error());
+  EXPECT_TRUE(formatted->contains("Reactive.update {\n"));
+  EXPECT_TRUE(formatted->contains("menuOpen = !menuOpen;"));
+  EXPECT_TRUE(formatted->contains("}) {\n"));
+  EXPECT_TRUE(formatted->contains("} /* next */ {\n"));
   ExpectIdempotent(*formatted);
 }
 
@@ -383,20 +396,20 @@ TEST(FormatterTest, WrapsMultipleCallbacksAndKeepsASingleEdgeCallbackAttached) {
 
 TEST(FormatterTest, ExpandsTrailingCollectionArgumentsWithinTheCall) {
   const auto result = FormatSource(
-      "func main():void{configure(mode,{selectedForegroundForCurrentTheme:currentColor,"
+      "func main():void{configure(mode,[selectedForegroundForCurrentTheme:currentColor,"
       "selectedBackgroundForCurrentTheme:currentBackground,"
-      "availableWidthForCurrentViewport:width});"
+      "availableWidthForCurrentViewport:width]);"
       "configure(mode,[selectedForegroundForCurrentTheme,selectedBackgroundForCurrentTheme,"
       "availableWidthForCurrentViewport]);"
       "MixExample(first:0xff0000ff,second:0x0000ffff,amount:0.5,"
       "expected:[0.38857290,-0.38857284,0.38857285,1.0]);}");
   ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
   EXPECT_EQ(*result, R"(func main(): void {
-  configure(mode, {
+  configure(mode, [
     selectedForegroundForCurrentTheme: currentColor,
     selectedBackgroundForCurrentTheme: currentBackground,
     availableWidthForCurrentViewport: width,
-  });
+  ]);
   configure(mode, [
     selectedForegroundForCurrentTheme,
     selectedBackgroundForCurrentTheme,

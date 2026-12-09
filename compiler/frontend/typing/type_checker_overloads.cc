@@ -124,9 +124,10 @@ std::optional<std::size_t> TypeChecker::OverloadArity(OverloadSet overloads,
 }
 
 bool TypeChecker::AcceptsLambdaArity(const Function& lambda, std::size_t count) {
-  return AcceptsCallbackArity(std::span(lambda.parameters), count, [](const auto& parameter) {
-    return parameter.initializer != nullptr;
-  });
+  return lambda.omits_parameters ||
+         AcceptsCallbackArity(std::span(lambda.parameters), count, [](const auto& parameter) {
+           return parameter.initializer != nullptr;
+         });
 }
 
 bool TypeChecker::AcceptsDeclaredCallbackArity(const FunctionInfo& declaration, std::size_t count) {
@@ -269,6 +270,9 @@ bool TypeChecker::MatchesOverloadEvidence(const BoundOverload& candidate, const 
         pattern.kind == TypeName::Kind::Function ? DeclaredCallback(expression) : nullptr;
     const auto context = ClassifyOverloadInput(pattern, expression, declared);
     if (context == OverloadContext::Callback) {
+      if (expression.IsOmittedParameterLambda()) {
+        continue;
+      }
       const auto actual = DescribeCallbackInput(expression, declared, pattern.arguments.size() - 1);
       inference.Constrain(pattern, actual, TypeInference::Evidence::Argument);
     } else if (context == OverloadContext::Reader && expression.kind == Expression::Kind::Name) {
@@ -292,31 +296,40 @@ TypeChecker::CheckStatus TypeChecker::FilterOverloadArguments(
     return CheckStatus::Succeeded;
   }
   const auto branch = refinements_.BeginBranch();
+  auto status = CheckStatus::Succeeded;
   for (std::size_t index = 0; index < call.arguments.size() && !candidates.empty(); ++index) {
     const auto& expression = *call.arguments[index].value;
     const auto* declared = DeclaredCallback(expression);
-    const auto needs_context = std::ranges::any_of(candidates, [&](const auto& candidate) {
-      return ClassifyOverloadInput(candidate.InputAt(index), expression, declared) !=
-             OverloadContext::Independent;
+    const bool reader_input = std::ranges::all_of(candidates, [&](const auto& candidate) {
+      return IsReactiveReadPattern(candidate.InputAt(index));
     });
-    // Reader 实参须在共享的 reader 检查中建立捕获。lambda 也保留所选签名的上下文。
-    if (needs_context || expression.kind == Expression::Kind::Lambda ||
-        !CanCheckExpression(expression, nullptr)) {
+    const auto deferred =
+        !reader_input &&
+        (expression.kind == Expression::Kind::Lambda ||
+         std::ranges::any_of(candidates, [&](const auto& candidate) {
+           return ClassifyOverloadInput(candidate.InputAt(index), expression, declared) !=
+                  OverloadContext::Independent;
+         }));
+    // Reader 和 lambda 保留所选签名的上下文，延迟检查仍发布源码中的赋值效果。
+    if (deferred || !CanCheckExpression(expression, nullptr)) {
       InvalidateAssignments(expression);
       continue;
     }
-    const auto actual = PrepareInferenceExpression(expression);
+    // 共同 reader 边界先建立捕获；普通实参用其参数能力参与消歧。
+    const auto actual = PrepareInferenceExpression(
+        expression, reader_input ? InferenceInput::Reader : InferenceInput::Value);
     if (!IsValid(actual)) {
-      refinements_.Discard(branch);
-      return CheckStatus::Failed;
+      status = CheckStatus::Failed;
+      break;
     }
-    const auto described = DescribeType(ParameterCapability(actual, expression.location));
+    const auto described =
+        DescribeType(reader_input ? actual : ParameterCapability(actual, expression.location));
     std::erase_if(candidates, [&](const auto& candidate) {
       return !IsMatchingInput(candidate.InputAt(index), described, InputComparison::Argument);
     });
   }
   refinements_.Discard(branch);
-  return CheckStatus::Succeeded;
+  return status;
 }
 
 TypeChecker::CheckStatus TypeChecker::FilterOverloadCall(std::vector<const Function*>& candidates,

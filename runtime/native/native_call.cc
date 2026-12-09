@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -541,6 +542,10 @@ ExecutionStatus MaterializeHostContext(NativeExecution& execution,
                                        NativeHostContext& context,
                                        std::uint8_t status);
 
+ExecutionStatus HandleSafepointResult(NativeExecution& execution, ExecutionStatus status) {
+  return status == ExecutionStatus::Returned ? status : execution.HandleFailure(status);
+}
+
 void ReportFailedTimer(NativeExecution& execution, ExecutionStatus status) {
   const auto failure = execution.HandleFailure(status);
   static_cast<void>(FailedCallback(execution.isolate(), failure, execution.ExceptionPayload(),
@@ -826,7 +831,15 @@ ExecutionStatus MaterializeHostContext(NativeExecution& execution,
   const auto observe = status == kNativeHostObserve || status == kNativeHostEnter;
   const auto result = observe ? static_cast<ExecutionStatus>(vela_native_v3_safepoint(&execution))
                               : static_cast<ExecutionStatus>(status);
-  return observe && result == ExecutionStatus::Returned ? result : execution.HandleFailure(result);
+  return HandleSafepointResult(execution, result);
+}
+
+ExecutionStatus ProcessEntrySafepoint(NativeExecution& execution, std::uint32_t function) {
+  const TracePosition position{.function = function, .instruction = 0};
+  NativeTraceFrame frame;
+  const NativeTraceScope scope(execution, std::span(&frame, 1), std::span(&position, 1));
+  const auto result = execution.isolate().native_control().ProcessSafepoint(&execution);
+  return HandleSafepointResult(execution, result);
 }
 
 std::expected<Value, ExecutionStatus> CompleteInvocation(
@@ -842,17 +855,20 @@ std::expected<Value, ExecutionStatus> CompleteInvocation(
 }  // namespace
 
 NativeArrayEntry::NativeArrayEntry(NativeInstance& instance,
-                                   const NativeFunctionDescription& function,
+                                   std::uint32_t function,
                                    const ArrayLayout& array,
                                    NativeHostEntry selected_host) noexcept
     : instance_(&instance),
-      function_(&function),
+      function_(function),
       array_(&array),
-      host_(!instance.image().IsReloadable() && (function.flags & kNativeEnumResult) == 0
-                ? selected_host
-                : nullptr),
+      host_(selected_host),
       barrier_(&instance.isolate().heap().barrier_state()),
-      control_(&instance.isolate().native_control().state()) {}
+      control_(&instance.isolate().native_control().state()) {
+  const auto& image = instance.image();
+  if (image.IsReloadable() || (image.function(function).flags & kNativeEnumResult) != 0) {
+    host_ = nullptr;
+  }
+}
 
 [[clang::noinline]] std::expected<Value, ExecutionStatus> NativeArrayEntry::Reject(
     std::span<const Value> input,
@@ -899,9 +915,15 @@ NativeArrayEntry::NativeArrayEntry(NativeInstance& instance,
     if (status != kNativeHostEnter) {
       return DecodeNativeValue(*output);
     }
+  } else if (control_->requests->Load(std::memory_order_relaxed) != 0) {
+    // 活跃 GC 等入口守卫可直接选择普通执行；此时也必须先处理入口请求，禁止先执行首轮写入。
+    const auto completed = ProcessEntrySafepoint(execution, function_);
+    if (completed != ExecutionStatus::Returned) {
+      return CompleteInvocation(execution, std::unexpected(completed), failure);
+    }
   }
   const std::array arguments{EncodeNativeValue(input.front())};
-  return CompleteInvocation(execution, InvokeNativeTarget(execution, *function_, arguments),
+  return CompleteInvocation(execution, InvokeNativeTarget(execution, function_, arguments),
                             failure);
 }
 

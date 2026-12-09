@@ -207,7 +207,7 @@ bool IsClosing(const FormatItem& item) {
 }
 
 bool IsBlock(const FormatItem& item) {
-  return item.kind == TokenKind::LeftBrace && item.role != TokenRole::MapDelimiter;
+  return item.kind == TokenKind::LeftBrace;
 }
 
 bool IsOperator(const FormatItem& item) {
@@ -266,7 +266,6 @@ bool NeedsSpace(const FormatItem& left, const FormatItem& right) {
       current == TokenKind::Comma || current == TokenKind::Semicolon ||
       current == TokenKind::Colon || current == TokenKind::Question ||
       current == TokenKind::RightParen || current == TokenKind::RightBracket ||
-      (current == TokenKind::RightBrace && right.role == TokenRole::MapDelimiter) ||
       right.role == TokenRole::TypeDelimiter) {
     return false;
   }
@@ -275,7 +274,6 @@ bool NeedsSpace(const FormatItem& left, const FormatItem& right) {
   }
   if (previous == TokenKind::Dot || previous == TokenKind::QuestionDot ||
       previous == TokenKind::LeftParen || previous == TokenKind::LeftBracket ||
-      (previous == TokenKind::LeftBrace && left.role == TokenRole::MapDelimiter) ||
       (previous == TokenKind::Less && left.role == TokenRole::TypeDelimiter)) {
     return false;
   }
@@ -364,7 +362,7 @@ class Formatter final {
   [[nodiscard]] bool IsLeadingArgumentComment(std::size_t index) const;
   void TrailingComma(std::size_t index);
   void Open(const FormatItem& item, std::size_t index);
-  void Close(const FormatItem& item, TokenKind next);
+  void Close(const FormatItem& item, std::size_t next_index);
   void Comment(const FormatItem& item, std::size_t index);
   void Separate(std::size_t index);
   void EmitSeparator(const FormatItem& item);
@@ -734,7 +732,7 @@ void Formatter::Open(const FormatItem& item, std::size_t index) {
   }
 }
 
-void Formatter::Close(const FormatItem& item, TokenKind next) {
+void Formatter::Close(const FormatItem& item, std::size_t next_index) {
   const auto scope = scopes_.back();
   scopes_.pop_back();
   if (scope.case_indented) {
@@ -749,10 +747,14 @@ void Formatter::Close(const FormatItem& item, TokenKind next) {
     Newline();
     return;
   }
-  if (item.kind != TokenKind::RightBrace || scope.role == TokenRole::MapDelimiter) {
+  if (item.kind != TokenKind::RightBrace || next_index == items_.size()) {
     return;
   }
-  switch (next) {
+  const auto& next = items_[next_index];
+  if (next.role == TokenRole::TrailingLambdaBodyStart) {
+    return;
+  }
+  switch (next.kind) {
     case TokenKind::Else:
     case TokenKind::Catch:
     case TokenKind::Finally:
@@ -855,7 +857,6 @@ void Formatter::Emit(std::size_t index) {
   Separate(index);
   const auto kind = item.kind;
   const auto next_index = NextSyntax(index + 1);
-  const auto next = next_index < items_.size() ? items_[next_index].kind : TokenKind::EndOfFile;
   if (kind == TokenKind::Comma && !scopes_.empty()) {
     const auto& scope = scopes_.back();
     if (!scope.multiline && IsTrailingCommaPosition(scope, next_index)) {
@@ -872,7 +873,7 @@ void Formatter::Emit(std::size_t index) {
     case_label_ = true;
   }
   if (IsClosing(item)) {
-    Close(item, next);
+    Close(item, next_index);
     return;
   }
   if (index != 0 && NeedsSpace(items_[index - 1], item)) {

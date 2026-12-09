@@ -136,17 +136,18 @@ class NativeHostEntryTest : public ::testing::Test {
     return instance->image().function(instance->FindFunction(name).value());
   }
   struct Kernel final {
-    const NativeFunctionDescription& function;
+    std::uint32_t function;
     NativeHostEntry entry;
     const ArrayLayout* layout;
   };
   std::optional<Kernel> SelectKernel(std::string_view name, NativeHostTarget target) const {
-    const auto& function = Function(name);
+    const auto index = instance->FindFunction(name).value();
+    const auto& function = instance->image().function(index);
     if (function.host_entry_selector == nullptr) { return std::nullopt; }
     const auto entry = function.host_entry_selector(target);
     const auto* layout = instance->layouts().types[function.parameters.values().front().type].array;
     if (entry == nullptr || layout == nullptr) { return std::nullopt; }
-    return Kernel{.function = function, .entry = entry, .layout = layout};
+    return Kernel{.function = index, .entry = entry, .layout = layout};
   }
   vela::Result<IntegerArray> Array(std::span<const std::int64_t> values) {
     auto result = vela::CreateArray<std::int64_t>(scope);
@@ -170,7 +171,17 @@ class NativeHostEntryTest : public ::testing::Test {
                                       arguments).Succeeded());
   }
   std::int64_t Read() {
-    return ExecuteNativeFunction(*instance, instance->FindFunction("read").value()).value.AsInteger();
+    // 停止请求和观察回调期间直接检查唯一对象全局量，读取本身不能再次执行脚本。
+    const auto& state = instance->program();
+    const auto globals = std::span(state.global_values, state.image->global_initializers.size);
+    for (const auto value : globals) {
+      const auto* object = value.AsObjectOrNull();
+      if (object == nullptr) { continue; }
+      const auto field = Heap::GetField(*object, 0);
+      if (field && field->IsInteger()) { return field->AsInteger(); }
+    }
+    ADD_FAILURE() << "Counter global was not initialized";
+    return 0;
   }
   HeapObject* StateForTarget(NativeHostTarget target) {
     const auto& original = instance->program();
@@ -208,10 +219,23 @@ class NativeHostEntryTest : public ::testing::Test {
     const std::array arguments{vela::internal::HandleAccess::Read(*array)};
     const auto bound = NativeVersionEntry::Bind(selected, selected.FindFunction("calculate").value());
     ASSERT_TRUE(bound);
+    isolate.heap().StartCollection();
+    ASSERT_TRUE(isolate.heap().IsCollecting());
     isolate.native_control().RequestStop();
-    const auto result = bound->Invoke(arguments);
+    std::size_t failures = 0;
+    const NativeFailureObserver failure{
+        .context = &failures,
+        .capture = [](void* context, NativeExecution& execution, ExecutionStatus status) {
+          ++*static_cast<std::size_t*>(context);
+          EXPECT_EQ(status, ExecutionStatus::ExecutionStopped);
+          EXPECT_EQ(execution.current_frame(), nullptr);
+          EXPECT_EQ(execution.frame_count(), 0U);
+        },
+    };
+    const auto result = bound->Invoke(arguments, nullptr, &failure);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ExecutionStatus::ExecutionStopped);
+    EXPECT_EQ(failures, 1U);
     EXPECT_EQ(Read(), -1);
     for (std::size_t index = 0; index < terms.size(); ++index) {
       const auto value = isolate.heap().GetElement(*arguments.front().AsObject(), index);
@@ -314,6 +338,8 @@ TEST_F(NativeHostEntryTest, OrdinaryTargetsProcessScheduledObservationsOnce) {
     ASSERT_TRUE(array);
     const auto bound = NativeVersionEntry::Bind(selected, selected.FindFunction("calculate").value());
     ASSERT_TRUE(bound);
+    isolate.heap().StartCollection();
+    ASSERT_TRUE(isolate.heap().IsCollecting());
     std::size_t observed = 0;
     ASSERT_TRUE(isolate.native_control().ScheduleSafepoint([&] {
       ++observed;
@@ -634,7 +660,7 @@ TEST_F(NativeHostEntryTest, CompletedEffectsAreNotReplayedAtReturnObservation) {
   Reset();
   const auto kernel = SelectKernel("calculate", CurrentNativeHostTarget());
   ASSERT_TRUE(kernel);
-  const auto& function = kernel->function;
+  const auto function = kernel->function;
   const auto* layout = kernel->layout;
   isolate.heap().FinishCollection();
   const std::array arguments{input};

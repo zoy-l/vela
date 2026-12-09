@@ -26,11 +26,13 @@ struct AsyncCase final {
 };
 
 void CollectAndExpectNoAsyncState(runtime::Isolate& isolate) {
-  isolate.heap().Collect();
+  auto& heap = isolate.heap();
+  // 执行中的周期可能已经标记了刚释放的程序根；先结束它，再按当前根完成新周期。
+  heap.Collect();
   const auto& scheduler = isolate.scheduler();
   EXPECT_EQ(scheduler.suspended_frame_count(), 0U);
   EXPECT_EQ(scheduler.saved_state_bytes(), 0U);
-  EXPECT_EQ(isolate.heap().object_count(), 0U);
+  EXPECT_EQ(heap.object_count(), 0U);
 }
 
 class AsyncContractTest : public testing::TestWithParam<AsyncCase> {};
@@ -223,7 +225,6 @@ async func main(): Future<string> {
     EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Idle);
   }
   EXPECT_TRUE(isolate.ReloadBlockers().empty());
-  isolate.heap().FinishCollection();
   CollectAndExpectNoAsyncState(isolate);
 }
 

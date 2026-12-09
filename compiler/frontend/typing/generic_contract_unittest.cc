@@ -4,10 +4,31 @@
 #include "gtest/gtest.h"
 
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/frontend/generics/specialization.h"
+#include "compiler/frontend/syntax/ast.h"
 #include "compiler/test_support/checker_test_support.h"
 
 namespace vela::frontend {
 namespace {
+
+TEST(GenericTypeTestClassificationTest, SpecializationsRemainUnclassifiedUntilDefinitionsFinish) {
+  auto parsed = ParseTestSource(R"(
+func matches<T>(value: T): bool { return value is int; }
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty());
+  Specializer specializer(parsed.program);
+  ASSERT_TRUE(specializer.Initialize().empty());
+  const auto name = specializer.Specialize(
+      "matches", {{.name = "int", .location = {}, .arguments = {}, .parameter = {}}}, {},
+      Specializer::ApplicationKind::Concrete);
+  ASSERT_FALSE(name.empty());
+  ASSERT_EQ(specializer.function_count(), 1U);
+  const auto& expression = *specializer.function(0).body->statements.front()->expression;
+  EXPECT_FALSE(specializer.IsSpecializedTypeTest(expression));
+  specializer.MarkGenericTypeTest(expression);
+  specializer.FinishTypeTestClassification();
+  EXPECT_TRUE(specializer.IsSpecializedTypeTest(expression));
+}
 
 class GenericDefinitionTest : public testing::TestWithParam<std::string_view> {};
 
@@ -64,6 +85,17 @@ func futures(values: dynamic[], flag: bool): Future<Base>[] {
         "func joined<T extends string>(values:T[]):string{return values.join(',');}",
         "func sorted<T extends string>(values:T[]):void{values.sort();}",
         "func absent<T>(value:T):bool{return value==null;}",
+        "func length<K>(key:K):int{if(key is string){return key.length;}return 0;}",
+        "func absent<K>(key:K):bool{return key is null;}",
+        "func matches<K>(value:int):bool{return value is K;}",
+        "func matches<K,U>(value:K):bool{return value is U;}",
+        "func matches<U extends K,K>(value:U):bool{return value is string;}",
+        "class Base{} class Derived extends Base{} "
+        "func matches<K extends Base>(value:K):bool{return value is Derived;}",
+        "class Base{} class Derived extends Base{} "
+        "func matches<U extends K,K extends Base>(value:U):bool{return value is Derived;}",
+        "func matches<K extends string?>(value:K):bool{return value is string;}",
+        "func text<K extends string>(value:K):string{return value as string;}",
         "class Base{} func narrow<T extends Base>(value:T):T{"
         "if(value is Base){return value;} return value;}",
         "interface Comparable<T>{compareTo(other:T):int;} "
@@ -107,6 +139,30 @@ INSTANTIATE_TEST_SUITE_P(
     GenericContractErrorTest,
     testing::Values(
         InvalidContract{"func bad<T>(value:T):int{return value.length;}", "needs an 'extends'"},
+        InvalidContract{"func bad<K extends int>(value:K):bool{return value is string;}",
+                        "require related types"},
+        InvalidContract{"func bad<U extends K,K extends int>(value:U):bool{"
+                        "return value is string;}",
+                        "require related types"},
+        InvalidContract{"func bad<K extends int>():bool{return 'text' is K;}",
+                        "require related types"},
+        InvalidContract{"func bad<K>(value:K):string{return value as string;}",
+                        "require related types"},
+        InvalidContract{"func bad<K>(value:K):string{return value as string;} "
+                        "func main():string{return bad('vela');}",
+                        "require related types"},
+        InvalidContract{"func bad<K>(value:int):K{return value as K;}", "require related types"},
+        InvalidContract{"func bad<K>(_value:K):bool{return 123 is string;}",
+                        "require related types"},
+        InvalidContract{"func bad():bool{return 123 is string;}", "require related types"},
+        InvalidContract{"func bad<K>(value:K[]):bool{return value is string[];}",
+                        "require related types"},
+        InvalidContract{"func side():void{} func bad<K>():bool{return side() is K;}",
+                        "void is not a value type"},
+        InvalidContract{"func bad<K>(value:K):bool{return value is void;}",
+                        "void is not a value type"},
+        InvalidContract{"func bad<K>(value:K):K{if(false){return value;}return value;}",
+                        "unreachable statement"},
         InvalidContract{"type A = B; type B = A;", "cyclic or expanding type alias"},
         InvalidContract{"type A<T> = A<T[]>; func main(value: A<int>): void {}",
                         "type nesting exceeds"},

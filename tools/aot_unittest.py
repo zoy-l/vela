@@ -973,7 +973,7 @@ class NativeObjectTest(CommandTestCase):
 external func collect(): void;
 let calls = 0;
 func emptyMap(): int {
-  const map: Map<int, int> = {};
+  const map: Map<int, int> = [:];
   const alias = map;
   let total = alias.size;
   for (const value in map.values()) { total += value; }
@@ -992,16 +992,16 @@ func emptyArray(): int {
   for (const value in values) { total += value; }
   return total;
 }
-func escaped(): Map<int, int> { return {}; }
+func escaped(): Map<int, int> { return [:]; }
 func changed(): int {
-  const map: Map<int, int> = {};
+  const map: Map<int, int> = [:];
   const alias = map;
   alias.set(7, 42);
   return map.get(7) ?? 0;
 }
 func effect(): int { calls++; return emptyMap(); }
 func failure(): int {
-  const map: Map<int, int> = {};
+  const map: Map<int, int> = [:];
   return 42 / map.size;
 }
 export func calculate(): int {
@@ -1031,6 +1031,68 @@ export func calculate(): int {
         object_file, manifest = self.emit(name, source)
         host = COLLECTED_CALCULATION_TESTS.replace("CALCULATION_IMAGE", manifest["image"])
         self.check_object_host(object_file, host)
+
+    def test_scalar_json_roots_preserve_type_errors_ranges_and_owned_strings(self) -> None:
+        self.check_collected_calculation("scalar_json_roots", r"""
+external func collect(): void;
+func retained(source: string): JSONParseResult<int> { return JSON.safeParse<int>(source); }
+export func calculate(): int {
+  const escaped = retained('42');
+  if (!escaped.success || escaped.value != 42) { return 0; }
+  const minimum = JSON.safeParse<int>('-9223372036854775808');
+  const maximum = JSON.safeParse<int>('9223372036854775807');
+  if (!minimum.success || minimum.value != -9223372036854775808 ||
+      !maximum.success || maximum.value != 9223372036854775807) { return 0; }
+  if (JSON.parse<bool>('true') != true || JSON.parse<double>('1.5') != 1.5 ||
+      JSON.parse<int?>('null') != null) { return 0; }
+  const text = JSON.parse<string>('"retained🎮"');
+  collect();
+  if (text != 'retained🎮') { return 0; }
+  const wrong = JSON.safeParse<int?>('false');
+  if (wrong.success || wrong.error.code != 'type_mismatch' ||
+      wrong.error.expected != 'int?' || wrong.error.actual != 'bool' ||
+      wrong.error.path != '$' || wrong.error.offset != 0) { return 0; }
+  const overflow = JSON.safeParse<int>('9223372036854775808');
+  const hidden = JSON.safeParse<dynamic>('{"x":9223372036854775808,"x":1}');
+  if (overflow.success || overflow.error.code != 'number_out_of_range' ||
+      hidden.success || hidden.error.code != 'number_out_of_range') { return 0; }
+  return 42;
+}
+""")
+
+    def test_nested_json_constructors_validate_before_effects_and_keep_children_rooted(self) -> None:
+        self.check_collected_calculation("nested_json_constructors", r"""
+external func collect(): void;
+let calls = 0;
+class Row {
+  value: int; text: string;
+  constructor { calls++; collect(); }
+}
+class Box<T> { value: T; constructor { calls += 100; collect(); } }
+class Flag { value: bool; constructor { calls += 10; collect(); } }
+class Root { left: Box<Row[]>; right: Flag; constructor { calls += 1000; collect(); } }
+func inspect(source: string): int {
+  calls = 0;
+  const result = JSON.safeParse<Root>(source);
+  if (!result.success) {
+    return calls == 0 && result.error.code == 'type_mismatch' &&
+        result.error.path == '$.right.value' ? 42 : 0;
+  }
+  collect();
+  const row = result.value.left.value[0];
+  return calls == 1111 && result.value.right.value &&
+      row.value == 42 && row.text == 'retained🎮' ? 42 : 0;
+}
+export func calculate(): int {
+  if (inspect('{"left":{"value":[{"value":42,"text":"retained🎮"}]},"right":{"value":true}}') != 42) {
+    return 0;
+  }
+  if (inspect('{"left":{"value":[{"value":42,"text":"retained🎮"}]},"right":{"value":0}}') != 42) {
+    return 0;
+  }
+  return 42;
+}
+""")
 
     def test_bounded_foreach_sum_preserves_chunk_limits_and_overflow_prefix(self) -> None:
         self.check_collected_calculation("bounded_foreach_sum", """
@@ -1117,6 +1179,27 @@ export func calculate(): int {
 }
 """)
 
+    def test_double_map_keys_preserve_numeric_tags_nan_and_zero(self) -> None:
+        self.check_collected_calculation("double_map_keys", r"""
+external func collect(): void;
+func typed(map: Map<double, int>, key: double, value: int): void { map.set(key, value); }
+export func calculate(): int {
+  const map = Map<double, int>();
+  const nan = Math.pow(-1.0, 0.5);
+  typed(map, nan, 1); typed(map, -nan, 4);
+  typed(map, -0.0, 2); typed(map, 0.0, 3);
+  for (let i = 1; i < 128; i++) { typed(map, i.toDouble(), i); }
+  collect();
+  if (map.get(nan) != 4 || map.get(0.0) != 3 || map.get(63.0) != 63) { return 0; }
+  const mixed = Map<dynamic, int>();
+  mixed.set(1, 1); mixed.set(1.0, 2); mixed.set(nan, 3); mixed.set(-nan, 4);
+  collect();
+  if (mixed.size != 3 || mixed.get(1) != 1 || mixed.get(1.0) != 2 || mixed.get(nan) != 4) {
+    return 0;
+  }
+  return 42;
+}
+""")
     def test_collection_snapshots_copy_word_fields_in_insertion_order(self) -> None:
         self.check_collected_calculation("word_field_snapshots", """
 external func collect(): void;
@@ -1999,7 +2082,7 @@ export async func calculate(): Future<int> {
         compile_native_host(self, [], c_executable, [c_object, *objects, runtime], [],
                             cwd=self.directory)
         executed = self.command([executable])
-        self.assertIn("[  PASSED  ] 103 tests.", executed.stdout)
+        self.assertIn("[  PASSED  ] 105 tests.", executed.stdout)
         self.assertEqual(self.command([c_executable]).stdout, "C host passed\n")
         symbols = self.command([self.nm, "--defined-only", "--demangle", runtime]).stdout
         self.assertNotIn("vela::vm::", symbols)

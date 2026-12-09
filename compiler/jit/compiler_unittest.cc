@@ -1568,6 +1568,7 @@ export func main(): int { let value = 0; for (let i = 0; i < 6; i++) { value += 
                          ::vela::compiler::test::kWrappedGenericMethodValuesSource,
                          ::vela::compiler::test::kUnicodeConstructionSource,
                          ::vela::compiler::test::kMapLiteralSource,
+                         ::vela::compiler::test::kBlockClosureSource,
                          ::vela::compiler::test::kMapLiteralInitializationSource,
                          R"(
 func counter(value: int): () => int { return (): int => { value++; return value; }; }

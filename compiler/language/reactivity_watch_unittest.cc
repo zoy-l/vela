@@ -25,6 +25,27 @@ constexpr std::int64_t kAnswer = 42;
 constexpr std::uint64_t kWatchFaultCases = 96;
 constexpr std::uint64_t kPreparationFaultCases = 32;
 
+TEST(ReactiveWatchTest, OmittedCallbackInputsSelectTheScalarOverloadAndCaptureTheReader) {
+  runtime::Isolate isolate(1);
+  const auto compiled = test::CompileSource(R"(
+class Model { signal value: int = 0; }
+let calls = 0;
+let retained: WatchSubscription? = null;
+func main(): int {
+  const model = Model();
+  retained = Reactive.watch(model.value) { calls += 42; };
+  Reactive.update { model.value = 1; };
+  return 42;
+}
+func verify(): int { return calls; }
+)",
+                                            isolate);
+  ASSERT_TRUE(compiled.Succeeded()) << frontend::DiagnosticsText(compiled.diagnostics);
+  test::ExpectAnswer(*compiled.instance);
+  EXPECT_EQ(isolate.scheduler().PumpOne(), runtime::FuturePumpStep::Executed);
+  test::ExpectInteger(*compiled.instance, kAnswer, "verify");
+}
+
 TEST(ReactiveWatchTest, RegistrationEstablishesBaselineAndDeliveryWaitsForTheCheckpoint) {
   bool woke_host = false;
   bool woke_on_registration = false;

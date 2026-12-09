@@ -19,11 +19,14 @@ void Lowerer::LowerScopedStatement(const frontend::Statement& statement) {
 }
 
 void Lowerer::LowerIf(const frontend::Statement& statement) {
-  const auto& flow = model_.control_flow.at(&statement);
   // 即使条件结果已知，也要保留条件表达式实际会执行的副作用。
   const auto condition = LowerExpression(*statement.condition);
-  if (flow.condition != frontend::ConditionTruth::Unknown) {
-    if (flow.condition == frontend::ConditionTruth::AlwaysTrue) {
+  if (model_.non_completing_expressions.contains(statement.condition.get())) {
+    return;
+  }
+  const auto truth = model_.LoweringCondition(*statement.condition);
+  if (truth != frontend::ConditionTruth::Unknown) {
+    if (truth == frontend::ConditionTruth::AlwaysTrue) {
       LowerScopedStatement(*statement.then_branch);
     } else if (statement.else_branch) {
       LowerScopedStatement(*statement.else_branch);
@@ -79,10 +82,12 @@ Lowerer::LoopCondition Lowerer::LowerLoopCondition(const frontend::Statement& st
     return {};
   }
   const auto condition = LowerExpression(*statement.condition);
-  if (model_.non_completing_expressions.contains(statement.condition.get())) {
-    return {.exit_jump = std::nullopt, .completes = false};
+  const auto truth = model_.LoweringCondition(*statement.condition);
+  if (model_.non_completing_expressions.contains(statement.condition.get()) ||
+      truth == frontend::ConditionTruth::AlwaysFalse) {
+    return {.exit_jump = std::nullopt, .can_enter = false};
   }
-  if (model_.control_flow.at(&statement).condition == frontend::ConditionTruth::Unknown) {
+  if (truth == frontend::ConditionTruth::Unknown) {
     const auto exit_jump = current_function_->instructions.size();
     Emit({.opcode = Opcode::JumpIfFalse, .lhs = condition.reg, .location = statement.location});
     return {.exit_jump = exit_jump};
@@ -93,7 +98,7 @@ Lowerer::LoopCondition Lowerer::LowerLoopCondition(const frontend::Statement& st
 void Lowerer::LowerWhile(const frontend::Statement& statement) {
   const auto loop_start = current_function_->instructions.size();
   const auto condition = LowerLoopCondition(statement);
-  if (!condition.completes) {
+  if (!condition.can_enter) {
     return;
   }
   BeginControl(ControlTargets::Kind::Loop);
@@ -120,7 +125,7 @@ void Lowerer::LowerFor(const frontend::Statement& statement) {
   }
   const auto loop_start = current_function_->instructions.size();
   const auto condition = LowerLoopCondition(statement);
-  if (!condition.completes) {
+  if (!condition.can_enter) {
     PopScope();
     return;
   }
@@ -177,13 +182,18 @@ void Lowerer::LowerForEach(const frontend::Statement& statement) {
   std::optional<RegisterId> guard;
   if (is_list) {
     guard = AllocateRegisterWindow(2, statement.location);
-    Emit({.opcode = Opcode::Move, .dst = *guard, .lhs = values_array, .location = statement.location});
+    Emit({
+        .opcode = Opcode::Move,
+        .dst = *guard,
+        .lhs = values_array,
+        .location = statement.location,
+    });
     EmitBuiltinCall(Builtin::ReactiveListMutation, *guard + 1, values_array, statement.location);
   }
   const auto loop_start = current_function_->instructions.size();
   if (guard) {
-    EmitBuiltinCall(Builtin::ReactiveListCheckMutation, AllocateRegister(statement.location), *guard,
-                    statement.location);
+    EmitBuiltinCall(Builtin::ReactiveListCheckMutation, AllocateRegister(statement.location),
+                    *guard, statement.location);
   }
   const auto condition = EmitTemporary({
       .opcode = Opcode::LessInt,

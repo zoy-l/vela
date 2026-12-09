@@ -236,6 +236,12 @@ const std::string* FunctionEmitter::StringConstant(ir::RegisterId reg) const {
   return constant ? &program_.strings.at(*constant) : nullptr;
 }
 
+llvm::Value* FunctionEmitter::StringData(llvm::Value* string) {
+  return LoadMemory(builder_.getPtrTy(),
+                    ByteAddress(string, runtime::NativeMemoryLayout::kStringData),
+                    MemoryRegion::HeapHeader);
+}
+
 void FunctionEmitter::EmitStringBoundary(const ir::Instruction& instruction) {
   auto* string = CheckedReference(instruction.lhs);
   auto* index = Payload(instruction.lhs + 1);
@@ -250,7 +256,7 @@ void FunctionEmitter::EmitStringBoundary(const ir::Instruction& instruction) {
                               MemoryRegion::HeapHeader);
     MarkInvariant(*length);
     wide_length = builder_.CreateZExt(length, builder_.getInt64Ty());
-    data = ByteAddress(string, sizeof(runtime::StringObject));
+    data = StringData(string);
   }
   auto& context = module_.getContext();
   auto* inside = llvm::BasicBlock::Create(context, "string.boundary.inside", body_);
@@ -313,7 +319,7 @@ void FunctionEmitter::EmitStringCodePointAt(const ir::Instruction& instruction) 
   // 有效 UTF-8 的字节数等于码点数时，每个元素恰好是一个 ASCII 字节。
   builder_.CreateCondBr(builder_.CreateICmpEQ(bytes, length), ascii, unicode);
   builder_.SetInsertPoint(ascii);
-  auto* data = ByteAddress(string, sizeof(runtime::StringObject));
+  auto* data = StringData(string);
   auto* point = builder_.CreateLoad(builder_.getInt8Ty(),
                                     builder_.CreateInBoundsGEP(builder_.getInt8Ty(), data, index));
   Store(instruction.dst, builder_.CreateZExt(point, builder_.getInt64Ty()),
@@ -388,18 +394,21 @@ void FunctionEmitter::EmitPrivateStringAppend(const ir::Instruction& instruction
   auto* added = builder_.CreateZExt(suffix_bytes, builder_.getInt64Ty());
   auto* total = builder_.CreateNUWAdd(used, added);
   auto* allocation = load_header(prefix, NativeMemoryLayout::kObjectAllocationSize);
+  auto* prefix_data = StringData(prefix);
   auto* required = builder_.CreateNUWAdd(total, builder_.getInt64(header_size));
   // 初始空串可共享，首次非空追加必须分配独占前缀。后续前缀没有发布给其他表达式。
   auto* fits = builder_.CreateICmpULE(required, builder_.CreateZExt(allocation, total->getType()));
-  auto* owned = builder_.CreateIsNotNull(prefix_bytes);
+  auto* owned =
+      builder_.CreateAnd(builder_.CreateIsNotNull(prefix_bytes),
+                         builder_.CreateICmpEQ(prefix_data, ByteAddress(prefix, header_size)));
   builder_.CreateCondBr(builder_.CreateAnd(owned, fits), append, grow,
                         llvm::MDBuilder(context).createLikelyBranchWeights());
 
   builder_.SetInsertPoint(append);
-  auto* destination =
-      builder_.CreateGEP(builder_.getInt8Ty(), ByteAddress(prefix, header_size), used);
-  auto* copied = builder_.CreateMemCpy(destination, llvm::Align(1),
-                                       ByteAddress(suffix, header_size), llvm::Align(1), added);
+  auto* suffix_data = StringData(suffix);
+  auto* destination = builder_.CreateGEP(builder_.getInt8Ty(), prefix_data, used);
+  auto* copied =
+      builder_.CreateMemCpy(destination, llvm::Align(1), suffix_data, llvm::Align(1), added);
   copied->setMetadata(llvm::LLVMContext::MD_tbaa, MemoryTag(MemoryRegion::Elements));
   StoreMemory(builder_.CreateTrunc(total, builder_.getInt32Ty()), length_address,
               MemoryRegion::HeapHeader);

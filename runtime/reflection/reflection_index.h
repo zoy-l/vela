@@ -91,6 +91,9 @@ class ReflectionIndex final {
       absl::FunctionRef<void(const NativeAttribute&, const NativeReflectionMember&)> visit) const;
 
  private:
+  friend class Heap;
+  void ReleaseStep(std::size_t& work_budget) noexcept;
+  [[nodiscard]] bool IsReleased() const noexcept;
   struct Lookup final {
     std::uint64_t key = 0;
     std::uint32_t index = 0;
@@ -141,6 +144,8 @@ class ReflectionIndex final {
   std::size_t signature_bytes_ = sizeof(ReflectionIndex);
   Lookup* attribute_lookup_ = nullptr;
   std::size_t attribute_count_ = 0;
+  std::size_t retired_signature_index_ = 0;
+  std::size_t retired_view_index_ = 0;
 };
 
 [[nodiscard]] std::expected<ReflectionIndex*, ExecutionStatus> PrepareReflectionIndex(

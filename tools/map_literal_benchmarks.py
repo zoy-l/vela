@@ -29,7 +29,7 @@ def workload(shape: str, form: str, name: str) -> tuple[str, int]:
         entries.append((key, f"[{value}]" if shape == "nested" else value))
         values[key] = index + 1
     if form == "literal":
-        construction = "{" + ", ".join(f"{key}: {value}" for key, value in entries) + "}"
+        construction = "[" + ", ".join(f"{key}: {value}" for key, value in entries) + "]" if entries else "[:]"
         body = f"const map: Map<{arguments}> = {construction};\n"
     else:
         body = f"const map = Map<{arguments}>();\n"

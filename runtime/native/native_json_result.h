@@ -44,7 +44,7 @@ extern "C" std::uint8_t vela_native_v1_json_result_parse(NativeExecution* execut
                                                          const NativeImage* image,
                                                          StringObject* source,
                                                          std::uint32_t plan,
-                                                         NativeJSONConstructor scalar_constructor,
+                                                         const NativeJSONConstructor* constructors,
                                                          NativeJSONResultHeader* storage);
 extern "C" std::uint8_t vela_native_v1_json_result_wrong_arm(NativeExecution* execution,
                                                              std::uint32_t operation);

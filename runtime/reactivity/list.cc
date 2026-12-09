@@ -420,7 +420,7 @@ std::expected<void, ExecutionStatus> ReactiveList::Reverse(Isolate& isolate, Hea
   if (!prepared) {
     return prepared;
   }
-  std::ignore = Heap::ReverseArray(backing);
+  std::ignore = isolate.heap().ReverseArray(backing);
   ++List(list).structure;
   Changed(isolate, list);
   return {};

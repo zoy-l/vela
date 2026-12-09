@@ -476,6 +476,7 @@ TEST_P(JitCallableTest, OldFactoriesCaptureCurrentNamedVersionsAndTheirOwnLambda
   EXPECT_EQ(compiler_->resource_counts().batches, 2U);
   factories.clear();
   callbacks.clear();
+  // 已开始的周期可能已标记旧版本。使用一次在解除保根之后开始的标记验证退役。
   isolate_.heap().Collect();
   EXPECT_EQ(compiler_->resource_counts().batches, 1U);
 }

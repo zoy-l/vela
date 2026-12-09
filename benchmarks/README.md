@@ -18,6 +18,10 @@ python -m tools.vl bench --aot-compare
 python -m tools.vl bench --jit-compare
 python -m tools.vl bench --escape-compare
 python -m tools.vl bench --gc-report
+python -m tools.vl bench --gc-pause-report --gc-highest-priority
+python -m tools.vl bench --gc-pause-report --gc-pro-audio-priority
+python -m tools.vl bench -- --benchmark_filter=^gc/generational_stream/ --benchmark_repetitions=7
+python -m tools.vl bench -- --benchmark_filter=^gc/root_buffer/ --benchmark_repetitions=7
 python -m tools.vl bench --reflection-compare
 python -m tools.vl bench --production-compare --retain
 python -m tools.vl bench --production-coverage
@@ -32,6 +36,22 @@ destination; the matching Markdown report separates time and memory.
 Release C++ targets use the shared `//build/config:vela_defaults` optimization
 settings: `/clang:-O3` with clang-cl on Windows and `-O3` on macOS/Linux. Benchmark
 targets use the same settings as the SDK; they do not override optimization locally.
+
+The single-threaded generational experiment uses the runtime Heap and native write barriers.
+`gc/generational_stream/` measures 34 scheduled cycles, including periodic full cycles.
+`gc/root_buffer/` measures complete cycles with 1,048,576 tracked root slots, both repeated and
+distinct references. The legacy `gc/root_scan/` cases scan borrowed roots synchronously.
+
+## GC pause and RSS acceptance
+
+`--gc-pause-report` checks raw wall time for every registered GC call. The complete timing scope,
+Windows priority and affinity procedure, calibration samples, and standalone RSS acceptance are
+documented in the [GC pause measurement guide](../docs/en/non_moving_gc.md). The
+[Simplified Chinese guide](../docs/zh-CN/non_moving_gc.md) carries the same instructions.
+
+Use `python -m tools.vl bench --memory-report --gc-strategy=generational` for the registered
+standalone RSS workloads with the experimental collector. The native production benchmark also
+accepts `--gc=generational`; omit it for the default incremental strategy.
 
 ## Production AOT versus C++
 
@@ -299,10 +319,21 @@ step distributions, reported separately through `--gc-report` below.
 
 ## Collector performance
 
+`python -m tools.vl bench --memory-report` builds one standalone AOT executable per production
+long-run workload and runs seven fresh processes per case, with 100,000 checked calls by default.
+Use `--longrun-samples=N`, `--report=PATH.json` and `-- --benchmark_repetitions=N` to select sample
+counts and output. `--retain` promotes a complete report to the rolling summary. Each process
+includes Isolate initialization, the usual warm-up, live-memory plateau verification, fixture
+cleanup and Isolate destruction. The report uses the maximum observed lifetime RSS for the
+5 MiB acceptance gate, including OS shared pages; it subtracts no baseline. These executables
+exclude Google Benchmark and its latency arrays, so their results remain separate from the full
+production comparison. They execute the same generated case bodies and checksums. Build only
+these executables with `python -m tools.vl build release memory_benchmarks`.
+
 `python -m tools.vl bench --gc-report` writes `out/benchmarks/gc_report.json` and
 `gc_report.md`. It selects `gc/cohort/*` runtime workloads without a C++ reference
 or AOT/JIT ratios. Each cycle allocates 4,096 new strings, retains either 64 or all
-4,096, and optionally preserves an 8,192-object graph. Step budgets are 16 or 64.
+4,096, and optionally preserves an 8,192-object graph. The heap caps each Step at 16 work units.
 The harness checks the surviving object count after every cycle.
 
 Automatic collection is disabled during setup. Manual cycle time begins at
@@ -318,6 +349,21 @@ bytes, reclaimed bytes and reclaimed object count, summarized by median across
 repetitions. They are not process RSS or peak heap measurements. The step p95 is
 calculated per cycle, averaged within each repetition, then reported as the median
 of those averages; it is not a pooled percentile of every step in the run.
+
+`gc/root_scan/*` measures `StartCollection` with 4,096, 65,536 or 1,048,576 root slots.
+`gc/wide_array/*` measures the first `Step(1)` for arrays of those sizes, with `cycle_wall_ns`
+reporting the complete cycle through the final incremental Step. Every Step is also recorded by
+`GcPauseProfile`. The array registrations use 100 cycles
+per repetition because their remaining scan is deliberately outside the first-step timing.
+Both workloads check surviving objects. Run them directly after building Release benchmarks:
+
+```powershell
+out/release/vela_benchmarks --benchmark_filter='^gc/(root_scan|wide_array)/' --benchmark_repetitions=7
+```
+
+The non-moving GC measurement guides explain the collector contracts and the reproducible Windows
+measurement procedure in [English](../docs/en/non_moving_gc.md) and
+[Simplified Chinese](../docs/zh-CN/non_moving_gc.md).
 
 ## Representative C++ comparisons
 

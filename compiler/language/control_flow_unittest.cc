@@ -49,7 +49,7 @@ INSTANTIATE_TEST_SUITE_P(
            func main(): bool { const state = State(value: 0); if (state.bump() || true) {
              const values = [state.value]; values[0] = 2; state.value = values[0];
            } return state.value == 2; })",
-        R"(func main(): bool { const value = 1; { let value = 2; value = 3; }
+        R"(func main(): bool { const value = 1; if (true) { let value = 2; value = 3; }
            return value == 1; })",
         R"(let calls = 0;
            func index(): int { calls += 1; return 0; }
@@ -323,7 +323,7 @@ TEST(ControlFlowCompilerTest, ConditionAliasesKeepBindingIdentityAcrossShadowing
   test::ExpectRunAnswer(R"(
 func read(value: int?): int {
   const present = value != null;
-  { let value: int? = null; value = 1; }
+  if (true) { let value: int? = null; value = 1; }
   if (present) return value;
   return 0;
 }
@@ -388,7 +388,7 @@ func fail(): never { throw Error(message: 'missing'); }
 func main(): int {
   try { const values = [fail(), 1]; }
   catch (error: Error) {
-    try { const values = {fail(): 1, 'answer': 42}; }
+    try { const values = [fail(): 1, 'answer': 42]; }
     catch (error: Error) { return 42; }
   }
 }
@@ -454,7 +454,7 @@ func main(): int {
   const values: null[] = [null];
   const inferred = [null];
   const mapped = [1].map(value => value == 1 ? null : null);
-  const entries = {'key': null};
+  const entries = ['key': null];
   return values[0] == null && inferred[0] == null && mapped[0] == null &&
          entries.get('key') == null ? 42 : 0;
 }

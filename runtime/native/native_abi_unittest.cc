@@ -231,7 +231,6 @@ TEST(NativeAbiTest, ScopedRootsPublishDuringMarkAndSweepAndRestoreTheGeneratedCh
     {
       const NativeRootScope roots(heap, std::span(&retained, 1));
       EXPECT_EQ((*head)->previous, &parent);
-      heap.FinishCollection();
       heap.Collect();
       EXPECT_EQ(retained.AsString()->value(), "scoped root");
       EXPECT_EQ(heap.object_count(), baseline + 1);
@@ -243,10 +242,37 @@ TEST(NativeAbiTest, ScopedRootsPublishDuringMarkAndSweepAndRestoreTheGeneratedCh
 }
 
 TEST(NativeAbiTest, ArrayEntryArgumentsPublishNestedReferencesDuringMarkAndSweep) {
+  const std::array functions{
+      NativeFunctionDescription{
+          .name = {},
+          .native_symbol = {},
+          .parameters = {},
+          .locations = {},
+          .entry = [](NativeExecution* current, const NativeValue* arguments,
+                      std::uint64_t /*unused*/, NativeValue* output) noexcept -> std::uint8_t {
+            auto& current_heap = current->isolate().heap();
+            current_heap.Collect();
+            const auto outer = DecodeNativeValue(*arguments);
+            const auto inner = current_heap.GetElement(*outer.AsObject(), 0);
+            if (!inner) {
+              return ToNativeStatus(ExecutionStatus::NativeFailure);
+            }
+            const auto value = current_heap.GetElement(*inner->AsObject(), 0);
+            if (!value) {
+              return ToNativeStatus(ExecutionStatus::NativeFailure);
+            }
+            *output = EncodeNativeValue(*value);
+            return ToNativeStatus(ExecutionStatus::Returned);
+          },
+          .parameter_count = 1,
+          .identity = {},
+      },
+  };
   for (const auto phase : {GcPhase::Idle, GcPhase::Mark, GcPhase::Sweep}) {
     Isolate isolate;
     auto& heap = isolate.heap();
-    const auto image = EmptyImage();
+    auto image = EmptyImage();
+    image.functions = Table(functions);
     const auto instance = NativeInstance::Instantiate(isolate, image);
     ASSERT_TRUE(instance);
     heap.Collect();
@@ -282,33 +308,8 @@ TEST(NativeAbiTest, ArrayEntryArgumentsPublishNestedReferencesDuringMarkAndSweep
     *head = &parent;
     const auto pop = [head](NativeStackRoots* frame) { *head = frame->previous; };
     const std::unique_ptr<NativeStackRoots, decltype(pop)> parent_registration(&parent, pop);
-    const NativeFunctionDescription function{
-        .name = {},
-        .native_symbol = {},
-        .parameters = {},
-        .locations = {},
-        .entry = [](NativeExecution* current, const NativeValue* arguments,
-                    std::uint64_t /*unused*/, NativeValue* output) noexcept -> std::uint8_t {
-          auto& current_heap = current->isolate().heap();
-          current_heap.FinishCollection();
-          current_heap.Collect();
-          const auto outer = DecodeNativeValue(*arguments);
-          const auto inner = current_heap.GetElement(*outer.AsObject(), 0);
-          if (!inner) {
-            return ToNativeStatus(ExecutionStatus::NativeFailure);
-          }
-          const auto value = current_heap.GetElement(*inner->AsObject(), 0);
-          if (!value) {
-            return ToNativeStatus(ExecutionStatus::NativeFailure);
-          }
-          *output = EncodeNativeValue(*value);
-          return ToNativeStatus(ExecutionStatus::Returned);
-        },
-        .parameter_count = 1,
-        .identity = {},
-    };
     const std::array arguments{input};
-    const NativeArrayEntry entry(**instance, function, *nested, nullptr);
+    const NativeArrayEntry entry(**instance, 0, *nested, nullptr);
     const auto result = entry.Invoke(arguments);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->AsInteger(), 42);

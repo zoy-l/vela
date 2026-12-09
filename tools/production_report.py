@@ -27,6 +27,52 @@ ALLOCATION_FIELDS = ('allocations_per_invocation', 'allocation_bytes_per_invocat
 LATENCY_FIELDS = ('p50_ns', 'p95_ns', 'p99_ns', 'maximum_ns', 'latency_samples',
                   'resident_baseline_bytes', 'process_resident_bytes',
                   'process_peak_resident_bytes', 'process_peak_growth_bytes')
+RETAINED_REPORT = ROOT / 'benchmarks/results/rolling_summary.json'
+
+
+def prepare_report(report: Path | None, name: str) -> tuple[Path, Path]:
+    report = (report or Path(tempfile.mkdtemp(prefix=f'vela-{name}-')) / f'{name}.json').resolve()
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.unlink(missing_ok=True)
+    report.with_suffix('.md').unlink(missing_ok=True)
+    raw = report.parent / (report.stem + '-samples')
+    raw.mkdir(parents=True, exist_ok=True)
+    return report, raw
+
+
+def benchmark_source_files() -> list[Path]:
+    benchmark_sources = [path for path in (ROOT / 'benchmarks').rglob('*')
+                        if path.suffix in ('.cc', '.h', '.gn', '.json', '.vela') and
+                        'results' not in path.relative_to(ROOT / 'benchmarks').parts]
+    benchmark_tools = [path for path in (ROOT / 'tools').glob('*.py')
+                       if any(token in path.stem for token in ('bench', 'production_', 'report'))]
+    return sorted(path for path in benchmark_sources + benchmark_tools if path.is_file())
+
+
+def source_file_hashes(paths: list[Path]) -> dict[str, str]:
+    return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(set(paths)) if path.is_file()}
+
+
+def measurement_environment(output: Path, binaries: list[Path]) -> dict:
+    def git(*arguments: str) -> str:
+        return subprocess.check_output(['git', *arguments], cwd=ROOT, text=True,
+                                       encoding='utf-8').strip()
+
+    cxx = subprocess.check_output([str(toolchain_tools()['cxx']), '--version'], text=True,
+                                  encoding='utf-8').strip()
+    return dict(run_date=datetime.now().astimezone().date().isoformat(),
+                source=dict(revision=git('rev-parse', 'HEAD'),
+                            working_tree=git('status', '--porcelain=v1'),
+                            tracked_diff_sha256=hashlib.sha256(
+                                git('diff', 'HEAD', '--binary').encode()).hexdigest()),
+                machine=dict(os=platform.platform(), architecture=platform.machine(),
+                             cpu=platform.processor()),
+                toolchain=dict(cxx=cxx),
+                build=dict(args_gn_sha256=hashlib.sha256((output / 'args.gn').read_bytes()).hexdigest(),
+                           benchmark_binaries={binary.name: dict(path=str(binary),
+                               sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+                               for binary in binaries}))
 
 
 def profile_names(case: str, profile: str, samples: int) -> str:
@@ -218,11 +264,15 @@ def promote(summary: dict, destination: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def publish(summary: dict, report: Path, retained: Path | None = None) -> None:
+def publish(summary: dict,
+            report: Path,
+            retained: Path | None = None,
+            markdown: str | None = None) -> None:
     if retained is not None:
         promote(summary, retained)
     report.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
-    report.with_suffix('.md').write_text(render(summary), encoding='utf-8', newline='\n')
+    rendered = render(summary) if markdown is None else markdown
+    report.with_suffix('.md').write_text(rendered, encoding='utf-8', newline='\n')
 
 
 def run(executable: Path, output: Path, parsed) -> None:
@@ -253,12 +303,7 @@ def run(executable: Path, output: Path, parsed) -> None:
     for case in selected:
         if case.replace('/cpp/', '/aot/') not in selected or case.replace('/aot/', '/cpp/') not in selected:
             raise ValueError('Production comparisons require paired C++ and AOT cases')
-    report = (parsed.report or Path(tempfile.mkdtemp(prefix='vela-production-')) / 'production.json').resolve()
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.unlink(missing_ok=True)
-    report.with_suffix('.md').unlink(missing_ok=True)
-    raw = report.parent / (report.stem + '-samples')
-    raw.mkdir(parents=True, exist_ok=True)
+    report, raw = prepare_report(parsed.report, 'production')
     throughput_path = raw / 'throughput.json'
     subprocess.run([str(executable), *arguments, f'--benchmark_out={throughput_path}',
                     '--benchmark_out_format=json'], cwd=ROOT, check=True)
@@ -298,31 +343,17 @@ def run(executable: Path, output: Path, parsed) -> None:
         summary['validation'].update(all_existing_aot_cpp_suites_passed=True,
                                      all_time_based_soaks_and_timelines_passed=True)
     metrics = json.loads((output / 'gen/benchmarks/production_native/build_metrics.json').read_text(encoding='utf-8'))
-    cxx_version = subprocess.run([str(toolchain_tools()['cxx']), '--version'], check=True,
-        capture_output=True, text=True, encoding='utf-8').stdout.strip()
-    benchmark_sources = [path for path in (ROOT / 'benchmarks').rglob('*')
-                         if path.suffix in ('.cc', '.h', '.gn', '.json', '.vela') and
-                         'results' not in path.relative_to(ROOT / 'benchmarks').parts]
-    benchmark_tools = [path for path in (ROOT / 'tools').glob('*.py')
-                       if any(token in path.stem for token in ('bench', 'production_', 'report'))]
-    source_hashes = {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-                     for path in sorted(benchmark_sources + benchmark_tools) if path.is_file()}
+    source_hashes = source_file_hashes(benchmark_source_files())
     binaries = [executable]
     if 'existing_suites' in summary:
         binaries += [output / executable_name(name) for name in ('vela_benchmarks', 'vela_aot_benchmarks')]
-    git = lambda *args: subprocess.run(['git', *args], cwd=ROOT, check=True,
-        capture_output=True, text=True, encoding='utf-8').stdout.strip()
-    summary.update(schema_version=1, suite='production-aot-cpp/v1', run_date=datetime.now().astimezone().date().isoformat(),
+    summary.update(measurement_environment(output, binaries))
+    summary['source']['benchmark_file_sha256'] = source_hashes
+    summary['toolchain'].update({key: metrics[key] for key in ('toolchain_build', 'target', 'runtime_abi')})
+    summary['build'].update(variant='release', target='benchmarks')
+    summary.update(schema_version=1, suite='production-aot-cpp/v1',
         benchmark_started_at=throughput['context']['date'], benchmark_context=throughput['context'],
-        source=dict(revision=git('rev-parse', 'HEAD'), working_tree=git('status', '--porcelain=v1'),
-                    tracked_diff_sha256=hashlib.sha256(git('diff', 'HEAD', '--binary').encode()).hexdigest(),
-                    benchmark_file_sha256=source_hashes),
-        machine=dict(os=platform.platform(), architecture=platform.machine(), cpu=platform.processor()),
-        toolchain=dict(cxx=cxx_version, **{key: metrics[key] for key in ('toolchain_build', 'target', 'runtime_abi')}),
         configuration=dict(variant='release', optimization=metrics['optimization']),
-        build=dict(variant='release', target='benchmarks',
-            args_gn_sha256=hashlib.sha256((output / 'args.gn').read_bytes()).hexdigest(),
-            benchmark_binaries={binary.name: dict(path=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest()) for binary in binaries}),
         measurement=dict(minimum_time=benchmark_option(arguments, 'benchmark_min_time', ''), repetitions=repetitions,
             random_interleaving=benchmark_option(arguments, 'benchmark_enable_random_interleaving', 'false') == 'true',
             ratio='Vela AOT median wall time / matching C++ median wall time', samples_discarded=False,
@@ -333,6 +364,6 @@ def run(executable: Path, output: Path, parsed) -> None:
                       throughput_arguments=arguments),
         command=[sys.executable, '-m', 'tools.vl', 'bench', *sys.argv[1:]],
         raw_samples=str(raw), measurement_scope='complete invocation; separate uninstrumented throughput/latency and owned-allocation profiles')
-    publish(summary, report, ROOT / 'benchmarks/results/rolling_summary.json' if parsed.retain else None)
+    publish(summary, report, RETAINED_REPORT if parsed.retain else None)
     print(render(summary))
     print(f'Aggregate report: {report}\nRaw samples: {raw}')

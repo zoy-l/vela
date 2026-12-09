@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <absl/functional/function_ref.h>
@@ -19,12 +21,14 @@
 #include "base/execution_status.h"
 #include "runtime/async/future.h"
 #include "runtime/heap/field_storage.h"
+#include "runtime/heap/gc_work_budget.h"
 #include "runtime/heap/host_index.h"
 #include "runtime/heap/host_memory.h"
 #include "runtime/heap/instance_storage.h"
 #include "runtime/heap/intrusive_link_internal.h"
 #include "runtime/heap/local_handle_stack.h"
 #include "runtime/isolate/external_resources.h"
+#include "runtime/strings/string.h"
 #include "runtime/value/host_object.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -32,13 +36,17 @@
 namespace vela::runtime {
 
 class Heap;
+class RootBuffer;
 class Isolate;
 class NativeMetadataTracer;
 struct RegExpStorage;
 struct RegExpMatchStorage;
 struct NativeProgramState;
+struct NativeFieldCache;
 class InstanceMigration;
 struct NativeRetainedFunction;
+struct NativeStringDescription;
+struct NativeImage;
 struct LayoutCounts;
 struct ReflectionHandle;
 class ReactiveList;
@@ -106,15 +114,43 @@ enum class GcPhase : std::uint8_t {
   Idle,
   Mark,
   Sweep,
+  Roots,
 };
 
 // 宿主驱动模式仍自动开始回收；宿主在所属线程的空闲任务中调用 Step 推进同一个回收周期。
 enum class GcScheduling : std::uint8_t { kAutomatic, kHostDriven };
 
+// 分代实验仍在 Isolate 所属线程执行，存活对象只改变年龄，不搬迁地址。
+enum class GcStrategy : std::uint8_t { kIncremental, kGenerational };
+enum class GcCollection : std::uint8_t { kFull, kScheduled };
+
+inline constexpr std::uint8_t kGcMarkMask = 1;
+inline constexpr std::uint8_t kGcOldMask = 2;
+inline constexpr std::uint8_t kGcRememberedMask = 4;
+inline constexpr std::uint8_t kGcYoungMarkMask = 8;
+inline constexpr std::uint8_t kGcTraceQueuedMask = 16;
+
+struct GcMarkColor final {
+  std::uint8_t mask = kGcMarkMask;
+  std::uint8_t mark = kGcMarkMask;
+  std::uint8_t preserve =
+      static_cast<std::uint8_t>(~static_cast<std::uint32_t>(kGcMarkMask | kGcRememberedMask));
+  std::uint8_t old = 0;
+  [[nodiscard]] bool IsMarked(const HeapObject& object) const noexcept {
+    return (object.mark_bit & mask) == mark || (object.mark_bit & old) != 0;
+  }
+  void Apply(HeapObject& object, std::uint8_t age = 0) const noexcept {
+    const auto preserved = static_cast<std::uint32_t>(object.mark_bit & preserve);
+    object.mark_bit = static_cast<std::uint8_t>(preserved | mark | age);
+  }
+};
+
 // Heap 独占更新；原生写屏障借用同一状态，不维护单独的 GC 阶段镜像。
 struct GcBarrierState final {
   GcPhase phase = GcPhase::Idle;
   std::uint8_t mark_bit = 1;
+  GcStrategy strategy = GcStrategy::kIncremental;
+  GcMarkColor color;
 };
 
 // 自上次重置以来成功分配的总量和同时存活峰值，覆盖托管块及 Heap 核算的外部块。
@@ -177,8 +213,12 @@ class Heap final {
  public:
   [[nodiscard]] HeapObject* AllocateReflectionHandle(const ReflectionHandle& handle) noexcept;
   explicit Heap(std::size_t gc_threshold = kDefaultGcThreshold,
-                GcScheduling scheduling = GcScheduling::kAutomatic) noexcept;
-  Heap(Isolate& isolate, std::size_t gc_threshold, GcScheduling scheduling) noexcept;
+                GcScheduling scheduling = GcScheduling::kAutomatic,
+                GcStrategy strategy = GcStrategy::kIncremental) noexcept;
+  Heap(Isolate& isolate,
+       std::size_t gc_threshold,
+       GcScheduling scheduling,
+       GcStrategy strategy = GcStrategy::kIncremental) noexcept;
   ~Heap();
 
   Heap(Heap&&) = delete;
@@ -314,14 +354,20 @@ class Heap final {
                                                                        std::int64_t key) noexcept;
   [[nodiscard]] std::expected<Insertion, ExecutionStatus> InsertSetKey(HeapObject& object,
                                                                        StringObject* key) noexcept;
+  [[nodiscard]] std::expected<Insertion, ExecutionStatus> InsertSetKey(HeapObject& object,
+                                                                       HeapObject* key) noexcept;
   // Typed IR 已保证对象是 Map 且键和值符合其固定布局。写入仍可能因扩容失败，
   // object、key 和 value 的保根要求与 InsertCollection 相同；动态输入使用受查接口。
   [[nodiscard]] std::expected<void, ExecutionStatus> StoreMapValue(HeapObject& object,
                                                                    Value key,
                                                                    Value value) noexcept;
+  [[nodiscard]] std::expected<void, ExecutionStatus> StoreMapValue(HeapObject& object,
+                                                                   double key,
+                                                                   Value value) noexcept;
   [[nodiscard]] static Value LoadMapValue(HeapObject& object, Value key) noexcept;
   // 标量键仍按实际 Map 布局查找；StringObject* 只接收非空字符串。
   [[nodiscard]] static Value LoadMapValue(HeapObject& object, std::int64_t key) noexcept;
+  [[nodiscard]] static Value LoadMapValue(HeapObject& object, double key) noexcept;
   [[nodiscard]] static Value LoadMapValue(HeapObject& object, StringObject* key) noexcept;
   // 扁平字段按给定结构体布局借用；查询期间不分配或保留字段地址。
   [[nodiscard]] static Value LoadMapValue(HeapObject& object,
@@ -336,6 +382,9 @@ class Heap final {
                                                   StringObject* key) noexcept;
   [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
                                                   HeapObject* key) noexcept;
+  // 普通引用类使用对象身份。调用方的静态类型排除了结构体、枚举及反射身份键。
+  [[nodiscard]] static bool HasIdentityCollectionKey(const HeapObject& object,
+                                                     HeapObject* key) noexcept;
   [[nodiscard]] static bool HasTypedCollectionKey(const HeapObject& object,
                                                   const ClassLayout& type,
                                                   std::span<const Value> fields) noexcept;
@@ -370,6 +419,7 @@ class Heap final {
       Value key) noexcept;
   [[nodiscard]] static std::expected<Removal, ExecutionStatus> RemoveCollection(HeapObject& object,
                                                                                 Value key) noexcept;
+  [[nodiscard]] static Removal RemoveCollection(HeapObject& object, HeapObject* key) noexcept;
   [[nodiscard]] static Removal RemoveCollection(HeapObject& object,
                                                 const ClassLayout& type,
                                                 std::span<const Value> fields) noexcept;
@@ -393,6 +443,10 @@ class Heap final {
   // 内部操作已计算合法 UTF-8 的码点数；复用该事实，避免对同一结果重复扫描。
   [[nodiscard]] StringObject* AllocateString(std::string_view text,
                                              std::size_t code_points) noexcept;
+  // bytes 属于不可变映像；动态映像由共享 owner 保活，静态映像传空所有者。
+  [[nodiscard]] StringObject* AllocateNativeString(
+      const NativeStringDescription& description,
+      const std::shared_ptr<const NativeImage>& owner) noexcept;
   // 两个输入在可能触发 GC 的分配期间须保根。
   [[nodiscard]] StringObject* ConcatenateStrings(const StringObject& first,
                                                  const StringObject& second) noexcept;
@@ -470,8 +524,7 @@ class Heap final {
                                                                 Value value,
                                                                 std::uint32_t start,
                                                                 std::uint32_t end) noexcept;
-  [[nodiscard]] static std::expected<void, ArrayAccessError> ReverseArray(
-      HeapObject& array) noexcept;
+  [[nodiscard]] std::expected<void, ArrayAccessError> ReverseArray(HeapObject& array) noexcept;
   [[nodiscard]] HeapObject* AllocateMutableString() noexcept;
   [[nodiscard]] HeapObject* AllocateException(HeapObject& payload, ExecutionStatus status) noexcept;
   // builder 来自本 Heap 的 AllocateMutableString；builder 与 text 须保根，text 为合法 UTF-8。
@@ -536,16 +589,27 @@ class Heap final {
   }
   // 原生代码已完成类型化存储；引用写入仍须经过同一个增量 GC 屏障。
   void WriteBarrier(HeapObject& source, Value value) noexcept {
-    if (IsCollecting() && source.mark_bit == barrier_state_.mark_bit) {
+    const auto actions = PlanWriteBarrier(source);
+    if (!actions.remember && !actions.trace) {
+      return;
+    }
+    auto* string = value.IsString() ? value.AsString() : nullptr;
+    auto* target = string != nullptr ? &string->header_ : value.AsObjectOrNull();
+    if (target == nullptr) {
+      return;
+    }
+    if (actions.remember && (target->mark_bit & kGcOldMask) == 0) {
+      Remember(source);
+    }
+    if (actions.trace) {
       // 已标记对象不产生新的灰节点；游标等重复引用无须进入标记慢路径。
-      if (auto* target = value.AsObjectOrNull();
-          target != nullptr && target->mark_bit == barrier_state_.mark_bit) {
+      if (IsMarkedForCurrentCollection(*target)) {
         return;
       }
       WriteBarrierSlow(value);
     }
   }
-  // 所属线程发布的根没有 source 颜色；在 sweep 阶段必须同步完成新引用的扫描。
+  // 所属线程发布的根没有 source 颜色；新灰节点会暂停清扫并恢复增量标记。
   void WriteRootBarrier(std::span<const Value> values) noexcept;
   void WriteRootBarrier(const Future& future) noexcept;
   [[nodiscard]] std::expected<Value, ArrayAccessError> GetElement(HeapObject& array,
@@ -554,17 +618,20 @@ class Heap final {
                                                                  std::uint32_t index,
                                                                  Value value) noexcept;
 
-  void StartCollection() noexcept;
+  void StartCollection(GcCollection collection = GcCollection::kFull) noexcept;
   void Step(std::size_t work_budget) noexcept;
   void FinishCollection() noexcept;
   void Collect() noexcept;
 
   [[nodiscard]] GcPhase phase() const noexcept { return barrier_state_.phase; }
   [[nodiscard]] bool IsCollecting() const noexcept { return phase() != GcPhase::Idle; }
-  // 仅供清扫前的弱索引清理使用；此时所有托管对象仍完整存在。
+  // 使用当前 full/minor 颜色判断标记；调用者保证对象尚未释放。
   [[nodiscard]] bool IsMarkedForCurrentCollection(const HeapObject& object) const noexcept {
-    return object.mark_bit == barrier_state_.mark_bit;
+    return barrier_state_.color.IsMarked(object);
   }
+  [[nodiscard]] std::size_t minor_collections() const noexcept { return minor_collections_; }
+  [[nodiscard]] std::size_t full_collections() const noexcept { return full_collections_; }
+  [[nodiscard]] std::size_t remembered_objects() const noexcept { return remembered_.size(); }
   [[nodiscard]] const GcBarrierState& barrier_state() const noexcept { return barrier_state_; }
   [[nodiscard]] std::size_t object_count() const noexcept { return object_count_; }
   [[nodiscard]] std::size_t allocated_bytes() const noexcept { return allocated_bytes_; }
@@ -588,21 +655,31 @@ class Heap final {
   friend class ReactiveList;
   friend class ReactiveListJournal;
   friend class Isolate;
+  friend class HostIndex;
   friend class HostMemory;
   friend class HostConstruction;
   [[nodiscard]] std::expected<void, ExecutionStatus> ReserveHostMemory(std::size_t bytes) noexcept;
   void ReleaseHostMemory(std::size_t bytes) noexcept;
   void RecordExternalAllocation(std::size_t bytes) noexcept;
   void ReleaseHostObject(HeapObject& object) noexcept;
-  void TraceNativeMetadata(NativeMetadataTracer& tracer) const;
+  void BeginNativeMetadataScan(NativeMetadataTracer& tracer) noexcept;
+  void TraceNativeMetadataStep();
+  void TraceNativeTypeRoots(std::size_t& remaining);
+  [[nodiscard]] bool IsTracingNativeMetadata() const noexcept {
+    return native_metadata_cursor_ != nullptr || native_metadata_old_chain_ != nullptr ||
+           native_metadata_root_cursor_ != nullptr;
+  }
+  void EndNativeMetadataScan() noexcept;
+  void TraceObjectMetadata(HeapObject& object);
   Isolate* isolate_ = nullptr;
   void MarkByteData(HeapObject& object) noexcept;
   void MarkNativeProgram(HeapObject& object) noexcept;
   void ReleaseNativeProgram(HeapObject& object) noexcept;
-  void ReleaseRetiredNativePrograms() noexcept;
+  void ReleaseRetiredNativeProgramStep() noexcept;
   void MarkRegExp(HeapObject& object) noexcept;
   static void ReleaseRegExp(HeapObject& object) noexcept;
   friend class RootRange;
+  friend class RootBuffer;
   friend class FutureScheduler;
   friend class ReactiveGraph;
   friend class LocalHandleStack;
@@ -610,6 +687,7 @@ class Heap final {
   friend class Future;
   friend class InstanceMigration;
   friend class NativeDispatch;
+  friend struct NativeProgramState;
   [[nodiscard]] static InstanceStorage& InstanceFields(HeapObject& object) noexcept;
   [[nodiscard]] static std::expected<const ArrayLayout*, ArrayAccessError> ElementLayout(
       const HeapObject& array,
@@ -622,29 +700,126 @@ class Heap final {
   static constexpr auto kSizeClasses = std::to_array<std::size_t>(
       {64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096});
   static_assert(sizeof(HeapObject) <= kSizeClasses.front());
-  static constexpr std::size_t kAutomaticWork = 16;
-
   void RegisterRoot(RootRange& root) noexcept;
   static void UnregisterRoot(RootRange& root) noexcept;
   void MarkRoots() noexcept;
+  void BeginRootBufferScan() noexcept;
+  void TraceRootBufferStep() noexcept;
+  void MarkRootValues(std::span<const Value> values) noexcept;
+  void AppendRootResources(std::vector<ExternalResourceInfo>& result) const;
   void VisitRootTypes(absl::FunctionRef<void(TypeConstraint)> visit) const;
+  void VisitManagedObjects(absl::FunctionRef<void(HeapObject*)> visit) const;
   void MarkRoot(const RootRange& root) noexcept;
-  void MarkValue(Value value) noexcept;
-  void MarkReference(Value value) noexcept { MarkValue(value); }
-  void MarkReference(HeapObject* object) noexcept;
-  void MarkReference(StringObject* string) noexcept;
-  void MarkObject(HeapObject& object) noexcept;
+  void MarkNativeTypeRoots(std::span<const TypeConstraint> types) noexcept;
+  void MarkValue(Value value) noexcept {
+    if (value.IsObject()) {
+      MarkReference(value.AsObject());
+    } else if (value.IsString()) {
+      MarkReference(value.AsString());
+    }
+  }
+  void MarkReference(HeapObject* object) noexcept {
+    if (object != nullptr) {
+      MarkObject(*object);
+    }
+  }
+  void MarkReference(StringObject* string) noexcept {
+    if (string != nullptr) {
+      MarkObject(string->header_);
+    }
+  }
+  template <class T>
+  void MarkDistinctReference(T* value, T*& previous) noexcept {
+    if (value != previous) {
+      MarkReference(value);
+      previous = value;
+    }
+  }
+  template <class Element, class Read>
+  void MarkReferenceSequence(std::size_t count, Read read) noexcept {
+    // 数组和按槽索引的集合项使用同一套引用去重规则。
+    if constexpr (std::is_pointer_v<Element>) {
+      Element previous = nullptr;
+      for (std::size_t index = 0; index < count; ++index) {
+        MarkDistinctReference(read(index), previous);
+      }
+    } else {
+      for (std::size_t index = 0; index < count; ++index) {
+        MarkValue(read(index));
+      }
+    }
+  }
+  struct ReferenceTrace final {
+    HeapObject* object = nullptr;
+    StringObject* string = nullptr;
+  };
+  void MarkDistinctValue(Value value, ReferenceTrace& previous) noexcept {
+    if (value.IsObject()) {
+      MarkDistinctReference(value.AsObject(), previous.object);
+    } else if (value.IsString()) {
+      MarkDistinctReference(value.AsString(), previous.string);
+    }
+  }
+  void MarkObject(HeapObject& object) noexcept {
+    if (!IsMarkedForCurrentCollection(object)) {
+      MarkWhiteObject(object);
+    }
+  }
+  void MarkWhiteObject(HeapObject& object) noexcept;
+  [[nodiscard]] static bool IsInlineScalarInstance(const ClassLayout& layout) noexcept;
+  [[nodiscard]] HeapObject* PopGrayObject() noexcept;
+  void AdvanceSweepAfterRelease(HeapObject* next, std::size_t count) noexcept;
+  void SkipMarkedSweepTail() noexcept;
+  static constexpr std::size_t kRememberedSourcesPerStep = 16;
+  void Remember(HeapObject& object) noexcept;
+  struct WriteBarrierActions final {
+    bool remember;
+    bool trace;
+  };
+  [[nodiscard]] WriteBarrierActions PlanWriteBarrier(const HeapObject& source) const noexcept {
+    return {
+        .remember = barrier_state_.strategy == GcStrategy::kGenerational &&
+                    (source.mark_bit & kGcOldMask) != 0,
+        .trace = IsCollecting() && IsMarkedForCurrentCollection(source),
+    };
+  }
+  void PrepareGenerationalCollection(GcCollection collection) noexcept;
+  void CompactRememberedStep(std::size_t& work_budget) noexcept;
+  void PromoteSurvivors() noexcept;
+  void PromoteObject(HeapObject& object) noexcept;
+  [[nodiscard]] static bool NeedsMinorRescan(const HeapObject& object) noexcept;
   void TraceMarkedObject(HeapObject& object) noexcept;
   void ProcessGrayObject(HeapObject& object) noexcept;
+  void TraceGrayStep() noexcept;
+  std::size_t TraceGrayInstances() noexcept;
+  void TraceObjectStep() noexcept;
+  void QueueObjectTrace(HeapObject& object) noexcept;
+  void TraceInstanceStep() noexcept;
+  void MarkInstanceReferences(const HeapObject& object,
+                              std::uint32_t field_count,
+                              std::span<const std::uint32_t> references) noexcept;
+  void MarkInstanceEnvironment(const HeapObject& object) noexcept;
+  void TraceValueSlotsStep() noexcept;
+  void StepMark(std::size_t& work_budget) noexcept;
+  void StepSweep(std::size_t& work_budget, std::chrono::steady_clock::time_point deadline) noexcept;
+  void StepSweepCleanup(std::size_t& work_budget) noexcept;
+  void SweepHostObjects(HeapObject& first,
+                        std::size_t& work_budget,
+                        std::chrono::steady_clock::time_point deadline) noexcept;
+  void ReleaseSweptObject(HeapObject& object) noexcept;
   void TraceReactiveComputation(const HeapObject& object) noexcept;
   void TraceReactiveDependencyBlock(const HeapObject& object) noexcept;
-  void DrainGray() noexcept;
-  void DrainGrayIfSweeping() noexcept;
+  void ResumeMarkingIfSweeping() noexcept;
   void WriteBarrierSlow(Value value) noexcept;
   void WriteBarrier(HeapObject& source,
                     const ArrayLayout& layout,
                     std::span<const std::byte> storage) noexcept;
   void MarkElements(const ArrayLayout& layout, std::span<const std::byte> storage) noexcept;
+  [[nodiscard]] static std::size_t CollectionTraceLimit(const CollectionLayout& layout) noexcept;
+  enum class TraceProgress : std::uint8_t { Pending, Complete };
+  TraceProgress TraceElementStep(const ArrayLayout& layout,
+                                 std::span<const std::byte> storage,
+                                 std::size_t& reference_budget) noexcept;
 
   struct Allocation final {
     void* memory = nullptr;
@@ -678,6 +853,7 @@ class Heap final {
   void ReleaseBlockStorage(void* storage, BlockClass block) noexcept;
   [[nodiscard]] static std::size_t BlockCapacity(std::size_t class_index) noexcept;
   struct BlockPage;
+  struct FreeBlock;
   [[nodiscard]] BlockPage* OpenBlockPage(BlockClass block) noexcept;
   [[nodiscard]] void* ExtendBlockPage(BlockPage& page,
                                       std::size_t offset,
@@ -685,9 +861,18 @@ class Heap final {
   [[nodiscard]] void* AllocatePooledBlock(BlockClass block) noexcept;
   [[nodiscard]] void* AllocateLargeBlock(std::size_t bytes) noexcept;
   void ReleasePooledBlock(void* memory, BlockClass block) noexcept;
+  void ReleasePooledSlots(BlockPage& page,
+                          BlockClass block,
+                          std::size_t count,
+                          FreeBlock* free) noexcept;
+  void FreeNativeBatch(std::span<void* const> pointers) noexcept;
+  void ReleaseFieldCaches(std::vector<std::span<NativeFieldCache>>& caches,
+                          std::size_t count) noexcept;
   void ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept;
   void Publish(HeapObject& object, const Allocation& allocation) noexcept;
   void ReleaseRaw(HeapObject& object) noexcept;
+  [[nodiscard]] static bool IsTrivialPooledObject(const HeapObject& object) noexcept;
+  std::size_t ReleaseTrivialPooledObjects(std::size_t count) noexcept;
   void DiscardHostConstruction(HeapObject& object) noexcept;
   void RecordAllocation(std::size_t bytes) noexcept;
   // 调用者在分配边界推进 GC；replaced_bytes 只抵扣本次即将替换的已计费存储。
@@ -706,6 +891,7 @@ class Heap final {
   void FinishSweep() noexcept;
   std::size_t ReleaseExcessCachedPages(std::size_t work_budget) noexcept;
   std::size_t ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept;
+  void ReleaseRetiredBlockStep() noexcept;
   void DestroyAll() noexcept;
   [[nodiscard]] InstanceStorage* AllocateInstanceStorage(std::uint32_t count) noexcept;
   void ReleaseInstanceStorage(InstanceStorage& storage) noexcept;
@@ -723,11 +909,16 @@ class Heap final {
       std::size_t code_points,
       std::size_t preferred_capacity = 0) noexcept;
   [[nodiscard]] StringObject* AllocateStringStorage(StringSize size) noexcept;
+  template <class Initialize>
+  [[nodiscard]] StringObject* AllocateStringObject(std::size_t requested_size,
+                                                   std::size_t preferred_size,
+                                                   StringSize size,
+                                                   const Initialize& initialize) noexcept;
   // receiver 为本 Heap 的数组，value 已按元素类型验证；两者在可能扩容的 GC 中保根。
   [[nodiscard]] std::expected<void, ArrayAccessError> GrowArray(HeapObject& array,
                                                                 Value value) noexcept;
   void ReleaseMutableString(HeapObject& object) noexcept;
-  void MarkArray(HeapObject& array) noexcept;
+  void TraceArrayStep() noexcept;
   void ReleaseArray(HeapObject& array) noexcept;
   template <class Initialize>
   [[nodiscard]] HeapObject* AllocateArrayStorage(const ArrayLayout& layout,
@@ -746,7 +937,9 @@ class Heap final {
                           std::span<const std::byte> inserted) noexcept;
   [[nodiscard]] std::expected<Value, ArrayAccessError>
   ReadArrayElement(HeapObject& array, const ArrayLayout& layout, std::uint32_t index) noexcept;
-  void MarkCollection(HeapObject& object) noexcept;
+  void BeginCollectionScan() noexcept;
+  void TraceCollectionStep() noexcept;
+  void TraceInlineCollectionStep() noexcept;
   void ReleaseCollection(HeapObject& object) noexcept;
   std::expected<void, ExecutionStatus> ResizeCollection(HeapObject& object,
                                                         std::uint32_t capacity) noexcept;
@@ -765,14 +958,46 @@ class Heap final {
                                                                     MapLookup lookup) noexcept;
 
   HeapObject* objects_ = nullptr;
+  HeapObject** objects_tail_ = &objects_;
+  HeapObject* old_objects_ = nullptr;
+  HeapObject** old_objects_tail_ = &old_objects_;
+  std::size_t old_chain_object_count_ = 0;
+  std::vector<HeapObject*> remembered_;
+  std::size_t remembered_scan_index_ = 0;
+  std::size_t remembered_compact_index_ = 0;
+  std::size_t remembered_retained_ = 0;
+  bool minor_collection_ = false;
+  std::uint8_t young_mark_bit_ = 0;
+  std::size_t minors_since_full_ = 0;
+  std::size_t major_gc_threshold_;
+  std::size_t minor_collections_ = 0;
+  std::size_t full_collections_ = 0;
   HeapObject* gray_ = nullptr;
+  // 分段追踪只保留对象身份及逻辑位置，不跨 Step 借用可扩容或可迁移的存储地址。
+  std::array<std::uint32_t, internal::kGcTraceBytesPerStep / sizeof(Value)> trace_indices_{};
+  HeapObject* scanning_object_ = nullptr;
+  std::uint32_t object_scan_index_ = 0;
+  std::size_t object_scan_field_index_ = 0;
+  CollectionProjection object_scan_projection_ = CollectionProjection::Keys;
+  std::uint64_t object_scan_mutation_ = 0;
+  const ClassLayout* object_scan_layout_ = nullptr;
   HeapObject** sweep_link_ = nullptr;
+  std::size_t unmarked_objects_ = 0;
   RootRange* roots_ = nullptr;
+  RootBuffer* root_buffers_ = nullptr;
+  RootBuffer* pending_root_buffers_ = nullptr;
+  std::size_t root_scan_index_ = 0;
+  bool root_scan_started_ = false;
   NativeStackRoots* native_stack_roots_ = nullptr;
   std::uint64_t next_root_identity_ = 0;
   Future::Root* future_roots_ = nullptr;
   std::size_t instance_type_count_ = 0;
   NativeProgramState* retired_programs_ = nullptr;
+  NativeMetadataTracer* native_metadata_tracer_ = nullptr;
+  HeapObject* native_metadata_cursor_ = nullptr;
+  HeapObject* native_metadata_old_chain_ = nullptr;
+  RootRange* native_metadata_root_cursor_ = nullptr;
+  std::size_t native_metadata_root_index_ = 0;
   struct FreeBlock final {
     FreeBlock* next;
   };
@@ -805,6 +1030,11 @@ class Heap final {
       cached_large_blocks_{};
   std::size_t cached_large_bytes_ = 0;
   bool allocated_cacheable_block_ = false;
+  struct RetiredBlock final {
+    RetiredBlock* next;
+    std::size_t committed_bytes;
+  };
+  RetiredBlock* retired_blocks_ = nullptr;
 
   std::size_t object_count_ = 0;
   std::size_t allocated_bytes_ = 0;
@@ -906,11 +1136,16 @@ inline void Heap::RegisterRoot(RootRange& root) noexcept {
   internal::PrependIntrusive(root, roots_, &RootRange::next_, &RootRange::previous_link_);
   if (root.count_ != 0 && IsCollecting()) {
     MarkRoot(root);
-    DrainGrayIfSweeping();
+    ResumeMarkingIfSweeping();
   }
 }
 
 inline void Heap::UnregisterRoot(RootRange& root) noexcept {
+  auto& heap = *root.heap_;
+  if (heap.native_metadata_root_cursor_ == &root) {
+    heap.native_metadata_root_cursor_ = root.next_;
+    heap.native_metadata_root_index_ = 0;
+  }
   internal::UnlinkIntrusive(root, &RootRange::next_, &RootRange::previous_link_);
 }
 

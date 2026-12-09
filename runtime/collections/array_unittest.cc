@@ -16,6 +16,7 @@
 #include "runtime/heap/field_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/testing/gc_test_support.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_operations.h"
@@ -66,7 +67,7 @@ TEST_P(InlineArrayFillTest, CopiesReferenceLeavesAndRetainsThemAcrossIncremental
   const RootRange roots(heap, &array, 1);
   heap.StartCollection();
   if (GetParam() == GcPhase::Sweep) {
-    heap.Step(2);
+    test::FinishMarking(heap);
   }
   ASSERT_EQ(heap.phase(), GetParam());
   ASSERT_TRUE(heap.FillArray(*array.AsObject(), source, 1, 3));
@@ -691,11 +692,12 @@ TEST(DynamicArrayTest, ShiftsTaggedValuesAndRejectsInvalidMutationsAtomically) {
   EXPECT_EQ(Heap::ArrayLength(array), 0U);
 }
 
-class DynamicStringArrayTest : public testing::Test {
+template <std::size_t GcThreshold, std::uint32_t Length>
+class StringArrayFixture : public testing::Test {
  protected:
   void SetUp() override {
     const auto* layout = isolate_.CreateArrayLayout({.element = {.kind = ValueKind::String}});
-    value_ = Value::Object(heap().AllocateArray(*layout, 0));
+    value_ = Value::Object(heap().AllocateArray(*layout, Length));
     ASSERT_NE(value_.AsObject(), nullptr);
   }
   Heap& heap() { return isolate_.heap(); }
@@ -703,10 +705,86 @@ class DynamicStringArrayTest : public testing::Test {
   void DropArray() { value_ = Value::Null(); }
 
  private:
-  Isolate isolate_{1};
+  Isolate isolate_{GcThreshold};
   Value value_;
   RootRange roots_{isolate_.heap(), &value_, 1};
 };
+
+using DynamicStringArrayTest = StringArrayFixture<1, 0>;
+
+constexpr std::uint32_t kWideArrayLength = 4096;
+using WideStringArray =
+    StringArrayFixture<std::numeric_limits<std::size_t>::max(), kWideArrayLength>;
+
+class IncrementalReferenceArrayTest : public WideStringArray {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(WideStringArray::SetUp());
+    auto& values = array();
+    auto& owner = heap();
+    for (std::uint32_t index = 0; index < kWideArrayLength; ++index) {
+      auto* string = owner.AllocateString("unscanned child");
+      ASSERT_NE(string, nullptr);
+      ASSERT_TRUE(owner.SetElement(values, index, Value::String(string)));
+    }
+    owner.StartCollection();
+    owner.Step(1);
+    ASSERT_EQ(owner.phase(), GcPhase::Mark);
+  }
+};
+
+TEST_F(IncrementalReferenceArrayTest, ReverseRestartsTraceWithoutChangingIterationVersion) {
+  auto& owner = heap();
+  auto& values = array();
+  const auto mutation = Heap::ArrayMutation(values);
+  ASSERT_TRUE(owner.ReverseArray(values));
+  EXPECT_EQ(Heap::ArrayMutation(values), mutation);
+  owner.FinishCollection();
+  EXPECT_EQ(owner.object_count(), kWideArrayLength + 1);
+  owner.Collect();
+  EXPECT_EQ(owner.object_count(), kWideArrayLength + 1);
+}
+
+TEST_F(IncrementalReferenceArrayTest, RemovalAndGrowthKeepRemainingReferencesAlive) {
+  auto& owner = heap();
+  auto& values = array();
+  ASSERT_TRUE(owner.ShiftArray(values));
+  ASSERT_TRUE(owner.ReserveArray(values, static_cast<std::size_t>(kWideArrayLength) * 2));
+  owner.FinishCollection();
+  EXPECT_EQ(owner.object_count(), kWideArrayLength + 1);
+  owner.Collect();
+  EXPECT_EQ(owner.object_count(), kWideArrayLength);
+  ASSERT_TRUE(owner.GetElement(values, kWideArrayLength - 2));
+}
+
+TEST_F(IncrementalReferenceArrayTest, AppendsPreserveMarkProgressAndIterationVersion) {
+  auto& owner = heap();
+  auto& values = array();
+  const auto mutation = Heap::ArrayMutation(values);
+  const auto last = owner.GetElement(values, kWideArrayLength - 1);
+  ASSERT_TRUE(last);
+  constexpr std::uint32_t kAppendCount = 64;
+  for (std::uint32_t index = 0; index < kAppendCount; ++index) {
+    ASSERT_TRUE(owner.PushArray(values, *last));
+    owner.Step(1);
+  }
+  EXPECT_TRUE(owner.phase() == GcPhase::Sweep || owner.phase() == GcPhase::Idle);
+  EXPECT_EQ(Heap::ArrayMutation(values), *mutation + kAppendCount);
+  owner.FinishCollection();
+  EXPECT_EQ(owner.object_count(), kWideArrayLength + 1);
+  const auto appended = owner.GetElement(values, kWideArrayLength + kAppendCount - 1);
+  ASSERT_TRUE(appended);
+  EXPECT_EQ(appended->AsString(), last->AsString());
+}
+
+TEST_F(IncrementalReferenceArrayTest, PrivateBufferReleaseCancelsTheRemainingTrace) {
+  auto& owner = heap();
+  owner.ReleasePrivateArrayResult(array());
+  owner.FinishCollection();
+  owner.Collect();
+  EXPECT_EQ(owner.object_count(), 1U);
+  EXPECT_EQ(Heap::ArrayLength(array()), 0U);
+}
 
 TEST_F(DynamicStringArrayTest, RootsPendingReferencesDuringGrowthAndDropsRemovedElements) {
   auto& heap = this->heap();
@@ -758,8 +836,8 @@ TEST(DynamicArrayTest, ReplacesReferenceRangesDuringSweep) {
   RootRange input_roots(heap, &input, 1);
   ASSERT_TRUE(heap.SetElement(*input.AsObject(), 0, Value::Object(child)));
   heap.StartCollection();
-  // 标记两个数组及其共享元素，再推进一步进入 Sweep。
-  heap.Step(heap.object_count() + 1);
+  // 按阶段推进，不依赖一个工作单元可合批多少个对象。
+  test::FinishMarking(heap);
   ASSERT_EQ(heap.phase(), GcPhase::Sweep);
   ASSERT_TRUE(heap.ReplaceArrayRange(*root.AsObject(), 0, 0, *input.AsObject()));
   heap.FinishCollection();
@@ -787,7 +865,7 @@ TEST_P(FrameArrayReleaseTest, ReleasesOwnedStorageAndGrayMembershipButKeepsSourc
   const auto objects = heap.object_count();
   heap.StartCollection();
   if (GetParam() == GcPhase::Sweep) {
-    heap.Step(objects + 1);
+    test::FinishMarking(heap);
   }
   ASSERT_EQ(heap.phase(), GetParam());
   heap.ResetAllocationStatistics();
@@ -873,7 +951,7 @@ TEST_P(ArraySliceBarrierTest, PublishesInitializedCopyDuringIncrementalCollectio
   ASSERT_TRUE(heap.SetElement(*values.front().AsObject(), 0, Value::Object(child)));
   heap.StartCollection();
   if (GetParam() == GcPhase::Sweep) {
-    heap.Step(heap.object_count() + 1);
+    test::FinishMarking(heap);
   }
   ASSERT_EQ(heap.phase(), GetParam());
   const auto copy = heap.SliceArray(*values.front().AsObject(), 0, 1);

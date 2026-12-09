@@ -8,7 +8,8 @@
 
 namespace vela::frontend {
 
-ConditionTruth TypeChecker::EvaluateCondition(const Expression& expression) const {
+ConditionTruth TypeChecker::EvaluateCondition(const Expression& expression,
+                                              ConditionEvaluation evaluation) const {
   using Truth = ConditionTruth;
   if (expression.kind == Expression::Kind::BooleanLiteral) {
     return expression.boolean_value ? Truth::AlwaysTrue : Truth::AlwaysFalse;
@@ -21,14 +22,22 @@ ConditionTruth TypeChecker::EvaluateCondition(const Expression& expression) cons
   if (!negated && !logical) {
     return Truth::Unknown;
   }
-  if (const auto cached = expression_flows_.find(&expression); cached != expression_flows_.end()) {
-    return cached->second.condition;
+  if (evaluation == ConditionEvaluation::Source) {
+    if (const auto cached = expression_flows_.find(&expression);
+        cached != expression_flows_.end()) {
+      return cached->second.condition;
+    }
   }
+  // 子节点在检查父节点之前完成；未登记的特化结果为 Unknown，无需再次遍历表达式。
+  const auto operand_truth = [this, evaluation](const Expression& operand) {
+    return evaluation == ConditionEvaluation::Source ? EvaluateCondition(operand)
+                                                     : facts_.LoweringCondition(operand);
+  };
   if (negated) {
-    return NegateConditionTruth(EvaluateCondition(*expression.operand));
+    return NegateConditionTruth(operand_truth(*expression.operand));
   }
-  const auto left = EvaluateCondition(*expression.left);
-  const auto right = EvaluateCondition(*expression.right);
+  const auto left = operand_truth(*expression.left);
+  const auto right = operand_truth(*expression.right);
   if (expression.operation == TokenKind::AndAnd) {
     if (left == Truth::AlwaysFalse || right == Truth::AlwaysFalse) {
       return Truth::AlwaysFalse;

@@ -9,7 +9,7 @@ import sys
 
 COMMANDS = {
     "build": "Configure and build a target",
-    "bench": "Run Release benchmarks, comparisons and --gc-report",
+    "bench": "Run Release benchmarks, comparisons, --gc-report and --memory-report",
     "bindgen": "Generate or verify native class bindings from C++ headers",
     "clangd": "Generate compile_commands.json",
     "config": "Generate a GN output directory",

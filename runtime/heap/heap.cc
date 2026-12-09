@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,7 +13,6 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -46,6 +46,11 @@ struct alignas(std::max_align_t) NativeHeader final {
 constexpr std::size_t CommittedHeapPageBytes(std::size_t bytes) noexcept {
   return AlignInline(bytes, internal::kHeapBlockCommitGranularity);
 }
+
+// 工作单元限制控制吞吐；时间限额给宿主析构、缺页和慢存储访问留出独立的让出边界。
+// 25 us 为 1 ms 停顿目标预留余量；单个原子操作仍须在所属路径拆分。
+constexpr auto kStepTimeBudget = std::chrono::microseconds(25);
+constexpr std::size_t kObjectsPerSweep = 64;
 
 }  // namespace
 
@@ -88,11 +93,13 @@ void RootRange::AttachStridedValues(Heap& heap, const StridedValues& values) noe
   heap_->RegisterRoot(*this);
 }
 
-Heap::Heap(std::size_t gc_threshold, GcScheduling scheduling) noexcept
-    : gc_threshold_(std::max<std::size_t>(gc_threshold, 1)),
+Heap::Heap(std::size_t gc_threshold, GcScheduling scheduling, GcStrategy strategy) noexcept
+    : major_gc_threshold_(std::max<std::size_t>(gc_threshold, 1)),
+      gc_threshold_(major_gc_threshold_),
       minimum_gc_threshold_(gc_threshold_),
       large_block_cache_budget_(2U * std::min(minimum_gc_threshold_, kDefaultGcThreshold)),
       gc_scheduling_(scheduling),
+      barrier_state_{.strategy = strategy, .color = {}},
       host_index_(*this),
       local_handles_(*this, next_root_identity_++) {}
 
@@ -100,8 +107,11 @@ Heap::~Heap() {
   DestroyAll();
 }
 
-Heap::Heap(Isolate& isolate, std::size_t gc_threshold, GcScheduling scheduling) noexcept
-    : Heap(gc_threshold, scheduling) {
+Heap::Heap(Isolate& isolate,
+           std::size_t gc_threshold,
+           GcScheduling scheduling,
+           GcStrategy strategy) noexcept
+    : Heap(gc_threshold, scheduling, strategy) {
   isolate_ = &isolate;
 }
 
@@ -165,6 +175,46 @@ void Heap::FreeNative(void* pointer) noexcept {
   const auto bytes = header->size;
   std::destroy_at(header);
   ReleaseExternalStorage(header, bytes);
+}
+
+void Heap::FreeNativeBatch(std::span<void* const> pointers) noexcept {
+  while (!pointers.empty()) {
+    if (pointers.front() == nullptr) {
+      pointers = pointers.subspan(1);
+      continue;
+    }
+    auto* first = std::prev(static_cast<NativeHeader*>(pointers.front()));
+    const auto block = SelectBlockClass(first->size);
+    if (block.index == kSizeClasses.size()) {
+      FreeNative(pointers.front());
+      pointers = pointers.subspan(1);
+      continue;
+    }
+    const auto address = std::bit_cast<std::uintptr_t>(first) & internal::kHeapBlockPageMask;
+    auto& page = *std::bit_cast<BlockPage*>(address);
+    auto* free = page.free_blocks;
+    std::size_t count = 0;
+    std::size_t bytes = 0;
+    auto* header = first;
+    while (true) {
+      bytes += header->size;
+      void* storage = header;
+      std::destroy_at(header);
+      free = std::construct_at(static_cast<FreeBlock*>(storage), free);
+      ++count;
+      if (count == pointers.size() || pointers[count] == nullptr) {
+        break;
+      }
+      header = std::prev(static_cast<NativeHeader*>(pointers[count]));
+      if ((std::bit_cast<std::uintptr_t>(header) & internal::kHeapBlockPageMask) != address) {
+        break;
+      }
+    }
+    // 同页的原生缓存只更新一次计数与空闲链；请求字节和池化槽字节保持各自核算。
+    allocated_bytes_ -= bytes;
+    ReleasePooledSlots(page, block, count, free);
+    pointers = pointers.subspan(count);
+  }
 }
 
 void Heap::ReleaseExternalStorage(void* storage, std::size_t bytes) noexcept {
@@ -304,104 +354,421 @@ HeapObject* Heap::AllocateInstance(const ClassLayout& layout,
 }
 
 void Heap::Publish(HeapObject& object, const Allocation& allocation) noexcept {
-  object.mark_bit = barrier_state_.mark_bit;
+  object.mark_bit = barrier_state_.mark_bit | young_mark_bit_;
   object.allocation_size = allocation.size;
   object.size_class = allocation.size_class;
+  if (native_metadata_tracer_ != nullptr) {
+    // 元数据扫描期间新对象插在链首，不经过已有游标；发布时直接登记其类型边。
+    TraceObjectMetadata(object);
+  }
   object.next = objects_;
+  if (objects_ == nullptr) {
+    objects_tail_ = &object.next;
+  }
+  if (barrier_state_.strategy == GcStrategy::kGenerational && IsCollecting()) {
+    // 本轮新对象已着色并保活，晋升与引用追踪一起完成。
+    PromoteObject(object);
+  }
   if (IsCollecting()) {
     TraceMarkedObject(object);
-    DrainGrayIfSweeping();
+    ResumeMarkingIfSweeping();
   }
   objects_ = &object;
   ++object_count_;
 }
 
-void Heap::StartCollection() noexcept {
+void Heap::StartCollection(GcCollection collection) noexcept {
   if (IsCollecting()) {
     return;
   }
 
-  barrier_state_.mark_bit ^= 1U;
+  PrepareGenerationalCollection(collection);
+  if (minor_collection_) {
+    young_mark_bit_ ^= kGcYoungMarkMask;
+  } else {
+    barrier_state_.mark_bit ^= kGcMarkMask;
+  }
+  const auto mask = minor_collection_ ? kGcYoungMarkMask : kGcMarkMask;
+  barrier_state_.color = {
+      .mask = mask,
+      .mark = minor_collection_ ? young_mark_bit_ : barrier_state_.mark_bit,
+      .preserve = static_cast<std::uint8_t>(
+          ~static_cast<std::uint32_t>(minor_collection_ ? mask : mask | kGcRememberedMask)),
+      .old = static_cast<std::uint8_t>(minor_collection_ ? kGcOldMask : 0),
+  };
   gray_ = nullptr;
   sweep_link_ = nullptr;
+  unmarked_objects_ = object_count_ - old_chain_object_count_;
+  host_index_.BeginCollection();
   barrier_state_.phase = GcPhase::Mark;
+  BeginRootBufferScan();
+  local_handles_.BeginTrace();
   MarkRoots();
+  if (pending_root_buffers_ != nullptr || local_handles_.IsTracing()) {
+    barrier_state_.phase = GcPhase::Roots;
+  }
 }
 
 void Heap::Step(std::size_t work_budget) noexcept {
-  if (work_budget == 0) {
+  if (work_budget == 0 || !IsCollecting()) {
     return;
   }
-
-  while (work_budget != 0 && IsCollecting()) {
-    if (phase() == GcPhase::Mark) {
-      if (gray_ != nullptr) {
-        HeapObject* object = gray_;
-        gray_ = object->gray_next;
-        object->gray_next = nullptr;
-        ProcessGrayObject(*object);
-        --work_budget;
-        continue;
+  work_budget = std::min(work_budget, internal::kGcWorkUnitsPerStep);
+  const auto deadline = std::chrono::steady_clock::now() + kStepTimeBudget;
+  while (true) {
+    if (phase() == GcPhase::Roots) {
+      if (local_handles_.IsTracing()) {
+        local_handles_.TraceStep();
+      } else if (pending_root_buffers_ != nullptr) {
+        TraceRootBufferStep();
       }
-      // 执行可在增量步骤之间改写根槽位；进入清扫前重新捕获当前根。
-      MarkRoots();
-      if (gray_ != nullptr) {
-        continue;
-      }
-      if (isolate_ != nullptr) {
-        isolate_->reactivity().BeforeSweep();
-      }
-      barrier_state_.phase = GcPhase::Sweep;
-      sweep_link_ = &objects_;
-      continue;
-    }
-
-    HeapObject* object = *sweep_link_;
-    if (object == nullptr) {
-      if (!allocated_cacheable_block_) {
-        work_budget = ReleaseCachedLargeBlocks(work_budget);
-      }
-      work_budget = ReleaseExcessCachedPages(work_budget);
-      if (work_budget == 0) {
+      --work_budget;
+      // 根片与对象片共用预算；结束本轮根扫描后让出，不在最后一片追加对象追踪。
+      if (pending_root_buffers_ == nullptr && !local_handles_.IsTracing()) {
+        barrier_state_.phase = GcPhase::Mark;
         return;
       }
-      FinishSweep();
-      continue;
-    }
-
-    if (object->mark_bit != barrier_state_.mark_bit) {
-      *sweep_link_ = object->next;
-      ReleaseRaw(*object);
-      --object_count_;
     } else {
-      sweep_link_ = &object->next;
+      if (phase() == GcPhase::Mark) {
+        StepMark(work_budget);
+      } else {
+        StepSweep(work_budget, deadline);
+      }
     }
+    if (work_budget == 0 || !IsCollecting()) {
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return;
+    }
+  }
+}
+
+void Heap::StepMark(std::size_t& work_budget) noexcept {
+  if (scanning_object_ != nullptr || gray_ != nullptr) {
+    TraceGrayStep();
+    --work_budget;
+    return;
+  }
+  if (minor_collection_ && remembered_scan_index_ < remembered_.size()) {
+    // 此处只登记待重扫源，不遍历载荷；小批入灰后由普通对象扫描预算追踪出边。
+    const auto end = remembered_scan_index_ + std::min(kRememberedSourcesPerStep,
+                                                       remembered_.size() - remembered_scan_index_);
+    while (remembered_scan_index_ < end) {
+      TraceMarkedObject(*remembered_[remembered_scan_index_++]);
+    }
+    --work_budget;
+    return;
+  }
+  // 执行可在增量步骤之间改写借用根槽位；进入清扫前重新捕获这些根。
+  MarkRoots();
+  if (gray_ != nullptr) {
+    return;
+  }
+  if (isolate_ != nullptr) {
+    isolate_->reactivity().BeforeSweep();
+  }
+  barrier_state_.phase = GcPhase::Sweep;
+  // 阶段切换本身消耗一个单元；单单元调用在释放对象前将控制权交还宿主。
+  --work_budget;
+  if (sweep_link_ == nullptr) {
+    sweep_link_ = &objects_;
+    SkipMarkedSweepTail();
+  }
+}
+
+void Heap::StepSweepCleanup(std::size_t& work_budget) noexcept {
+  if (retired_blocks_ != nullptr) {
+    ReleaseRetiredBlockStep();
+    // 页表操作本身有固定系统调用开销；一次调用只归还一片大块，不叠加其他工作。
+    work_budget = 0;
+    return;
+  }
+  if (retired_programs_ != nullptr) {
+    // 死亡对象已清扫，再分批释放它们曾借用的版本元数据。
+    ReleaseRetiredNativeProgramStep();
+    --work_budget;
+    return;
+  }
+  std::size_t cleanup_budget = 1;
+  if (!allocated_cacheable_block_) {
+    cleanup_budget = ReleaseCachedLargeBlocks(cleanup_budget);
+  }
+  cleanup_budget = ReleaseExcessCachedPages(cleanup_budget);
+  CompactRememberedStep(cleanup_budget);
+  if (cleanup_budget != 0) {
+    if (!minor_collection_ && host_index_.CompactStep() == HostIndex::Compaction::Pending) {
+      --work_budget;
+      return;
+    }
+    if (isolate_ != nullptr && !minor_collection_ &&
+        isolate_->CollectNativeMetadata() == Isolate::MetadataProgress::Pending) {
+      --work_budget;
+      return;
+    }
+    FinishSweep();
+  } else {
     --work_budget;
   }
 }
 
+void Heap::StepSweep(std::size_t& work_budget,
+                     std::chrono::steady_clock::time_point deadline) noexcept {
+  HeapObject* object = *sweep_link_;
+  if (object == nullptr) {
+    StepSweepCleanup(work_budget);
+    return;
+  }
+  --work_budget;
+  if (object->kind == ObjectKind::Host && !IsMarkedForCurrentCollection(*object)) {
+    SweepHostObjects(*object, work_budget, deadline);
+    return;
+  }
+  // 拥有型载荷仍独占单元；普通池化批次在下一个宿主析构之前让出。
+  for (std::size_t count = 0; count < kObjectsPerSweep; ++count) {
+    object = *sweep_link_;
+    if (object == nullptr) {
+      return;
+    }
+    const auto marked = IsMarkedForCurrentCollection(*object);
+    const auto trivial = !marked && IsTrivialPooledObject(*object);
+    const auto batchable = marked || trivial;
+    if (count != 0 && !batchable) {
+      return;
+    }
+    if (trivial) {
+      count += ReleaseTrivialPooledObjects(kObjectsPerSweep - count) - 1;
+      continue;
+    }
+    if (!marked) {
+      ReleaseSweptObject(*object);
+    } else {
+      sweep_link_ = &object->next;
+    }
+    if (!batchable) {
+      return;
+    }
+  }
+}
+
+void Heap::ReleaseSweptObject(HeapObject& object) noexcept {
+  AdvanceSweepAfterRelease(object.next, 1);
+  ReleaseRaw(object);
+  --object_count_;
+}
+
+void Heap::SweepHostObjects(HeapObject& first,
+                            std::size_t& work_budget,
+                            std::chrono::steady_clock::time_point deadline) noexcept {
+  auto* object = &first;
+  // 宿主批次逐个检查同一个截止时间；普通池化批次不承担这些分支的逐对象开销。
+  for (std::size_t count = 0; count < kObjectsPerSweep; ++count) {
+    ReleaseSweptObject(*object);
+    if (phase() != GcPhase::Sweep || std::chrono::steady_clock::now() >= deadline) {
+      work_budget = 0;
+      return;
+    }
+    object = *sweep_link_;
+    if (object == nullptr || object->kind != ObjectKind::Host ||
+        IsMarkedForCurrentCollection(*object)) {
+      return;
+    }
+  }
+}
+
+std::size_t Heap::TraceGrayInstances() noexcept {
+  // 小实例共用一个引用预算，最多合批 64 个对象；长链不再为每两个引用读取一次时钟。
+  // 大对象和带独立图遍历的载荷仍各自消耗一个工作单元。
+  constexpr std::size_t kObjectsPerTrace = 64;
+  std::size_t references_remaining = internal::kGcTraceBytesPerStep / sizeof(Value);
+  const ClassLayout* previous_layout = nullptr;
+  std::span<const std::uint32_t> references;
+  std::uint32_t field_count = 0;
+  bool callable = false;
+  bool batchable_layout = false;
+  for (std::size_t count = 0; count < kObjectsPerTrace && gray_ != nullptr; ++count) {
+    auto* object = gray_;
+    const auto* layout = object->kind == ObjectKind::Instance ? object->layout : nullptr;
+    const auto changed_layout = layout != previous_layout;
+    if (changed_layout) {
+      previous_layout = layout;
+      batchable_layout =
+          layout != nullptr && layout->storage() != ClassStorage::ReactiveComputation;
+      if (batchable_layout) {
+        references = layout->reference_fields();
+        field_count = layout->field_count();
+        callable = layout->callable() != nullptr;
+      }
+    }
+    const auto reference_count = references.size();
+    const auto batchable = batchable_layout && reference_count <= references_remaining;
+    if (!batchable) {
+      return count;
+    }
+    object = PopGrayObject();
+    if (changed_layout) {
+      MarkReference(layout->program_owner_);
+    }
+    if (callable) {
+      MarkInstanceEnvironment(*object);
+    }
+    MarkInstanceReferences(*object, field_count, references);
+    references_remaining -= reference_count;
+    if (references_remaining == 0 || count + 1 == kObjectsPerTrace || gray_ == nullptr) {
+      return count + 1;
+    }
+  }
+  return 0;
+}
+
+void Heap::TraceGrayStep() noexcept {
+  if (scanning_object_ != nullptr) {
+    TraceObjectStep();
+    return;
+  }
+  if (TraceGrayInstances() != 0) {
+    return;
+  }
+  auto* object = PopGrayObject();
+  scanning_object_ = object;
+  object_scan_index_ = 0;
+  object_scan_field_index_ = 0;
+  switch (object->kind) {
+    case ObjectKind::Array:
+      break;
+    case ObjectKind::Collection:
+      BeginCollectionScan();
+      break;
+    case ObjectKind::ValueSlots:
+      break;
+    case ObjectKind::Instance:
+      if (object->layout->storage() == ClassStorage::ReactiveComputation) {
+        TraceReactiveComputation(*object);
+      }
+      MarkInstanceEnvironment(*object);
+      object_scan_layout_ = object->layout;
+      MarkReference(object_scan_layout_->program_owner_);
+      break;
+    default:
+      scanning_object_ = nullptr;
+      ProcessGrayObject(*object);
+      return;
+  }
+  TraceObjectStep();
+}
+
+HeapObject* Heap::PopGrayObject() noexcept {
+  auto* object = gray_;
+  gray_ = object->gray_next;
+  object->gray_next = nullptr;
+  object->mark_bit &= static_cast<std::uint8_t>(~kGcTraceQueuedMask);
+  return object;
+}
+
+void Heap::QueueObjectTrace(HeapObject& object) noexcept {
+  if (scanning_object_ == &object) {
+    object_scan_index_ = 0;
+    object_scan_field_index_ = 0;
+    if (object.kind == ObjectKind::Collection) {
+      BeginCollectionScan();
+    }
+    return;
+  }
+  if ((object.mark_bit & kGcTraceQueuedMask) != 0) {
+    return;
+  }
+  object.mark_bit |= kGcTraceQueuedMask;
+  object.gray_next = gray_;
+  gray_ = &object;
+}
+
+void Heap::TraceObjectStep() noexcept {
+  switch (scanning_object_->kind) {
+    case ObjectKind::Array:
+      TraceArrayStep();
+      break;
+    case ObjectKind::Collection:
+      TraceCollectionStep();
+      break;
+    case ObjectKind::ValueSlots:
+      TraceValueSlotsStep();
+      break;
+    case ObjectKind::Instance:
+      TraceInstanceStep();
+      break;
+    default:
+      std::unreachable();
+  }
+}
+
+void Heap::TraceInstanceStep() noexcept {
+  auto& object = *scanning_object_;
+  const auto& layout = *object.layout;
+  if (object_scan_layout_ != &layout) {
+    // 热重载可在两个步骤之间更换字段块及布局；重新捕获当前布局与所有引用字段。
+    object_scan_layout_ = &layout;
+    object_scan_index_ = 0;
+    MarkReference(layout.program_owner_);
+  }
+  const auto references = layout.reference_fields();
+  constexpr auto kFieldsPerStep = internal::kGcTraceBytesPerStep / sizeof(Value);
+  const auto count = std::min(kFieldsPerStep, references.size() - object_scan_index_);
+  MarkInstanceReferences(object, layout.field_count(),
+                         references.subspan(object_scan_index_, count));
+  object_scan_index_ += static_cast<std::uint32_t>(count);
+  if (object_scan_index_ == references.size()) {
+    scanning_object_ = nullptr;
+  }
+}
+
+void Heap::MarkInstanceEnvironment(const HeapObject& object) noexcept {
+  MarkReference(NativeEnvironment(object));
+}
+
+void Heap::MarkInstanceReferences(const HeapObject& object,
+                                  std::uint32_t field_count,
+                                  std::span<const std::uint32_t> references) noexcept {
+  const auto fields = ObjectFieldStorage(object);
+  ReferenceTrace previous;
+  for (const auto index : references) {
+    MarkDistinctValue(FieldStorage::Load(fields, field_count, index), previous);
+  }
+}
+
+void Heap::TraceValueSlotsStep() noexcept {
+  const auto values = ValueSlots(*scanning_object_);
+  constexpr auto kValuesPerStep = internal::kGcTraceBytesPerStep / sizeof(Value);
+  const auto count = std::min(kValuesPerStep, values.size() - object_scan_index_);
+  ReferenceTrace previous;
+  for (const auto value : values.subspan(object_scan_index_, count)) {
+    MarkDistinctValue(value, previous);
+  }
+  object_scan_index_ += static_cast<std::uint32_t>(count);
+  if (object_scan_index_ == values.size()) {
+    scanning_object_ = nullptr;
+  }
+}
+
 void Heap::FinishCollection() noexcept {
-  Step(std::numeric_limits<std::size_t>::max());
+  while (IsCollecting()) {
+    Step(std::numeric_limits<std::size_t>::max());
+  }
 }
 
 void Heap::Collect() noexcept {
+  // 显式 full 必须观察调用时的根；先前开始的增量周期可能已标记后来释放的根，
+  // 或只覆盖 young。完成旧周期后重新开始 full，不能把它当成本次回收。
+  FinishCollection();
   StartCollection();
   FinishCollection();
 }
 
 void Heap::AppendExternalRoots(std::vector<ExternalResourceInfo>& result) const {
   local_handles_.AppendExternalRoots(result);
-  for (auto* root = roots_; root != nullptr; root = root->next_) {
-    const auto kind = root->resource_kind_;
-    if (!kind) {
-      continue;
-    }
-    result.push_back({.kind = *kind, .identity = root->identity_, .references = 1});
-  }
+  AppendRootResources(result);
 }
 
 void Heap::MarkRoots() noexcept {
-  local_handles_.Trace();
   if (isolate_ != nullptr) {
     const auto& scheduler = isolate_->scheduler();
     scheduler.TraceManagedTimers(*this);
@@ -441,41 +808,35 @@ void Heap::MarkRoot(const RootRange& root) noexcept {
     for (std::uint32_t index = 0; index < storage.count; ++index) {
       MarkValue(FieldStorage::Load(fields, storage.count, index));
     }
+  } else if (root.kind_ == RootRange::Kind::Types && native_metadata_tracer_ != nullptr) {
+    MarkNativeTypeRoots(std::span(static_cast<const TypeConstraint*>(root.data_), root.count_));
   }
 }
 
-void Heap::MarkReference(HeapObject* object) noexcept {
-  if (object != nullptr) {
-    MarkObject(*object);
+void Heap::MarkNativeTypeRoots(std::span<const TypeConstraint> types) noexcept {
+  for (const auto type : types) {
+    native_metadata_tracer_->Mark(type);
   }
 }
 
-void Heap::MarkReference(StringObject* string) noexcept {
-  if (string != nullptr) {
-    MarkObject(string->header_);
+void Heap::MarkWhiteObject(HeapObject& object) noexcept {
+  --unmarked_objects_;
+  barrier_state_.color.Apply(object);
+  if (barrier_state_.strategy == GcStrategy::kGenerational) {
+    PromoteObject(object);
   }
-}
-
-void Heap::MarkValue(Value value) noexcept {
-  if (value.IsObject() && value.AsObject() != nullptr) {
-    MarkObject(*value.AsObject());
-  } else if (value.IsString() && value.AsString() != nullptr) {
-    MarkObject(value.AsString()->header_);
-  }
-}
-
-void Heap::MarkObject(HeapObject& object) noexcept {
-  if (object.mark_bit == barrier_state_.mark_bit) {
-    return;
-  }
-  object.mark_bit = barrier_state_.mark_bit;
   TraceMarkedObject(object);
+}
+
+bool Heap::IsInlineScalarInstance(const ClassLayout& layout) noexcept {
+  return layout.storage_ == ClassStorage::Inline && layout.reference_fields_.empty() &&
+         !layout.callable_;
 }
 
 void Heap::TraceMarkedObject(HeapObject& object) noexcept {
   if (object.kind == ObjectKind::Instance) {
     const auto& layout = *object.layout;
-    if (object.inline_field_offset != 0 && layout.reference_fields_.empty() && !layout.callable_) {
+    if (IsInlineScalarInstance(layout)) {
       // 固定布局无字段引用或调用环境时，只需保活布局的所属程序。
       MarkReference(layout.program_owner_);
       return;
@@ -487,8 +848,7 @@ void Heap::TraceMarkedObject(HeapObject& object) noexcept {
     // 只含标量状态的 Future 无需进入灰队列。
     return;
   }
-  object.gray_next = gray_;
-  gray_ = &object;
+  QueueObjectTrace(object);
 }
 
 void Heap::ProcessGrayObject(HeapObject& object) noexcept {
@@ -496,22 +856,12 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
     MarkReference(object.layout->program_owner_);
   }
   switch (object.kind) {
-    case ObjectKind::Instance:
-      if (object.layout->storage() == ClassStorage::ReactiveComputation) {
-        TraceReactiveComputation(object);
-      }
-      break;
     case ObjectKind::RegExp:
     case ObjectKind::RegExpMatch:
       MarkRegExp(object);
       return;
     case ObjectKind::ByteData:
       MarkByteData(object);
-      return;
-    case ObjectKind::ValueSlots:
-      for (const auto value : ValueSlots(object)) {
-        MarkValue(value);
-      }
       return;
     case ObjectKind::NativeProgram:
       MarkNativeProgram(object);
@@ -533,7 +883,9 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
       if (object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::Frame)) {
         const auto& frame = *StorageAfter<ManagedFutureAwait>(future);
         MarkObject(*frame.program);
-        MarkObject(*frame.source);
+        if (const auto* awaited = frame.awaited_source()) {
+          MarkObject(*awaited->source);
+        }
         for (const auto value : frame.saved) {
           MarkValue(value);
         }
@@ -542,12 +894,6 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
     }
     case ObjectKind::Exception:
       MarkObject(*ExceptionData::From(object).payload);
-      return;
-    case ObjectKind::Collection:
-      MarkCollection(object);
-      return;
-    case ObjectKind::Array:
-      MarkArray(object);
       return;
     case ObjectKind::ReactiveList: {
       const auto& storage = reactive_internal::List(object);
@@ -561,34 +907,19 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
     default:
       return;
   }
-  if (auto* environment = NativeEnvironment(object)) {
-    MarkObject(*environment);
-  }
-  const auto fields = ObjectFieldStorage(object);
-  const auto count = object.layout->field_count();
-  for (std::uint32_t index : object.layout->reference_fields()) {
-    MarkValue(FieldStorage::Load(fields, count, index));
-  }
 }
 
-void Heap::DrainGray() noexcept {
-  while (gray_ != nullptr) {
-    HeapObject* object = gray_;
-    gray_ = object->gray_next;
-    object->gray_next = nullptr;
-    ProcessGrayObject(*object);
-  }
-}
-
-[[clang::noinline]] void Heap::DrainGrayIfSweeping() noexcept {
-  if (phase() == GcPhase::Sweep) {
-    DrainGray();
+[[clang::noinline]] void Heap::ResumeMarkingIfSweeping() noexcept {
+  if (phase() == GcPhase::Sweep && gray_ != nullptr) {
+    // 清扫游标保持原位；只有新灰节点全部扫描完成后才继续释放对象。
+    // 发布根和写屏障不再同步遍历其整个可达图。
+    barrier_state_.phase = GcPhase::Mark;
   }
 }
 
 void Heap::WriteBarrierSlow(Value value) noexcept {
   MarkValue(value);
-  DrainGrayIfSweeping();
+  ResumeMarkingIfSweeping();
 }
 
 void Heap::WriteRootBarrier(std::span<const Value> values) noexcept {
@@ -598,7 +929,7 @@ void Heap::WriteRootBarrier(std::span<const Value> values) noexcept {
   for (const auto value : values) {
     MarkValue(value);
   }
-  DrainGrayIfSweeping();
+  ResumeMarkingIfSweeping();
 }
 
 void Heap::WriteRootBarrier(const Future& future) noexcept {
@@ -606,7 +937,7 @@ void Heap::WriteRootBarrier(const Future& future) noexcept {
     return;
   }
   future.Trace(*this);
-  DrainGrayIfSweeping();
+  ResumeMarkingIfSweeping();
 }
 
 Heap::Allocation Heap::AllocateRaw(std::size_t requested_size,
@@ -666,9 +997,9 @@ void* Heap::AllocateLargeBlock(std::size_t bytes) noexcept {
       return block;
     }
   }
-  auto* memory = ::operator new(bytes, std::nothrow);
+  auto* memory = internal::AllocateHeapLargeBlock(bytes);
   if (memory != nullptr) {
-    committed_bytes_ += bytes;
+    committed_bytes_ += internal::HeapLargeBlockCommittedBytes(bytes);
     allocated_cacheable_block_ |= cacheable;
   }
   return memory;
@@ -684,8 +1015,30 @@ void Heap::ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept {
     cached_large_bytes_ += bytes;
     return;
   }
-  committed_bytes_ -= bytes;
-  ::operator delete(memory);
+  if (IsCollecting()) {
+    retired_blocks_ =
+        std::construct_at(static_cast<RetiredBlock*>(memory),
+                          RetiredBlock{
+                              .next = retired_blocks_,
+                              .committed_bytes = internal::HeapLargeBlockCommittedBytes(bytes),
+                          });
+    return;
+  }
+  committed_bytes_ -= internal::HeapLargeBlockCommittedBytes(bytes);
+  internal::ReleaseHeapLargeBlock(memory, bytes);
+}
+
+void Heap::ReleaseRetiredBlockStep() noexcept {
+  auto* block = retired_blocks_;
+  const auto committed = block->committed_bytes;
+  auto* next = block->next;
+  const auto remaining = internal::ReleaseHeapLargeBlockStep(block, committed);
+  committed_bytes_ -= committed - remaining;
+  if (remaining == 0) {
+    retired_blocks_ = next;
+  } else {
+    block->committed_bytes = remaining;
+  }
 }
 
 std::size_t Heap::BlockCapacity(std::size_t class_index) noexcept {
@@ -708,17 +1061,10 @@ std::size_t Heap::BlockCapacity(std::size_t class_index) noexcept {
   auto* page = empty_pages_[block.index];
   if (page != nullptr) {
     internal::UnlinkIntrusive(*page, &BlockPage::next, &BlockPage::previous_link);
-    // 空页不含活槽；重新开放已提交前缀，按新工作集逐步提交尾部。
+    // 空页不含活槽；复用已经提交的容量，避免稳定周转反复撤销和重新提交同一尾部。
+    // 空页总量仍由清扫的缓存预算限制，工作集收缩时按页退休。
     page->free_blocks = nullptr;
     page->initialized = 0;
-    if (page->committed > initial_bytes) {
-      const auto unused = page->committed - initial_bytes;
-      const auto storage =
-          std::span(std::as_writable_bytes(std::span(page, 1)).data(), page->committed);
-      internal::DecommitHeapBlockPage(storage.subspan(initial_bytes).data(), unused);
-      page->committed = initial_bytes;
-      committed_bytes_ -= unused;
-    }
   } else {
     auto* memory = internal::ReserveHeapBlockPage();
     if (memory == nullptr) {
@@ -795,25 +1141,97 @@ void* Heap::AllocatePooledBlock(BlockClass block) noexcept {
 
 void Heap::ReleasePooledBlock(void* memory, BlockClass block) noexcept {
   constexpr auto page_bytes = internal::kHeapBlockPageBytes;
-  pooled_live_bytes_ -= block.bytes;
-  const auto class_index = block.index;
   const auto address = std::bit_cast<std::uintptr_t>(memory) & ~(page_bytes - 1U);
   auto* page = std::bit_cast<BlockPage*>(address);
+  auto* free = std::construct_at(static_cast<FreeBlock*>(memory), page->free_blocks);
+  ReleasePooledSlots(*page, block, 1, free);
+}
+
+void Heap::ReleasePooledSlots(BlockPage& page,
+                              BlockClass block,
+                              std::size_t count,
+                              FreeBlock* free) noexcept {
+  pooled_live_bytes_ -= count * block.bytes;
+  const auto class_index = block.index;
   const auto capacity = BlockCapacity(class_index);
-  if (page->used == capacity) [[unlikely]] {
-    internal::PrependIntrusive(*page, available_pages_[class_index], &BlockPage::next,
+  if (page.used == capacity) [[unlikely]] {
+    internal::PrependIntrusive(page, available_pages_[class_index], &BlockPage::next,
                                &BlockPage::previous_link);
   }
-  page->free_blocks = std::construct_at(static_cast<FreeBlock*>(memory), page->free_blocks);
-  --page->used;
-  if (page->used == 0U) [[unlikely]] {
-    internal::UnlinkIntrusive(*page, &BlockPage::next, &BlockPage::previous_link);
-    internal::PrependIntrusive(*page, empty_pages_[class_index], &BlockPage::next,
+  page.free_blocks = free;
+  page.used -= count;
+  if (page.used == 0U) [[unlikely]] {
+    internal::UnlinkIntrusive(page, &BlockPage::next, &BlockPage::previous_link);
+    internal::PrependIntrusive(page, empty_pages_[class_index], &BlockPage::next,
                                &BlockPage::previous_link);
   }
 }
 
+bool Heap::IsTrivialPooledObject(const HeapObject& object) noexcept {
+  if (object.size_class >= kSizeClasses.size()) {
+    return false;
+  }
+  switch (object.kind) {
+    case ObjectKind::String: {
+      const void* storage = &object;
+      return static_cast<const StringObject*>(storage)->IsInline();
+    }
+    case ObjectKind::ByteArray:
+      return true;
+    case ObjectKind::Instance:
+      return object.layout->storage() == ClassStorage::Inline && object.length == 0;
+    default:
+      return false;
+  }
+}
+
+std::size_t Heap::ReleaseTrivialPooledObjects(std::size_t count) noexcept {
+  auto* object = *sweep_link_;
+  const auto class_index = object->size_class;
+  const auto page_address = std::bit_cast<std::uintptr_t>(object) & internal::kHeapBlockPageMask;
+  auto& page = *std::bit_cast<BlockPage*>(page_address);
+  auto* free = page.free_blocks;
+  std::size_t released = 0;
+  while (true) {
+    auto* next = object->next;
+    void* storage = object;
+    std::destroy_at(object);
+    free = std::construct_at(static_cast<FreeBlock*>(storage), free);
+    ++released;
+    object = next;
+    if (released == count || object == nullptr ||
+        (std::bit_cast<std::uintptr_t>(object) & internal::kHeapBlockPageMask) != page_address ||
+        IsMarkedForCurrentCollection(*object) || !IsTrivialPooledObject(*object)) {
+      break;
+    }
+  }
+  AdvanceSweepAfterRelease(object, released);
+  object_count_ -= released;
+  const auto bytes = released * kSizeClasses[class_index];
+  allocated_bytes_ -= bytes;
+  ReleasePooledSlots(page, {.bytes = kSizeClasses[class_index], .index = class_index}, released,
+                     free);
+  return released;
+}
+
+void Heap::AdvanceSweepAfterRelease(HeapObject* next, std::size_t count) noexcept {
+  *sweep_link_ = next;
+  if (next == nullptr) {
+    objects_tail_ = sweep_link_;
+  }
+  unmarked_objects_ -= count;
+  SkipMarkedSweepTail();
+}
+
+void Heap::SkipMarkedSweepTail() noexcept {
+  if (unmarked_objects_ == 0 && object_count_ > internal::kGcWorkUnitsPerStep) {
+    // 最后一个死亡对象已摘链，剩余活对象无需再次访问。
+    sweep_link_ = objects_tail_;
+  }
+}
+
 void Heap::ReleaseRaw(HeapObject& object) noexcept {
+  void* memory = &object;
   if ((object.kind == ObjectKind::Instance || object.kind == ObjectKind::ReactiveList) &&
       object.length != 0 && isolate_ != nullptr) {
     isolate_->reactivity().ForgetSources(object);
@@ -868,14 +1286,18 @@ void Heap::ReleaseRaw(HeapObject& object) noexcept {
       std::destroy_at(StorageAfter<CancellationToken>(object));
       break;
     }
+    case ObjectKind::String: {
+      auto* string = static_cast<StringObject*>(memory);
+      string->ReleaseImageOwner();
+      break;
+    }
     case ObjectKind::ValueSlots:
       ReleaseExternalStorage(object.native_payload(), object.length * sizeof(Value));
       break;
     default:
       break;
   }
-  void* memory = &object;
-  // StringObject 仅含可平凡析构的对象头；复用或释放存储即结束其生命周期。
+  // StringObject 及其借用指针可平凡析构；复用或释放存储即结束其生命周期。
   std::destroy_at(&object);
   ReleaseBlockStorage(memory, {.bytes = block_size, .index = class_index});
 }
@@ -906,10 +1328,10 @@ bool Heap::CanAllocate(std::size_t bytes) const noexcept {
 // 收集推进保持独立调用，避免链接期把完整的标记和扫尾循环复制到每个池化分配点。
 [[clang::noinline]] void Heap::AdvanceAllocationCollection() noexcept {
   if (!IsCollecting()) {
-    StartCollection();
+    StartCollection(GcCollection::kScheduled);
   }
   if (gc_scheduling_ == GcScheduling::kAutomatic) {
-    Step(kAutomaticWork);
+    Step(internal::kGcWorkUnitsPerStep);
   }
 }
 
@@ -945,8 +1367,8 @@ std::size_t Heap::ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept {
       head = block->next;
       const auto bytes = block->bytes;
       std::destroy_at(block);
-      ::operator delete(block);
-      committed_bytes_ -= bytes;
+      internal::ReleaseHeapLargeBlock(block, bytes);
+      committed_bytes_ -= internal::HeapLargeBlockCommittedBytes(bytes);
       cached_large_bytes_ -= bytes;
       --work_budget;
     }
@@ -959,32 +1381,48 @@ std::size_t Heap::ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept {
 
 void Heap::FinishSweep() noexcept {
   allocated_cacheable_block_ = false;
-  ReleaseRetiredNativePrograms();
-  if (isolate_ != nullptr) {
-    isolate_->CollectNativeMetadata();
+  if (barrier_state_.strategy == GcStrategy::kGenerational) {
+    PromoteSurvivors();
   }
   barrier_state_.phase = GcPhase::Idle;
   sweep_link_ = nullptr;
-  const auto threshold = [&] {
-    const auto doubled_live_size = allocated_bytes_ > std::numeric_limits<std::size_t>::max() / 2
-                                       ? std::numeric_limits<std::size_t>::max()
-                                       : allocated_bytes_ * 2;
-    return std::max(minimum_gc_threshold_, doubled_live_size);
+  // 缩表已分段完成，按最终存量确定下一轮回收阈值。
+  const auto headroom = std::max(minimum_gc_threshold_, allocated_bytes_ / 5);
+  const auto threshold = [this](std::size_t allowance) {
+    const auto remaining = std::numeric_limits<std::size_t>::max() - allocated_bytes_;
+    return std::max(minimum_gc_threshold_, allocated_bytes_ + std::min(allowance, remaining));
   };
-  // 先允许缩表分配，再按缩表后的实际存量确定下一轮回收阈值。
-  gc_threshold_ = threshold();
-  host_index_.CompactAfterCollection();
-  gc_threshold_ = threshold();
+  if (barrier_state_.strategy == GcStrategy::kGenerational) {
+    // 晋升后释放的对象只能由 major 回收。用上次完整回收的活集限制多轮晋升的累计增长。
+    if (!minor_collection_) {
+      major_gc_threshold_ = threshold(headroom / 2);
+    }
+    gc_threshold_ =
+        std::min(major_gc_threshold_, threshold(std::max<std::size_t>(1, headroom / 4)));
+  } else {
+    gc_threshold_ = threshold(headroom);
+  }
 }
 
 void Heap::DestroyAll() noexcept {
+  EndNativeMetadataScan();
+  barrier_state_.phase = GcPhase::Idle;
+  if (old_objects_ != nullptr) {
+    *objects_tail_ = old_objects_;
+    old_objects_ = nullptr;
+  }
   while (objects_ != nullptr) {
     HeapObject* object = objects_;
     objects_ = object->next;
     ReleaseRaw(*object);
   }
   object_count_ = 0;
-  ReleaseRetiredNativePrograms();
+  while (retired_programs_ != nullptr) {
+    ReleaseRetiredNativeProgramStep();
+  }
+  while (retired_blocks_ != nullptr) {
+    ReleaseRetiredBlockStep();
+  }
   ReleaseCachedLargeBlocks(std::numeric_limits<std::size_t>::max());
 
   for (auto& page : empty_pages_) {

@@ -5,17 +5,21 @@
 #include <expected>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
 
 #include "base/declaration.h"
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/external_resources.h"
+#include "runtime/isolate/layout_buffer_pool.h"
+#include "runtime/isolate/layout_pool.h"
 #include "runtime/isolate/program_layouts.h"
 #include "runtime/library/random.h"
 #include "runtime/native/native_class.h"
@@ -23,6 +27,7 @@
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_metadata.h"
+#include "runtime/native/native_metadata_marks.h"
 #include "runtime/reactivity/context.h"
 #include "runtime/value/object.h"
 
@@ -67,10 +72,12 @@ struct LayoutCounts final {
 class Isolate final {
  public:
   explicit Isolate(std::size_t gc_threshold = kDefaultGcThreshold,
-                   GcScheduling scheduling = GcScheduling::kAutomatic) noexcept;
+                   GcScheduling scheduling = GcScheduling::kAutomatic,
+                   GcStrategy strategy = GcStrategy::kIncremental) noexcept;
   explicit Isolate(NativeBindings bindings,
                    std::size_t gc_threshold = kDefaultGcThreshold,
-                   GcScheduling scheduling = GcScheduling::kAutomatic) noexcept;
+                   GcScheduling scheduling = GcScheduling::kAutomatic,
+                   GcStrategy strategy = GcStrategy::kIncremental) noexcept;
   ~Isolate();
 
   Isolate(Isolate&&) = delete;
@@ -80,6 +87,7 @@ class Isolate final {
 
   [[nodiscard]] Heap& heap() noexcept { return heap_; }
   [[nodiscard]] const Heap& heap() const noexcept { return heap_; }
+  [[nodiscard]] LayoutBufferPool& layout_buffers() noexcept { return layout_buffer_pool_; }
   [[nodiscard]] const ArrayLayout& dynamic_array_layout() const noexcept {
     return *dynamic_array_layout_;
   }
@@ -111,7 +119,7 @@ class Isolate final {
                                                ClassLayoutOptions options = {});
   [[nodiscard]] const ArrayLayout* CreateArrayLayout(ArrayLayout layout);
   [[nodiscard]] const CollectionLayout* CreateCollectionLayout(CollectionLayout layout);
-  [[nodiscard]] const TypeSignature* CreateTypeSignature(TypeSignature signature);
+  [[nodiscard]] const TypeSignature* CreateTypeSignature(const TypeSignature& signature);
   [[nodiscard]] const InterfaceType* CreateInterfaceType(DeclarationId declaration = {});
   [[nodiscard]] const CodeIdentity* CreateCodeIdentity();
   [[nodiscard]] NominalType* CreateNominalType(NominalTypeOptions options);
@@ -127,25 +135,71 @@ class Isolate final {
  private:
   friend class Heap;
   [[nodiscard]] ClassLayout* CreateNativeClassLayout();
+  template <class T>
+  void TrackCreatedFixedMetadata(const T* value, NativeMetadataMarks& entries);
   friend class LayoutTransaction;
   friend class NativeInstance;
   [[nodiscard]] LayoutCounts PersistentLayoutCounts() const noexcept;
-  void CollectNativeMetadata();
-  NativeMetadataSet native_metadata_;
+  enum class MetadataProgress : std::uint8_t { Pending, Complete };
+  MetadataProgress CollectNativeMetadata();
+  void InvalidateNativeMetadataScan() noexcept;
+  enum class MetadataStage : std::uint8_t {
+    Images,
+    Classes,
+    Nominals,
+    Arrays,
+    Collections,
+    Signatures,
+    Interfaces,
+    CodeIdentities,
+    Dispatch,
+    Heap,
+    SweepArrays,
+    SweepCollections,
+    SweepSignatures,
+    SweepClasses,
+    SweepNominals,
+    SweepInterfaces,
+    SweepCodeIdentities,
+    Complete,
+  };
+  void AdvanceMetadataStage() noexcept;
+  void TraceNativeImagesStep(NativeMetadataTracer& tracer);
+  LayoutBufferPool layout_buffer_pool_;
+  NativeMetadataSet native_metadata_{layout_buffer_pool_};
+  std::optional<NativeMetadataTracer> metadata_tracer_;
+  MetadataStage metadata_stage_ = MetadataStage::Images;
+  std::size_t metadata_scan_index_ = 0;
   std::size_t layout_transactions_ = 0;
   std::size_t native_layout_transactions_ = 0;
   bool metadata_collection_pending_ = false;
   std::uint64_t next_class_layout_id_ = 0;
-  std::vector<std::unique_ptr<ClassLayout>> class_layouts_;
-  std::vector<std::unique_ptr<NominalType>> nominal_types_;
+  LayoutPool<ClassLayout> class_layout_pool_;
+  LayoutPool<NominalType> nominal_type_pool_;
+  LayoutPool<TypeSignature> type_signature_pool_;
+  std::vector<LayoutPool<ClassLayout>::Owner> class_layouts_;
+  std::vector<LayoutPool<NominalType>::Owner> nominal_types_;
   std::vector<std::unique_ptr<ArrayLayout>> array_layouts_;
   std::vector<std::unique_ptr<CollectionLayout>> collection_layouts_;
-  std::vector<std::unique_ptr<TypeSignature>> type_signatures_;
+  std::vector<LayoutPool<TypeSignature>::Owner> type_signatures_;
   std::vector<std::unique_ptr<InterfaceType>> interface_types_;
   std::vector<std::unique_ptr<CodeIdentity>> code_identities_;
   absl::flat_hash_map<ArrayLayout, const ArrayLayout*> array_layout_index_;
   absl::flat_hash_map<CollectionLayout, const CollectionLayout*> collection_layout_index_;
-  absl::flat_hash_map<TypeSignature, const TypeSignature*> type_signature_index_;
+  struct TypeSignatureEntry final {
+    std::size_t hash;
+    const TypeSignature* signature;
+  };
+  struct TypeSignatureHash final {
+    std::size_t operator()(TypeSignatureEntry entry) const noexcept { return entry.hash; }
+  };
+  struct TypeSignatureEqual final {
+    bool operator()(TypeSignatureEntry left, TypeSignatureEntry right) const noexcept {
+      return left.signature == right.signature || *left.signature == *right.signature;
+    }
+  };
+  absl::flat_hash_set<TypeSignatureEntry, TypeSignatureHash, TypeSignatureEqual>
+      type_signature_index_;
   absl::flat_hash_map<std::string, std::shared_ptr<const NativeFunction>> natives_;
   absl::flat_hash_map<std::string, NativeClassBinding> native_classes_;
   bool bindings_frozen_ = false;
@@ -157,6 +211,7 @@ class Isolate final {
     bool static_lifetime = true;
   };
   absl::flat_hash_map<const NativeImage*, NativeImageCache> native_images_;
+  decltype(native_images_)::iterator metadata_image_cursor_;
   const ArrayLayout* dynamic_array_layout_;
   const CollectionLayout* dynamic_map_layout_;
   ClassLayout* error_layout_ = nullptr;

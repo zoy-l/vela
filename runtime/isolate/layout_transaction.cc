@@ -17,21 +17,21 @@ namespace {
 template <class Target, class Storage>
 void RetainNew(Target& target, const Storage& storage, std::size_t first) {
   for (auto index = first; index < storage.size(); ++index) {
-    target.insert(storage[index].get());
+    target.Insert(storage[index].get());
   }
 }
 
 template <class Metadata>
 void MakePersistent(Metadata& collectible, const Metadata& reached) {
   for (const auto* item : reached) {
-    collectible.erase(item);
+    collectible.Erase(item);
   }
 }
 
-template <class T, class Retain>
-void TransferNew(std::vector<std::unique_ptr<T>>& storage,
+template <class Owner, class Retain>
+void TransferNew(std::vector<Owner>& storage,
                  std::size_t first,
-                 std::vector<std::unique_ptr<T>>& owned,
+                 std::vector<Owner>& owned,
                  const Retain& retain) {
   auto retained = first;
   for (auto index = first; index < storage.size(); ++index) {
@@ -52,6 +52,8 @@ void TransferNew(std::vector<std::unique_ptr<T>>& storage,
 
 LayoutTransaction::LayoutTransaction(Isolate& isolate, LayoutLifetime lifetime) noexcept
     : isolate_(&isolate), initial_(isolate.PersistentLayoutCounts()), lifetime_(lifetime) {
+  // 事务可能回滚并释放刚被 tracer 访问的类型，取消快照后在事务退出时重新捕获。
+  isolate.InvalidateNativeMetadataScan();
   ++isolate.layout_transactions_;
   if (lifetime == LayoutLifetime::Collectible) {
     ++isolate.native_layout_transactions_;
@@ -77,20 +79,18 @@ void LayoutTransaction::CommitImage() {
 
 void LayoutTransaction::CommitStaticImage(HeapObject& owner) {
   const auto& state = Heap::NativeProgram(owner);
-  NativeMetadataTracer tracer;
+  NativeMetadataTracer tracer(isolate_->layout_buffer_pool_, isolate_->native_metadata_);
   tracer.Mark(state.layouts);
   tracer.Mark(state.code_identity);
+  tracer.Finish();
   // 未被映像引用的构造中间产物仍可回收，已 intern 的可达布局也统一提升。
   CommitImage();
   auto& metadata = isolate_->native_metadata_;
-  const auto& reached = tracer.reached();
-  MakePersistent(metadata.classes, reached.classes);
-  MakePersistent(metadata.nominals, reached.nominals);
-  MakePersistent(metadata.arrays, reached.arrays);
-  MakePersistent(metadata.collections, reached.collections);
-  MakePersistent(metadata.signatures, reached.signatures);
-  MakePersistent(metadata.interfaces, reached.interfaces);
-  MakePersistent(metadata.code_identities, reached.code_identities);
+  const auto collectible = metadata.groups();
+  const auto reached = tracer.reached().groups();
+  for (std::size_t index = 0; index < collectible.size(); ++index) {
+    MakePersistent(*collectible[index], *reached[index]);
+  }
 }
 
 void LayoutTransaction::CommitStructural() {
@@ -105,7 +105,7 @@ void LayoutTransaction::CommitNative(HeapObject& owner) {
   TransferNew(isolate_->class_layouts_, initial_.classes, state.owned_classes,
               [&](ClassLayout& layout) {
                 if (layout.IsEnum() || layout.IsStruct() || layout.IsMetadata()) {
-                  metadata.classes.insert(&layout);
+                  metadata.classes.Insert(&layout);
                   return true;
                 }
                 layout.program_owner_ = &owner;
@@ -116,7 +116,7 @@ void LayoutTransaction::CommitNative(HeapObject& owner) {
                 if (nominal.declaration() == DeclarationId{}) {
                   return false;
                 }
-                metadata.nominals.insert(&nominal);
+                metadata.nominals.Insert(&nominal);
                 return true;
               });
   auto& identities = isolate_->code_identities_;
@@ -131,7 +131,9 @@ LayoutTransaction::~LayoutTransaction() {
   if (!committed_) {
     for (std::size_t index = initial_.signatures; index < isolate_->type_signatures_.size();
          ++index) {
-      isolate_->type_signature_index_.erase(*isolate_->type_signatures_[index]);
+      const auto* signature = isolate_->type_signatures_[index].get();
+      isolate_->type_signature_index_.erase(
+          Isolate::TypeSignatureEntry{.hash = signature->interned_hash, .signature = signature});
     }
     for (std::size_t index = initial_.collections; index < isolate_->collection_layouts_.size();
          ++index) {
@@ -163,7 +165,8 @@ LayoutTransaction::~LayoutTransaction() {
   if (isolate_->layout_transactions_ == 0 && isolate_->metadata_collection_pending_) {
     isolate_->heap().FinishCollection();
     if (isolate_->metadata_collection_pending_) {
-      isolate_->CollectNativeMetadata();
+      while (isolate_->CollectNativeMetadata() == Isolate::MetadataProgress::Pending) {
+      }
     }
   }
 }

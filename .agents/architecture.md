@@ -47,6 +47,10 @@ for execution and validation.
   mechanisms; they must not introduce independent inference engines. Specialization owns canonical
   concrete declarations, while the semantic model supplies final signatures and call targets to
   backends and editor tooling. Inference variables never reach IR or runtime.
+- Block closures retain whether the source omitted its parameter list. Contextual checking owns
+  their complete callable signatures; ignored inputs create no source bindings. Trailing closure
+  syntax becomes the ordinary final call argument before typing. Backends use the final semantic
+  signature and never infer arity from the source parameter list.
 - Standard static overload candidates retain their public spelling and a stable binding name.
   The checker selects from argument types and callable signatures before contextual checking of
   the selected declaration. Specialization, retained declarations, and Typed IR use the
@@ -155,8 +159,8 @@ Private fixed-layout stores bypass user-field validation while retaining managed
 write barriers. Their field access uses the proven inline-storage contract; user objects continue
 to select inline or reloadable storage at their normal boundary. These borrowed pointers and
 counters are not GC references. Runtime reference stores skip the marking slow path when an
-object target is already marked, as generated stores do; Sweep still drains every newly marked
-reference before returning to script.
+object target is already marked, as generated stores do. Collection and sweep resumption follow
+the [object-field and GC contracts](#object-fields).
 
 Private computed layouts share their reference slots between compiler-generated and runtime
 allocation. Counter and borrowed-address slots use raw payload access; the successful-epoch slot
@@ -316,7 +320,7 @@ and complete field block before releasing the previous storage.
 Each Heap owns a segmented local-handle stack with stable slot addresses. Scopes own their segments,
 so storing into an outer scope and releasing scopes out of creation order remain valid. GC scans
 only active segments' published values; new references retain the ordinary root barrier, including
-synchronous tracing during sweep. External-root diagnostics report one stack resource per Heap,
+resuming incremental marking during sweep. External-root diagnostics report one stack resource per Heap,
 with a stable identity and a reference count equal to the number of scopes holding segments.
 Empty C++ scopes do not register roots; the Isolate must still outlive every scope. C-created scopes
 register their heap-allocated lifetime separately as `NativeHandle`, including when empty.
@@ -338,8 +342,9 @@ requests before executing, including closed AOT callbacks without an internal sa
 
 Pooled object pages reserve an aligned power-of-two address range and commit writable prefixes as
 slots are initialized. Heap statistics count committed bytes separately from the reserved address
-range. Reusing an empty page discards its obsolete free-slot chain and decommits the unused tail;
-live slots never move or lose their backing storage. Page growth reports allocation failure before
+range. Reusing an empty page discards its obsolete free-slot chain and retains its committed
+capacity; the existing cache budget retires excess whole pages after the working set shrinks.
+Live slots never move or lose their backing storage. Page growth reports allocation failure before
 publishing a slot, and incremental collection continues to budget complete page retirement.
 
 Independent Heap blocks above the pooled size range and through the default GC threshold are
@@ -348,6 +353,164 @@ Those blocks remain committed, while their byte count leaves the live allocation
 Each Heap can retain up to twice the smaller of its minimum and the default GC threshold. A
 collection cycle without an eligible allocation retires the cached blocks incrementally, and Heap
 destruction releases all remaining cached storage.
+
+After collection the next allocation threshold is the live size plus the larger of the configured
+minimum threshold and one fifth of the live size, with saturating arithmetic. Explicit low
+thresholds continue to control stress tests and embedding workloads.
+
+Marking uses resumable scans for arrays, Map/Set entries, ValueSlots and instance reference fields.
+Each work unit reads at most 2 KiB of element storage or 128 Value/reference-field slots. Inline
+struct elements also resume between reference fields. Inline and reloadable instances whose
+complete reference set fits that budget are scanned directly in batches of at most 64 objects.
+Consecutive instances with the same layout reuse that batch's field description and callable
+classification; the layout's program owner is marked once before tracing that layout's fields.
+This borrow ends with the work unit, and the next unit reacquires the current layout.
+Inline struct reference slots use the physical layout's object, string or tagged-value
+representation directly within that budget.
+Typed array and collection scans avoid repeated marking of equal consecutive pointers within
+their current slice. ValueSlots retain the last object and string independently within a slice;
+wide instance and inline-struct slices apply the same local reuse to repeated physical references.
+Later slices and all writes still use the ordinary barriers.
+Reactive computations and larger objects retain their resumable
+payload scans. Sweeping batches at most 64 live, trivially destructible pooled or Host objects.
+Every Host destructor checks the same Step deadline and yields immediately after exceeding it or
+publishing a new gray reference. Other objects with external ownership get a separate work unit.
+Remembered-source
+registration and compaction batch at most 16 entries per work unit.
+Trivial objects retired from one pool page update that page's counters and free-list head once
+per batch. The batch stops at a live object, a different page or an owned payload. Reference
+dispatch and the already-marked check are inline; only a newly reached object enters the marking
+body. This preserves the write barriers and avoids repeated calls for shared references.
+
+The Heap retains object identity and logical cursor state and reacquires current storage each
+step. Collection mutation restarts the affected scan. Array appends preserve the scanned prefix,
+and a splice that moves elements left adjusts the cursor by the displaced portion of that prefix.
+A splice affecting the current inline element resets its partial field cursor. Array reversal
+restarts traversal without changing the script iteration version. Instance layout replacement
+restarts field traversal. Early private-array release cancels its pending
+scan. New gray references during Sweep pause reclamation and resume Mark at the saved sweep
+cursor. Large array writes requeue their marked owner without duplicating a gray entry.
+The transition from marking to sweeping consumes a work unit, so a single-unit call yields
+before reclaiming any object and lets the host publish new roots at that phase boundary.
+Borrowed root enumeration, Future shared-state graphs and reactive weak-graph cleanup still have
+synchronous paths. Step accepts at most 16 work units and checks a 25-microsecond deadline after every
+unit. A single indivisible operation and OS scheduling can exceed this
+deadline; it is a yielding policy, not a wall-clock guarantee.
+
+Owned root sets use `RootBuffer`: values have fixed addresses and are exposed read-only;
+all writes use `Set` and the Heap root barrier. Each root work unit visits at most 256 slots or
+16 root buffers. A single-slot buffer stores its Value inline and visits it directly within the
+same slot and registration budgets. Its fixed address covers the complete registration lifetime.
+A prefix verified by `Set` to have the same root referent needs one visit. Later
+writes use the root barrier and invalidate the affected prefix. String roots and fixed inline
+instances with no reference fields, callable or program owner have no outgoing edges; a root slice
+shares its mark-color calculation and aggregates the newly marked count. Other object roots retain
+ordinary tracing. Registration-list traversal is
+incremental. Destruction advances a cursor before releasing the current buffer. The local handle
+stack resumes through fixed-address pages and
+published segment prefixes under the same root barrier. Native materialization uses this contract for its temporary
+object graph. Borrowed `RootRange` and native stack slots permit direct writes, so they retain
+their synchronous start/remark scans. `FinishCollection` remains a synchronous lifecycle operation.
+Explicit `Collect` first completes any active cycle and then starts a fresh full collection using
+the current root set.
+
+When every remaining object in a large heap is marked, the collector skips the live tail and
+proceeds to cleanup. Generational survivors are promoted while marking.
+Cleanup releases a retired native program's owned classes, nominals and code identities in bounded
+batches after the death of all objects borrowing them. Field caches, lazily owned call signatures
+and imported native-function owners share this retirement budget. Consecutive field-cache buffers
+from the same pool page update the free list and page accounting together within that budget.
+Reflection signature parameters,
+signature slots and inherited views also consume that budget. The retired state
+keeps the image owner until those batches finish. MemberTable borrows its program's fixed type table
+and immutable image bytes for member names; its trivially destructible records need no name copies.
+Its immutable lookup arrays are sorted by hash and source position, and queries compare the actual
+receiver and name within the matching hash range. Members retain their addresses across moves.
+Its arrays use the Isolate layout-buffer pool and retire in bounded slices. One cached block
+is released per work unit. Layout-buffer allocation and metadata-pass completion follow the
+allocator contract below.
+Windows large Heap allocations reserve one contiguous address range, split it into independent
+reservations of at most 4 MiB with `VirtualAlloc2` placeholders, and replace each reservation with
+private committed pages. Object addresses remain stable across the range. This requires the
+Windows 10 placeholder APIs. The runtime's Windows object records its `onecore.lib` dependency for
+standalone static linking, and the embedding link contract exports that library.
+Requested bytes stay in the allocation budget, while committed bytes include page rounding.
+Direct virtual-memory ownership avoids retaining a second layer of CRT heap segments for buffers.
+Retirement returns at most 512 KiB of committed pages per unit. It decommits a reservation's tail
+until the remaining committed prefix fits one slice, then releases that reservation directly.
+The final release visits at most one 4 MiB reservation. The retirement header stays in the first
+reservation until it is released. Direct release uses the original allocation size and returns
+every reservation. An interrupted allocation also returns all prepared private regions and
+remaining placeholders. Empty small-buffer pool pages release their complete reservation in one
+unit. Heap yields after each large-block retirement unit. Pending committed bytes remain accounted
+until their backing is released.
+Host weak-index compaction initializes and copies bounded slot ranges; mutation cancels that
+compaction and retains the current index for the next cycle. A published Host wrapper stores its
+immutable key hash in the otherwise unused length word. Deletion compares object identity;
+rehashing and compaction reuse the cached hash without changing the wrapper or native address.
+Host-index entries use one pointer-width word: zero is empty, one is a tombstone and aligned
+object addresses are live. Only live entries are decoded and dereferenced.
+
+Native metadata collection resumes owner-table enumeration, heap/type-root enumeration, graph
+closure and owner-table sweeping separately. A deferred metadata pass visits both the young and old
+object chains. New managed objects and new type roots publish
+metadata edges while a scan is active. A layout transaction invalidates the scan before it can
+roll back borrowed metadata. Closure traversal uses an explicit queue, including wide signatures
+and nested types; metadata addresses remain stable when owner-table entries are exchanged.
+Signature parameter edges share a traversal dispatch and continuation within the existing edge
+budget. A signature with only a signature result follows that edge directly within the same budget,
+queuing its continuation at the slice boundary. Visited marks terminate cycles; parameters,
+narrowing edges and mixed result types retain the general traversal. A fully collectible owner table
+has no permanent seeds to scan, and a table with no
+collectible entries has no owners to sweep.
+After tracing type roots, a bounded membership check can prove that every collectible layout is
+already reached and omit the remaining managed-object metadata scan. The check resumes by category
+and logical address and compares the sets' bitmap words. Each collectible address consumes one
+budget unit; marks for permanent entries require no separate scan. Permanent promotion can remove
+the previous range without invalidating the logical cursor. An unreached
+layout retains the ordinary heap scan; metadata graph marking performs no additional lookup.
+Once closure covers every collectible entry, owner-table sweeping is skipped as well.
+Collectible and visited membership group fixed addresses in 2,048-bit bitmaps indexed by a smaller
+B-tree. All descriptors and code identities use one bit per pointer-aligned address.
+Adjacent discoveries reuse the same bitmap without another
+tree lookup. Cached bitmaps have fixed addresses even when the index moves its ownership records.
+Graph discovery never rehashes the complete visited set. After sweeping, visited bitmaps release
+at most 64 marked addresses from their ordered tails per work unit before the metadata pass
+completes. A bitmap fully covered by that budget is returned directly without scanning its words;
+its marked-address count still consumes the original budget. Empty bitmaps and index nodes use the
+Isolate layout-buffer allocator and retain its
+bounded backing retirement. Buffers from 32 through 4,096 bytes occupy
+fixed-address size-class pages committed as needed. Returning the last buffer retires that page;
+metadata collection drains its backing in bounded slices before completing. The allocator outlives
+the metadata sets, graph tracer and layouts that borrow it.
+Classes, nominal types and callable signatures use fixed-address layout pools. A signature stores
+its first parameter inline; larger parameter arrays use the Isolate's layout-buffer allocator.
+Arrays of at least 64 KiB use the same allocator's bounded virtual-memory retirement.
+Temporary signature builders own their storage
+independently; interned signatures and copies borrowing their allocator cannot outlive the Isolate.
+Each interned signature retains its structural hash for the index, sweeping and transaction
+rollback, so those paths do not hash the parameter array again. The cached hash does not
+participate in signature equality or hashing.
+
+`GcStrategy::kGenerational` is an explicit, single-threaded experiment; the default strategy is
+incremental full-heap collection. Scheduled minor cycles trace young objects and remembered old
+sources and promote survivors without moving them. The last full collection's live bytes set the
+growth budget for the next full collection, with at most 16 intervening minor cycles. Separate
+minor/full mark colors preserve full-cycle reachability after any number of minor cycles.
+Unchanged RootBuffers contain only promoted references and skip minor root traversal; their
+referents' young edges remain covered by the remembered set. Writes invalidate that shortcut.
+Remembered-source scanning and compaction consume Step work units instead of running at once
+inside collection startup or completion.
+Mutable out-of-line Future, reactive and reflection state remains in the remembered set; ordinary
+old-to-young stores publish through runtime and generated native write barriers. Explicit full
+collection preserves the publication, weak-index and shutdown freshness contracts.
+
+Native string descriptions carry immutable UTF-8 bytes and their compiler-computed code-point
+count. Instance constants allocate only a string header and image-owner storage, borrowing the
+description's bytes. Dynamic constants share ownership of the immutable image independently of
+the program's managed globals; an escaped string keeps its bytes valid after the instance retires.
+Static images borrow their process-lifetime storage. Ordinary strings own inline bytes, and native
+code reads the representation's data pointer. Private append requires inline, unshared storage.
 
 ### Struct values and receiver locations
 
@@ -630,6 +793,16 @@ microtask and checkpoint queue. A single control-request read gates the whole pr
 Pending requests and observable queue boundaries use the ordinary Future entry and FIFO pump.
 Ordinary calls publish distinct Future objects with their canonical payload types.
 
+A folded schedule with one constant completion can publish its continuation in the result
+Future's managed tail when it starts without a run or execution context. The ordinary managed
+microtask queue traces the result and program, preserves the completion boundary, and releases
+the frame on execution or queue disposal. Pending requests, shared Future state and stack limits
+use the same observed continuation path as other managed awaits.
+
+Typed cancellation-token creation, cancellation and state reads call their signature-specific
+runtime entries. The token retains the shared cancellation state, callback order and idempotent
+cancellation contract. Dynamic operations retain their runtime type boundary.
+
 The execution registers its exception root when it publishes an exception envelope, and releases
 that root when ownership transfers to a catch handler, execution aborts, or the execution ends.
 
@@ -827,6 +1000,12 @@ parser and preserves the standard wrapper's stack budget and failure frame. Clos
 AOT can also pack private JSON records and borrow the parsed document or the result and its
 diagnostics in frame-owned storage. The generated frame releases that storage on exit.
 
+Typed JSON parsing handles scalar roots through the shared type check and scalar materializer
+after the parser has validated all numeric tokens. Container roots validate their complete value
+tree before invoking constructors. Their tasks, postorder, values, mapped fields and scalar-array
+bindings share one Heap-accounted aligned workspace. Private result parsing binds validated scalar
+constructors for every reachable class plan, including scalar leaves beneath nested classes.
+
 Initialization depth is owned by `NativeControlState`; generated construction boundaries and runtime
 scopes update that same counter, including failure cleanup, so publication cannot expose partial
 construction.
@@ -856,6 +1035,16 @@ fields in registers. Boxed and borrowed keys use the same hash and equality rule
 Map literals can reserve their count of distinct constant keys before inserting in source order.
 Snapshots of matching non-null structs containing only full-width integer or double leaves copy
 the consecutive boxed payloads into the independent inline array.
+
+Membership for a fixed inline integer struct compares its consecutive payload bytes and integer
+tags directly. Reference-class Set insertion and collection deletion retain typed object keys
+through hashing and lookup. Ordinary objects use identity, while structs, enums and reflection
+identities continue to use their value-key contracts.
+
+Membership whose static class has ordinary instance identity reads the typed pointer directly
+without classifying its runtime layout on every query. Double Map keys likewise keep their native
+representation through lookup and insertion. Their hash canonicalizes NaNs and signed zero, and
+tagged maps retain the distinction between integer and double keys.
 
 Linked Release AOT imports selected integer/string Map reads, typed Map and Set writes, collection sizes,
 Map/Set membership queries, nullary callable dispatch, array slices, frame-owned array release,

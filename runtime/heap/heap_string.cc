@@ -18,6 +18,7 @@
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/mutable_string_storage.h"
+#include "runtime/native/native_image.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -130,13 +131,11 @@ std::expected<StringObject*, StringJoinError> JoinFormatted(std::size_t count,
 
 }  // namespace
 
-StringObject* Heap::AllocateStringStorage(StringSize size) noexcept {
-  if (size.bytes > kMaximumStringLength) {
-    return nullptr;
-  }
-  const auto length = static_cast<std::size_t>(size.bytes);
-  const auto requested_size = sizeof(StringObject) + length;
-  const auto preferred_size = sizeof(StringObject) + std::max(length, size.preferred_capacity);
+template <class Initialize>
+StringObject* Heap::AllocateStringObject(std::size_t requested_size,
+                                         std::size_t preferred_size,
+                                         StringSize size,
+                                         const Initialize& initialize) noexcept {
   MaybeCollect(preferred_size);
   // 额外容量是优化。即使拿不到预留空间，也可以尝试分配当前结果所需的大小。
   const auto allocation = AllocateRaw(requested_size, preferred_size);
@@ -147,10 +146,35 @@ StringObject* Heap::AllocateStringStorage(StringSize size) noexcept {
                                    StringObject::AllocationToken{});
   auto& header = string->header_;
   header.kind = ObjectKind::String;
-  header.length = static_cast<std::uint32_t>(length);
+  header.length = static_cast<std::uint32_t>(size.bytes);
   header.auxiliary_length = static_cast<std::uint32_t>(size.code_points);
+  initialize(*string);
   Publish(header, allocation);
   return string;
+}
+
+StringObject* Heap::AllocateStringStorage(StringSize size) noexcept {
+  if (size.bytes > kMaximumStringLength) {
+    return nullptr;
+  }
+  const auto length = static_cast<std::size_t>(size.bytes);
+  const auto requested_size = sizeof(StringObject) + length;
+  const auto preferred_size = sizeof(StringObject) + std::max(length, size.preferred_capacity);
+  return AllocateStringObject(requested_size, preferred_size, size, [](StringObject& string) {
+    string.data_ = StringStorage(string, string.header_.length).data();
+  });
+}
+
+StringObject* Heap::AllocateNativeString(const NativeStringDescription& description,
+                                         const std::shared_ptr<const NativeImage>& owner) noexcept {
+  const auto text = description.bytes.text();
+  if (text.size() > kMaximumStringLength) {
+    return nullptr;
+  }
+  constexpr auto bytes = StringObject::ImageAllocationSize();
+  return AllocateStringObject(bytes, bytes,
+                              {.bytes = text.size(), .code_points = description.code_points},
+                              [&](StringObject& string) { string.AttachImageBytes(text, owner); });
 }
 
 StringObject* Heap::AllocateString(std::string_view text) noexcept {

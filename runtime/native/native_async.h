@@ -38,6 +38,9 @@ struct NativeManagedAwaitPlan final {
 };
 
 extern "C" HeapObject* vela_native_v1_new_completer(NativeExecution* execution, std::uint32_t type);
+extern "C" HeapObject* vela_native_v1_new_cancellation_token(NativeExecution* execution);
+extern "C" void vela_native_v1_cancel_token(HeapObject* object) noexcept;
+extern "C" std::uint8_t vela_native_v1_token_is_cancelled(HeapObject* object) noexcept;
 extern "C" HeapObject* vela_native_v1_completer_future(NativeExecution* execution,
                                                        HeapObject* producer);
 extern "C" std::uint8_t vela_native_v1_complete_integer(HeapObject* producer, std::int64_t value);

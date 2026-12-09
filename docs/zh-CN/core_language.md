@@ -76,7 +76,19 @@ func functionDemo(): void {
 }
 ```
 
-函数类型按序仅列出参数类型，不包含参数名称，例如 `(int, int) => int`。通过该类型发起的调用均使用位置实参。函数声明与 lambda 表达式依然必须声明带名称的参数。Lambda 的参数类型可从预期的函数类型中自动推导，例如 `const twice: (int) => int = value => value * 2`。在没有外部参数类型上下文时，显式标注参数的 `(value: int) => value * 2` 会从其函数体中合成推导返回值类型。推导规则与诊断契约详见[类型推导](type_inference.md)。Lambda 使用 `=>` 符号；同时支持表达式体与代码块体。普通函数声明中的参数与返回值类型必须显式标注。闭包捕获遵循词法作用域规则：对捕获的可变 `let` 变量的修改是跨闭包共享的，且其生命周期超越了定义该变量的外层函数调用。捕获 `const` 变量并不使其引用的对象变为不可变。
+函数类型按序仅列出参数类型，不包含参数名称，例如 `(int, int) => int`。通过该类型发起的调用均使用位置实参。需要使用入参的 lambda 声明带名称的参数，其类型可从预期函数类型中推导，例如 `const twice: (int) => int = value => value * 2`。没有参数类型上下文时，`(value: int) => value * 2` 从函数体推导返回值类型。推导规则见[类型推导](type_inference.md)。箭头 lambda 同时支持表达式体与代码块体。普通函数声明中的参数与返回值类型必须显式标注。闭包按词法作用域捕获变量：对捕获的可变 `let` 的修改跨闭包共享，捕获生命周期可以超过外层调用。捕获 `const` 不会冻结其引用的对象。
+
+`{ ... }` 是省略整个形参列表的闭包表达式，签名由 [Lambda 参数推导](type_inference.md#lambda-参数推导) 决定。块内的语句严格使用 `;`，返回值必须显式 `return`，最后一个表达式不会隐式返回。独立 `{ ... };` 创建闭包。独立的立即作用域块已移除；函数、条件、循环、构造函数、computed 和异常处理结构使用各自的语句块。
+
+```vela
+const handler: (int, string) => void = { print('clicked'); };
+const answer = { return 42; };
+const makeMap = { return ['answer': 42]; };
+Reactive.update { menuOpen = !menuOpen; };
+ToolbarButton(menuIcon, { Reactive.update { menuOpen = !menuOpen; }; });
+```
+
+`f(args) { ... }` 把闭包追加为最后一个实参，等价于 `f(args, { ... })`；`f { ... }` 等价于 `f({ ... })`。起始 `{` 必须与前面的调用部分在同一行，闭包体可以跨行。实参绑定、求值顺序和闭包捕获沿用普通调用。
 
 可以使用类型别名或局部类型推导来避免冗长函数类型的重复书写：
 
@@ -238,6 +250,8 @@ func requireRectangle(value: Measurable): Rectangle {
 ```
 
 `is` 运算符测试运行时对象类型，并在匹配的分支路径上对稳定的变量绑定进行类型细化。`as` 运算符强制检查对象类型并在类型不匹配时报告运行时类型转换失败。二者均不执行任何数值类型转换。数值转换始终为显式的 `toInt()`/`toDouble()` 操作。
+
+当操作数或测试目标本身是类型参数时，`is` 根据参数的上界检查测试是否合法。详见[泛型类型测试](generics.md#43-泛型类型测试)。
 
 在 `value is T ? a : b` 中，问号后面的表达式是真分支。`value is T?` 测试可空目标，`value is T? ? a : b` 使用该测试选择分支。`as` 后也使用这条规则。遇到空方括号时，`value is T?[]` 测试元素可空的数组，`value is T ? [] : other` 在测试成功时返回空数组。
 
@@ -460,7 +474,7 @@ names.clear();                       // void
 const count: int = names.size;
 const items: string[] = names.values();
 
-const scores: Map<string, int> = {'Vela': 42};
+const scores: Map<string, int> = ['Vela': 42];
 scores.set('Dart', 40);              // void
 const score: int? = scores.get("Vela");
 const keys: string[] = scores.keys();
@@ -480,18 +494,18 @@ for (const key in scores) {
 
 ### Map 字面量
 
-`{key: value}` 创建普通的 `Map<K, V>`，允许尾逗号及嵌套数组或 Map。键和值都是表达式：变量键 `key` 读取变量，字符串键须写为 `'key'`。有 `Map<K, V>` 上下文时逐项检查；没有上下文时独立推导键和值的类型，不隐式合并 int/double 或异构类型。空 `{}` 需要 Map 上下文；单独的 dynamic 上下文不足以确定键值类型。null 需要已确定的可空或 dynamic 类型，void 不能作为键或值。
+`[key: value]` 创建普通的 `Map<K, V>`，允许尾逗号及嵌套数组或 Map。键和值都是表达式：变量键 `key` 读取变量，字符串键须写为 `'key'`。有 `Map<K, V>` 上下文时逐项检查；没有上下文时独立推导键和值的类型，不隐式合并 int/double 或异构类型。空 Map 写作 `[:]`，需要 Map 上下文；`[]` 始终是数组。单独的 dynamic 上下文不足以确定空 Map 的键值类型。null 可独立推导为 `null`，已有其它条目类型时仍须满足其可空或 dynamic 契约；void 不能作为键或值。
 
 ```vela
-const names = {'language': 'Vela'};
-const empty: Map<string, int> = {};
-const payload: Map<string, dynamic> = {'name': 'Vela', 'age': 7};
-const make: (int) => Map<string, int> = value => ({'answer': value});
+const names = ['language': 'Vela'];
+const empty: Map<string, int> = [:];
+const payload: Map<string, dynamic> = ['name': 'Vela', 'age': 7];
+const make: (int) => Map<string, int> = value => ['answer': value];
 ```
 
 每次求值创建新的 Map，再按源码顺序执行每个条目的键、键转换、值、值转换及插入，每个表达式只执行一次。重复键覆盖值并保留首次插入位置，所有表达式仍正常求值。失败会停止后续条目，已发生的外部副作用保留。引用值与普通 `set` 一样共享；`const` 不冻结集合。
 
-语句开头的 `{` 和 lambda 的 `=> {` 始终表示代码块，单独的 Map 表达式语句及 lambda 表达式体须加括号。`=> {}` 是空代码块，`() => ({})` 可在 Map 返回类型上下文中返回空 Map。不支持 `<K, V>{...}`、字段名简写、Set 字面量、解构或集合展开。完整执行与工具契约见[Map 字面量设计](destructuring_spread.md)。
+Map 表达式语句和箭头 lambda 的 Map 表达式体可以直接使用方括号，无需附加括号。`() => [:]` 可在 Map 返回类型上下文中返回空 Map。裸 `{ ... }` 属于闭包语法；不支持旧式花括号 Map、字面量前置类型实参、字段名简写、Set 字面量、解构或集合展开。完整执行与工具契约见[Map 字面量设计](destructuring_spread.md)。
 
 ## Unicode 码点与字素簇
 

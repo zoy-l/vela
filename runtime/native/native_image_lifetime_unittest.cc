@@ -1,10 +1,15 @@
+#include "runtime/isolate/member_table.h"
 #include "runtime/native/native_instance.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -13,11 +18,15 @@
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/isolate/layout_transaction.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_async.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_image_test_support.h"
+#include "runtime/native/native_program_state.h"
+#include "runtime/reflection/reflection_index.h"
 #include "runtime/strings/string.h"
+#include "runtime/testing/gc_test_support.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -26,6 +35,150 @@ namespace {
 
 using test::Table;
 using test::Text;
+
+NativeFieldCache* AllocateFieldCaches(Heap& heap, std::size_t count) {
+  // 此处构造人工退休负载，计数独立于映像字段依赖；元素与生产者共用 NativeFieldCache。
+  auto* caches =
+      static_cast<NativeFieldCache*>(heap.AllocateNative(count * sizeof(NativeFieldCache)));
+  if (caches != nullptr) {
+    std::uninitialized_value_construct_n(caches, count);
+  }
+  return caches;
+}
+
+template <class Image>
+void ExpectIncrementalImageRetirement(Heap& heap, const std::weak_ptr<Image>& lifetime) {
+  heap.StartCollection();
+  test::FinishMarking(heap);
+  heap.Step(1);
+  ASSERT_EQ(heap.object_count(), 0U);
+  ASSERT_EQ(heap.phase(), GcPhase::Sweep);
+  EXPECT_FALSE(lifetime.expired());
+  heap.Step(1);
+  EXPECT_FALSE(lifetime.expired());
+  EXPECT_TRUE(heap.IsCollecting());
+  heap.FinishCollection();
+  EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(NativeImageLifetimeTest, RetiredProgramRetainsImageUntilAllCacheBatchesFinish) {
+  constexpr std::size_t kCaches = 1024;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  const auto initial = isolate.layout_counts();
+  auto image = std::make_shared<NativeImage>(test::EmptyImage());
+  const std::weak_ptr<NativeImage> lifetime = image;
+  auto state = std::make_unique<NativeProgramState>(NativeHostTarget::Generic);
+  state->isolate = &isolate;
+  state->image = image.get();
+  state->image_owner = std::move(image);
+  state->field_caches.resize(kCaches);
+  state->call_signatures.resize(kCaches);
+  std::vector<std::string> names(kCaches);
+  std::vector<MemberTable::Member> members(kCaches);
+  for (std::size_t index = 0; index < kCaches; ++index) {
+    constexpr std::size_t kFields = 8;
+    auto* caches = AllocateFieldCaches(heap, kFields);
+    ASSERT_NE(caches, nullptr);
+    state->field_caches[index] = std::span(caches, kFields);
+    state->call_signatures[index] = state->call_signature_pool.Create();
+    names[index] = "retired_member_with_borrowed_name_" + std::to_string(index);
+    members[index].name = names[index];
+  }
+  const std::array types{TypeConstraint{.kind = ValueKind::String}};
+  state->members = MemberTable(isolate.layout_buffers(), types, members);
+  ASSERT_NE(heap.AllocateNativeProgram(std::move(state)), nullptr);
+  ExpectIncrementalImageRetirement(heap, lifetime);
+  EXPECT_EQ(isolate.layout_counts(), initial);
+}
+
+TEST(NativeImageLifetimeTest, FailedProgramConstructionReleasesPartiallyPreparedFieldCaches) {
+  constexpr std::size_t kFields = 8;
+  constexpr std::size_t kBytes = sizeof(NativeFieldCache) * kFields;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  const auto baseline = heap.allocated_bytes();
+  auto state = std::make_unique<NativeProgramState>(NativeHostTarget::Generic);
+  state->isolate = &isolate;
+  auto* caches = AllocateFieldCaches(heap, kFields);
+  ASSERT_NE(caches, nullptr);
+  state->field_caches.emplace_back(caches, kFields);
+  heap.SetAllocationCountLimit(heap.allocation_statistics().count);
+  EXPECT_EQ(heap.AllocateNative(kBytes), nullptr);
+  state.reset();
+  EXPECT_EQ(heap.allocated_bytes(), baseline);
+}
+
+TEST(NativeImageLifetimeTest, RetiredCacheBatchesPreserveNeighborBuffersAndTheirAccounting) {
+  constexpr std::size_t kCaches = 2048;
+  constexpr std::size_t kRetainedFields = 3;
+  constexpr std::uint64_t kFirstLayout = 17;
+  constexpr std::uint64_t kLastLayout = 31;
+  constexpr std::size_t kEmptyCacheStride = 11;
+  constexpr std::array<std::size_t, 5> kFieldCounts{1, 2, 8, 32, 256};
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  auto* retained = AllocateFieldCaches(heap, kRetainedFields);
+  ASSERT_NE(retained, nullptr);
+  const auto retained_fields = std::span(retained, kRetainedFields);
+  retained_fields.front().layout_id = kFirstLayout;
+  retained_fields.back().layout_id = kLastLayout;
+  const auto retained_bytes = heap.allocated_bytes();
+  const auto image = test::EmptyImage();
+  for (std::size_t cycle = 0; cycle < 2; ++cycle) {
+    auto state = std::make_unique<NativeProgramState>(NativeHostTarget::Generic);
+    state->isolate = &isolate;
+    state->image = &image;
+    state->field_caches.resize(kCaches);
+    for (std::size_t index = 0; index < kCaches; ++index) {
+      if (index % kEmptyCacheStride == 0) {
+        continue;
+      }
+      const auto count = kFieldCounts[index % kFieldCounts.size()];
+      auto* cache = AllocateFieldCaches(heap, count);
+      ASSERT_NE(cache, nullptr);
+      state->field_caches[index] = std::span(cache, count);
+    }
+    ASSERT_NE(heap.AllocateNativeProgram(std::move(state)), nullptr);
+    heap.Collect();
+    EXPECT_EQ(heap.object_count(), 0U);
+    EXPECT_EQ(heap.allocated_bytes(), retained_bytes);
+    EXPECT_EQ(retained_fields.front().layout_id, kFirstLayout);
+    EXPECT_EQ(retained_fields.back().layout_id, kLastLayout);
+  }
+  heap.FreeNative(retained);
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+}
+
+TEST(NativeImageLifetimeTest, RetiredReflectionRetainsImageAndDrainsAllNativeStorage) {
+  constexpr std::size_t kMembers = 1024;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  const auto baseline = heap.allocated_bytes();
+  std::vector<NativeReflectionMember> members(kMembers);
+  for (std::size_t index = 0; index < kMembers; ++index) {
+    members[index].declaration = DeclarationId{index + 1};
+  }
+  const std::array<NativeReflectionType, 1> descriptions{};
+  const std::array<TypeConstraint, 1> types{TypeConstraint{.kind = ValueKind::String}};
+  auto image = std::make_shared<NativeImage>(test::EmptyImage());
+  image->reflection_types = test::Table(descriptions);
+  image->reflection_members = {.data = members.data(), .size = members.size()};
+  const std::weak_ptr<NativeImage> lifetime = image;
+  auto state = std::make_unique<NativeProgramState>(NativeHostTarget::Generic);
+  state->isolate = &isolate;
+  state->image = image.get();
+  state->image_owner = std::move(image);
+  auto reflection = ReflectionIndex::Create(heap, *state->image, types);
+  ASSERT_TRUE(reflection);
+  state->reflection = std::move(*reflection);
+  for (const auto& member : members) {
+    ASSERT_TRUE(state->reflection->Signature(member));
+  }
+  ASSERT_NE(heap.AllocateNativeProgram(std::move(state)), nullptr);
+  ExpectIncrementalImageRetirement(heap, lifetime);
+  EXPECT_EQ(heap.allocated_bytes(), baseline);
+}
 
 // 动态代码所有者同时提供映像及其全部借用表；别名 shared_ptr 不能只保活映像头。
 struct AsyncImage final {
@@ -37,7 +190,7 @@ struct AsyncImage final {
     functions.front().name = Text("previousAsync");
     functions.front().result_type = 0;
     functions.front().flags = kNativeAsyncFunction;
-    strings.front() = Text("old");
+    strings.front() = test::String("old");
     image.types = Table(types);
     image.signatures = Table(signatures);
     image.functions = Table(functions);
@@ -48,7 +201,7 @@ struct AsyncImage final {
   std::array<NativeTypeDescription, 1> types;
   std::array<NativeSignatureDescription, 1> signatures;
   std::array<NativeFunctionDescription, 1> functions;
-  std::array<NativeText, 1> strings;
+  std::array<NativeStringDescription, 1> strings;
 };
 
 std::uint8_t ResumePreviousVersion(NativeExecution* execution, NativeResumeState* state) noexcept {
@@ -121,6 +274,31 @@ TEST(NativeImageLifetimeTest, FailedInstantiationReleasesUnpublishedCodeOwner) {
   }
   resource.reset();
   EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(isolate.layout_counts(), before);
+}
+
+TEST(NativeImageLifetimeTest, RetiredProgramKeepsImageUntilOwnedLayoutsAreReclaimed) {
+  constexpr std::size_t kLayouts = 1024;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  const auto before = isolate.layout_counts();
+  std::weak_ptr<const NativeImage> lifetime;
+  {
+    LayoutTransaction transaction(isolate, LayoutLifetime::Collectible);
+    auto state = std::make_unique<NativeProgramState>(NativeHostTarget::Generic);
+    state->isolate = &isolate;
+    state->image_owner = std::make_shared<NativeImage>();
+    state->image = state->image_owner.get();
+    lifetime = state->image_owner;
+    for (std::size_t index = 0; index < kLayouts; ++index) {
+      state->layouts.classes.push_back(isolate.CreateClassLayout(0, {}));
+    }
+    auto* program = heap.AllocateNativeProgram(std::move(state));
+    ASSERT_NE(program, nullptr);
+    transaction.CommitNative(*program);
+  }
+
+  ExpectIncrementalImageRetirement(heap, lifetime);
   EXPECT_EQ(isolate.layout_counts(), before);
 }
 

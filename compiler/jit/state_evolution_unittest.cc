@@ -350,8 +350,8 @@ external func freeze(): int;
 let calls = 0;
 func key(): int { calls++; return 1; }
 func item(): int { calls++; return 42; }
-export func allocate(): int { const map = {key(): item()}; return map.size; }
-export func insert(): int { const map = {freeze(): item(), key(): item()}; return map.size; }
+export func allocate(): int { const map = [key(): item()]; return map.size; }
+export func insert(): int { const map = [freeze(): item(), key(): item()]; return map.size; }
 export func count(): int { return calls; }
 )");
   ASSERT_TRUE(update) << update.error();
@@ -378,13 +378,13 @@ TEST_P(JitStateTest, MapLiteralContinuationsKeepTheirEntriesAndGlobalsAcrossRelo
   const std::string common =
       "const ready = Completer<int>(); let calls = 0; "
       "func key(): string { calls++; return 'answer'; } "
-      "const global = {key(): 7}; "
+      "const global = [key(): 7]; "
       "export func count(): int { return calls; } "
       "export func stored(): int { return global.get('answer') ?? 0; } "
       "export func release(): void { ready.complete(40); } ";
   auto update = Update(common +
                        "export async func start(): Future<int> { "
-                       "const map = {key(): await ready.future, 'extra': 2}; "
+                       "const map = [key(): await ready.future, 'extra': 2]; "
                        "return (map.get('answer') ?? 0) + (map.get('extra') ?? 0); }");
   ASSERT_TRUE(update) << update.error();
   ASSERT_TRUE(test::ReturnsInteger(Entry("stored"), 7));
@@ -394,7 +394,7 @@ TEST_P(JitStateTest, MapLiteralContinuationsKeepTheirEntriesAndGlobalsAcrossRelo
   ASSERT_TRUE(test::ReturnsInteger(Entry("count"), 2));
   update = Update(common +
                   "export async func start(): Future<int> { "
-                  "const map = {'new': 100}; return map.get('new') ?? 0; }");
+                  "const map = ['new': 100]; return map.get('new') ?? 0; }");
   ASSERT_TRUE(update) << update.error();
   isolate_.heap().Collect();
   ASSERT_TRUE(Entry("release").Invoke({}));

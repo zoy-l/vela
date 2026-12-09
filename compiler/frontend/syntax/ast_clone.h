@@ -19,6 +19,8 @@ class AstCloneTransform {
   virtual TypeName TransformType(const TypeName& source) = 0;
   // 仅处理显式类型实参；target 的类型已转换，表达式子节点尚未构造。
   virtual void TransformApplication(Expression& target, const Expression& source) = 0;
+  // 类型测试的来源在特化替换后仍用于关联定义期语义事实。
+  virtual void RecordTypeTest(Expression& target, const Expression& source) = 0;
   virtual void BeginScope() = 0;
   virtual void EndScope() = 0;
   virtual void Declare(const std::string& name) = 0;

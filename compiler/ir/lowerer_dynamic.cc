@@ -264,8 +264,9 @@ Lowerer::LoweredValue Lowerer::LowerDynamicCompoundAssignment(
   const auto result = AllocateRegister(expression.location);
   const std::array values{selector, target.value.reg, right.reg};
   EmitBuiltinCall(Builtin::DynamicBinary, result, values, expression.location);
-  StoreMutationTarget(target, result, expression.location);
-  return {.reg = result, .type = model_.expression_types.at(&expression)};
+  const LoweredValue value{.reg = result, .type = model_.expression_types.at(&expression)};
+  StoreMutationTarget(target, value, expression.location);
+  return value;
 }
 
 RegisterId Lowerer::LowerFuturePayload(const LoweredValue& value,

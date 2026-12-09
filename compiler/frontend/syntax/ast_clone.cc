@@ -130,6 +130,9 @@ std::unique_ptr<Expression> AstCloner::CloneExpression(const Expression* source)
   if (source->function) {
     result->function = std::make_unique<Function>(CloneFunction(*source->function));
   }
+  if (transform_ != nullptr && result->kind == Expression::Kind::TypeTest) {
+    transform_->RecordTypeTest(*result, *source);
+  }
   return result;
 }
 
@@ -223,6 +226,7 @@ Function AstCloner::CloneFunction(const Function& source) {
   result.name = source.name;
   result.attributes = CloneAttributes(source.attributes);
   result.return_type = CloneType(source.return_type);
+  result.omits_parameters = source.omits_parameters;
   result.parameters.reserve(source.parameters.size());
   for (const auto& parameter : source.parameters) {
     result.parameters.push_back({

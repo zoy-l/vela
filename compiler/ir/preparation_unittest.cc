@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -581,8 +582,8 @@ TEST(PreparationTest, OnlyOptimizedClosedMapAllocatesAnUnexposedResultForOverwri
 TEST(PreparationTest, MapLiteralsReserveDistinctScalarKeysWithoutMovingUserEffects) {
   const auto prepared = Prepare(R"(
 func effect(): int { return 1; }
-export func literal(): Map<dynamic, int> { return {1: 2, 1.0: 3, 1: 4, true: 5}; }
-export func ordered(): Map<int, int> { return {1: 2, 2: effect()}; }
+export func literal(): Map<dynamic, int> { return [1: 2, 1.0: 3, 1: 4, true: 5]; }
+export func ordered(): Map<int, int> { return [1: 2, 2: effect()]; }
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   for (const auto& [name, expected] :
@@ -909,6 +910,109 @@ TEST(PreparationTest, UnusedConstructorsDoNotIntroduceBodiesOrStringRoots) {
     EXPECT_EQ(std::ranges::find(prepared.program.strings, "unused-constructor-literal"),
               prepared.program.strings.end());
   }
+}
+
+TEST(PreparationTest, UnoptimizedPreparationPreservesCheckerWarningsAndRejectsErrors) {
+  for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
+    const auto warning = test::LowerBeforeOptimization(
+        "export func convert(value: dynamic): int { return value; }", mode);
+    ASSERT_TRUE(warning.Succeeded()) << frontend::DiagnosticsText(warning.diagnostics);
+    EXPECT_FALSE(warning.program.functions.empty());
+    ASSERT_EQ(warning.diagnostics.size(), 1U);
+    EXPECT_EQ(warning.diagnostics.front().code,
+              frontend::DiagnosticCode::ImplicitDynamicConversion);
+    EXPECT_EQ(warning.diagnostics.front().severity, frontend::DiagnosticSeverity::Warning);
+    const auto error = test::LowerBeforeOptimization(
+        "export func convert(value: string): int { return value; }", mode);
+    EXPECT_FALSE(error.Succeeded());
+    EXPECT_TRUE(error.program.functions.empty());
+    EXPECT_TRUE(frontend::HasErrors(error.diagnostics));
+  }
+}
+
+TEST(PreparationTest, GenericRefinementsMaterializeDynamicBeforeCrossRepresentationCasts) {
+  for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
+    const auto lowered = test::LowerBeforeOptimization(test::kGenericTypeRefinementSource, mode);
+    ASSERT_TRUE(lowered.Succeeded()) << frontend::DiagnosticsText(lowered.diagnostics);
+    std::size_t tested = 0;
+    for (const auto& function : lowered.program.functions) {
+      if (!function.name.starts_with("measure<") || function.name == "measure<string>") {
+        continue;
+      }
+      SCOPED_TRACE(function.name);
+      const auto& instructions = function.instructions;
+      const auto cast = std::ranges::find(instructions, Opcode::CheckedCast, &Instruction::opcode);
+      ASSERT_NE(cast, instructions.end());
+      const auto& types = function.value_types;
+      EXPECT_EQ(types.at(cast->lhs).kind, frontend::TypeDescriptor::Kind::Dynamic);
+      EXPECT_EQ(types.at(cast->dst).kind, frontend::TypeDescriptor::Kind::String);
+      EXPECT_NE(cast->lhs, 0U);
+      EXPECT_EQ(std::ranges::find(instructions, Opcode::IsType, &Instruction::opcode),
+                instructions.end());
+      ++tested;
+    }
+    EXPECT_EQ(tested, 7U);
+  }
+}
+
+TEST(PreparationTest, RefinedDynamicScalarWritesBackWithoutAnIntermediateConversionRegister) {
+  constexpr std::string_view source = R"(
+func increment(value: dynamic): dynamic {
+  if (value is int) { value += 1; }
+  return value;
+}
+export func main(): int { return increment(41) as int; }
+)";
+  for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
+    const auto lowered = test::LowerBeforeOptimization(source, mode);
+    ASSERT_TRUE(lowered.Succeeded()) << frontend::DiagnosticsText(lowered.diagnostics);
+    const auto function =
+        std::ranges::find(lowered.program.functions, "increment", &Function::name);
+    ASSERT_NE(function, lowered.program.functions.end());
+    const auto cast =
+        std::ranges::find(function->instructions, Opcode::CheckedCast, &Instruction::opcode);
+    const auto addition =
+        std::ranges::find(function->instructions, Opcode::AddInt, &Instruction::opcode);
+    ASSERT_NE(cast, function->instructions.end());
+    ASSERT_NE(addition, function->instructions.end());
+    auto writes = function->instructions | std::views::filter([&](const auto& instruction) {
+      return instruction.opcode == Opcode::Move && instruction.lhs == addition->dst;
+    });
+    auto write = writes.begin();
+    ASSERT_NE(write, writes.end());
+    EXPECT_EQ(write->dst, cast->lhs);
+    EXPECT_EQ(function->value_types.at(write->dst).kind, frontend::TypeDescriptor::Kind::Dynamic);
+    EXPECT_EQ(++write, writes.end());
+  }
+}
+
+TEST(PreparationTest, GenericStaticTestsRemoveInvalidBranchesAndPreserveEffects) {
+  WithPreparedModes(
+      R"(
+let calls = 0;
+func next<K>(key: K): K { calls += 1; return key; }
+func length<K>(key: K): int {
+  if (next(key) is string) { return 9; }
+  while (key is string) { return key.length; }
+  for (; key is string;) { return key.length; }
+  return key is string ? key.length : 0;
+}
+export func main(): int { return length(42); }
+)",
+      [](const Program& program, NativeProgramMode) {
+        const auto& functions = program.functions;
+        const auto function = std::ranges::find(functions, "length<int>", &Function::name);
+        ASSERT_NE(function, functions.end());
+        const auto& instructions = function->instructions;
+        EXPECT_EQ(FindBuiltinCall(*function, Builtin::StringLength), nullptr);
+        EXPECT_EQ(std::ranges::find(instructions, Opcode::IsType, &Instruction::opcode),
+                  instructions.end());
+        EXPECT_EQ(std::ranges::find(instructions, Opcode::CheckedCast, &Instruction::opcode),
+                  instructions.end());
+        const auto call = std::ranges::find(instructions, Opcode::Call, &Instruction::opcode);
+        ASSERT_NE(call, instructions.end());
+        EXPECT_EQ(functions.at(call->index).name, "next<int>");
+      });
 }
 
 }  // namespace

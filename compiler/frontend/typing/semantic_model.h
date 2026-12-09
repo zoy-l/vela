@@ -254,6 +254,9 @@ struct AttributeBinding final {
 struct NodeFacts {
   [[nodiscard]] const ClosureDescriptor* FindClosure(const Expression& expression) const;
   [[nodiscard]] const TypeDescriptor* FindValueType(const Expression& expression) const;
+  [[nodiscard]] ConditionTruth LoweringCondition(const Expression& expression) const;
+  // 执行下沉专用的静态结果，不参与源码的不可达诊断与返回路径证明。
+  absl::flat_hash_map<const Expression*, ConditionTruth> lowering_conditions;
   // 确定初始化分析证明的 signal 首次赋值；后端不得按构造调用深度扩大豁免。
   absl::flat_hash_set<const Expression*> initializing_signal_fields;
   absl::flat_hash_map<std::uint32_t, Reactivity> reactive_bindings;

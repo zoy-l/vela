@@ -57,6 +57,30 @@ export func read(source: string): int {
   }));
 }
 
+TEST(PrivateJSONResultTest, SharesValidatedConstructorsAcrossDistinctDecodeRoots) {
+  const auto prepared = ir::test::Prepare(R"(
+class Item { value: int; }
+class Other { count: int; }
+class Box<T> { value: T; }
+export func read(source: string): int {
+  const result = JSON.safeParse<Box<Item[]>>(source);
+  return result.success ? result.value.value[0].value : 0;
+}
+export func readOther(source: string): int {
+  const auto_result = JSON.safeParse<Other[]>(source);
+  return auto_result.success ? auto_result.value[0].count : 0;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact =
+      Compile(prepared.program, {.exports = {"read", "readOther"}, .preserve_ir = true});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  EXPECT_TRUE(HasBuiltin(artifact->program, Builtin::JsonPrivateSafeParse));
+  EXPECT_TRUE(artifact->llvm_ir.contains("@json.constructors ="));
+  EXPECT_FALSE(artifact->llvm_ir.contains("@json.constructors."));
+  EXPECT_NE(artifact->llvm_ir.find(".validated_json"), std::string::npos);
+}
+
 TEST(PrivateJSONResultTest, KeepsEscapingResultsAndRepeatedParseActivationsManaged) {
   const auto prepared = ir::test::Prepare(R"(
 export func escape(source: string): dynamic { return JSON.safeParse<int>(source); }

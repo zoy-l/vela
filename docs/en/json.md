@@ -12,7 +12,7 @@ class or node-construction API.
 
 ```vela
 func main(): void {
-  const payload: Map<string, dynamic> = {'name': 'Vela', 'items': [1, true, null]};
+  const payload: Map<string, dynamic> = ['name': 'Vela', 'items': [1, true, null]];
 
   const text: string = JSON.stringify(payload);
   const root: dynamic = JSON.parse(text);
@@ -216,7 +216,7 @@ class User {
   age: int;
 
   toJson(): Map<string, dynamic> {
-    return {'name': this.name, 'age': this.age};
+    return ['name': this.name, 'age': this.age];
   }
 }
 

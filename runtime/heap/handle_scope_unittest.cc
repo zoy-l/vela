@@ -61,6 +61,51 @@ TEST(HandleScopeTest, GrowthPreservesEarlierLocalsAndReleasesAllStorage) {
   EXPECT_EQ(heap.allocated_bytes(), baseline);
 }
 
+TEST(HandleScopeTest, IncrementalRootScanPreservesNewSlotsAndStopsBorrowingReleasedPages) {
+  constexpr std::size_t kHandles = 1024;
+  runtime::Isolate isolate(std::numeric_limits<std::size_t>::max(),
+                           runtime::GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateClassLayout(0, {});
+  auto scope = std::make_unique<HandleScope>(isolate);
+  std::vector<runtime::HeapObject*> objects;
+  for (std::size_t index = 0; index < kHandles; ++index) {
+    auto* object = heap.AllocateInstance(*layout);
+    ASSERT_NE(object, nullptr);
+    ASSERT_TRUE(HandleAccess::Root<Value>(*scope, runtime::Value::Object(object)));
+    objects.push_back(object);
+  }
+  heap.StartCollection();
+  EXPECT_EQ(heap.phase(), runtime::GcPhase::Roots);
+  EXPECT_FALSE(heap.IsMarkedForCurrentCollection(*objects.back()));
+  heap.Step(1);
+  EXPECT_TRUE(heap.IsMarkedForCurrentCollection(*objects.front()));
+  EXPECT_FALSE(heap.IsMarkedForCurrentCollection(*objects.back()));
+  auto* added = heap.AllocateInstance(*layout);
+  ASSERT_NE(added, nullptr);
+  ASSERT_TRUE(HandleAccess::Root<Value>(*scope, runtime::Value::Object(added)));
+  heap.FinishCollection();
+  EXPECT_EQ(heap.object_count(), kHandles + 1U);
+
+  heap.StartCollection();
+  heap.Step(1);
+  scope.reset();
+  // 最后一个作用域退出会归还扫描游标原先借用的页；后续扫描不能再访问它。
+  heap.FinishCollection();
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 0U);
+  {
+    HandleScope replacement(isolate);
+    const auto value = runtime::Value::String(heap.AllocateString("replacement root"));
+    ASSERT_TRUE(HandleAccess::Root<String>(replacement, value));
+    heap.Collect();
+    EXPECT_EQ(heap.object_count(), 1U);
+    EXPECT_EQ(value.AsString()->value(), "replacement root");
+  }
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 0U);
+}
+
 TEST(HandleScopeTest, PersistenceSharesOneRootAndLocalizationSurvivesReset) {
   runtime::Isolate isolate(1);
   auto& heap = isolate.heap();

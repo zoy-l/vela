@@ -126,7 +126,7 @@ TEST_F(JitCodeCacheTest, RelocatesCachedObjectsIntoIndependentLiveBatchesAndFres
 
 TEST_F(JitCodeCacheTest, MapLiteralLayoutsRelocateOnCacheHitInBothTiers) {
   SetDependency(
-      "export func value(): int { const data = {'answer': 40}; "
+      "export func value(): int { const data = ['answer': 40]; "
       "return data.get('answer') ?? 0; }");
   auto compiler = Compiler::Create();
   ASSERT_TRUE(compiler);

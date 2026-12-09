@@ -33,6 +33,7 @@
 #include "base/reflection.h"
 #include "base/source_location.h"
 #include "base/type_kind.h"
+#include "base/utf8.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
@@ -866,6 +867,17 @@ class NativeImageBuilder final {
     return Copy(values);
   }
 
+  runtime::NativeTable<runtime::NativeStringDescription> Strings(
+      const std::vector<std::string>& texts) {
+    std::vector<runtime::NativeStringDescription> values;
+    values.reserve(texts.size());
+    for (const auto& text : texts) {
+      values.push_back(
+          {.bytes = Text(text), .code_points = static_cast<std::uint32_t>(Utf8Length(text))});
+    }
+    return Copy(values);
+  }
+
   runtime::NativeClassDescription Class(std::size_t index);
   runtime::NativeSignatureDescription Signature(const layout::Signature& source);
   runtime::NativeTable<runtime::NativeCallParameter> CallParameters(const CallSignature& source);
@@ -1180,7 +1192,7 @@ std::shared_ptr<NativeImageData> NativeImageBuilder::Build() {
   image.types = Copy(types);
   image.array_types = Copy(layouts.array_types);
   image.collection_types = Copy(layouts.collection_types);
-  image.strings = Texts(program_->strings);
+  image.strings = Strings(program_->strings);
   image.source_paths = Texts(program_->source_paths);
   BuildFunctions(image);
   std::vector<runtime::NativeMemberDescription> members;
@@ -1221,20 +1233,20 @@ std::shared_ptr<NativeImageData> NativeImageBuilder::Build() {
   image.native_mode = static_cast<std::uint32_t>(program_->native_mode);
   image.global_flags = Copy(program_->global_flags);
   std::vector<runtime::NativeJSONDecodePlan> json_plans;
-  for (const auto& plan : program_->json_decode_plans) {
+  const auto& plans = program_->json_decode_plans;
+  for (const auto& plan : plans) {
     std::vector<runtime::NativeJSONDecodeParameter> parameters;
-    bool scalar_parameters = plan.kind == JSONDecodeKind::Class;
     std::uint32_t reference_parameters = 0;
+    bool scalar_parameters = plan.kind == JSONDecodeKind::Class;
     parameters.reserve(plan.parameters.size());
     for (const auto& parameter : plan.parameters) {
       auto node = parameter.node;
-      const auto& plans = program_->json_decode_plans;
       while (plans[node].kind == JSONDecodeKind::Nullable) {
         node = plans[node].element;
       }
       const auto kind = plans[node].kind;
       const auto [validation_mask, validation_tag] = ScalarValidationTag(kind);
-      scalar_parameters &= kind >= JSONDecodeKind::Bool && kind <= JSONDecodeKind::String;
+      scalar_parameters = scalar_parameters && validation_mask != 0;
       reference_parameters += static_cast<std::uint32_t>(kind == JSONDecodeKind::String);
       parameters.push_back({
           .name = Text(parameter.name),

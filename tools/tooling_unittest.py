@@ -150,7 +150,7 @@ class LanguageServerTest(CommandTestCase):
 
     def test_references_preserve_encoding_shadowing_and_include_declaration(self) -> None:
         source = ("func main(): int { const label = '中😀'; let value = 1; "
-                  "{ const value = 2; print(value); } value = 3; return value; }")
+                  "if (true) { const value = 2; print(value); } value = 3; return value; }")
         for encoding in ("utf-8", "utf-16"):
             with self.subTest(encoding=encoding):
                 query = self.symbol_query("references", source, source.index("value"),
@@ -421,7 +421,7 @@ func main(): int {
              "}\n", ("int", "int?")),
             ("func main(value: int?): void {\n"
              "  if (value == null) { return; }\n"
-             "  { let value: int? = null; print(value); }\n"
+             "  if (true) { let value: int? = null; print(value); }\n"
              "  print(value);\n"
              "}\n", ("int?", "int")),
             ("func main(value: int?): void {\n"
@@ -902,7 +902,7 @@ func main(): int {
         source = ("class Box<T> { value: T; }\ninterface Readable { read(): int; }\n"
                   "enum Mode { light, dark }\ntype IntBox = Box<int>;\n"
                   "func main(): void { const text = 'Box'; const value: IntBox = Box<int>(value: 42); "
-                  "const mode: Mode = Mode.light; print(Math.PI); { const Box = 1; print(Box); } }")
+                  "const mode: Mode = Mode.light; print(Math.PI); if (true) { const Box = 1; print(Box); } }")
         for encoding in ('utf-8', 'utf-16'):
             with self.subTest(encoding=encoding):
                 messages = self.session([self.open(source), request('textDocument/semanticTokens/full',
@@ -934,7 +934,7 @@ func main(): int {
                   "  const subscription: WatchSubscription = Reactive.watch(read, (value, old) => print(value + old));\n"
                   "  subscription.dispose(); scope.dispose();\n"
                   "  print(Counter.read());\n"
-                  "  { const Reactive = 1; print(Reactive); }\n"
+                  "  if (true) { const Reactive = 1; print(Reactive); }\n"
                   "}")
         messages = self.session([self.open(source), request("textDocument/semanticTokens/full",
             {"textDocument": {"uri": self.uri}}, "tokens")])
@@ -959,7 +959,7 @@ func main(): int {
                  "const shared = 2;",
                  "func main(): void {",
                  "  let count = shared + lib.imported;",
-                 "  { const count = 3; print(count); }",
+                 "  if (true) { const count = 3; print(count); }",
                  "  for (const item in [count]) { print(item); }",
                  "  print(count);",
                  "}")
@@ -984,7 +984,7 @@ func main(): int {
             "  #change(index: int, values: double[]): void {",
             "    print(index);",
             "    this.update(() => { this.#values[index] = values; });",
-            "    { const index = 0; print(index); }",
+            "    if (true) { const index = 0; print(index); }",
             "  }",
             "  run(): void { this.#change(index: 0, values: [1.0]); }",
             "}",
@@ -1562,8 +1562,8 @@ func main(): int {
 
     def test_map_literal_variable_keys_rename_without_changing_string_keys(self) -> None:
         source = ("func main(): void { const key = 'answer'; "
-                  "const values = {key: 42, 'key': 1}; }")
-        offsets = [source.index('key ='), source.index('{key') + 1]
+                  "const values = [key: 42, 'key': 1]; }")
+        offsets = [source.index('key ='), source.index('[key') + 1]
         rename = self.symbol_query('rename', source, offsets[-1], 'rename')
         rename['params']['newName'] = 'label'
         messages = self.session([
@@ -1581,14 +1581,14 @@ func main(): int {
         self.assertEqual(self.reply(messages, 'definition')['result']['range'], expected[0]['range'])
         self.assertIsNone(self.reply(messages, 'string')['result'])
         formatted = self.reply(messages, 'format')['result'][0]['newText']
-        self.assertIn("{key: 42, 'key': 1}", formatted)
+        self.assertIn("[key: 42, 'key': 1]", formatted)
         self.assertEqual(self.diagnostics(messages)[-1]['diagnostics'], [])
 
     def test_map_literal_imported_key_rename_groups_edits_by_document(self) -> None:
         library = "export let key = 'answer';"
         library_uri = (self.directory / 'keys.vela').as_uri()
-        source = "import 'keys.vela'; func main(): void { const map = {key: 42, 'key': 1}; }"
-        offset = source.index('{key') + 1
+        source = "import 'keys.vela'; func main(): void { const map = [key: 42, 'key': 1]; }"
+        offset = source.index('[key') + 1
         rename = self.symbol_query('rename', source, offset, 'rename')
         rename['params']['newName'] = 'label'
         messages = self.session([self.open(library, library_uri), self.open(source), rename])
@@ -1628,7 +1628,7 @@ func main(): int {
         source = ("func answer(): int { return 42; }\n"
                   "func main(seed: int): int {\n"
                   "  const before = seed;\n"
-                  "  { const hidden = 1; }\n"
+                  "  if (true) { const hidden = 1; }\n"
                   "  befor;\n"
                   "  const after = 2;\n"
                   "  return before;\n}")
@@ -1876,12 +1876,24 @@ func main(): int {
         self.assertTrue(self.diagnostics(messages)[-1]['diagnostics'])
         self.assertFalse(generated.exists())
 
+    def test_block_closure_captures_outer_bindings_without_contextual_parameter_symbols(self) -> None:
+        source = ("func main(seed: int): int {\n"
+                  "  const callback: (int, string) => int = { return seed; };\n"
+                  "  return callback(7, 'ignored');\n}")
+        self.check_definitions(source, [(source.index('return seed') + len('return '),
+                                         0, source.index('seed:'))])
+        messages = self.session([self.open(source), self.symbol_query(
+            'hover', source, source.index('callback:'))])
+        self.assertEqual(self.diagnostics(messages)[-1]['diagnostics'], [])
+        self.assertIn('(int, string) => int',
+                      self.reply(messages, 'query')['result']['contents']['value'])
+
     def test_definition_resolves_shadowed_locals_parameters_and_closure_captures(self) -> None:
         source = ("func main(seed: int): int {\n  const value = seed;\n"
-                  "  { const value = 7; print(value); }\n"
+                  "  if (true) { const value = 7; print(value); }\n"
                   "  const read = (): int => value;\n  return read();\n}")
         queries = [(source.index("= seed") + 2, 0, source.index("seed:")),
-                   (source.index("print(value)") + 6, 2, len("  { const ")),
+                   (source.index("print(value)") + 6, 2, len("  if (true) { const ")),
                    (source.index("=> value") + 3, 1, len("  const "))]
         self.check_definitions(source, queries)
 

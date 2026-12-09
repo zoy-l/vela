@@ -1,7 +1,5 @@
 #include <array>
-#include <cstddef>
 #include <string_view>
-#include <tuple>
 
 #include "gtest/gtest.h"
 
@@ -9,10 +7,15 @@
 #include "compiler/test_support/execution_expectations.h"
 #include "compiler/test_support/preparation_test_support.h"
 #include "compiler/test_support/program_test_support.h"
+#include "compiler/test_support/test_sources.h"
 #include "runtime/isolate/isolate.h"
 
 namespace vela::compiler {
 namespace {
+
+TEST(BlockClosureTest, PreservesSignaturesCapturesAndDeferredEvaluationWithBracketMaps) {
+  test::ExpectRunAnswer(test::kBlockClosureSource);
+}
 
 class LambdaInferenceTest : public testing::TestWithParam<std::string_view> {};
 
@@ -24,6 +27,70 @@ INSTANTIATE_TEST_SUITE_P(
     ExpectedTypesAndBodies,
     LambdaInferenceTest,
     testing::Values(
+        R"(func identity<T>(value: T): T { return value; }
+           func main(): int { return identity({ return 42; })(); })",
+        R"(func identity<T>(value: T): T { return value; }
+           func main(): int {
+             const callbacks = identity([{ return 42; }]); return callbacks[0]();
+           })",
+        R"(func apply<T>(callbacks: ((int) => T)[]): T { return callbacks[0](7); }
+           func main(): int { return apply([{ return 42; }]); })",
+        R"(func apply<T>(callbacks: Map<string, (T) => T>): (T) => T {
+             const callback = callbacks.get('answer');
+             if (callback != null) { return callback; }
+             throw Error(message: 'missing callback');
+           }
+           func main(): int {
+             const callback = apply(['answer': { return 42; }]); return callback(7);
+           })",
+        R"(func make<T>(callback: () => T): T { return callback(); }
+           func main(): int { return make<int> { return 42; }; })",
+        R"(func make<T>(callback: () => T): T { return callback(); }
+           func apply<T>(value: T, callback: (T) => int): int { return callback(value); }
+           func main(): int { return apply(make { return 7; }, _value => 42); })",
+        R"(func make<T>(callback: ((T) => T)?): ((T) => T)? { return callback; }
+           func main(): int {
+             const result = make { return 42; };
+             return result != null ? result(7) : 0;
+           })",
+        R"(func main(): int {
+             const value = 42;
+             const callback: (int) => int = { return value; };
+             return callback(7);
+           })",
+        R"(func apply<T>(callback: (T) => T, value: T): T { return callback(value); }
+           func main(): int { return apply({ return 42; }, 7); })",
+        R"(func make<T>(callback: (T) => T): (T) => T { return callback; }
+           func main(): int { const result = make { return 42; }; return result(7); })",
+        R"(func apply<T>(callbacks: ((T) => int)[], value: T): int {
+             return callbacks[0](value);
+           }
+           func main(): int { return apply([{ return 42; }], 'ignored'); })",
+        R"(func main(): int { const f = { return 42; }; return f(); })",
+        R"(func main(): int {
+             const f: (int, string) => int = { return 42; };
+             return f(1, 'ignored');
+           })",
+        R"(func apply(value: int, callback: (int) => int): int { return callback(value); }
+           func main(): int { return apply(7) { return 42; }; })",
+        R"(func apply(callback: (int, string) => int): int { return callback(7, 'ignored'); }
+           func main(): int { return apply { return 42; }; })",
+        R"(func main(): int {
+             let count = 0;
+             const callbacks: ((int) => void)[] = [{ count += 20; }, { count += 22; }];
+             callbacks[0](1); callbacks[1](2); return count;
+           })",
+        R"(class Handler { callback: (int) => int; }
+           func main(): int { return Handler(callback: { return 42; }).callback(7); })",
+        R"(func make(): (int) => int { return { return 42; }; }
+           func main(): int { return make()(7); })",
+        R"(func main(): int {
+             let total = 0; [1, 2].forEach { total += 21; }; return total;
+           })",
+        R"(func main(): int {
+             const values = [1, 2].map { return 21; };
+             return values[0] + values[1];
+           })",
         R"(func main(): int { const add: (int, int) => int = (a, b) => a + b; return add(20, 22); })",
         R"(func apply(value: int, operation: (int) => int): int { return operation(value); }
            func main(): int { return apply(operation: x => x * 2, value: 21); })",
@@ -113,6 +180,11 @@ INSTANTIATE_TEST_SUITE_P(
     StaticConstraints,
     LambdaInferenceErrorTest,
     testing::Values(
+        "func main(): void { const f: (int) => int = () => 42; }",
+        "func main(): void { const f: (int) => int = { print(1); }; }",
+        "func main(): void { const f: (int) => int = { return true; }; }",
+        "func main(): void { const f: (int) => int = { return value; }; }",
+        "func main(): void { const f = {}; f(1); }",
         "func main(): void { const f = x => x; }",
         "func main(): void { const f = (x, y: int) => y; }",
         "func main(): void { const f: (int) => int = (x: string) => x.length; }",
@@ -144,23 +216,65 @@ func main(): int {
 })";
   const auto annotated = ir::test::Prepare(kExplicit);
   const auto inferred = ir::test::Prepare(kInferred);
-  ASSERT_TRUE(annotated.Succeeded());
-  ASSERT_TRUE(inferred.Succeeded());
-  const auto& expected = annotated.program.functions;
-  const auto& actual = inferred.program.functions;
-  ASSERT_EQ(actual.size(), expected.size());
-  for (std::size_t index = 0; index < expected.size(); ++index) {
-    const auto& left = expected.at(index);
-    const auto& right = actual.at(index);
-    EXPECT_EQ(std::tie(left.register_count, left.parameter_count),
-              std::tie(right.register_count, right.parameter_count));
-    ASSERT_EQ(left.instructions.size(), right.instructions.size());
-    for (std::size_t position = 0; position < left.instructions.size(); ++position) {
-      EXPECT_EQ(ir::test::InstructionOperands(left.instructions.at(position)),
-                ir::test::InstructionOperands(right.instructions.at(position)))
-          << left.name;
-    }
-  }
+  ir::test::ExpectEquivalentFunctions(annotated, inferred);
+}
+
+TEST(LambdaInferenceTest, GenericTypeTestsRefineInferredCallbackReturnBranches) {
+  test::ExpectRunAnswer(R"(
+func repeated<K>(key: K): int {
+  const omitted = [1, 2].map { return key is string ? key.length : 0; };
+  const explicit = [1, 2].map((_value: int) => key is string ? key.length : 0);
+  return omitted.reduce((sum, value) => sum + value, 0) +
+         explicit.reduce((sum, value) => sum + value, 0);
+}
+func main(): int { return repeated('vela') + repeated(42) + repeated<null>(null) + 26; }
+)");
+}
+
+TEST(LambdaInferenceTest, InfersOmittedCallbackReturnsInsideCollectionBranches) {
+  test::ExpectRunAnswer(R"(
+func run<T>(actions: ((int) => T)[]): T { return actions[0](0); }
+func selected(text: string?): int {
+  const length = run([text != null ? { return text.length; } : { return 0; }]);
+  return length;
+}
+func main(): int {
+  const matched = run([match ('vela') { let value => { return value.length; }, }]);
+  const coalesced = run([null ?? { return 34; }]);
+  return selected('vela') + matched + coalesced;
+}
+)");
+}
+
+TEST(LambdaInferenceTest, AsyncBlockClosuresIgnoreInputsAndRetainCapturesAcrossSuspension) {
+  test::ExpectFutureAnswer(R"(
+async func main(): Future<int> {
+  let value = 20;
+  const callback: (string) => Future<int> = async {
+    await sleep(1);
+    value += 22;
+    return value;
+  };
+  return await callback('ignored');
+}
+)",
+                           test::kExpectedAnswer);
+}
+
+TEST(LambdaInferenceCodegenTest, OmittedInputsHaveTheSameParameterWindowAsExplicitUnusedInputs) {
+  const auto explicit_parameters = ir::test::Prepare(R"(
+func main(): int {
+  const callback: (int, string) => int = (_value: int, _name: string) => { return 42; };
+  return callback(7, 'ignored');
+}
+)");
+  const auto omitted_parameters = ir::test::Prepare(R"(
+func main(): int {
+  const callback: (int, string) => int = { return 42; };
+  return callback(7, 'ignored');
+}
+)");
+  ir::test::ExpectEquivalentFunctions(explicit_parameters, omitted_parameters);
 }
 
 TEST(LambdaInferenceTest, PropagatesImportedGenericSignaturesIntoCallbacks) {

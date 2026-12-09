@@ -34,6 +34,8 @@ constraints.
 - Do not modify the global `PATH` or add system tools to the environment as project dependencies.
 - Regenerate the corresponding output directories after GN changes. Debug and Release outputs
   must not share object files or generated resources.
+- Windows executables embed the shared application manifest from `build/windows_application.manifest`;
+  it declares ordinary user privileges, Windows 10/11 support and long-path awareness.
 - Add third-party dependencies through `DEPS`, GN configuration, and necessary license records.
   Do not introduce CMake, FetchContent, Conan, or vcpkg.
 
@@ -65,6 +67,8 @@ in its cache key; enabling a wrapper does not change Debug/Release separation or
 - Validate behavior and performance separately. Performance conclusions require measurements from
   a Release build; compilation or static reasoning cannot replace benchmarks.
 - Retain benchmark evidence according to [Benchmark Result Retention](benchmark_results.md).
+- For Windows GC pause measurements, follow the fixed CPU, Pro Audio and complete-cycle procedure
+  in the [non-moving GC measurement guide](../docs/zh-CN/non_moving_gc.md).
 - For changes limited to rules or documentation, check content, references, encoding, and diffs.
   Do not trigger unrelated full builds.
 - Before completion, check `git diff --check`, UTF-8/LF formatting, workspace changes, and obsolete

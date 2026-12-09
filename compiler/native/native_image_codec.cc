@@ -20,6 +20,7 @@
 #include "base/binary.h"
 #include "base/binary_codec.h"
 #include "base/binary_fields.h"
+#include "base/utf8.h"
 #include "runtime/native/native_image.h"
 
 namespace vela::compiler::native {
@@ -28,6 +29,12 @@ namespace {
 using namespace runtime;
 
 using binary::Fields;
+
+template <class Record>
+  requires std::is_same_v<std::remove_cv_t<Record>, NativeStringDescription>
+auto Fields(Record& value) {
+  return std::tie(value.bytes, value.code_points);
+}
 
 template <class Record>
   requires std::is_same_v<std::remove_cv_t<Record>, NativeTypeDescription>
@@ -248,6 +255,18 @@ class NativeImageDecoder final : public BinaryDecoder<NativeImageDecoder, ImageR
   }
 
  public:
+  void ReadCustom(runtime::NativeStringDescription& value) {
+    Read(value.bytes);
+    Read(value.code_points);
+    if (HasError()) {
+      return;
+    }
+    const auto text = value.bytes.text();
+    if (Utf8Length(text) != value.code_points) {
+      Fail(reader().Error("invalid native string code-point count"));
+    }
+  }
+
   void ReadCustom(runtime::NativeText& value) {
     auto text = reader().Text();
     if (!text) {

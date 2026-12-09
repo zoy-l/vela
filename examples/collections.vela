@@ -8,7 +8,7 @@ func main(): void {
     print(ordered[index]);
   }
 
-  const scores = {'Vela': 42, 'Dart': 40};
+  const scores = ['Vela': 42, 'Dart': 40];
   const score: int? = scores.get("Vela");
   if (score != null) {
     print(score);

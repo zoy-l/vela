@@ -153,7 +153,8 @@ void SwitchNativeInstance(benchmark::State& state) {
   for (auto iteration : state) {
     benchmark::DoNotOptimize(iteration);
     const runtime::NativeInstanceScope scope(execution, **second);
-    benchmark::DoNotOptimize(execution.bound_functions().data);
+    const auto* functions = execution.bound_functions().data;
+    benchmark::DoNotOptimize(functions);
   }
   if (&execution.instance() != first->get()) {
     state.SkipWithError("native instance scope did not restore the caller");

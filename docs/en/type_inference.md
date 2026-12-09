@@ -26,8 +26,9 @@ func pad(left: int, right = left): int { return right; }
 
 Here `width` has type `AxisSize`, `factor` has type `double`, and `right` has
 type `int`. Omission selects the default. Passing `null` requires a type that
-accepts it, such as `factor: double? = 1.0`. Use an explicit annotation when
-the only evidence is `null`, `[]`, or `{}`, and for fields without initializers.
+accepts it, such as `factor: double? = 1.0`. Empty `[]` and `[:]` need element or
+key/value type context; `null` can independently infer the `null` type. Fields
+without initializers require annotations.
 A contextual lambda parameter gets its type from the expected signature first.
 External parameters and named function return types require annotations.
 Named script functions, methods, and explicit constructors also require a type
@@ -91,9 +92,11 @@ the final assignment relation still has to hold.
 
 Array `map/reduce`, Set/Map/Completer construction, Future factories, and user
 generics share the constraint solver. Future adoption and the array result of
-`wait` remain intrinsic API semantics. Ordinary callbacks require exact arity,
-array callbacks may omit trailing parameters, and exception callbacks filter by
-their declared throwable type. These contracts do not create separate inference rules.
+`wait` remain intrinsic API semantics. Ordinary callbacks with declared parameter
+lists require exact arity, and array callbacks may omit trailing parameters.
+Bare `{ ... }` closures adopt the complete contextual signature and ignore all
+inputs. Exception callbacks filter by their declared throwable type. These
+contracts do not create separate inference rules.
 
 Without a relevant declaration bound, inference merges equal types and existing
 nullable relationships. Bounds can additionally supply evidence through actual
@@ -128,22 +131,44 @@ at that position. Runtime evaluation remains exactly once, from left to right.
 
 An expected `Map<K, V>` passes separate contexts into every key and value,
 including aliases, nullable containers, nested empty collections, lambdas and
-generic function values. Empty `{}` can wait for another generic argument to
-supply context: `apply({}, 42)` infers int for `T` in
+generic function values. Empty `[:]` can wait for another generic argument to
+supply context: `apply([:], 42)` infers int for `T` in
 `apply<T>(values: Map<string, T>, value: T): T`.
 
 Without context, nonempty literals infer keys and values independently, without
 merging int/double or defaulting to dynamic. A null entry can infer `null`.
-Both `const m = {}` and `const m: dynamic = {}` report
+Both `const m = [:]` and `const m: dynamic = [:]` report
 `empty map requires an expected map type`. Heterogeneous entries require explicit
 dynamic key/value types. Container arguments remain invariant; literal contexts
 check and convert entries without converting existing containers.
 
-A lambda returning a Map directly uses `value => ({'answer': value})`;
-`=> {}` always denotes a block. Map entries and nested expressions share the
+A lambda returning a Map directly uses `value => ['answer': value]`;
+a block closure uses `{ return ['answer': 42]; }`. `[]` always denotes an array
+and `{}` a closure. Map entries and nested expressions share the
 constraint solver and flow facts. Checking never changes runtime key/value order.
 
 ## Lambda parameters
+
+Bare `{ ... }` omits the complete parameter list. With function context, the final
+signature contains every contextual parameter, but the body binds none of them.
+Callers still pass the complete argument list, and ignored inputs produce no
+unused-parameter diagnostics. Without context the closure infers zero parameters;
+later assignments cannot change its arity. Explicit `() => { ... }` still declares
+zero parameters.
+
+```vela
+const handler: (int, string) => int = { return 42; };
+func apply<T>(callback: (T) => T, value: T): T { return callback(value); }
+const result = apply({ return 42; }, 7);
+```
+
+Ignored inputs supply no generic type evidence. Other arguments, result context
+and explicit closure returns use the shared solver; the complete signature is
+published after solving. Overload selection uses available argument and type
+evidence, reporting ambiguity when no unique candidate remains.
+
+Block bodies and trailing closure arguments use the syntax in
+[functions, function values, and closures](core_language.md#functions-function-values-and-closures).
 
 An expected function type supplies the types of omitted lambda parameters by
 position. This applies uniformly to annotated local/global variables, assignments,

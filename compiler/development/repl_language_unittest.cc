@@ -71,15 +71,27 @@ TEST_F(ReplLanguageTest, BoundedGenericMethodsAndInterfacesPersistAcrossSubmissi
 }
 
 TEST_F(ReplLanguageTest, MapDeclarationsWithoutSemicolonsPersistAcrossMultilineSubmissions) {
-  EXPECT_EQ(repl().Submit("const values: Map<string, int> = {'a':").status,
+  EXPECT_EQ(repl().Submit("const values: Map<string, int> = ['a':").status,
             SubmissionStatus::Incomplete);
-  Execute("const values: Map<string, int> = {'a': 40, 'b': 2}");
-  Execute("const empty: Map<string, int> = {}");
-  Execute("const make: () => Map<string, int> = () => ({'answer': 42})");
+  Execute("const values: Map<string, int> = ['a': 40, 'b': 2]");
+  Execute("const empty: Map<string, int> = [:]");
+  Execute("const make: () => Map<string, int> = () => (['answer': 42])");
   session().isolate().heap().Collect();
   Execute("(values.get('a') ?? 0) + (values.get('b') ?? 0)");
   Execute("make().get('answer')");
   EXPECT_EQ(output().str(), "42\n42\n");
+}
+
+TEST_F(ReplLanguageTest, BlockClosuresRetainContextAndTrailingCallsAcrossSubmissions) {
+  EXPECT_EQ(repl().Submit("const handler: (int) => int = {\nreturn 42;").status,
+            SubmissionStatus::Incomplete);
+  Execute("const handler: (int) => int = { return 42; };");
+  Execute("func apply(action: (int) => int): int { return action(7); }");
+  Execute("handler(1)");
+  Execute("apply { return 42; }");
+  EXPECT_EQ(output().str(), "42\n42\n");
+  Execute("{ print('deferred'); }");
+  EXPECT_FALSE(output().str().contains("deferred"));
 }
 
 TEST_F(ReplLanguageTest, LambdasInLoopIterablesKeepTheirTargetsAcrossSubmissions) {
@@ -186,7 +198,7 @@ TEST_F(ReplLanguageTest, ExistingClosuresKeepTargetsAndCapturesAfterNewFunctions
 
 TEST_F(ReplLanguageTest, RetiredEntryLambdasRemainCallableWithoutAccumulatingCurrentEntries) {
   Execute("let saved: () => int = (): int => 0;");
-  Execute("{ let n = 40; saved = (): int => { n = n + 1; return n; }; }");
+  Execute("if (true) { let n = 40; saved = (): int => { n = n + 1; return n; }; }");
   // 先退休创建闭包的交互入口，再比较后续同形提交的当前程序规模。
   Execute("saved();");
   const auto count = session().snapshot()->program->functions.size();

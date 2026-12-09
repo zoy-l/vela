@@ -29,6 +29,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/isolate/layout_transaction.h"
+#include "runtime/isolate/member_table.h"
 #include "runtime/isolate/program_layouts.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_dispatch.h"
@@ -54,11 +55,31 @@ std::uint64_t NativeInstance::current_revision() const noexcept {
 }
 namespace {
 
+enum class NativeArrayInitialization : std::uint8_t { Value, Default };
+
 std::unexpected<NativeInstantiationError> OutOfMemory(std::string message) {
   return std::unexpected(NativeInstantiationError{
       .status = NativeInstantiationStatus::OutOfMemory,
       .message = std::move(message),
   });
+}
+
+template <class T>
+T* AllocateNativeArray(Heap& heap,
+                       std::size_t count,
+                       NativeArrayInitialization initialization = NativeArrayInitialization::Value) {
+  if (count == 0 || count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+    return nullptr;
+  }
+  auto* values = static_cast<T*>(heap.AllocateNative(count * sizeof(T)));
+  if (values != nullptr) {
+    if (initialization == NativeArrayInitialization::Value) {
+      std::uninitialized_value_construct_n(values, count);
+    } else {
+      std::uninitialized_default_construct_n(values, count);
+    }
+  }
+  return values;
 }
 
 template <class Target, class Source, class Convert>
@@ -186,7 +207,7 @@ std::expected<void, NativeInstantiationError> ValidateImage(
   return {};
 }
 
-void PrepareFieldCaches(NativeProgramState& state) {
+std::expected<void, NativeInstantiationError> PrepareFieldCaches(NativeProgramState& state) {
   const auto& image = *state.image;
   state.field_caches.reserve(image.functions.size);
   for (const auto& function : image.functions.values()) {
@@ -194,20 +215,27 @@ void PrepareFieldCaches(NativeProgramState& state) {
                                                          : function.dependencies->fields.values();
     // 源位置依赖保留每次访问；物理槽缓存按稳定字段身份合并读写和重复访问。
     const absl::flat_hash_set<DeclarationId> unique(fields.begin(), fields.end());
-    state.field_caches.emplace_back(unique.size());
+    const auto count = unique.size();
+    if (count == 0) {
+      state.field_caches.emplace_back();
+      continue;
+    }
+    auto* caches = AllocateNativeArray<NativeFieldCache>(state.isolate->heap(), count);
+    if (caches == nullptr) {
+      return OutOfMemory("out of memory creating native field caches");
+    }
+    state.field_caches.emplace_back(caches, count);
   }
+  return {};
 }
 
 std::expected<void, NativeInstantiationError> InitializeDirectFieldLayouts(
     NativeProgramState& state) {
   const auto classes = state.image->classes.values();
   const auto count = classes.size();
-  if (count > std::numeric_limits<std::size_t>::max() / sizeof(const ClassLayout*)) {
-    return OutOfMemory("out of memory creating native direct field layouts");
-  }
   auto& heap = state.isolate->heap();
   state.direct_field_layouts =
-      static_cast<const ClassLayout**>(heap.AllocateNative(count * sizeof(const ClassLayout*)));
+      AllocateNativeArray<const ClassLayout*>(heap, count, NativeArrayInitialization::Default);
   if (count != 0 && state.direct_field_layouts == nullptr) {
     return OutOfMemory("out of memory creating native direct field layouts");
   }
@@ -356,9 +384,37 @@ std::vector<ClassLayoutOptions> ReloadableClassOptions(const NativeImage& image,
   return result;
 }
 
-std::vector<MemberDefinition> DescribeMembers(const NativeImage& image,
-                                              const ProgramLayouts& layouts) {
-  std::vector<MemberDefinition> members;
+void BindMemberIndices(NativeProgramState& state) {
+  const auto& image = *state.image;
+  state.class_name_indices.reserve(state.layouts.classes.size());
+  const auto classes = image.classes.values();
+  for (std::size_t index = 0; index < state.layouts.classes.size(); ++index) {
+    auto* type = state.layouts.classes[index];
+    if (type->callable() != nullptr) {
+      type->BindCodeIdentity(*state.code_identity);
+    }
+    const auto* nominal = &type->nominal_type();
+    state.class_indices.emplace(nominal, static_cast<std::uint32_t>(index));
+    const auto& class_description = classes[index];
+    state.class_name_indices.emplace(class_description.name.text(),
+                                     static_cast<std::uint32_t>(index));
+    const auto names = class_description.enum_members.values();
+    for (std::size_t ordinal = 0; ordinal < names.size(); ++ordinal) {
+      state.enum_members.emplace(std::pair(nominal, names[ordinal].text()),
+                                 static_cast<std::uint32_t>(ordinal));
+    }
+  }
+  const auto interfaces = image.interfaces.values();
+  state.interface_name_indices.reserve(interfaces.size());
+  for (std::size_t index = 0; index < interfaces.size(); ++index) {
+    state.interface_name_indices.emplace(interfaces[index].text(),
+                                         static_cast<std::uint32_t>(index));
+  }
+}
+
+std::vector<MemberTable::Member> DescribeMembers(const NativeImage& image,
+                                                 const ProgramLayouts& layouts) {
+  std::vector<MemberTable::Member> members;
   members.reserve(image.members.size);
   for (const auto& member : image.members.values()) {
     auto target = member.target;
@@ -380,7 +436,7 @@ std::vector<MemberDefinition> DescribeMembers(const NativeImage& image,
     }
     members.push_back({
         .receiver_type = member.receiver_type,
-        .name = std::string(member.name.text()),
+        .name = member.name.text(),
         .kind = static_cast<MemberKind>(member.kind),
         .target = target,
         .type = OptionalIndex(member.type),
@@ -486,7 +542,7 @@ std::string_view NativeTargetIdentity() noexcept {
 const CallSignature& NativeInstance::call_signature(std::size_t function) const noexcept {
   auto& signature = data_->call_signatures[function];
   if (signature == nullptr) {
-    signature = std::make_unique<CallSignature>(DescribeCall(data_->image->function(function)));
+    signature = data_->call_signature_pool.Create(DescribeCall(data_->image->function(function)));
   }
   return *signature;
 }
@@ -541,18 +597,10 @@ std::expected<void, NativeInstantiationError> NativeInstance::BindImports(
   }
   const auto functions = data_->image->functions.values();
   data_->call_signatures.resize(functions.size());
-  if (functions.size() >
-      std::numeric_limits<std::size_t>::max() / sizeof(const NativeFunction::AotEntry*)) {
+  data_->imports = AllocateNativeArray<const NativeFunction::AotEntry*>(data_->isolate->heap(),
+                                                                        functions.size());
+  if (!functions.empty() && data_->imports == nullptr) {
     return OutOfMemory("out of memory creating native import bindings");
-  }
-  if (!functions.empty()) {
-    data_->imports =
-        static_cast<const NativeFunction::AotEntry**>(data_->isolate->heap().AllocateNative(
-            functions.size() * sizeof(const NativeFunction::AotEntry*)));
-    if (data_->imports == nullptr) {
-      return OutOfMemory("out of memory creating native import bindings");
-    }
-    std::uninitialized_value_construct_n(data_->imports, functions.size());
   }
   const auto imports = std::span(data_->imports, functions.size());
   for (const auto index : data_->image->imported_functions.values()) {
@@ -633,12 +681,10 @@ std::expected<void, NativeInstantiationError> NativeInstance::InitializeConstant
                             Value::Object(constants));
   if (!image.IsReloadable()) {
     const auto global_count = image.global_initializers.size;
-    data_->global_states = static_cast<NativeProgramState::GlobalState*>(
-        heap.AllocateNative(global_count * sizeof(NativeProgramState::GlobalState)));
+    data_->global_states = AllocateNativeArray<NativeProgramState::GlobalState>(heap, global_count);
     if (global_count != 0 && data_->global_states == nullptr) {
       return OutOfMemory("out of memory creating native global states");
     }
-    std::uninitialized_value_construct_n(data_->global_states, global_count);
     auto* globals = heap.AllocateValueSlots(global_count);
     if (globals == nullptr) {
       return OutOfMemory("out of memory creating native program state");
@@ -648,19 +694,14 @@ std::expected<void, NativeInstantiationError> NativeInstance::InitializeConstant
     data_->global_values = Heap::ValueSlots(*globals).data();
   } else {
     const auto global_count = image.global_initializers.size;
-    if (global_count > std::numeric_limits<std::size_t>::max() / sizeof(NativeGlobalCache)) {
-      return OutOfMemory("out of memory creating reloadable global bindings");
-    }
-    data_->global_caches = static_cast<NativeGlobalCache*>(
-        heap.AllocateNative(global_count * sizeof(NativeGlobalCache)));
+    data_->global_caches = AllocateNativeArray<NativeGlobalCache>(heap, global_count);
     if (global_count != 0 && data_->global_caches == nullptr) {
       return OutOfMemory("out of memory creating reloadable global bindings");
     }
-    std::uninitialized_value_construct_n(data_->global_caches, global_count);
   }
   const auto strings = image.strings.values();
   for (std::size_t index = 0; index < strings.size(); ++index) {
-    auto* string = heap.AllocateString(strings[index].text());
+    auto* string = heap.AllocateNativeString(strings[index], data_->image_owner);
     if (string == nullptr) {
       return OutOfMemory("out of memory creating native string constants");
     }
@@ -730,7 +771,9 @@ NativeInstance::Instantiate(Isolate& isolate,
   data->image_owner = std::move(owner);
   const auto closed = !image.IsReloadable();
   if (!closed) {
-    PrepareFieldCaches(*data);
+    if (const auto prepared = PrepareFieldCaches(*data); !prepared) {
+      return std::unexpected(prepared.error());
+    }
   }
   std::unique_ptr<NativeInstance> instance(new (std::nothrow) NativeInstance(
       *data, Value::Null(), ExternalResourceKind::NativeInstance));
@@ -765,31 +808,8 @@ NativeInstance::Instantiate(Isolate& isolate,
   }
   BindValueFields(image, state.layouts);
   auto members = DescribeMembers(image, state.layouts);
-  state.members = MemberTable(state.layouts.types, std::move(members));
-  state.class_name_indices.reserve(state.layouts.classes.size());
-  const auto classes = image.classes.values();
-  for (std::size_t index = 0; index < state.layouts.classes.size(); ++index) {
-    auto* type = state.layouts.classes[index];
-    if (type->callable() != nullptr) {
-      type->BindCodeIdentity(*state.code_identity);
-    }
-    const auto* nominal = &type->nominal_type();
-    state.class_indices.emplace(nominal, static_cast<std::uint32_t>(index));
-    const auto& class_description = classes[index];
-    state.class_name_indices.emplace(class_description.name.text(),
-                                     static_cast<std::uint32_t>(index));
-    const auto names = class_description.enum_members.values();
-    for (std::size_t ordinal = 0; ordinal < names.size(); ++ordinal) {
-      state.enum_members.emplace(std::pair(nominal, names[ordinal].text()),
-                                 static_cast<std::uint32_t>(ordinal));
-    }
-  }
-  const auto interfaces = image.interfaces.values();
-  state.interface_name_indices.reserve(interfaces.size());
-  for (std::size_t index = 0; index < interfaces.size(); ++index) {
-    state.interface_name_indices.emplace(interfaces[index].text(),
-                                         static_cast<std::uint32_t>(index));
-  }
+  state.members = MemberTable(isolate.layout_buffers(), state.layouts.types, members);
+  BindMemberIndices(state);
   auto* anchor = isolate.heap().AllocateNativeProgram(std::move(data));
   if (anchor == nullptr) {
     return OutOfMemory("out of memory publishing native program state");
@@ -799,7 +819,6 @@ NativeInstance::Instantiate(Isolate& isolate,
   if (!initialized) {
     // 常量对象尚未逃逸；先清除候选根并回收其对象，再回滚被它们借用的布局。
     instance.reset();
-    isolate.heap().FinishCollection();
     isolate.heap().Collect();
     return std::unexpected(initialized.error());
   }

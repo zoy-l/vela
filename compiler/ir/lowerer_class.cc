@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/syntax/names.h"
 #include "compiler/frontend/typing/semantic_model.h"
@@ -436,6 +437,12 @@ Lowerer::LoweredValue Lowerer::LowerTypeOperation(const frontend::Expression& ex
   if (expression.kind == frontend::Expression::Kind::TypeCast) {
     return LowerConversion(value, target, expression.location);
   }
+  const auto truth = model_.LoweringCondition(expression);
+  if (truth != frontend::ConditionTruth::Unknown) {
+    const auto result =
+        EmitBooleanConstant(truth == frontend::ConditionTruth::AlwaysTrue, expression.location);
+    return {.reg = result, .type = model_.expression_types.at(&expression)};
+  }
   if (value.type.kind == frontend::TypeDescriptor::Kind::Enum) {
     value = LowerConversion(
         value,
@@ -445,8 +452,7 @@ Lowerer::LoweredValue Lowerer::LowerTypeOperation(const frontend::Expression& ex
   const auto index = RegisterRuntimeType(target);
   const auto result = AllocateRegister(expression.location);
   Emit({
-      .opcode = expression.kind == frontend::Expression::Kind::TypeTest ? Opcode::IsType
-                                                                        : Opcode::CheckedCast,
+      .opcode = Opcode::IsType,
       .dst = result,
       .lhs = value.reg,
       .index = index,

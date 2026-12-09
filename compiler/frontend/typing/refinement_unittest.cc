@@ -20,7 +20,7 @@ func main(): int {
   const operation: (() => int)? = (): int => 1;
   const values: int[]? = [2];
   const retained: int = value ?? 0;
-  { let value: int? = null; }
+  if (true) { let value: int? = null; }
   const result = value + text.length + operation() + values[0] + retained;
   value = null;
   value = 4;
@@ -201,12 +201,12 @@ TEST(RefinementTest, NestedSwitchScopesAndLambdaChecksPreserveOuterBranches) {
 func inspect(selector: int, flag: bool, value: string?): int {
   if (value == null) return 0;
   switch (selector) {
-    case 0: {
+    case 0: if (true) {
       if (flag) { const value: int? = null; }
       const identity = (item: int): int => item;
       return identity(value.length);
     }
-    case 1: {
+    case 1: if (true) {
       try { if (flag) return value.length; }
       catch { if (value == null) return 0; }
       break;

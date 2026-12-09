@@ -170,7 +170,7 @@ class CommandTest(CommandTestCase):
                    "func defaults(first: int, second: int = first): int { return second; }\n"
                    "func ignored(_value: int): void {}\n"
                    "func written(value: int): void { value = 1; }\n"
-                   "func shadowed(value: int): void { { const value = 1; print(value); } }\n"
+                   "func shadowed(value: int): void { if (true) { const value = 1; print(value); } }\n"
                    "func generic<T>(value: T): void {}\n"
                    "func named(value: int): void {}\n"
                    "func main(): void { named(value: 1); generic(1); generic('text'); }\n")

@@ -326,7 +326,7 @@ std::unique_ptr<Statement> Parser::MakeBlockStatement(SourceLocation location) {
   return block;
 }
 
-std::unique_ptr<Statement> Parser::ParseBlock(BlockKind kind) {
+std::unique_ptr<Statement> Parser::ParseBlock() {
   const auto* left_brace = Expect(TokenKind::LeftBrace, "expected '{'");
   if (left_brace == nullptr) {
     return nullptr;
@@ -339,12 +339,6 @@ std::unique_ptr<Statement> Parser::ParseBlock(BlockKind kind) {
     }
     const auto start = current_;
     std::unique_ptr<Statement> statement = ParseStatement();
-    if (kind == BlockKind::Lambda && block->statements.empty() && statement &&
-        statement->kind == Statement::Kind::Expression && Check(TokenKind::Colon)) {
-      AddDiagnostic(statement->location,
-                    "map literal in a lambda expression body requires parentheses; "
-                    "use => ({'key': value})");
-    }
     if (statement) {
       block->statements.push_back(std::move(statement));
     } else if (current_ == start || !Check(TokenKind::RightBrace)) {
@@ -353,6 +347,10 @@ std::unique_ptr<Statement> Parser::ParseBlock(BlockKind kind) {
   }
   static_cast<void>(Expect(TokenKind::RightBrace, "expected '}' after block"));
   return block;
+}
+
+std::unique_ptr<Statement> Parser::ParseControlBody() {
+  return Check(TokenKind::LeftBrace) ? ParseBlock() : ParseStatement();
 }
 
 bool Parser::IsVariableDeclaration() const {
@@ -378,9 +376,6 @@ std::unique_ptr<Statement> Parser::ParseStatement() {
   }
   if (Match(TokenKind::Throw)) {
     return ParseThrow();
-  }
-  if (Check(TokenKind::LeftBrace)) {
-    return ParseBlock();
   }
   if (Match(TokenKind::If)) {
     return ParseIfStatement();
@@ -450,7 +445,7 @@ std::unique_ptr<Statement> Parser::ParseForStatement() {
   if (Expect(TokenKind::RightParen, "expected ')' after for clauses") == nullptr) {
     return nullptr;
   }
-  statement->then_branch = ParseStatement();
+  statement->then_branch = ParseControlBody();
   return statement->then_branch ? std::move(statement) : nullptr;
 }
 
@@ -473,7 +468,7 @@ std::unique_ptr<Statement> Parser::ParseForEachStatement() {
       (Expect(TokenKind::RightParen, "expected ')' after collection loop") == nullptr)) {
     return nullptr;
   }
-  statement->then_branch = ParseStatement();
+  statement->then_branch = ParseControlBody();
   return statement->then_branch ? std::move(statement) : nullptr;
 }
 
@@ -545,12 +540,12 @@ std::unique_ptr<Statement> Parser::ParseIfStatement() {
       (Expect(TokenKind::RightParen, "expected ')' after if condition") == nullptr)) {
     return nullptr;
   }
-  statement->then_branch = ParseStatement();
+  statement->then_branch = ParseControlBody();
   if (!statement->then_branch) {
     return nullptr;
   }
   if (Match(TokenKind::Else)) {
-    statement->else_branch = ParseStatement();
+    statement->else_branch = ParseControlBody();
     if (!statement->else_branch) {
       return nullptr;
     }
@@ -570,7 +565,7 @@ std::unique_ptr<Statement> Parser::ParseWhileStatement() {
       (Expect(TokenKind::RightParen, "expected ')' after while condition") == nullptr)) {
     return nullptr;
   }
-  statement->then_branch = ParseStatement();
+  statement->then_branch = ParseControlBody();
   return statement->then_branch ? std::move(statement) : nullptr;
 }
 
@@ -864,9 +859,9 @@ Parser::ExpressionStart Parser::ClassifyExpressionStart(TokenKind kind) {
     case TokenKind::StringHead:
       return ExpressionStart::String;
     case TokenKind::LeftBracket:
-      return ExpressionStart::Array;
+      return ExpressionStart::Collection;
     case TokenKind::LeftBrace:
-      return ExpressionStart::Map;
+      return ExpressionStart::Lambda;
     case TokenKind::True:
     case TokenKind::False:
       return ExpressionStart::Boolean;
@@ -964,7 +959,6 @@ Parser::PostfixStatus Parser::ParsePostfixTypeApplication(std::unique_ptr<Expres
   }
   if (!expression->type_arguments.empty()) {
     AddDiagnostic(Peek().location, "type arguments are already supplied");
-    expression.reset();
     return PostfixStatus::Failed;
   }
   expression->type_arguments = ParseTypeArguments();
@@ -972,16 +966,32 @@ Parser::PostfixStatus Parser::ParsePostfixTypeApplication(std::unique_ptr<Expres
 }
 
 Parser::PostfixStatus Parser::ParsePostfixCall(std::unique_ptr<Expression>& expression) {
-  if (!Match(TokenKind::LeftParen)) {
+  const bool parenthesized = Match(TokenKind::LeftParen);
+  std::vector<CallArgument> arguments;
+  if (parenthesized) {
+    arguments = ParseArguments();
+    if (Expect(TokenKind::RightParen, "expected ')' after arguments") == nullptr) {
+      return PostfixStatus::Failed;
+    }
+  }
+  const bool has_trailing_block = IsTrailingClosure(Peek(), Previous());
+  if (!parenthesized && !has_trailing_block) {
     return PostfixStatus::Unmatched;
+  }
+  if (has_trailing_block) {
+    auto closure = ParseLambda(LambdaSyntax::TrailingBlock);
+    if (!closure) {
+      return PostfixStatus::Failed;
+    }
+    arguments.push_back({
+        .name = {},
+        .location = closure->location,
+        .value = std::move(closure),
+    });
   }
   auto call = MakeExpression(Expression::Kind::Call, expression->location);
   call->callee = std::move(expression);
-  call->arguments = ParseArguments();
-  if (Expect(TokenKind::RightParen, "expected ')' after arguments") == nullptr) {
-    expression.reset();
-    return PostfixStatus::Failed;
-  }
+  call->arguments = std::move(arguments);
   expression = std::move(call);
   return PostfixStatus::Parsed;
 }
@@ -1003,7 +1013,6 @@ Parser::PostfixStatus Parser::ParsePostfixMember(std::unique_ptr<Expression>& ex
                   null_safe ? "expected member name after '?.'" : "expected member name after '.'");
   }
   if (!member) {
-    expression.reset();
     return PostfixStatus::Failed;
   }
   auto access = MakeExpression(Expression::Kind::Member, member->location);
@@ -1029,7 +1038,6 @@ Parser::PostfixStatus Parser::ParseBracketIndex(std::unique_ptr<Expression>& exp
       Expect(TokenKind::RightBracket, access == IndexAccess::NullSafe
                                           ? "expected ']' after '?.['"
                                           : "expected ']' after index") == nullptr) {
-    expression.reset();
     return PostfixStatus::Failed;
   }
   expression = std::move(index);
@@ -1158,12 +1166,11 @@ std::unique_ptr<Expression> Parser::ParsePrimary(ExpressionStart start) {
       return ParseDoubleLiteral();
     case ExpressionStart::String:
       return ParseString();
-    case ExpressionStart::Array:
+    case ExpressionStart::Collection:
       Advance();
-      return ParseArrayLiteral();
-    case ExpressionStart::Map:
-      Advance();
-      return ParseMapLiteral();
+      return ParseCollectionLiteral();
+    case ExpressionStart::Lambda:
+      return ParseLambda(LambdaSyntax::Block);
     case ExpressionStart::Boolean: {
       const auto& token = Advance();
       auto expression = MakeExpression(Expression::Kind::BooleanLiteral, token.location);
@@ -1173,7 +1180,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary(ExpressionStart start) {
     case ExpressionStart::Name: {
       const auto& token = Advance();
       if (Check(TokenKind::Arrow) && token.kind == TokenKind::Identifier) {
-        return ParseLambda(LambdaParameters::Single);
+        return ParseLambda(LambdaSyntax::Single);
       }
       auto expression = MakeExpression(Expression::Kind::Name, token.location);
       expression->text = token.lexeme;
@@ -1182,7 +1189,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary(ExpressionStart start) {
     case ExpressionStart::Parenthesis: {
       Advance();
       if (IsLambda()) {
-        return ParseLambda(LambdaParameters::Parenthesized);
+        return ParseLambda(LambdaSyntax::Parenthesized);
       }
       auto expression = ParseExpression();
       if (Expect(TokenKind::RightParen, "expected ')' after expression") == nullptr) {
@@ -1244,11 +1251,15 @@ std::unique_ptr<Expression> Parser::ParseMatch() {
   return expression;
 }
 
-std::unique_ptr<Expression> Parser::ParseLambda(LambdaParameters parameters) {
-  auto expression = MakeExpression(Expression::Kind::Lambda, Previous().location);
+std::unique_ptr<Expression> Parser::ParseLambda(LambdaSyntax syntax) {
+  const bool omits_parameters =
+      syntax == LambdaSyntax::Block || syntax == LambdaSyntax::TrailingBlock;
+  const auto location = omits_parameters ? Peek().location : Previous().location;
+  auto expression = MakeExpression(Expression::Kind::Lambda, location);
   auto function = std::make_unique<Function>();
   function->location = expression->location;
-  if (parameters == LambdaParameters::Single) {
+  function->omits_parameters = omits_parameters;
+  if (syntax == LambdaSyntax::Single) {
     const auto& name = Previous();
     function->parameters.push_back({
         .type = {.name = {}, .location = name.location, .arguments = {}, .parameter = {}},
@@ -1257,7 +1268,7 @@ std::unique_ptr<Expression> Parser::ParseLambda(LambdaParameters parameters) {
         .initializer = {},
         .member_name = {},
     });
-  } else {
+  } else if (syntax == LambdaSyntax::Parenthesized) {
     auto parsed_parameters = ParseParameters(ParameterTyping::Inferred);
     if (!parsed_parameters) {
       return nullptr;
@@ -1267,19 +1278,22 @@ std::unique_ptr<Expression> Parser::ParseLambda(LambdaParameters parameters) {
       return nullptr;
     }
   }
-  if (Match(TokenKind::Colon)) {
+  if (!omits_parameters && Match(TokenKind::Colon)) {
     auto returned = ParseType();
     if (!returned) {
       return nullptr;
     }
     function->return_type = std::move(*returned);
   }
-  if (Expect(TokenKind::Arrow, "expected '=>' before lambda body") == nullptr) {
+  if (!omits_parameters &&
+      Expect(TokenKind::Arrow, "expected '=>' before lambda body") == nullptr) {
     return nullptr;
   }
   if (Check(TokenKind::LeftBrace)) {
-    tokens_[current_].role = TokenRole::LambdaBodyStart;
-    function->body = ParseBlock(BlockKind::Lambda);
+    tokens_[current_].role = syntax == LambdaSyntax::TrailingBlock
+                                 ? TokenRole::TrailingLambdaBodyStart
+                                 : TokenRole::LambdaBodyStart;
+    function->body = ParseBlock();
   } else {
     auto value = ParseExpression();
     if (!value) {

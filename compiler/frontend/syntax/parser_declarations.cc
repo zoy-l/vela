@@ -435,7 +435,7 @@ std::unique_ptr<Expression> Parser::ParseComputedInitializer(const TypeName& typ
     if (type.kind == TypeName::Kind::Inferred) {
       AddDiagnostic(location, "computed block bodies require an explicit result type");
     }
-    function->body = ParseBlock(BlockKind::Lambda);
+    function->body = ParseBlock();
   } else {
     if (Expect(TokenKind::Equal, "computed declarations require an expression or block body") ==
         nullptr) {

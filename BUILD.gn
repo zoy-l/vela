@@ -50,3 +50,8 @@ group("benchmarks") {
     "//benchmarks:vela_production_benchmarks",
   ]
 }
+
+group("memory_benchmarks") {
+  testonly = true
+  deps = [ "//benchmarks:memory_workloads" ]
+}

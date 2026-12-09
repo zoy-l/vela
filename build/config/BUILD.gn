@@ -37,8 +37,14 @@ config("vela_defaults") {
       cflags = [
         "/MT",
         "/clang:-O3",
+        "/Gy",
+        "/Gw",
       ]
-      ldflags = [ "/MT" ]
+      ldflags = [
+        "/MT",
+        "-Xlinker",
+        "/OPT:REF",
+      ]
     }
     if (target_cpu == "x64") {
       # MSVC STL 的 atomic 头统一使用 cx16 target。
@@ -78,6 +84,19 @@ config("vela_defaults") {
       defines += [ "NDEBUG" ]
       cflags += [ "-O3" ]
     }
+  }
+}
+
+config("windows_application") {
+  if (target_os == "win") {
+    inputs = [ "//build/windows_application.manifest" ]
+    manifest = rebase_path(inputs[0], root_build_dir)
+    ldflags = [
+      "-Xlinker",
+      "/MANIFEST:EMBED",
+      "-Xlinker",
+      "/MANIFESTINPUT:$manifest",
+    ]
   }
 }
 

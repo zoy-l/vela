@@ -11,6 +11,7 @@ EXPORTS = {
     'async/concurrent/1': 'concurrentOne',
     'async/concurrent/100': 'concurrentMany',
     'async/timeout/replacement': 'timeoutReplacement',
+    'async/cancel/token': 'cancelToken',
     'async/failure/recover': 'recover',
     'async/failure/finally': 'finalize',
     'async/failure/wait_cleanup': 'waitCleanup',
@@ -31,6 +32,22 @@ HOST_TESTS = r'''
 #include "runtime/native/native_execution.h"
 
 extern "C" const NativeImage* ASYNC_FAILURE_IMAGE() noexcept;
+
+TEST(NativeHostTest, TypedCancellationKeepsTokenStateAcrossIndependentInvocations) {
+  Isolate isolate(1);
+  const auto instance = NativeInstance::Instantiate(isolate, *ASYNC_FAILURE_IMAGE());
+  ASSERT_TRUE(instance);
+  const auto function = (*instance)->FindFunction("cancelToken");
+  ASSERT_TRUE(function);
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto result = ExecuteNativeFunction(**instance, *function);
+    ASSERT_TRUE(result.Succeeded()) << result.message;
+    auto* future = Heap::GetFuture(*result.value.AsObject());
+    ASSERT_NE(future, nullptr);
+    ExpectFutureAnswer(isolate, *future);
+    isolate.heap().Collect();
+  }
+}
 
 TEST(NativeHostTest, FoldedAsyncFailurePreservesEveryQueueBoundaryUnderGc) {
   Isolate isolate(1);
@@ -155,7 +172,7 @@ TEST(NativeHostTest, ClosingFoldedAsyncRunReleasesInlineActivationAndProgramRoot
 }
 
 TEST(NativeHostTest, FoldedAsyncCompositionMatchesOrdinaryMicrotaskAndCheckpointOrder) {
-  for (std::string_view name : {"recover", "finalize", "waitCleanup"}) {
+  for (std::string_view name : {"readyAwait", "recover", "finalize", "waitCleanup"}) {
     SCOPED_TRACE(name);
     std::vector<std::array<std::int64_t, 3>> ordinary;
     for (const bool force_ordinary : {true, false}) {
@@ -190,7 +207,12 @@ TEST(NativeHostTest, FoldedAsyncCompositionMatchesOrdinaryMicrotaskAndCheckpoint
       future->ObserveResult([&order](const FutureResult&) { order = order * 10 + 4; });
       PostAsyncOrder(scheduler, order, 1, 3);
       std::vector<std::array<std::int64_t, 3>> observed;
-      const auto step_count = name == "waitCleanup" ? 11 : 9;
+      auto step_count = 9;
+      if (name == "readyAwait") {
+        step_count = 6;
+      } else if (name == "waitCleanup") {
+        step_count = 11;
+      }
       for (int step = 0; step < step_count; ++step) {
         SCOPED_TRACE(step);
         int checks = 0;
@@ -201,7 +223,7 @@ TEST(NativeHostTest, FoldedAsyncCompositionMatchesOrdinaryMicrotaskAndCheckpoint
       }
       EXPECT_EQ(scheduler.PumpOne(FuturePumpMode::ReadyWork), FuturePumpStep::Idle);
       ExpectFutureAnswer(isolate, *future);
-      EXPECT_EQ(order, 1234);
+      EXPECT_EQ(order, name == "readyAwait" ? 1423 : 1234);
       EXPECT_EQ(unhandled, 1);
       if (force_ordinary) {
         ordinary = std::move(observed);

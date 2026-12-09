@@ -4,13 +4,13 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <optional>
 #include <span>
 
 #include "base/declaration.h"
 #include "base/execution_status.h"
 #include "runtime/heap/heap.h"
 #include "runtime/heap/instance_storage.h"
+#include "runtime/heap/root_buffer.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
 #include "runtime/value/value.h"
@@ -75,9 +75,9 @@ class NativeMaterialization final {
   Heap* heap_;
   NativeCheckpoint* checkpoint_;
   void* storage_ = nullptr;
-  std::span<Value> objects_;
+  std::span<const Value> objects_;
   std::span<Work> work_;
-  RootRange roots_{std::nullopt};
+  RootBuffer roots_;
   std::size_t queued_ = 0;
   std::size_t object_count_ = 0;
 };

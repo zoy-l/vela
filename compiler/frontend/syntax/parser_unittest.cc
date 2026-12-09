@@ -19,6 +19,55 @@
 namespace vela::frontend {
 namespace {
 
+TEST(ParserTest, BlockClosuresPreserveOmittedParametersAndTrailingArgumentsWhenCloned) {
+  const auto parsed = ParseSource(R"(
+func main(): void {
+  const action = { print('clicked'); };
+  apply(42) { return 7; };
+  Reactive.update { print('updated'); };
+  if (true) { action(); } else { action(); }
+  while (false) { action(); }
+  for (let i = 0; i < 1; i++) { action(); }
+  for (const item in [1]) { print(item); }
+}
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty()) << DiagnosticsText(parsed.diagnostics);
+  const auto cloned = CloneProgram(parsed.program, {});
+  const auto& statements = cloned.functions.front().body->statements;
+  ASSERT_EQ(statements.size(), 7U);
+  const auto& closure = *statements[0]->expression;
+  EXPECT_EQ(closure.kind, Expression::Kind::Lambda);
+  EXPECT_TRUE(closure.function->omits_parameters);
+  const auto& call = *statements[1]->expression;
+  EXPECT_EQ(call.kind, Expression::Kind::Call);
+  EXPECT_EQ(call.callee->kind, Expression::Kind::Name);
+  ASSERT_EQ(call.arguments.size(), 2U);
+  EXPECT_EQ(call.arguments[0].value->text, "42");
+  EXPECT_TRUE(call.arguments[1].value->function->omits_parameters);
+  const auto& update = *statements[2]->expression;
+  EXPECT_EQ(update.callee->kind, Expression::Kind::Member);
+  ASSERT_EQ(update.arguments.size(), 1U);
+  EXPECT_TRUE(update.arguments[0].value->function->omits_parameters);
+  EXPECT_EQ(statements[3]->then_branch->kind, Statement::Kind::Block);
+}
+
+TEST(ParserTest, BlockClosuresRequireSemicolonsAndTrailingClosuresStartOnTheSameLine) {
+  for (const auto* source : {
+           "func main(): void { const f = { print(1) }; }",
+           "func main(): void { const f = { return 1 }; }",
+           "func main(): void { const f = { let x = 1 }; }",
+           "func main(): void { update\n{ print(1); }; }",
+           "func main(): void { update()\n{ print(1); }; }",
+           "func main(): void { { print(1); } }",
+           "func main(): void { const m = {'a': 1}; }",
+       }) {
+    SCOPED_TRACE(source);
+    EXPECT_FALSE(ParseSource(source).diagnostics.empty());
+  }
+  EXPECT_TRUE(ParseSource("func main(): void { const f = {}; {}; update {\nprint(1);\n}; }")
+                  .diagnostics.empty());
+}
+
 TEST(ParserTest, ReactiveDeclarationsKeepTheirStorageAndDeferredBodiesWhenCloned) {
   const auto parsed = ParseSource(R"(
 export signal sharedCount: int = 0;

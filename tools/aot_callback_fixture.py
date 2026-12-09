@@ -79,6 +79,18 @@ export func calculate(operation: int): int {
     return values[0] == 2.0 && values[1] == 1.0 && values[2] == 3.0 ? 42 : 0;
   }
   if (operation == 11) { return pickEnum(operation) == Choice.second ? 42 : 0; }
+  if (operation == 12) {
+    let captured = 40;
+    const callback: (int, string) => int = { collect(); captured += 2; return captured; };
+    const callbacks = ['answer': callback];
+    collect();
+    const saved = callbacks.get('answer');
+    if (saved == null) { return 0; }
+    const results = [1, 2].map { return 21; };
+    const invoke = (action: (int) => int): int => action(7);
+    const answer = invoke { return results[0] + results[1]; };
+    return saved(7, 'ignored') == answer ? captured : 0;
+  }
   const box = Box(number: 42); const child = Box(number: 42);
   try { return update(box, child, operation - 10); }
   catch (error: Error) {
@@ -104,6 +116,11 @@ using NativeCallbackTest = CollectingImageTest<CALLBACK_IMAGE>;
 TEST_F(NativeCallbackTest, StableSnapshotsAndMutatingCallbacksKeepTheirContractsUnderGc) {
   NativeExecution execution(*instance);
   ExpectIntegerOperations(CALLBACK_ENTRY, execution, {0, 1, 2, 3, 9, 10});
+}
+
+TEST_F(NativeCallbackTest, OmittedParametersKeepCompleteSignaturesAndCapturesUnderGc) {
+  NativeExecution execution(*instance);
+  ExpectIntegerOperations(CALLBACK_ENTRY, execution, {12});
 }
 
 TEST_F(NativeCallbackTest, SavedScalarCallbackReadsLiveCaptureAndPreservesFailure) {

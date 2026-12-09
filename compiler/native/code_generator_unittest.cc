@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -12,7 +13,9 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Target/TargetMachine.h>
 
+#include "base/builtin.h"
 #include "base/native_program_mode.h"
+#include "base/opcode.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/compile_options.h"
@@ -66,6 +69,10 @@ class Counter { value: int = 42; read(): int { return this.value; } }
 func identity(value: int): int { return value; }
 export func reader(): () => int { const counter = Counter(); return () => counter.read(); }
 export func answer(): int { const point = Point(x: 42); return identity(point.read()); }
+export func decode(source: string): int {
+  const result = JSON.safeParse<Counter>(source);
+  return result.success ? result.value.value : 0;
+}
 )");
   ASSERT_TRUE(prepared.Succeeded());
   auto& program = prepared.program;
@@ -84,13 +91,36 @@ export func answer(): int { const point = Point(x: 42); return identity(point.re
   }
 }
 
+TEST(NativeCodeGeneratorTest, BaselineFunctionRejectsPrivateJSONInstructions) {
+  auto prepared = ir::test::Prepare("export func answer(): int { return 42; }");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  auto& program = prepared.program;
+  program.native_mode = NativeProgramMode::Reloadable;
+  program.functions.front().instructions.push_back({
+      .opcode = Opcode::BuiltinCall,
+      .index = static_cast<std::uint32_t>(Builtin::JsonPrivateSafeParse),
+      .location = {},
+  });
+  const auto plan = PlanBaselineCompilation(program, NativeDebugging::Safepoints,
+                                            EscapeOptimization::Enabled, NativeOptimization::None);
+  ASSERT_FALSE(plan);
+  EXPECT_NE(frontend::DiagnosticsText(plan.error()).find("Private JSON"),
+            std::string::npos);
+}
+
 TEST(NativeImageCodecTest, RoundTripsEmptyAndLengthDelimitedTextWithEmbeddedNullBytes) {
   const std::string embedded("a\0b", 3);
   const std::string boundary(4095, 'x');
   const std::array strings{
-      runtime::NativeText{.data = embedded.data(), .size = embedded.size()},
-      runtime::NativeText{.data = boundary.data(), .size = boundary.size()},
-      runtime::NativeText{},
+      runtime::NativeStringDescription{
+          .bytes = {.data = embedded.data(), .size = embedded.size()},
+          .code_points = 3,
+      },
+      runtime::NativeStringDescription{
+          .bytes = {.data = boundary.data(), .size = boundary.size()},
+          .code_points = 4095,
+      },
+      runtime::NativeStringDescription{},
   };
   runtime::NativeImage image;
   image.strings = {.data = strings.data(), .size = strings.size()};
@@ -100,11 +130,37 @@ TEST(NativeImageCodecTest, RoundTripsEmptyAndLengthDelimitedTextWithEmbeddedNull
   const auto values = (*decoded)->image()->strings.values();
   ASSERT_EQ(values.size(), strings.size());
   for (std::size_t index = 0; index < values.size(); ++index) {
-    EXPECT_EQ(values[index].text(), strings[index].text());
+    EXPECT_EQ(values[index].bytes.text(), strings[index].bytes.text());
+    EXPECT_EQ(values[index].code_points, strings[index].code_points);
   }
   EXPECT_EQ(EncodeNativeImage(*(*decoded)->image()), encoded);
   for (std::size_t size = 0; size < encoded.size(); ++size) {
     EXPECT_FALSE(DecodeNativeImage(std::span(encoded).first(size)));
+  }
+}
+
+TEST(NativeImageCodecTest, RejectsIncorrectStringCodePointsAndMalformedUtf8) {
+  const std::string malformed(1, static_cast<char>(0x80));
+  struct InvalidString final {
+    runtime::NativeStringDescription description;
+    std::string_view message;
+  };
+  const std::array descriptions{
+      InvalidString{
+          .description = {.bytes = {.data = "text", .size = 4}, .code_points = 3},
+          .message = "invalid native string",
+      },
+      InvalidString{
+          .description = {.bytes = {.data = malformed.data(), .size = 1}, .code_points = 1},
+          .message = "UTF-8",
+      },
+  };
+  for (const auto& [description, message] : descriptions) {
+    runtime::NativeImage image;
+    image.strings = {.data = &description, .size = 1};
+    const auto decoded = DecodeNativeImage(EncodeNativeImage(image));
+    ASSERT_FALSE(decoded);
+    EXPECT_TRUE(decoded.error().contains(message)) << decoded.error();
   }
 }
 

@@ -426,7 +426,7 @@ TEST(CompilerTest, PreservesSymbolsAndShadowingAcrossTableGrowth) {
         .append(suffix)
         .append(";\n");
   }
-  source += "{\n";
+  source += "if (true) {\n";
   for (std::int64_t index = 0; index < kLocalCount; ++index) {
     source += "let local_variable_with_a_long_name_" + std::to_string(index) +
               ": int = " + std::to_string(index + 1) + ";\n";

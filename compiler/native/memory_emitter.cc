@@ -286,8 +286,11 @@ void FunctionEmitter::EmitWriteBarrier(llvm::Value* object, StoredValue& stored)
   } else {
     reference = builder_.CreateIsNotNull(value);
   }
-  // 屏障状态和对象标记位只在 Isolate 线程改变。只有已标记 source 指向未标记
-  // target 才需进入运行时；Sweep 慢路径仍立即追踪新引用的完整对象图。
+  // 同线程内联记忆集与着色谓词；只有新 old->young 边或已标记源新增白目标才调用运行时。
+  auto* check_state = llvm::BasicBlock::Create(module_.getContext(), "write.state", body_);
+  auto* written = llvm::BasicBlock::Create(module_.getContext(), "write.done", body_);
+  builder_.CreateCondBr(reference, check_state, written);
+  builder_.SetInsertPoint(check_state);
   auto* state = builder_.CreateLoad(
       builder_.getPtrTy(),
       ByteAddress(body_->getArg(0), NativeMemoryLayout::kExecutionBarrierState));
@@ -297,29 +300,55 @@ void FunctionEmitter::EmitWriteBarrier(llvm::Value* object, StoredValue& stored)
                  MemoryRegion::GcState);
   auto* active = builder_.CreateICmpNE(
       phase, builder_.getInt8(static_cast<std::uint8_t>(runtime::GcPhase::Idle)));
+  auto* strategy = LoadMemory(builder_.getInt8Ty(),
+                              ByteAddress(state, offsetof(runtime::GcBarrierState, strategy)),
+                              MemoryRegion::GcState);
+  auto* generational = builder_.CreateICmpEQ(
+      strategy, builder_.getInt8(static_cast<std::uint8_t>(runtime::GcStrategy::kGenerational)));
   auto* inspect = llvm::BasicBlock::Create(module_.getContext(), "write.inspect", body_);
-  auto* target = llvm::BasicBlock::Create(module_.getContext(), "write.target", body_);
   auto* barrier = llvm::BasicBlock::Create(module_.getContext(), "write.barrier", body_);
-  auto* written = llvm::BasicBlock::Create(module_.getContext(), "write.done", body_);
-  builder_.CreateCondBr(builder_.CreateAnd(reference, active), inspect, written,
+  builder_.CreateCondBr(builder_.CreateOr(active, generational), inspect, written,
                         llvm::MDBuilder(module_.getContext()).createUnlikelyBranchWeights());
   builder_.SetInsertPoint(inspect);
-  // Idle 和非引用存储不访问对象标记位。
-  auto* mark = LoadMemory(builder_.getInt8Ty(),
-                          ByteAddress(state, offsetof(runtime::GcBarrierState, mark_bit)),
-                          MemoryRegion::GcState);
-  auto* source_mark =
+  auto* source_bits =
       LoadMemory(builder_.getInt8Ty(), ByteAddress(object, NativeMemoryLayout::kObjectMarkBit),
                  MemoryRegion::HeapHeader);
-  builder_.CreateCondBr(builder_.CreateICmpEQ(source_mark, mark), target, written,
-                        llvm::MDBuilder(module_.getContext()).createUnlikelyBranchWeights());
-  builder_.SetInsertPoint(target);
-  // 非空引用守卫支配 header 读取；dynamic 可以携带 Object(nullptr) 或 String(nullptr)。
-  // Mark 阶段的灰对象会继续扫描；Sweep 在返回脚本前已排空灰队列。
-  auto* target_mark =
+  auto* target_bits =
       LoadMemory(builder_.getInt8Ty(), ByteAddress(value, NativeMemoryLayout::kObjectMarkBit),
                  MemoryRegion::HeapHeader);
-  builder_.CreateCondBr(builder_.CreateICmpNE(target_mark, mark), barrier, written,
+  auto* source_needs_remembering = builder_.CreateICmpEQ(
+      builder_.CreateAnd(source_bits,
+                         builder_.getInt8(runtime::kGcOldMask | runtime::kGcRememberedMask)),
+      builder_.getInt8(runtime::kGcOldMask));
+  auto* target_young = builder_.CreateICmpEQ(
+      builder_.CreateAnd(target_bits, builder_.getInt8(runtime::kGcOldMask)), builder_.getInt8(0));
+  auto* remember =
+      builder_.CreateAnd(generational, builder_.CreateAnd(source_needs_remembering, target_young));
+  auto* check_color = llvm::BasicBlock::Create(module_.getContext(), "write.check_color", body_);
+  auto* colors = llvm::BasicBlock::Create(module_.getContext(), "write.colors", body_);
+  builder_.CreateCondBr(remember, barrier, check_color,
+                        llvm::MDBuilder(module_.getContext()).createUnlikelyBranchWeights());
+  builder_.SetInsertPoint(check_color);
+  builder_.CreateCondBr(active, colors, written,
+                        llvm::MDBuilder(module_.getContext()).createUnlikelyBranchWeights());
+  builder_.SetInsertPoint(colors);
+  // full/minor 共用 Heap 预计算的颜色，不在原生代码维护另一套收集模式状态。
+  const auto load_color = [&](std::size_t offset) {
+    return LoadMemory(builder_.getInt8Ty(),
+                      ByteAddress(state, offsetof(runtime::GcBarrierState, color) + offset),
+                      MemoryRegion::GcState);
+  };
+  auto* mask = load_color(offsetof(runtime::GcMarkColor, mask));
+  auto* mark = load_color(offsetof(runtime::GcMarkColor, mark));
+  auto* old = load_color(offsetof(runtime::GcMarkColor, old));
+  const auto marked = [&](llvm::Value* bits) {
+    return builder_.CreateOr(
+        builder_.CreateICmpEQ(builder_.CreateAnd(bits, mask), mark),
+        builder_.CreateICmpNE(builder_.CreateAnd(bits, old), builder_.getInt8(0)));
+  };
+  auto* needs_marking =
+      builder_.CreateAnd(marked(source_bits), builder_.CreateNot(marked(target_bits)));
+  builder_.CreateCondBr(needs_marking, barrier, written,
                         llvm::MDBuilder(module_.getContext()).createUnlikelyBranchWeights());
   builder_.SetInsertPoint(barrier);
   auto helper =

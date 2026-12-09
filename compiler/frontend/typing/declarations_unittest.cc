@@ -385,7 +385,7 @@ func main(): int {
   let count = 0;
   count = counter.add(read(values[0]));
   values[1] = count;
-  { let counter = 2; counter = 3; }
+  if (true) { let counter = 2; counter = 3; }
   return values[1];
 }
 )";

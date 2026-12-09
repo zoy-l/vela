@@ -1,3 +1,4 @@
+#include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/type_checker.h"
 
@@ -10,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <absl/functional/function_ref.h>
+
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/semantic_model.h"
@@ -17,6 +20,13 @@
 #include "compiler/frontend/typing/type_names.h"
 
 namespace vela::frontend {
+namespace {
+
+const TypeName& UnwrapNullablePattern(const TypeName& pattern [[clang::lifetimebound]]) {
+  return pattern.kind == TypeName::Kind::Nullable ? pattern.arguments.front() : pattern;
+}
+
+}  // namespace
 
 TypeName TypeChecker::DescribeType(const Type& type) const {
   if (type.kind == Type::Kind::Invalid) {
@@ -173,7 +183,13 @@ bool TypeChecker::CanInferGenericInvocation(const Expression& expression,
       parameter =
           std::ranges::find(source.parameters, argument.name, &InferenceSignature::Parameter::name);
     }
-    if (parameter != source.parameters.end() && CanCheckExpression(*argument.value, nullptr)) {
+    if (parameter == source.parameters.end()) {
+      continue;
+    }
+    const auto& callback = UnwrapNullablePattern(parameter->type);
+    if (callback.kind == TypeName::Kind::Function && argument.value->IsOmittedParameterLambda()) {
+      inputs.push_back(callback.arguments.back());
+    } else if (CanCheckExpression(*argument.value, nullptr)) {
       inputs.push_back(parameter->type);
     }
   }
@@ -195,6 +211,7 @@ bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* e
       return CanInferGenericInvocation(expression, expected, *source);
     }
   }
+  const bool function_context = expected != nullptr && expected->kind == Type::Kind::Function;
   switch (expression.kind) {
     case Expression::Kind::NullSafeChain:
       return CanCheckExpression(*expression.right, expected);
@@ -215,7 +232,7 @@ bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* e
       return CanCheckExpression(*expression.operand, IsValid(context) ? &context : nullptr);
     }
     case Expression::Kind::Lambda:
-      return (expected != nullptr && expected->kind == Type::Kind::Function) ||
+      return function_context ||
              std::ranges::all_of(expression.function->parameters, [](const Parameter& parameter) {
                return parameter.type.kind != TypeName::Kind::Inferred || parameter.initializer;
              });
@@ -235,8 +252,7 @@ bool TypeChecker::CanCheckExpression(const Expression& expression, const Type* e
     case Expression::Kind::Name:
       return LookupLocal(expression.text) != nullptr ||
              specializer_->FunctionTemplate(expression.text) == nullptr ||
-             !expression.type_arguments.empty() ||
-             (expected != nullptr && expected->kind == Type::Kind::Function);
+             !expression.type_arguments.empty() || function_context;
     case Expression::Kind::Member:
       return CanCheckMemberValue(expression, expected);
     case Expression::Kind::Call:
@@ -261,19 +277,27 @@ TypeChecker::Type TypeChecker::CheckCallback(const Expression& expression,
       signature.parameters.resize(*count);
     }
   }
-  auto expected = FunctionType(signature);
-  if (presence == CallbackPresence::Optional) {
-    expected = NullableType(expected);
-  }
-  const auto* context_type = arity == CallbackArity::Prefix &&
-                                     expression.kind != Expression::Kind::Lambda &&
-                                     CanCheckExpression(expression, nullptr)
-                                 ? nullptr
-                                 : &expected;
-  auto actual = CheckValueExpression(expression, context_type);
-  if (!IsValid(signature.return_type) && actual.name != expected.name) {
-    function_types_.erase(expected.name);
-    types_.erase(expected.name);
+  Type actual;
+  if (expression.kind == Expression::Kind::Lambda) {
+    actual = CompleteExpressionCheck(expression, CheckLambdaWithSignature(expression, &signature));
+  } else if (arity == CallbackArity::Prefix && CanCheckExpression(expression, nullptr)) {
+    actual = CheckValueExpression(expression);
+  } else {
+    const auto shape =
+        MakeFunctionType(signature.parameters, signature.return_type, signature.narrowed_parameter,
+                         signature.false_narrowed_parameter);
+    const bool temporary = !IsValid(signature.return_type) && !function_types_.contains(shape.name);
+    auto expected =
+        RegisterFunctionType(shape, signature.parameters, signature.return_type,
+                             signature.narrowed_parameter, signature.false_narrowed_parameter);
+    if (presence == CallbackPresence::Optional) {
+      expected = temporary ? MakeNullableType(expected) : NullableType(expected);
+    }
+    actual = CheckValueExpression(expression, &expected);
+    if (temporary && NonNullableTypeName(actual) != shape.name) {
+      function_types_.erase(shape.name);
+      types_.erase(shape.name);
+    }
   }
   if (presence == CallbackPresence::Optional && actual.kind == Type::Kind::Null) {
     return actual;
@@ -465,8 +489,7 @@ TypeChecker::Type TypeChecker::InferContextualCallback(const Expression& express
 }
 
 bool TypeChecker::IsReactiveReadPattern(const TypeName& pattern) {
-  const auto& value =
-      pattern.kind == TypeName::Kind::Nullable ? pattern.arguments.front() : pattern;
+  const auto& value = UnwrapNullablePattern(pattern);
   return value.name == kReactiveReadTypeName;
 }
 
@@ -488,13 +511,163 @@ bool TypeChecker::HasReactiveReadPattern(const TypeName& pattern, const TypeInfe
   return false;
 }
 
+void TypeChecker::ConstrainOmittedLambdaReturn(const Expression& expression,
+                                               const TypeName& returned,
+                                               TypeInference& inference) {
+  // 被忽略的入参不提供类型证据；只借用返回上下文，求解后再补齐可调用签名。
+  FunctionInfo partial;
+  partial.return_type = ResolveInferenceContext(returned, inference);
+  const auto& signature = CheckLambdaBody(expression, &partial).signature;
+  inference.Constrain(returned, DescribeType(signature.return_type),
+                      TypeInference::Evidence::Argument);
+}
+
+TypeChecker::OmittedLambdaContext TypeChecker::VisitOmittedLambdaContexts(
+    const Expression& expression,
+    const TypeName& pattern,
+    TypeInference* inference) {
+  using Context = OmittedLambdaContext;
+  const auto& value = UnwrapNullablePattern(pattern);
+  if (value.kind != TypeName::Kind::Function && value.kind != TypeName::Kind::Array &&
+      value.name != kMapTypeName) {
+    return Context::Absent;
+  }
+  auto outcome = Context::Absent;
+  const auto visit = [&](const Expression* child, const TypeName& nested) {
+    if (child != nullptr &&
+        VisitOmittedLambdaContexts(*child, nested, inference) == Context::Present) {
+      outcome = Context::Present;
+    }
+    return outcome == Context::Present && inference == nullptr;
+  };
+  switch (expression.kind) {
+    case Expression::Kind::Lambda:
+      if (!expression.IsOmittedParameterLambda() || value.kind != TypeName::Kind::Function) {
+        return Context::Absent;
+      }
+      if (inference != nullptr) {
+        ConstrainOmittedLambdaReturn(expression, value.arguments.back(), *inference);
+      }
+      return Context::Present;
+    case Expression::Kind::ArrayLiteral:
+      if (value.kind == TypeName::Kind::Array) {
+        for (const auto& element : expression.elements) {
+          if (visit(element.get(), value.arguments.front())) {
+            break;
+          }
+        }
+      }
+      return outcome;
+    case Expression::Kind::MapLiteral:
+      if (value.name == kMapTypeName) {
+        for (const auto& entry : expression.entries) {
+          if (visit(entry.key.get(), value.arguments.front()) ||
+              visit(entry.value.get(), value.arguments.back())) {
+            break;
+          }
+        }
+      }
+      return outcome;
+    case Expression::Kind::Conditional:
+    case Expression::Kind::Match:
+      return VisitOmittedLambdaBranches(expression, value, inference);
+    case Expression::Kind::NullSafeChain:
+      return VisitOmittedLambdaContexts(*expression.right, value, inference);
+    case Expression::Kind::Binary:
+      if (expression.operation == TokenKind::QuestionQuestion &&
+          !visit(expression.left.get(), value)) {
+        visit(expression.right.get(), value);
+      }
+      return outcome;
+    default:
+      return Context::Absent;
+  }
+}
+
+TypeChecker::OmittedLambdaContext TypeChecker::VisitOmittedLambdaBranches(
+    const Expression& expression,
+    const TypeName& pattern,
+    TypeInference* inference) {
+  using Context = OmittedLambdaContext;
+  auto outcome = Context::Absent;
+  const auto visit = [&](const Expression& branch) {
+    if (VisitOmittedLambdaContexts(branch, pattern, inference) == Context::Present) {
+      outcome = Context::Present;
+    }
+  };
+  const auto& selector = *expression.operand;
+  if (expression.kind == Expression::Kind::Conditional) {
+    const auto branch = [&](const Expression& value, ConditionTruth truth) {
+      if (inference == nullptr) {
+        visit(value);
+      } else {
+        const auto checkpoint = BeginRefinedBranch(selector, truth);
+        visit(value);
+        refinements_.Discard(checkpoint);
+      }
+    };
+    branch(*expression.left, ConditionTruth::AlwaysTrue);
+    if (outcome == Context::Absent || inference != nullptr) {
+      branch(*expression.right, ConditionTruth::AlwaysFalse);
+    }
+    return outcome;
+  }
+  if (inference != nullptr) {
+    EnsurePreparedMatch(expression);
+  }
+  for (std::size_t index = 0; index < expression.arms.size(); ++index) {
+    const auto& arm = expression.arms[index];
+    if (inference == nullptr) {
+      visit(*arm.value);
+      if (outcome == Context::Present) {
+        break;
+      }
+    } else {
+      const auto checkpoint = refinements_.BeginBranch();
+      BeginScope();
+      const auto& prepared = prepared_matches_.at(&expression)[index];
+      EnterPreparedMatchArm(selector, prepared);
+      visit(*arm.value);
+      EndScope();
+      refinements_.Discard(checkpoint);
+    }
+  }
+  return outcome;
+}
+
+std::optional<TypeChecker::Type> TypeChecker::CheckDeferredInferenceArgument(
+    const Expression& expression,
+    const TypeName& pattern,
+    TypeInference& inference,
+    InferenceCallbacks callbacks,
+    DeferredInferenceArgument& deferred) {
+  auto current = std::move(refinements_);
+  refinements_ = std::move(deferred.snapshot);
+  auto context = ResolveInferenceContext(pattern, inference);
+  const bool contextual = deferred.omitted != OmittedLambdaContext::Absent;
+  if (deferred.omitted == OmittedLambdaContext::Present && !IsValid(context)) {
+    VisitOmittedLambdaContexts(expression, pattern, &inference);
+    deferred.omitted = OmittedLambdaContext::Inferred;
+    context = ResolveInferenceContext(pattern, inference);
+  }
+  std::optional<Type> result;
+  if ((!contextual || IsValid(context)) &&
+      CanCheckExpression(expression, IsValid(context) ? &context : nullptr)) {
+    result = CheckInferenceArgument(expression, pattern, context, inference, callbacks);
+  } else {
+    deferred.snapshot = std::move(refinements_);
+  }
+  refinements_ = std::move(current);
+  return result;
+}
+
 std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArguments(
     std::span<const Expression* const> expressions,
     std::span<const TypeName> patterns,
     TypeInference& inference,
     InferenceCallbacks callbacks) {
   std::vector<std::optional<Type>> result(expressions.size());
-  std::vector<Refinements> snapshots(expressions.size());
+  std::vector<DeferredInferenceArgument> deferred(expressions.size());
   for (std::size_t index = 0; index < expressions.size(); ++index) {
     const auto& expression = *expressions[index];
     const auto& pattern = patterns[index];
@@ -503,10 +676,13 @@ std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArgumen
     if (!HasReactiveReadPattern(pattern, &inference)) {
       PrepareInferenceReceiver(expression);
     }
-    const bool ready = CanCheckExpression(expression, nullptr);
+    auto& argument = deferred[index];
+    argument.omitted = VisitOmittedLambdaContexts(expression, pattern, nullptr);
+    const bool ready =
+        argument.omitted == OmittedLambdaContext::Absent && CanCheckExpression(expression, nullptr);
     const auto effects = refinements_.Capture(preparation);
     if (!ready) {
-      snapshots.at(index) = refinements_.Snapshot();
+      argument.snapshot = refinements_.Snapshot();
     }
     refinements_.Apply(effects);
     if (ready) {
@@ -526,15 +702,11 @@ std::vector<std::optional<TypeChecker::Type>> TypeChecker::CheckInferenceArgumen
       }
       const auto& expression = *expressions[index];
       const auto& pattern = patterns[index];
-      const auto context = ResolveInferenceContext(pattern, inference);
-      if (!CanCheckExpression(expression, IsValid(context) ? &context : nullptr)) {
-        continue;
-      }
-      auto current = std::move(refinements_);
-      refinements_ = std::move(snapshots.at(index));
-      result.at(index) = CheckInferenceArgument(expression, pattern, context, inference, callbacks);
-      refinements_ = std::move(current);
-      progress = true;
+      auto& argument = result.at(index);
+      auto& pending = deferred[index];
+      const auto previous_context = pending.omitted;
+      argument = CheckDeferredInferenceArgument(expression, pattern, inference, callbacks, pending);
+      progress |= argument.has_value() || previous_context != pending.omitted;
     }
   }
   return result;

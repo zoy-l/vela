@@ -101,6 +101,9 @@ class Specializer final : public AstCloneTransform {
   // 具体特化来源的模板，用于关联定义诊断与具体执行声明。
   [[nodiscard]] const Function* FunctionSource(std::size_t index) const;
   [[nodiscard]] const Class* ClassSource(std::size_t index) const;
+  [[nodiscard]] bool IsSpecializedTypeTest(const Expression& expression) const;
+  void MarkGenericTypeTest(const Expression& expression);
+  void FinishTypeTestClassification();
   void SetExpansionOwner(std::string_view name);
   void Publish();
 
@@ -197,6 +200,8 @@ class Specializer final : public AstCloneTransform {
                                const Expression* object);
   TypeName TransformType(const TypeName& source) override;
   void TransformApplication(Expression& target, const Expression& source) override;
+  void RecordTypeTest(Expression& target, const Expression& source) override;
+  [[nodiscard]] const Expression& OriginalTypeTest(const Expression& expression) const;
   void BeginScope() override;
   void EndScope() override;
   void Declare(const std::string& name) override;
@@ -228,6 +233,10 @@ class Specializer final : public AstCloneTransform {
   absl::flat_hash_map<std::string, Program::TypeAlias> aliases_;
   absl::flat_hash_map<std::string, std::size_t> expansion_depths_;
   absl::flat_hash_map<std::string, TypeName> generic_types_;
+  // 方法可先随所属类、再随方法实参克隆；始终关联最初的模板测试节点。
+  absl::flat_hash_map<const Expression*, const Expression*> type_test_sources_;
+  absl::flat_hash_set<const Expression*> generic_type_tests_;
+  bool type_tests_classified_ = false;
   absl::flat_hash_set<std::string> active_aliases_;
   std::deque<Pending<Function>> functions_;
   std::deque<Pending<Class>> classes_;

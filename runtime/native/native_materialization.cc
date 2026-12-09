@@ -6,6 +6,7 @@
 #include <expected>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -27,10 +28,11 @@
 namespace vela::runtime {
 
 NativeMaterialization::NativeMaterialization(Heap& heap, NativeCheckpoint& checkpoint) noexcept
-    : heap_(&heap), checkpoint_(&checkpoint) {}
+    : heap_(&heap),
+      checkpoint_(&checkpoint),
+      roots_(heap, checkpoint.materialization->graph->objects.size + 1, std::nullopt) {}
 
 NativeMaterialization::~NativeMaterialization() {
-  roots_.Detach();
   heap_->FreeNative(storage_);
 }
 
@@ -68,20 +70,16 @@ ExecutionStatus NativeMaterialization::PrepareStorage() noexcept {
   const auto& materialization = *checkpoint_->materialization;
   const auto count = materialization.graph->objects.values().size();
   // 最后一个槽保活解释旧字段身份所需的程序状态及其代码批次。
-  static_assert(sizeof(Value) % alignof(Work) == 0);
-  const auto value_count = count + 1;
-  const auto value_bytes = value_count * sizeof(Value);
-  storage_ = heap_->AllocateNative(value_bytes + (count * sizeof(Work)));
+  if (!roots_.IsAllocated()) {
+    return ExecutionStatus::OutOfMemory;
+  }
+  objects_ = roots_.values();
+  roots_.Set(count, Value::Object(materialization.program));
+  storage_ = heap_->AllocateNative(count * sizeof(Work));
   if (storage_ == nullptr) {
     return ExecutionStatus::OutOfMemory;
   }
-  auto* values = static_cast<Value*>(storage_);
-  objects_ = {values, value_count};
-  std::uninitialized_value_construct_n(values, value_count);
-  objects_.back() = Value::Object(materialization.program);
-  roots_.Attach(*heap_, objects_.data(), objects_.size());
-  void* work_storage = std::as_writable_bytes(objects_).last(0).data();
-  auto* work = static_cast<Work*>(work_storage);
+  auto* work = static_cast<Work*>(storage_);
   work_ = {work, count};
   std::uninitialized_value_construct_n(work, count);
   return ExecutionStatus::Returned;
@@ -101,7 +99,7 @@ ExecutionStatus NativeMaterialization::AllocateGraph() noexcept {
   const auto& layouts = Heap::NativeProgram(*materialization.program).layouts;
   for (std::size_t position = 0; position < queued_; ++position) {
     const auto node = work_.subspan(position).front().node;
-    auto& value = objects_.subspan(node).front();
+    const auto value = objects_.subspan(node).front();
     if (!value.IsNull()) {
       continue;
     }
@@ -110,7 +108,7 @@ ExecutionStatus NativeMaterialization::AllocateGraph() noexcept {
     if (object == nullptr) {
       return ExecutionStatus::OutOfMemory;
     }
-    value = Value::Object(object);
+    roots_.Set(node, Value::Object(object));
     ++object_count_;
   }
   return ExecutionStatus::Returned;
@@ -131,7 +129,7 @@ ExecutionStatus NativeMaterialization::BuildGraph() noexcept {
     const auto& description = descriptions.subspan(node).front();
     auto* existing = *references.subspan(description.storage).front();
     if (existing != nullptr) {
-      objects_.subspan(node).front() = Value::Object(existing);
+      roots_.Set(node, Value::Object(existing));
       continue;
     }
     for (const auto& field : description.fields.values()) {

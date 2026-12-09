@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/generics/specialization.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/type_name.h"
@@ -66,6 +67,11 @@ const TypeDescriptor* NodeFacts::FindValueType(const Expression& expression) con
   }
   const auto type = expression_types.find(&expression);
   return type == expression_types.end() ? nullptr : &type->second;
+}
+
+ConditionTruth NodeFacts::LoweringCondition(const Expression& expression) const {
+  const auto found = lowering_conditions.find(&expression);
+  return found == lowering_conditions.end() ? ConditionTruth::Unknown : found->second;
 }
 
 std::string ClassFieldKey(std::string_view owner, std::string_view name) {

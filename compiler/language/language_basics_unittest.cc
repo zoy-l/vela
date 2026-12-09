@@ -277,12 +277,12 @@ INSTANTIATE_TEST_SUITE_P(
         })",
                              42},
         BasicLanguageProgram{R"(func main(): int { const value = 40;
-          { const value = value + 1; switch (41) { case value: break; } }
+          if (true) { const value = value + 1; switch (41) { case value: break; } }
           return value + 2;
         })",
                              42},
         BasicLanguageProgram{
-            R"(func main(): int { const result = later(); { const later = 0; } return result; }
+            R"(func main(): int { const result = later(); if (true) { const later = 0; } return result; }
         func later(): int { return 42; })",
             42},
         BasicLanguageProgram{R"(func main(): int { let value = 40;

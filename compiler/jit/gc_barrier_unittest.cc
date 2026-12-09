@@ -1,6 +1,8 @@
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -15,6 +17,7 @@
 #include "compiler/jit/source_compiler.h"
 #include "compiler/jit/test_support.h"
 #include "runtime/heap/heap.h"
+#include "runtime/heap/root_buffer.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_dispatch.h"
@@ -29,7 +32,29 @@ namespace {
 
 class NativeGcBarrierTest
     : public testing::TestWithParam<
-          std::tuple<std::tuple<NativeProgramMode, NativeCodeTier>, bool, runtime::GcPhase>> {};
+          std::tuple<std::tuple<NativeProgramMode, NativeCodeTier>,
+                     bool,
+                     runtime::GcPhase,
+                     std::tuple<runtime::GcStrategy, runtime::GcCollection>>> {};
+
+void BeginCollectionAtPhase(runtime::Heap& heap,
+                            runtime::GcPhase phase,
+                            runtime::GcCollection collection,
+                            std::optional<runtime::RootBuffer>& queued_roots) {
+  if (phase == runtime::GcPhase::Roots) {
+    constexpr std::size_t kQueuedRootSlots = 2048;
+    queued_roots.emplace(heap, kQueuedRootSlots, std::nullopt);
+    ASSERT_TRUE(queued_roots->IsAllocated());
+  }
+  if (phase != runtime::GcPhase::Idle) {
+    heap.StartCollection(collection);
+    if (phase == runtime::GcPhase::Sweep) {
+      while (heap.phase() == runtime::GcPhase::Mark) {
+        heap.Step(1);
+      }
+    }
+  }
+}
 
 TEST_P(NativeGcBarrierTest, GeneratedStoresRetainReferencesDuringMarkAndSweep) {
   auto compiler = Compiler::Create();
@@ -65,10 +90,12 @@ export func readGlobal(owner: Holder): int {
   const child = saved; return child == null ? 0 : child.value;
 }
 )";
-  runtime::Isolate isolate;
+  const auto& [configuration, marked, phase, gc_configuration] = GetParam();
+  const auto [strategy, collection] = gc_configuration;
+  runtime::Isolate isolate(runtime::kDefaultGcThreshold, runtime::GcScheduling::kAutomatic,
+                           strategy);
   std::unique_ptr<runtime::NativeInstance> closed_instance;
   runtime::HeapObject* state = nullptr;
-  const auto& [configuration, marked, phase] = GetParam();
   const auto [mode, tier] = configuration;
   if (mode == NativeProgramMode::Closed) {
     const auto compiled = CompileSource(
@@ -110,6 +137,7 @@ export func readGlobal(owner: Holder): int {
     ASSERT_TRUE(holder.Succeeded());
     const runtime::Value owner = holder.value;
     const runtime::RootRange owner_root(heap, &owner, 1);
+    heap.Collect();
     const std::string_view store_kind = store_name;
     const bool string_store = store_kind == "stringStore";
     const bool dynamic_store = store_kind == "dynamicStore";
@@ -125,15 +153,13 @@ export func readGlobal(owner: Holder): int {
     // 最后分配的根对象占用首次 Sweep 工作量，让未标记的 value 保持尚未清扫。
     const auto sentinel = runtime::Value::String(heap.AllocateString("sentinel"));
     const runtime::RootRange sentinel_root(heap, &sentinel, 1);
-    if (phase != runtime::GcPhase::Idle) {
-      heap.StartCollection();
-      if (phase == runtime::GcPhase::Sweep) {
-        while (heap.phase() == runtime::GcPhase::Mark) {
-          heap.Step(1);
-        }
-      }
-    }
+    std::optional<runtime::RootBuffer> queued_roots;
+    const auto minor_collections = heap.minor_collections();
+    BeginCollectionAtPhase(heap, phase, collection, queued_roots);
     ASSERT_EQ(heap.phase(), phase);
+    if (phase != runtime::GcPhase::Idle && collection == runtime::GcCollection::kScheduled) {
+      ASSERT_EQ(heap.minor_collections(), minor_collections + 1);
+    }
     const auto store = instance.FindFunction(store_name);
     const auto read = instance.FindFunction(read_name);
     ASSERT_TRUE(store);
@@ -147,7 +173,15 @@ export func readGlobal(owner: Holder): int {
     // 直接使用镜像入口，由 value_root 控制目标是否标记，避免宿主参数根掩盖屏障遗漏。
     ASSERT_EQ(entry(&execution, arguments.data(), arguments.size(), &result),
               static_cast<std::uint8_t>(ExecutionStatus::Returned));
+    const auto remembered = heap.remembered_objects();
+    ASSERT_EQ(entry(&execution, arguments.data(), arguments.size(), &result),
+              static_cast<std::uint8_t>(ExecutionStatus::Returned));
+    EXPECT_EQ(heap.remembered_objects(), remembered);
     heap.FinishCollection();
+    if (strategy == runtime::GcStrategy::kGenerational && phase == runtime::GcPhase::Idle) {
+      heap.StartCollection(runtime::GcCollection::kScheduled);
+      heap.FinishCollection();
+    }
     value_root.Detach();
     // 检查 value 的完整对象图存活；已标记但尚未扫描的目标也必须保留其子节点。
     const auto retained_count = baseline + (string_store ? 4 : 5);
@@ -183,7 +217,14 @@ INSTANTIATE_TEST_SUITE_P(
                         std::tuple{NativeProgramMode::Reloadable, NativeCodeTier::Baseline},
                         std::tuple{NativeProgramMode::Reloadable, NativeCodeTier::Optimized}),
         testing::Bool(),
-        testing::Values(runtime::GcPhase::Idle, runtime::GcPhase::Mark, runtime::GcPhase::Sweep)));
+        testing::Values(runtime::GcPhase::Idle,
+                        runtime::GcPhase::Mark,
+                        runtime::GcPhase::Sweep,
+                        runtime::GcPhase::Roots),
+        testing::Values(
+            std::tuple{runtime::GcStrategy::kIncremental, runtime::GcCollection::kFull},
+            std::tuple{runtime::GcStrategy::kGenerational, runtime::GcCollection::kFull},
+            std::tuple{runtime::GcStrategy::kGenerational, runtime::GcCollection::kScheduled})));
 
 }  // namespace
 }  // namespace vela::compiler::jit

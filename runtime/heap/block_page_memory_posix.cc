@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 
 #include "base/inline_layout.h"
 
@@ -44,6 +45,24 @@ void DecommitHeapBlockPage(void* memory, std::size_t bytes) noexcept {
 
 void ReleaseHeapBlockPage(void* memory) noexcept {
   munmap(memory, kHeapBlockPageBytes);
+}
+
+std::size_t HeapLargeBlockCommittedBytes(std::size_t bytes) noexcept {
+  return bytes;
+}
+
+void* AllocateHeapLargeBlock(std::size_t bytes) noexcept {
+  return ::operator new(bytes, std::nothrow);
+}
+
+void ReleaseHeapLargeBlock(void* memory, [[maybe_unused]] std::size_t bytes) noexcept {
+  ::operator delete(memory);
+}
+
+std::size_t ReleaseHeapLargeBlockStep(void* memory,
+                                      std::size_t committed_bytes) noexcept {
+  ReleaseHeapLargeBlock(memory, committed_bytes);
+  return 0;
 }
 
 }  // namespace vela::runtime::internal

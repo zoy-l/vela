@@ -11,16 +11,20 @@
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/inlined_vector.h>
 
 #include "base/callable.h"
 #include "base/declaration.h"
 #include "base/inline_layout.h"
 #include "base/reactivity.h"
+#include "runtime/isolate/layout_buffer_pool.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
 
 class Isolate;
+template <class T>
+class LayoutPool;
 class ReactiveList;
 class ReactiveListJournal;
 class Future;
@@ -32,7 +36,7 @@ struct InterfaceType final {
   DeclarationId declaration;
 };
 // 同一增量会话共享代码身份；函数编号只在该身份内有意义。
-struct CodeIdentity final {};
+struct alignas(void*) CodeIdentity final {};
 class ClassLayout;
 
 // 逻辑字段映射到展开后的存储槽；嵌套值借用同一 Isolate 的固定布局。
@@ -78,6 +82,7 @@ class NominalType final {
   friend class Isolate;
   friend class Heap;
   friend class LayoutTransaction;
+  friend class LayoutPool<NominalType>;
   explicit NominalType(NominalTypeOptions options);
   NominalKind kind_;
   std::vector<const InterfaceType*> interfaces_;
@@ -142,6 +147,7 @@ class ClassLayout final {
   friend class LayoutTransaction;
   friend class Heap;
   friend struct NativeMemoryLayout;
+  friend class LayoutPool<ClassLayout>;
 
   ClassLayout(std::uint32_t field_count, std::vector<std::uint32_t> reference_fields);
 
@@ -248,13 +254,20 @@ struct TypeSignature final {
       return H::combine(std::move(hash), parameter.type, parameter.optional, parameter.rest);
     }
   };
-  std::vector<Parameter> parameters;
+  using Parameters = absl::InlinedVector<Parameter, 1, LayoutBufferAllocator<Parameter>>;
+  Parameters parameters;
   std::optional<TypeConstraint> result = std::nullopt;
   std::optional<TypeConstraint> narrowed_parameter = std::nullopt;
   std::optional<TypeConstraint> false_narrowed_parameter = std::nullopt;
+  // 由 Isolate 在 intern 时写入；缓存不参与签名的结构相等或哈希。
+  std::size_t interned_hash = 0;
   [[nodiscard]] std::optional<TypeConstraint> FlattenedResult() const noexcept;
   [[nodiscard]] bool IsSubtypeOf(const TypeSignature& target) const noexcept;
-  bool operator==(const TypeSignature&) const = default;
+  bool operator==(const TypeSignature& other) const {
+    return parameters == other.parameters && result == other.result &&
+           narrowed_parameter == other.narrowed_parameter &&
+           false_narrowed_parameter == other.false_narrowed_parameter;
+  }
   template <typename H>
   friend H AbslHashValue(H hash, const TypeSignature& signature) {
     return H::combine(std::move(hash), signature.parameters, signature.result,
@@ -321,10 +334,12 @@ struct CollectionLayout final {
 struct HeapObject final {
  private:
   friend class Heap;
+  friend class HostIndex;
   friend class ReactiveList;
   friend class ReactiveListJournal;
   friend class ReactiveSources;
   friend class StringObject;
+  friend struct GcMarkColor;
   friend struct NativeMemoryLayout;
   friend class InstanceMigration;
   friend void* HostObjectPointer(const HeapObject& object) noexcept;
@@ -334,6 +349,7 @@ struct HeapObject final {
   friend std::span<const std::byte> InlineObjectFieldStorage(const HeapObject& object) noexcept;
 
   ObjectKind kind = ObjectKind::Instance;
+  // 低位是标记代数；分代策略复用高位记录老对象和记忆集成员，不扩大对象头。
   std::uint8_t mark_bit = 0;
   std::uint8_t size_class = 0;
   // 零表示没有内联字段；普通实例复用尾部元数据槽，可调用环境保留该槽。
@@ -349,7 +365,8 @@ struct HeapObject final {
   // length：String 为 UTF-8 字节数，MutableString 为已用字节数，Array/ValueSlots
   // 为元素数，ByteArray/ByteData 为可见字节数；native callable 的 Instance 为函数编号。
   // 非 callable Instance 和 ReactiveList 保存一基的弱源句柄，零表示尚未登记。
-  // Collection 的大小存于尾部 CollectionStorage，其他 kind 不使用本槽。
+  // Host 保存弱身份索引的稳定键哈希；Collection 的大小存于尾部 CollectionStorage。
+  // 其他 kind 不使用本槽。
   std::uint32_t length = 0;
   // 字符串逻辑长度、内联实例的物理字段数或新构造 Host 的内联载荷字节数。
   // 外部 unique/shared Host 为零，内联 Host 不再重复核算这段载荷的外部预算。

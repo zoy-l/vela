@@ -1,3 +1,4 @@
+#include "base/type_kind.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/typing/type_checker.h"
 
@@ -47,8 +48,7 @@ std::vector<TypeName> TypeChecker::ProjectSupertypes(const Projection& projectio
     }
   } else if (subtype.kind == Kind::Named) {
     const auto found = types_.find(subtype.name);
-    if (found == types_.end() ||
-        (found->second.kind != Type::Kind::Class && found->second.kind != Type::Kind::Interface)) {
+    if (found == types_.end() || !IsNominalType(found->second.kind)) {
       return {};
     }
   } else if (subtype.kind != Kind::Parameter) {

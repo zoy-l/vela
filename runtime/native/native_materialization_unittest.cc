@@ -126,6 +126,7 @@ TEST(NativeMaterializationTest, EveryAllocationFailureLeavesAliasesUntouchedAndR
     } else {
       EXPECT_EQ(prepared.error(), ExecutionStatus::OutOfMemory);
     }
+    // 丢弃候选后先结束已经标记候选的旧周期，再按当前根开始完整周期。
     heap.Collect();
     EXPECT_EQ(heap.allocated_bytes(), baseline_bytes) << allowance;
     EXPECT_EQ(heap.object_count(), baseline_objects) << allowance;

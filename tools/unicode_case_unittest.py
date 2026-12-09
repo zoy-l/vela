@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -21,13 +22,15 @@ class UnicodeCaseDataTest(unittest.TestCase):
             license_file.write_bytes(original)
             (root / ".gitattributes").write_bytes(
                 (unicode_case.ROOT / ".gitattributes").read_bytes())
-            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            environment = {key: value for key, value in os.environ.items()
+                           if not key.startswith('GIT_CONFIG_')}
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True, env=environment)
             arguments = ["git", "-C", str(root), "-c", "core.autocrlf=true"]
             subprocess.run([*arguments, "add", ".gitattributes", relative.as_posix()],
-                           check=True, capture_output=True)
+                           check=True, capture_output=True, env=environment)
             license_file.unlink()
             subprocess.run([*arguments, "checkout-index", "--all", "--force"],
-                           check=True, capture_output=True)
+                           check=True, capture_output=True, env=environment)
             data = unicode_case.checked_bytes(license_file, manifest["license_sha256"])
             self.assertEqual(data, original)
 

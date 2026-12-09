@@ -40,7 +40,7 @@ struct NativeRootPlan final {
 struct NativeRecoveryRequirements final {
   std::span<const std::vector<ir::RegisterId>> values;
   std::span<const std::uint8_t> safepoints;
-  // 物化会绕过 IR 定义写入真实对象；其初始 null 及复制链不能证明可省略帧根。
+  // 物化及借用调用可绕过 IR 定义写入值；初始 null/常量及复制链不能证明可省略帧根。
   std::span<const ir::RegisterId> materialized;
   std::size_t minimum_root_count = 0;
   std::size_t minimum_temporary_count = 0;

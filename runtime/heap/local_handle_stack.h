@@ -74,7 +74,12 @@ class LocalHandleStack final {
     slot = value;
     return &slot;
   }
-  void Trace() noexcept;
+  void BeginTrace() noexcept {
+    tracing_page_ = scopes_ == 0 ? nullptr : &inline_page_;
+    tracing_segment_ = 0;
+  }
+  [[nodiscard]] bool IsTracing() const noexcept { return tracing_page_ != nullptr; }
+  void TraceStep() noexcept;
   void AppendExternalRoots(std::vector<ExternalResourceInfo>& result) const;
 
  private:
@@ -103,6 +108,8 @@ class LocalHandleStack final {
   Page inline_page_;
   Page* current_ = &inline_page_;
   Segment* top_ = inline_page_.segments.data();
+  Page* tracing_page_ = nullptr;
+  std::size_t tracing_segment_ = 0;
 };
 
 }  // namespace vela::runtime

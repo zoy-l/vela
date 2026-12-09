@@ -114,7 +114,8 @@ func main(): int {
   if (strings.get(1) != null || records.get('record') != null) { return 0; }
   return second.number;
 }
-)", isolate);
+)",
+                           isolate);
 }
 
 constexpr std::string_view kBorrowedStructCollectionSource = R"(
@@ -400,8 +401,8 @@ external func freeze(): int;
 let calls = 0;
 func key(): int { calls++; return 1; }
 func item(): int { calls++; return 42; }
-func allocate(): int { const map = {key(): item()}; return map.size; }
-func insert(): int { const map = {freeze(): item(), key(): item()}; return map.size; }
+func allocate(): int { const map = [key(): item()]; return map.size; }
+func insert(): int { const map = [freeze(): item(), key(): item()]; return map.size; }
 func count(): int { return calls; }
 )",
                                                 isolate);
@@ -428,7 +429,7 @@ TEST(MapLiteralTest, ImplicitDynamicChecksRunBeforeTheFollowingExpressions) {
   const auto compiled = test::CompileSource(R"(
 let calls = 0;
 func item(): int { calls++; return 42; }
-func checked(key: dynamic, value: dynamic): Map<int, int> { return {key: value, 2: item()}; }
+func checked(key: dynamic, value: dynamic): Map<int, int> { return [key: value, 2: item()]; }
 func main(): int {
   try { checked('wrong', 42); } catch (error: Error) { }
   if (calls != 0) { return 0; }

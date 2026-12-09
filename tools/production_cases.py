@@ -90,12 +90,12 @@ def container_cases() -> list[dict]:
         projected = {'MapDynamic': 'value as int', 'MapNested': 'value[0]'}.get(kind, 'value')
         expected = len(final) + ranked_total(final.values())
         add('map/' + name, kind, count, expected, '',
-            f'const map: Map<{arguments}> = {{' + ', '.join(entries) + '}; '
+            f'const map: Map<{arguments}> = [' + (', '.join(entries) if entries else ':') + ']; '
             'let total = map.size; let rank = 0; '
             f'for (const value in map.values()) {{ rank++; total += rank * ({projected}); }} return total;')
     add('map/NaN_zero', 'MapNaN', 5, 28, '',
         'const nan = Math.pow(-1.0, 0.5); '
-        'const map: Map<double, int> = {nan: 1, 0.0: 2, -0.0: 3, nan: 4, 1.0: 5}; '
+        'const map: Map<double, int> = [nan: 1, 0.0: 2, -0.0: 3, nan: 4, 1.0: 5]; '
         'if (map.get(nan) != 4 || map.get(0.0) != 3) { return 0; } '
         'let total = map.size; let rank = 0; '
         'for (const value in map.values()) { rank++; total += rank * value; } return total;')

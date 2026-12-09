@@ -1,5 +1,6 @@
 #include <optional>
 #include "base/execution_status.h"
+#include "base/inline_layout.h"
 #include "runtime/heap/heap.h"
 
 #include <algorithm>
@@ -473,6 +474,15 @@ void Heap::SpliceArrayStorage(HeapObject& array,
   if (tail != 0 && count != removed) {
     std::memmove(storage.subspan(static_cast<std::size_t>(start + count) * stride).data(),
                  storage.subspan(static_cast<std::size_t>(start + removed) * stride).data(), tail);
+    const auto tail_start = start + count;
+    if (count < removed && scanning_object_ == &array && object_scan_index_ > tail_start) {
+      // 左移未扫描的元素时同步移动游标；新写入的引用由下面的屏障保活。
+      object_scan_index_ -= std::min(removed - count, object_scan_index_ - tail_start);
+    }
+  }
+  if (scanning_object_ == &array && start <= object_scan_index_) {
+    // 元素位置变化后重新取得该元素的字段前缀，完整元素的扫描进度仍然保留。
+    object_scan_field_index_ = 0;
   }
   if (!inserted.empty()) {
     const auto target = storage.subspan(static_cast<std::size_t>(start) * stride, inserted.size());
@@ -515,9 +525,95 @@ std::expected<void, ArrayAccessError> Heap::ClearArray(HeapObject& array) noexce
   return {};
 }
 
-void Heap::MarkArray(HeapObject& array) noexcept {
+void Heap::TraceArrayStep() noexcept {
+  auto& array = *scanning_object_;
   const auto& layout = *array.array_layout();
-  MarkElements(layout, internal::ElementBytes(array, layout, array.length));
+  if (!layout.HasReferences()) {
+    scanning_object_ = nullptr;
+    return;
+  }
+  const auto length = array.length;
+  if (object_scan_index_ < length) {
+    const auto stride = layout.element_size();
+    const auto limit = std::max<std::size_t>(1, internal::kGcTraceBytesPerStep / stride);
+    const auto count = std::min<std::size_t>(length - object_scan_index_, limit);
+    const auto storage = internal::ArrayBytes(array, layout);
+    if (layout.value_layout != nullptr) {
+      // 大 struct 的引用字段也必须分段；每步重新借用当前元素，写入继续由普通屏障保活。
+      auto reference_budget = internal::kGcTraceBytesPerStep / sizeof(Value);
+      for (std::size_t element = 0; element < count && reference_budget != 0; ++element) {
+        const auto record = storage.subspan(object_scan_index_ * stride, stride);
+        if (TraceElementStep(layout, record, reference_budget) == TraceProgress::Pending) {
+          return;
+        }
+        ++object_scan_index_;
+      }
+    } else {
+      MarkElements(layout, storage.subspan(object_scan_index_ * stride, count * stride));
+      object_scan_index_ += static_cast<std::uint32_t>(count);
+    }
+  }
+  if (object_scan_index_ >= length) {
+    scanning_object_ = nullptr;
+  }
+}
+
+Heap::TraceProgress Heap::TraceElementStep(const ArrayLayout& layout,
+                                           std::span<const std::byte> storage,
+                                           std::size_t& reference_budget) noexcept {
+  if (!layout.HasReferences()) {
+    return TraceProgress::Complete;
+  }
+  if (layout.value_layout == nullptr) {
+    MarkElements(layout, storage);
+    --reference_budget;
+    return TraceProgress::Complete;
+  }
+  if (layout.element.nullable && storage.front() == std::byte{}) {
+    object_scan_field_index_ = 0;
+    --reference_budget;
+    return TraceProgress::Complete;
+  }
+  const auto& shape = layout.value_layout->value_layout();
+  const auto references = layout.value_layout->reference_fields();
+  const auto slots = shape.slots();
+  const auto payload = storage.subspan(shape.PayloadOffset(layout.element.nullable));
+  const auto count = std::min(reference_budget, references.size() - object_scan_field_index_);
+  ReferenceTrace previous;
+  for (const auto index : references.subspan(object_scan_field_index_, count)) {
+    const auto& slot = slots[index];
+    const auto* data = payload.subspan(slot.offset).data();
+    // 扫描描述已给出物理表示，无需先包装 Value 再重复判别引用种类。
+    switch (slot.kind) {
+      case InlineSlotKind::Reference: {
+        HeapObject* object = nullptr;
+        std::memcpy(static_cast<void*>(&object), data, sizeof(HeapObject*));
+        MarkDistinctReference(object, previous.object);
+        break;
+      }
+      case InlineSlotKind::String: {
+        StringObject* string = nullptr;
+        std::memcpy(static_cast<void*>(&string), data, sizeof(StringObject*));
+        MarkDistinctReference(string, previous.string);
+        break;
+      }
+      case InlineSlotKind::Dynamic: {
+        Value value;
+        std::memcpy(&value, data, sizeof(value));
+        MarkDistinctValue(value, previous);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  reference_budget -= count;
+  object_scan_field_index_ += count;
+  if (object_scan_field_index_ != references.size()) {
+    return TraceProgress::Pending;
+  }
+  object_scan_field_index_ = 0;
+  return TraceProgress::Complete;
 }
 
 void Heap::ReleasePrivateArrayResult(HeapObject& array) noexcept {
@@ -538,10 +634,25 @@ void Heap::ReleasePrivateArrayResult(HeapObject& array) noexcept {
 
 void Heap::ReleaseFrameArray(HeapObject& array) noexcept {
   assert(array.kind == ObjectKind::Array && objects_ == &array);
+  if (IsCollecting() && !IsMarkedForCurrentCollection(array)) {
+    --unmarked_objects_;
+  }
   objects_ = array.next;
-  // Mark 中刚发布的数组位于灰链首；Sweep 的发布屏障已经同步排空灰链。
+  if (native_metadata_cursor_ == &array) {
+    native_metadata_cursor_ = array.next;
+  }
+  if (sweep_link_ == &array.next) {
+    sweep_link_ = &objects_;
+  }
+  if (objects_ == nullptr) {
+    objects_tail_ = &objects_;
+  }
+  // 刚发布的数组位于灰链首；清扫期间发布也先恢复标记，不借用已释放的头部。
   if (gray_ == &array) {
     gray_ = array.gray_next;
+  }
+  if (scanning_object_ == &array) {
+    scanning_object_ = nullptr;
   }
   const auto bytes = array.allocation_size;
   const auto class_index = array.size_class;
@@ -555,20 +666,32 @@ void Heap::ReleaseFrameArray(HeapObject& array) noexcept {
 
 void Heap::MarkElements(const ArrayLayout& layout, std::span<const std::byte> storage) noexcept {
   VisitReferenceStorage(layout, storage, [this](auto elements) {
-    for (const auto element : elements) {
-      MarkReference(element);
-    }
+    using Element = decltype(elements)::value_type;
+    // 连续相同地址只追踪一次；类型化存储中的空引用也不需要读取对象颜色。
+    MarkReferenceSequence<Element>(elements.size(),
+                                   [&](std::size_t index) { return elements[index]; });
   });
 }
 
 void Heap::WriteBarrier(HeapObject& source,
                         const ArrayLayout& layout,
                         std::span<const std::byte> storage) noexcept {
-  if (!IsCollecting() || source.mark_bit != barrier_state_.mark_bit) {
+  if (!layout.HasReferences()) {
     return;
   }
-  MarkElements(layout, storage);
-  DrainGrayIfSweeping();
+  const auto actions = PlanWriteBarrier(source);
+  // 批量发布不为年龄过滤再遍历全部目标；后续 minor 有界重扫该老源。
+  if (actions.remember) {
+    Remember(source);
+  }
+  if (actions.trace) {
+    if (storage.size() > internal::kGcTraceBytesPerStep) {
+      QueueObjectTrace(source);
+    } else {
+      MarkElements(layout, storage);
+    }
+    ResumeMarkingIfSweeping();
+  }
 }
 
 void Heap::ReleaseArray(HeapObject& array) noexcept {
@@ -652,6 +775,10 @@ std::expected<void, ArrayAccessError> Heap::ReverseArray(HeapObject& array) noex
     return std::unexpected(ArrayAccessError::NotArray);
   }
   const auto& layout = *array.array_layout();
+  if (scanning_object_ == &array) {
+    object_scan_index_ = 0;
+    object_scan_field_index_ = 0;
+  }
   const auto storage = internal::ElementBytes(array, layout, array.length);
   if (layout.value_layout != nullptr) {
     const auto stride = layout.element_size();

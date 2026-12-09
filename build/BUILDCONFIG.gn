@@ -12,6 +12,7 @@ set_default_toolchain("//build/toolchain:clang")
 set_defaults("executable") {
   configs = [
     "//build/config:vela_defaults",
+    "//build/config:windows_application",
     "//build/config:vela_warnings",
   ]
 }

@@ -64,6 +64,22 @@ constexpr CollectionKeySymbols TypedKeySymbols(Builtin builtin) {
   }
 }
 
+bool IsTypedObjectKey(const SourceType& type) {
+  return !type.nullable && type.kind == Kind::Class && type.value_layout == nullptr;
+}
+
+bool IsScalarCollectionKey(const SourceType& type) {
+  return !type.nullable && (type.kind == Kind::Int || type.kind == Kind::String);
+}
+
+std::string_view ObjectMembershipSymbol(const ir::Program& program, const SourceType& type) {
+  const auto name = frontend::NonNullableTypeName(type);
+  const auto found = std::ranges::find(program.classes, name, &ir::Class::name);
+  return found->kind == ir::Class::Kind::Instance
+             ? runtime::kNativeIdentityCollectionHasSymbol
+             : runtime::kNativeObjectCollectionHasSymbol;
+}
+
 }  // namespace
 
 CollectionStoragePlan PlanCollectionStorage(const ir::Function& function,
@@ -100,7 +116,7 @@ CollectionStoragePlan PlanCollectionStorage(const ir::Function& function,
       continue;
     }
     const auto& key = types[instruction.lhs + 1];
-    if (!key.nullable && (key.kind == Kind::Int || key.kind == Kind::String)) {
+    if (IsScalarCollectionKey(key)) {
       plan.has_result = true;
       plan.bytes += sizeof(runtime::NativeValue);
       break;
@@ -259,8 +275,7 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
       membership = builder_.CreateCall(has, {ProgramData(), collection, index, fields, count});
     }
     membership->getCalledFunction()->setMemoryEffects(llvm::MemoryEffects::readOnly());
-    auto* found = builder_.CreateICmpNE(membership, builder_.getInt8(0));
-    Store(instruction.dst, found, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    StoreBoolean(instruction.dst, membership);
     return;
   }
   auto* fields = BorrowStructKey(key_reg);
@@ -269,8 +284,7 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
         runtime::kNativeStructCollectionDeleteSymbol, builder_.getInt8Ty(), pointer, pointer,
         builder_.getInt32Ty(), pointer, builder_.getInt32Ty());
     auto* removed = builder_.CreateCall(remove, {ProgramData(), collection, index, fields, count});
-    Store(instruction.dst, builder_.CreateICmpNE(removed, builder_.getInt8(0)),
-          {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    StoreBoolean(instruction.dst, removed);
     return;
   }
   auto get = module_.getOrInsertFunction(runtime::kNativeStructMapGetSymbol, builder_.getVoidTy(),
@@ -290,11 +304,22 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
 
 void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin) {
   const auto borrowed = ir::HasBorrowedCollectionKey(source_, instruction);
-  if (builtin == Builtin::CollectionDelete && !borrowed) {
+  const auto deletion = builtin == Builtin::CollectionDelete;
+  const auto object_deletion =
+      deletion && IsTypedObjectKey(source_.value_types[instruction.lhs + 1]);
+  if (deletion && !borrowed && !object_deletion) {
     EmitRuntimeBuiltin(instruction);
     return;
   }
   auto* map = CheckedReference(instruction.lhs);
+  if (object_deletion) {
+    auto remove =
+        module_.getOrInsertFunction(runtime::kNativeObjectCollectionDeleteSymbol,
+                                    builder_.getInt8Ty(), builder_.getPtrTy(), builder_.getPtrTy());
+    auto* removed = builder_.CreateCall(remove, {map, CheckedReference(instruction.lhs + 1)});
+    StoreBoolean(instruction.dst, removed);
+    return;
+  }
   if (builtin == Builtin::CollectionSize) {
     auto size = module_.getOrInsertFunction(runtime::kNativeCollectionSizeSymbol,
                                             builder_.getInt32Ty(), builder_.getPtrTy());
@@ -312,61 +337,89 @@ void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, 
     EmitLocatedMapBuiltin(instruction, builtin, map);
     return;
   }
+  EmitTypedCollectionBuiltin(instruction, builtin, map);
+}
+
+void FunctionEmitter::EmitTypedCollectionBuiltin(const ir::Instruction& instruction,
+                                                 Builtin builtin,
+                                                 llvm::Value* map) {
+  const auto key_reg = instruction.lhs + 1;
+  const auto& type = source_.value_types[key_reg];
+  const bool double_key = type.kind == Kind::Double && !type.nullable;
   auto* pointer = builder_.getPtrTy();
   if (builtin == Builtin::MapSet) {
-    auto* key = Pack(Encode(instruction.lhs + 1), 0);
-    auto set = module_.getOrInsertFunction(runtime::kNativeMapSetSymbol, builder_.getInt8Ty(),
-                                           pointer, pointer, pointer, pointer);
-    auto* value = Pack(Encode(instruction.lhs + 2), 1);
+    auto* key = double_key ? Payload(key_reg) : Pack(Encode(key_reg), 0);
+    const auto symbol =
+        double_key ? runtime::kNativeDoubleMapSetSymbol : runtime::kNativeMapSetSymbol;
+    const auto set = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, pointer,
+                                                 key->getType(), pointer);
+    auto* value = Pack(Encode(instruction.lhs + 2), double_key ? 0 : 1);
     CheckStatus(builder_.CreateCall(set, {body_->getArg(0), map, key, value}));
     Store(instruction.dst, builder_.getFalse(),
           {.kind = Kind::Null, .name = frontend::kNullTypeName});
     return;
   }
+  if (builtin == Builtin::MapGet && double_key) {
+    EmitMapValueRead(instruction, map, Payload(key_reg), runtime::kNativeDoubleMapGetSymbol);
+    return;
+  }
   const auto membership = builtin == Builtin::CollectionHas;
   const auto insertion = builtin == Builtin::SetAdd;
-  const auto key_reg = instruction.lhs + 1;
-  const auto& type = source_.value_types[key_reg];
-  const auto scalar_key = !type.nullable && (type.kind == Kind::Int || type.kind == Kind::String);
   const auto symbols = TypedKeySymbols(builtin);
   auto symbol = symbols.generic;
-  llvm::Type* key_type = pointer;
+  llvm::Type* key_storage = pointer;
   llvm::Value* key = nullptr;
   if (type.kind == Kind::Int && !type.nullable) {
     symbol = symbols.integer;
-    key_type = builder_.getInt64Ty();
+    key_storage = builder_.getInt64Ty();
     key = Payload(key_reg);
   } else if (type.kind == Kind::String && !type.nullable) {
     symbol = symbols.string;
     key = Reference(key_reg);
-  } else if (membership && type.kind == Kind::Class && !type.nullable) {
-    symbol = runtime::kNativeObjectCollectionHasSymbol;
+  } else if ((membership || insertion) && IsTypedObjectKey(type)) {
+    symbol =
+        insertion ? runtime::kNativeObjectSetAddSymbol : ObjectMembershipSymbol(program_, type);
     key = Reference(key_reg);
   } else {
     key = Pack(Encode(key_reg), 0);
   }
   if (insertion) {
     const auto add = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, pointer,
-                                                 key_type, pointer);
+                                                 key_storage, pointer);
     CheckStatus(builder_.CreateCall(add, {body_->getArg(0), map, key, result_}));
     auto* inserted = builder_.CreateLoad(builder_.getInt8Ty(), result_);
-    Store(instruction.dst, builder_.CreateICmpNE(inserted, builder_.getInt8(0)),
-          {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    StoreBoolean(instruction.dst, inserted);
     return;
   }
   if (membership) {
-    auto has = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, key_type);
+    auto has = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, key_storage);
     auto& function = *llvm::cast<llvm::Function>(has.getCallee());
     function.setMemoryEffects(llvm::MemoryEffects::readOnly());
-    auto* found = builder_.CreateICmpNE(builder_.CreateCall(has, {map, key}), builder_.getInt8(0));
-    Store(instruction.dst, found, {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+    StoreBoolean(instruction.dst, builder_.CreateCall(has, {map, key}));
     return;
   }
-  auto get = module_.getOrInsertFunction(symbol, builder_.getVoidTy(), pointer, key_type, pointer);
+  EmitMapValueRead(instruction, map, key, symbol);
+}
+
+void FunctionEmitter::StoreBoolean(ir::RegisterId target, llvm::Value* byte) {
+  Store(target, builder_.CreateICmpNE(byte, builder_.getInt8(0)),
+        {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+}
+
+void FunctionEmitter::EmitMapValueRead(const ir::Instruction& instruction,
+                                       llvm::Value* map,
+                                       llvm::Value* key,
+                                       std::string_view symbol) {
+  const auto& type = source_.value_types[instruction.lhs + 1];
+  const auto scalar_key = IsScalarCollectionKey(type);
+  auto* key_storage = key->getType();
+  auto* pointer = builder_.getPtrTy();
+  auto get =
+      module_.getOrInsertFunction(symbol, builder_.getVoidTy(), pointer, key_storage, pointer);
   auto& function = *llvm::cast<llvm::Function>(get.getCallee());
   function.setMemoryEffects(llvm::MemoryEffects::readOnly().getWithModRef(
       llvm::MemoryEffects::Location::ArgMem, llvm::ModRefInfo::ModRef));
-  if (key_type->isPointerTy()) {
+  if (key_storage->isPointerTy()) {
     function.addParamAttr(1, llvm::Attribute::ReadOnly);
   }
   function.addParamAttr(2, llvm::Attribute::WriteOnly);

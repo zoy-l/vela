@@ -127,6 +127,7 @@ enum class TokenRole : std::uint8_t {
   EnumDelimiter,
   MatchDelimiter,
   LambdaBodyStart,
+  TrailingLambdaBodyStart,
   ReactiveDeclaration,
 };
 

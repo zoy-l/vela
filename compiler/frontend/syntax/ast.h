@@ -229,6 +229,7 @@ struct Expression final {
   [[nodiscard]] std::optional<std::int64_t> IntegerValue() const noexcept;
   // 空安全链的 left 是只求值一次的接收者，right 中的首个后缀使用它的非空值。
   [[nodiscard]] const Expression& GuardedAccess() const;
+  [[nodiscard]] bool IsOmittedParameterLambda() const noexcept;
 };
 
 // 特性保留类型及有序具名实参；绑定、特化和工具共用这些源码节点。
@@ -418,6 +419,8 @@ struct Function final {
   std::string name;
   TypeName return_type;
   std::vector<Parameter> parameters;
+  // 裸闭包未声明形参；检查器从预期函数类型取得完整签名，但不建立形参绑定。
+  bool omits_parameters = false;
   std::unique_ptr<Statement> body;
   SourceLocation location;
   std::vector<TypeParameter> type_parameters;

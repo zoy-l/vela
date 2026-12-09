@@ -8,59 +8,58 @@
 
 namespace vela::frontend {
 
-std::unique_ptr<Expression> Parser::ParseArrayLiteral() {
-  AnnotatePrevious(TokenRole::ArrayDelimiter);
+std::unique_ptr<Expression> Parser::ParseCollectionLiteral() {
+  const auto opening = previous_index_;
   auto expression = MakeExpression(Expression::Kind::ArrayLiteral, Previous().location);
+  bool map = false;
+  if (Check(TokenKind::Colon) && tokens_[current_ + 1].kind == TokenKind::RightBracket) {
+    Advance();
+    map = true;
+  }
   while (!Check(TokenKind::RightBracket) && !IsAtEnd()) {
+    if (Match(TokenKind::Comma)) {
+      AddDiagnostic(Previous().location,
+                    map ? "expected map key before ','" : "expected array element before ','");
+      continue;
+    }
     auto element = ParseExpression();
-    if (!element) {
+    if (!map && expression->elements.empty() && Check(TokenKind::Colon)) {
+      map = true;
+    }
+    if (map) {
+      MapEntry entry{.key = std::move(element), .value = ParseMapValue()};
+      // 未完成条目保留已知的键和值供编辑器索引，编译入口以诊断拒绝执行。
+      expression->entries.push_back(std::move(entry));
+    } else if (element) {
+      expression->elements.push_back(std::move(element));
+    } else {
       return nullptr;
     }
-    expression->elements.push_back(std::move(element));
     if (!Match(TokenKind::Comma)) {
       break;
     }
   }
-  if (Expect(TokenKind::RightBracket, "expected ']' after array literal") == nullptr) {
-    return nullptr;
+  if (map) {
+    expression->kind = Expression::Kind::MapLiteral;
   }
-  AnnotatePrevious(TokenRole::ArrayDelimiter);
+  const auto role = map ? TokenRole::MapDelimiter : TokenRole::ArrayDelimiter;
+  tokens_[opening].role = role;
+  const auto* message = map ? "expected ']' after map literal" : "expected ']' after array literal";
+  if (Expect(TokenKind::RightBracket, message) != nullptr) {
+    AnnotatePrevious(role);
+  }
   return expression;
 }
 
-std::unique_ptr<Expression> Parser::ParseMapLiteral() {
-  AnnotatePrevious(TokenRole::MapDelimiter);
-  auto expression = MakeExpression(Expression::Kind::MapLiteral, Previous().location);
-  while (!Check(TokenKind::RightBrace) && !IsAtEnd()) {
-    if (Match(TokenKind::Comma)) {
-      AddDiagnostic(Previous().location, "expected map key before ','");
-      continue;
-    }
-    MapEntry entry;
-    if (Check(TokenKind::Colon)) {
-      AddDiagnostic(Peek().location, "expected map key before ':'");
-    } else {
-      entry.key = ParseExpression();
-    }
-    if (Expect(TokenKind::Colon, "expected ':' after map key") == nullptr) {
-      expression->entries.push_back(std::move(entry));
-      break;
-    }
-    if (Check(TokenKind::Comma) || Check(TokenKind::RightBrace) || IsAtEnd()) {
-      AddDiagnostic(Peek().location, "expected map value after ':'");
-    } else {
-      entry.value = ParseExpression();
-    }
-    // 错误输入仍保留已知的键和值供编辑器索引；编译入口以诊断拒绝执行。
-    expression->entries.push_back(std::move(entry));
-    if (!Match(TokenKind::Comma)) {
-      break;
-    }
+std::unique_ptr<Expression> Parser::ParseMapValue() {
+  if (Expect(TokenKind::Colon, "expected ':' after map key") == nullptr) {
+    return nullptr;
   }
-  if (Expect(TokenKind::RightBrace, "expected '}' after map literal") != nullptr) {
-    AnnotatePrevious(TokenRole::MapDelimiter);
+  if (Check(TokenKind::Comma) || Check(TokenKind::RightBracket) || IsAtEnd()) {
+    AddDiagnostic(Peek().location, "expected map value after ':'");
+    return nullptr;
   }
-  return expression;
+  return ParseExpression();
 }
 
 }  // namespace vela::frontend

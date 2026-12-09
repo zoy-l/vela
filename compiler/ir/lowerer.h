@@ -25,6 +25,7 @@
 #include "base/native_program_mode.h"
 #include "base/reflection.h"
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
@@ -237,6 +238,7 @@ class Lowerer final {
   RegisterId LowerConstantLabel(const frontend::Expression& source);
   RegisterId EmitConstantValue(const frontend::ConstantValue& constant,
                                frontend::SourceLocation location);
+  RegisterId EmitBooleanConstant(bool value, frontend::SourceLocation location);
   std::size_t LowerLabelMismatch(const LoweredValue& selector,
                                  RegisterId label,
                                  frontend::SourceLocation location);
@@ -339,6 +341,9 @@ class Lowerer final {
   LoweredValue LowerIndirectCall(const frontend::Expression& expression);
   LoweredValue LowerInterfaceCall(const frontend::Expression& expression);
   LoweredValue LowerTypeOperation(const frontend::Expression& expression);
+  LoweredValue LowerRefinement(LoweredValue value,
+                               const frontend::TypeDescriptor& refined,
+                               frontend::SourceLocation location);
   std::uint32_t RegisterRuntimeType(const frontend::TypeDescriptor& type);
   ClassId RegisterEnumType(const frontend::TypeDescriptor& type);
   void RegisterClassMembers(const frontend::ClassDescriptor& descriptor);
@@ -427,7 +432,7 @@ class Lowerer final {
   void FinishControl(std::optional<std::size_t> exit_jump);
   struct LoopCondition final {
     std::optional<std::size_t> exit_jump;
-    bool completes = true;
+    bool can_enter = true;
   };
   LoopCondition LowerLoopCondition(const frontend::Statement& statement);
   std::size_t BeginNullSafe(RegisterId receiver, frontend::SourceLocation location);
@@ -621,6 +626,10 @@ class Lowerer final {
     MethodCallTarget method;
     RegisterId index = 0;
     std::unique_ptr<MutationTarget> parent;
+
+    [[nodiscard]] bool IsTypedLocal() const {
+      return kind == Kind::Local && receiver.type.kind != frontend::TypeDescriptor::Kind::Dynamic;
+    }
   };
   struct GuardedReceiver final {
     LoweredValue value;
@@ -639,7 +648,7 @@ class Lowerer final {
   [[nodiscard]] LoweredValue ReadMutationTarget(const MutationTarget& target,
                                                 frontend::SourceLocation location);
   void StoreMutationTarget(const MutationTarget& destination,
-                           RegisterId value,
+                           const LoweredValue& stored,
                            frontend::SourceLocation location);
   void EmitSetterCall(MethodCallTarget target,
                       const LoweredValue& receiver,
@@ -657,29 +666,34 @@ class Lowerer final {
   LoweredValue LowerConditional(const frontend::Expression& expression);
   // 两条分支分别延迟生成，保持短路求值；回调不做类型擦除或堆分配。
   template <class First, class Second>
-  LoweredValue LowerBranchValue(const frontend::Expression& expression,
-                                Opcode jump_opcode,
-                                RegisterId condition,
-                                First first,
-                                Second second) {
+  LoweredValue LowerBranchValue(
+      const frontend::Expression& expression,
+      Opcode jump_opcode,
+      RegisterId condition,
+      First first,
+      Second second,
+      frontend::ConditionTruth truth = frontend::ConditionTruth::Unknown) {
     const auto location = expression.location;
     const auto result = AllocateRegister(location);
     // 两条分支写入同一表示；首分支的非空值不能覆盖前端已解析的可空汇合类型。
     const auto& result_type = model_.expression_types.at(&expression);
     RecordValueType(result, result_type, ValueTypeRecording::Declare);
+    const auto store = [&](const LoweredValue& value) {
+      if (value.type.kind != frontend::TypeDescriptor::Kind::Never) {
+        Emit({.opcode = Opcode::Move, .dst = result, .lhs = value.reg, .location = location});
+      }
+    };
+    if (truth != frontend::ConditionTruth::Unknown) {
+      store(truth == frontend::ConditionTruth::AlwaysTrue ? first() : second());
+      return {.reg = result, .type = result_type};
+    }
     const auto alternate_jump = current_function_->instructions.size();
     Emit({.opcode = jump_opcode, .lhs = condition, .location = location});
-    const auto initial = first();
-    if (initial.type.kind != frontend::TypeDescriptor::Kind::Never) {
-      Emit({.opcode = Opcode::Move, .dst = result, .lhs = initial.reg, .location = location});
-    }
+    store(first());
     const auto end_jump = current_function_->instructions.size();
     Emit({.opcode = Opcode::Jump, .location = location});
     BindJump(alternate_jump);
-    const auto alternative = second();
-    if (alternative.type.kind != frontend::TypeDescriptor::Kind::Never) {
-      Emit({.opcode = Opcode::Move, .dst = result, .lhs = alternative.reg, .location = location});
-    }
+    store(second());
     BindJump(end_jump);
     return {.reg = result, .type = result_type};
   }

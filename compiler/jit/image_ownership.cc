@@ -24,7 +24,7 @@ ImageOwnership::ImageOwnership(std::shared_ptr<CodeResourceCounters> counts,
   const auto strings = image.strings.values();
   constant_payload_bytes = strings.size_bytes();
   for (const auto& text : strings) {
-    constant_payload_bytes += text.size;
+    constant_payload_bytes += text.bytes.size;
   }
   const auto paths = image.source_paths.values();
   const auto sources = image.source_texts.values();

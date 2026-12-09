@@ -22,6 +22,10 @@
 
 namespace vela::frontend {
 
+bool Expression::IsOmittedParameterLambda() const noexcept {
+  return kind == Kind::Lambda && function->omits_parameters;
+}
+
 const Expression& Expression::GuardedAccess() const {
   const auto* access = right.get();
   for (;;) {

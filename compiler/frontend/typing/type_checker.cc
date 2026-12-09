@@ -17,6 +17,7 @@
 
 #include "base/builtin.h"
 #include "base/byte_access.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/builtins/builtins.h"
 #include "compiler/frontend/builtins/standard_environment.h"
 #include "compiler/frontend/diagnostic.h"
@@ -409,15 +410,26 @@ TypeChecker::Type TypeChecker::CheckExpressionCore(const Expression& expression,
     refinements_.Apply(result.refinements);
     return result.type;
   }
-  const auto type = CheckExpressionType(expression, expected, read);
+  return CompleteExpressionCheck(expression, CheckExpressionType(expression, expected, read));
+}
+
+TypeChecker::Type TypeChecker::CompleteExpressionCheck(const Expression& expression, Type type) {
   if (expression.kind == Expression::Kind::Call || expression.kind == Expression::Kind::Await) {
     InvalidateCapturedRefinements();
   }
   RecordExpressionType(expression, type);
   const bool completes = ExpressionCanComplete(expression);
+  const auto source_condition = EvaluateCondition(expression);
   expression_flows_.insert_or_assign(
-      &expression,
-      ExpressionFlow{.can_complete = completes, .condition = EvaluateCondition(expression)});
+      &expression, ExpressionFlow{.can_complete = completes, .condition = source_condition});
+  if (type.kind == Type::Kind::Bool && !type.nullable) {
+    const auto truth = source_condition == ConditionTruth::Unknown
+                           ? EvaluateCondition(expression, ConditionEvaluation::Specialized)
+                           : source_condition;
+    if (truth != ConditionTruth::Unknown) {
+      facts_.lowering_conditions.insert_or_assign(&expression, truth);
+    }
+  }
   if (!completes) {
     facts_.non_completing_expressions.insert(&expression);
   } else {
@@ -431,6 +443,9 @@ TypeChecker::Type TypeChecker::CheckExpressionCore(const Expression& expression,
 
 void TypeChecker::RecordExpressionType(const Expression& expression, const Type& type) {
   expression_flows_.erase(&expression);
+  if (expression.kind != Expression::Kind::TypeTest) {
+    facts_.lowering_conditions.erase(&expression);
+  }
   facts_.expression_types.insert_or_assign(&expression, type);
 }
 
@@ -1559,10 +1574,8 @@ TypeChecker::Type TypeChecker::CheckEqualityTypes(const Expression& expression,
     static_cast<void>(RecordDynamicOperands(expression, left, right));
     return {.kind = Type::Kind::Bool, .name = kBoolTypeName};
   }
-  const auto is_object = [](const Type& type) {
-    return type.kind == Type::Kind::Class || type.kind == Type::Kind::Interface;
-  };
-  if (!is_object(lhs) || !is_object(rhs) || (!IsSubtype(lhs, rhs) && !IsSubtype(rhs, lhs))) {
+  if (!IsNominalType(lhs.kind) || !IsNominalType(rhs.kind) ||
+      (!IsSubtype(lhs, rhs) && !IsSubtype(rhs, lhs))) {
     AddDiagnostic(expression.location, "comparison requires the same type or related object types");
     return InvalidType();
   }

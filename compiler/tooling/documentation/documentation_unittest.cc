@@ -69,13 +69,13 @@ export class Model {
 TEST_F(DocumentationTest, PreservesMapKeyValueSourceWithoutEvaluatingInitializers) {
   const auto result = Generate(R"(
 func value(): int { throw Error(message: 'documentation must not execute'); }
-export const data: Map<string, int> = {'answer': value()};
-export class Box { items: Map<string, Map<string, int>> = {'inner': {'answer': 42}}; }
+export const data: Map<string, int> = ['answer': value()];
+export class Box { items: Map<string, Map<string, int>> = ['inner': ['answer': 42]]; }
 )");
   ASSERT_TRUE(result.Succeeded()) << frontend::DiagnosticsText(result.diagnostics);
-  EXPECT_TRUE(result.markdown.contains("data: Map<string, int> = {'answer': value()};"));
+  EXPECT_TRUE(result.markdown.contains("data: Map<string, int> = ['answer': value()];"));
   EXPECT_TRUE(result.markdown.contains(
-      "items: Map<string, Map<string, int>> = {'inner': {'answer': 42}};"));
+      "items: Map<string, Map<string, int>> = ['inner': ['answer': 42]];"));
 }
 
 TEST_F(DocumentationTest, PreservesAttributeDeclarationsDataAndAttachedComments) {

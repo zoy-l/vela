@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -118,20 +119,45 @@ ReflectionIndex::ReflectionIndex(Heap& heap,
 
 ReflectionIndex::~ReflectionIndex() {
   heap_->FreeNative(attribute_lookup_);
+  auto budget = std::numeric_limits<std::size_t>::max();
+  ReleaseStep(budget);
+}
+
+void ReflectionIndex::ReleaseStep(std::size_t& work_budget) noexcept {
   if (signatures_.IsAllocated()) {
-    for (auto* signature : signatures_.values()) {
+    const auto signatures = signatures_.values();
+    while (work_budget != 0 && retired_signature_index_ < signatures.size()) {
+      auto* signature = signatures[retired_signature_index_];
       if (signature != nullptr) {
+        // 单个宽契约也消耗元素预算，不能在一个缓存项内集中析构全部参数名。
+        auto& parameters = signature->parameters;
+        const auto count = std::min(work_budget, parameters.size());
+        parameters.resize(parameters.size() - count);
+        work_budget -= count;
+        if (work_budget == 0) {
+          return;
+        }
         std::destroy_at(signature);
         heap_->FreeNative(signature);
       }
+      ++retired_signature_index_;
+      --work_budget;
     }
   }
   if (views_.IsAllocated()) {
-    for (const auto& view : views_.values()) {
+    const auto views = views_.values();
+    while (work_budget != 0 && retired_view_index_ < views.size()) {
+      auto& view = views[retired_view_index_++];
       heap_->FreeNative(view.inherited);
       heap_->FreeNative(view.lookup);
+      --work_budget;
     }
   }
+}
+
+bool ReflectionIndex::IsReleased() const noexcept {
+  return (!signatures_.IsAllocated() || retired_signature_index_ == signatures_.values().size()) &&
+         (!views_.IsAllocated() || retired_view_index_ == views_.values().size());
 }
 
 bool ReflectionIndex::IsAllocated() const noexcept {

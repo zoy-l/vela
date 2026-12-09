@@ -18,7 +18,7 @@ func scale(factor = 1.0): double { return factor; }
 func pad(left: int, right = left): int { return right; }
 ```
 
-这里 `width` 的类型是 `AxisSize`，`factor` 是 `double`，`right` 是 `int`。省略实参时才使用默认值。若要接受显式传入的 `null`，可写成 `factor: double? = 1.0`。初始值或默认值只有 `null`、`[]`、`{}` 时需要标注类型。没有初始值的字段也需要标注类型。对于有预期函数类型的 lambda，参数类型优先取自该签名。external 参数和命名函数返回值需要显式标注。
+这里 `width` 的类型是 `AxisSize`，`factor` 是 `double`，`right` 是 `int`。省略实参时才使用默认值。若要接受显式传入的 `null`，可写成 `factor: double? = 1.0`。空集合 `[]`、`[:]` 需要元素或键值类型上下文；`null` 可独立推导为 `null`。没有初始值的字段需要标注类型。对于有预期函数类型的 lambda，参数类型优先取自该签名。external 参数和命名函数返回值需要显式标注。
 
 命名脚本函数、方法和显式构造函数的普通参数没有默认表达式时，也必须标注类型。`this.field` 和 `super.parameter` 等构造绑定参数从目标声明继承类型。
 
@@ -42,7 +42,7 @@ const scores: Map<string, int> = Map();
 
 普通实参首先提供类型信息；依赖上下文的 lambda、泛型函数值和空构造在所需类型确定后检查。嵌套调用的输出类型变量若依赖后续实参提供的上下文，同样延迟求解。回调书写在提供类型的实参之前不会失去上下文。变量初始化、赋值、字段、构造参数、函数实参、return、条件表达式、`??` 和 `await` 通过同一个表达式检查入口传递预期类型。预期类型是求解线索，不能替代最终赋值关系检查。
 
-数组 `map/reduce`、Set/Map/Completer 构造、Future 工厂和用户泛型共用类型约束求解器。Future 对载荷采用和 `wait` 结果数组的处理属于各自公开 API 的语义；普通回调严格匹配参数数量，数组回调允许末尾参数省略，异常回调按声明的异常类型筛选。这些调用契约不改变共同的推导规则。
+数组 `map/reduce`、Set/Map/Completer 构造、Future 工厂和用户泛型共用类型约束求解器。Future 对载荷采用和 `wait` 结果数组的处理属于各自公开 API 的语义；声明了形参列表的普通回调严格匹配参数数量，数组回调允许末尾参数省略。裸 `{ ... }` 闭包从上下文采用完整签名并忽略所有入参，异常回调按声明的异常类型筛选。这些调用契约不改变共同的推导规则。
 
 没有相关声明上界时，推导只合并相同类型及现有的可空关系。上界还可通过真实的 class 继承或显式接口实现提供证据，例如 `T extends Reader<E>` 可从具体 T 的 `Reader<int>` 实现推导 E 为 int。参数依赖及 F-bound 一起传播，结果必须是唯一的最具体有效解；不会猜测任意业务父类型。推导不隐式合并 int/double，不创造联合类型，已有容器的实参保持不变性。数组字面量仍按其上下文创建存储。
 
@@ -67,13 +67,25 @@ func main(): int { return read(IntReader()); }
 
 ## Map 字面量上下文
 
-`Map<K, V>` 的预期类型分别传入每个键和值，支持别名、可空容器、嵌套空集合、lambda 与泛型函数值。空 `{}` 依赖 Map 上下文，可像空数组一样等待泛型调用的其它实参提供类型，例如 `apply({}, 42)` 中 `apply<T>(values: Map<string, T>, value: T): T` 的 `T` 为 int。
+`Map<K, V>` 的预期类型分别传入每个键和值，支持别名、可空容器、嵌套空集合、lambda 与泛型函数值。空 `[:]` 依赖 Map 上下文，可像空数组一样等待泛型调用的其它实参提供类型，例如 `apply([:], 42)` 中 `apply<T>(values: Map<string, T>, value: T): T` 的 `T` 为 int。`[]` 始终是数组，`{}` 始终是闭包，不依据 Map 上下文改判。
 
-无上下文的非空字面量独立推导键和值，不自动合并 int/double，不以 dynamic 兜底；null 条目可以推导出 `null` 类型。`const m = {}` 和 `const m: dynamic = {}` 都报告 `empty map requires an expected map type`。异构条目需要明确的 dynamic 键值类型。容器实参保持不变性，字面量上下文只对条目提供检查与转换，不转换已有容器。
+无上下文的非空字面量独立推导键和值，不自动合并 int/double，不以 dynamic 兜底；null 条目可以推导出 `null` 类型。`const m = [:]` 和 `const m: dynamic = [:]` 都报告 `empty map requires an expected map type`。异构条目需要明确的 dynamic 键值类型。容器实参保持不变性，字面量上下文只对条目提供检查与转换，不转换已有容器。
 
-Lambda 直接返回 Map 时使用 `value => ({'answer': value})`；`=> {}` 始终是代码块。Map 的条目与嵌套表达式使用共同的约束求解和流事实机制，检查顺序不改变运行时的键、值和条目顺序。
+Lambda 直接返回 Map 时使用 `value => ['answer': value]`；块体使用 `{ return ['answer': 42]; }` 或 `value => { return ['answer': value]; }`。Map 的条目与嵌套表达式使用共同的约束求解和流事实机制，检查顺序不改变运行时的键、值和条目顺序。
 
 ## Lambda 参数推导
+
+裸 `{ ... }` 省略整个形参列表。有函数上下文时，最终签名包含该上下文的所有参数，函数体不绑定这些参数；因此调用方仍按完整签名传参，也不会为被忽略的入参产生未使用参数诊断。没有上下文时推导为零参数闭包，不能事后通过赋值改变其参数数量。显式 `() => { ... }` 仍是零参数声明。
+
+```vela
+const handler: (int, string) => int = { return 42; };
+func apply<T>(callback: (T) => T, value: T): T { return callback(value); }
+const result = apply({ return 42; }, 7);
+```
+
+省略的入参不为泛型提供类型证据。其它实参、返回值上下文和闭包的显式 `return` 通过同一求解器确定类型，完成后发布完整签名。重载选择使用实际可得的参数与类型证据；没有唯一候选时报告歧义。
+
+块体和尾随闭包实参的语法见[函数、函数值与闭包](core_language.md#函数函数值与闭包)。
 
 当上下文存在预期的函数类型时，Lambda 表达式可按参数位置省略其参数类型标注。该规则统一适用于带类型标注的局部/全局变量、赋值语句、return 语句、类字段与构造函数实参、函数调用实参、回调函数数组、接口方法实现以及完成约束求解的泛型调用。类型别名与可空函数类型同样传递相同的上下文。显式书写参数类型标注依然有效，且必须满足预期的函数签名。
 

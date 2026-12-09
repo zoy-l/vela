@@ -1171,9 +1171,12 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
     for (std::size_t index = 0; index < escape.borrowed_calls.size(); ++index) {
       if (const auto& call = escape.borrowed_calls.at(index)) {
         required.at(index) = call->fields;
+        // 借用调用能绕过调用方 IR 定义改写字段；初始常量不能证明新值仍由常量池保活。
+        materialized.insert(materialized.end(), call->fields.begin(), call->fields.end());
       }
     }
     requirements.values = required;
+    requirements.materialized = materialized;
   }
   if (frame_array && frame_array->lifetime == FrameArrayLifetime::RootedResult) {
     // 后续分配或回调可以收集。让成功返回边持有独立结果，存活性会回传至创建点。
@@ -1413,6 +1416,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
     ArrayEmissionFacts array_access,
     const GlobalAccessFacts& global_access,
     llvm::Constant* image,
+    std::span<llvm::Constant* const> json_constructors,
     std::size_t function_index,
     const NativeFunctionAnalysis& analysis,
     std::span<const GeneratedFunction> generated,
@@ -1426,8 +1430,8 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
   const auto facts =
       PlanEmissionFacts(program, calls, field_targets, array_access, global_access, generated,
                         function_index, escape, roots, tier, placement, analysis.frame_array);
-  FunctionEmitter initial(module, program, calls, image, function_index, escape, generated, roots,
-                          facts, NativeEntryKind::Initial, tier);
+  FunctionEmitter initial(module, program, calls, image, json_constructors, function_index, escape,
+                          generated, roots, facts, NativeEntryKind::Initial, tier);
   if (std::ranges::any_of(escape.allocations, &AllocationSite::stack_record)) {
     const auto& frame = initial.PlanFrame();
     if (frame.bytes > kMaximumNativeStackBytes) {
@@ -1436,8 +1440,8 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
                                                tier, EscapeOptimization::ScalarReplacement,
                                                global_access.readonly_slots, {}, placement);
       return EmitFunction(module, program, calls, field_targets, array_access, global_access, image,
-                          function_index, scalar, generated, body_dependencies, debugging,
-                          placement, tier);
+                          json_constructors, function_index, scalar, generated, body_dependencies,
+                          debugging, placement, tier);
     }
   }
   body_dependencies.insert(body_dependencies.end(), escape.body_dependencies.begin(),
@@ -1488,8 +1492,8 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
                                       !entry.function->empty())) {
       continue;
     }
-    FunctionEmitter emitter(module, program, calls, image, function_index, escape, generated, roots,
-                            facts, entry.kind, entry.tier);
+    FunctionEmitter emitter(module, program, calls, image, json_constructors, function_index,
+                            escape, generated, roots, facts, entry.kind, entry.tier);
     if (entry.kind == NativeEntryKind::HostLeaf &&
         emitter.PlanFrame().bytes > kMaximumNativeStackBytes) {
       continue;
@@ -1515,6 +1519,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitBorrowedFunction(
     ArrayEmissionFacts array_access,
     const GlobalAccessFacts& global_access,
     llvm::Constant* image,
+    std::span<llvm::Constant* const> json_constructors,
     std::size_t function_index,
     const EscapePlan& plan,
     std::span<const GeneratedFunction> generated,
@@ -1528,14 +1533,16 @@ std::expected<NativeFunctionMetrics, std::string> EmitBorrowedFunction(
   const auto facts = PlanEmissionFacts(program, calls, field_targets, array_access, global_access,
                                        generated, function_index, plan, roots,
                                        NativeCodeTier::Baseline, placement, std::nullopt);
-  FunctionEmitter borrowed(module, program, calls, image, function_index, plan, generated, roots,
-                           facts, NativeEntryKind::Borrowed, NativeCodeTier::Baseline);
+  FunctionEmitter borrowed(module, program, calls, image, json_constructors, function_index, plan,
+                           generated, roots, facts, NativeEntryKind::Borrowed,
+                           NativeCodeTier::Baseline);
   if (const auto emitted = borrowed.Emit(); !emitted) {
     return std::unexpected(emitted.error());
   }
   if (generated[function_index].borrowed_leaf != nullptr) {
-    FunctionEmitter leaf(module, program, calls, image, function_index, plan, generated, roots,
-                         facts, NativeEntryKind::BorrowedLeaf, NativeCodeTier::Baseline);
+    FunctionEmitter leaf(module, program, calls, image, json_constructors, function_index, plan,
+                         generated, roots, facts, NativeEntryKind::BorrowedLeaf,
+                         NativeCodeTier::Baseline);
     if (const auto emitted = leaf.Emit(); !emitted) {
       return std::unexpected(emitted.error());
     }

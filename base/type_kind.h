@@ -43,6 +43,10 @@ enum class LanguageTypeKind : std::uint8_t {
   return kind == LanguageTypeKind::Function || kind == LanguageTypeKind::ReactiveRead;
 }
 
+[[nodiscard]] constexpr bool IsNominalType(LanguageTypeKind kind) noexcept {
+  return kind == LanguageTypeKind::Class || kind == LanguageTypeKind::Interface;
+}
+
 // 返回语言中内建类型构造器的拼写；名义类型和语法形式没有固定名称。
 [[nodiscard]] constexpr std::string_view BuiltinTypeName(LanguageTypeKind kind) noexcept {
   switch (kind) {

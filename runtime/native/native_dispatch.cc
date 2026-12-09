@@ -327,7 +327,7 @@ NativeVersionEntry::Storage::Storage(Value source, std::uint32_t target)
   if (!type.nullable && type.array != nullptr) {
     const auto selector = function.host_entry_selector;
     const auto host = selector != nullptr ? selector(instance.program().host_target) : nullptr;
-    array_entry.emplace(instance, function, *type.array, host);
+    array_entry.emplace(instance, target, *type.array, host);
   }
 }
 NativeVersionEntry::NativeVersionEntry(std::shared_ptr<const Storage> storage)
@@ -514,7 +514,6 @@ std::expected<NativePublicationTimings, NativePublicationError> NativeDispatch::
   }
   auto& heap = isolate_->heap();
   // 完成正在进行的增量轮次后重新追踪当前根，弱登记中的死亡实例不得阻挡结构修改。
-  heap.FinishCollection();
   heap.Collect();
   const auto materializing = Clock::now();
   auto materializations = PrepareMaterializations();
@@ -619,7 +618,6 @@ NativeDispatch::PrepareMigrations(const NativeDispatchSnapshot& candidate) {
 
 std::vector<DeclarationId> NativeDispatch::RetainedDeclarations() {
   auto& heap = isolate_->heap();
-  heap.FinishCollection();
   heap.Collect();
   std::vector<NativeRetainedFunction> functions;
   std::vector<DeclarationId> declarations;

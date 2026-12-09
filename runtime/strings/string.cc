@@ -3,11 +3,25 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string_view>
 
 #include "base/utf8.h"
 #include "runtime/value/object.h"
 
 namespace vela::runtime {
+
+void StringObject::AttachImageBytes(std::string_view bytes, const ImageOwner& owner) noexcept {
+  data_ = bytes.data();
+  std::construct_at(image_owner_storage(), owner);
+}
+
+void StringObject::ReleaseImageOwner() noexcept {
+  if (!IsInline()) {
+    std::destroy_at(image_owner_storage());
+  }
+}
+
 std::size_t StringObject::ByteOffset(std::uint32_t index) const noexcept {
   const auto bytes = value();
   const auto count = length();

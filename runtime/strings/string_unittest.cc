@@ -12,6 +12,7 @@
 
 #include "base/builtin.h"
 #include "base/execution_status.h"
+#include "runtime/heap/block_page_memory.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/library/builtins.h"
@@ -238,8 +239,10 @@ TEST(StringGcTest, AccountsAndReleasesPayloadBeyondTheBlockCache) {
   Value value = Value::String(heap.AllocateString(text));
   RootRange root(heap, &value, 1);
   ASSERT_NE(value.AsString(), nullptr);
-  EXPECT_EQ(heap.allocated_bytes(), sizeof(StringObject) + kLength);
-  EXPECT_EQ(heap.committed_bytes(), heap.allocated_bytes());
+  constexpr auto kRequested = sizeof(StringObject) + kLength;
+  const auto committed = internal::HeapLargeBlockCommittedBytes(kRequested);
+  EXPECT_EQ(heap.allocated_bytes(), kRequested);
+  EXPECT_EQ(heap.committed_bytes(), committed);
   heap.Collect();
   EXPECT_EQ(value.AsString()->value(), text);
   value = Value::Null();

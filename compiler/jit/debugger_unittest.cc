@@ -293,7 +293,8 @@ TEST_P(JitDebuggerTest, InlinedStructMethodPublicationPreservesActiveWritesAndUp
 }
 
 TEST_P(JitDebuggerTest, ReloadInsideStructFieldMethodResolvesMigratedStorage) {
-  const std::string common = std::string(kReloadStructCounter) + std::string(kReloadStructHolder) + R"(export func caller(): int {
+  const std::string common = std::string(kReloadStructCounter) + std::string(kReloadStructHolder) +
+                             R"(export func caller(): int {
   holder.counter.advance();
   return holder.counter.text == 'KEPT' ? holder.before + holder.after + holder.counter.value + 9 : -1;
 }
@@ -305,7 +306,8 @@ TEST_P(JitDebuggerTest, ReloadInsideStructFieldMethodResolvesMigratedStorage) {
 
 TEST_P(JitDebuggerTest, ReloadInsideStructMethodPreservesCallerLocationsAndMigratedFields) {
   const std::string value(kReloadStructCounter);
-  const std::string entries = "\n" + std::string(kReloadStructHolder) + R"(export func caller(): int {
+  const std::string entries =
+      "\n" + std::string(kReloadStructHolder) + R"(export func caller(): int {
   if (holder.counter.value != 1) { return -3; }
   let local = Counter(value: 10, text: '');
   local.advance();
@@ -740,7 +742,7 @@ TEST_P(JitDebuggerTest, MapLiteralDeoptimizationKeepsTheMapAndPendingKeyWithoutR
       "export func count(): int { return calls; } ";
   Load(common +
        "func item(): int { calls++; checkpoint(); return 40; } "
-       "export func caller(): int { const map = {key(): item(), 'extra': 2}; "
+       "export func caller(): int { const map = [key(): item(), 'extra': 2]; "
        "return (map.get('answer') ?? 0) + (map.get('extra') ?? 0); }");
   auto candidate = Prepare(common +
                            "func item(): int { calls += 100; return 100; } "

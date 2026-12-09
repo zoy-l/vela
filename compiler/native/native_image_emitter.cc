@@ -59,6 +59,7 @@ using runtime::NativeReflectionMember;
 using runtime::NativeReflectionType;
 using runtime::NativeSignatureDescription;
 using runtime::NativeSignatureParameter;
+using runtime::NativeStringDescription;
 using runtime::NativeTable;
 using runtime::NativeText;
 using runtime::NativeTypeDescription;
@@ -114,6 +115,7 @@ class ImageEmitter final {
   llvm::Constant* Numbers(std::span<const std::uint32_t> values);
   llvm::Constant* Texts(std::span<const NativeText> values,
                         ImageDataKind kind = ImageDataKind::Runtime);
+  llvm::Constant* Strings(std::span<const NativeStringDescription> values);
   llvm::Constant* Type(const NativeTypeDescription& type);
   llvm::Constant* Classes(std::span<const NativeClassDescription> classes);
   llvm::Constant* Arrays(std::span<const NativeArrayDescription> arrays);
@@ -137,6 +139,7 @@ class ImageEmitter final {
   llvm::Type* wide_;
   llvm::Type* pointer_;
   llvm::StructType* text_;
+  llvm::StructType* string_;
   llvm::StructType* table_;
   llvm::StructType* type_;
   llvm::StructType* class_;
@@ -177,6 +180,12 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
   text_ =
       RecordType<NativeText>("vela.text", std::array{pointer_, count},
                              std::array{offsetof(NativeText, data), offsetof(NativeText, size)});
+  string_ =
+      RecordType<NativeStringDescription>("vela.string", std::to_array<llvm::Type*>({text_, word_}),
+                                          std::array{
+                                              offsetof(NativeStringDescription, bytes),
+                                              offsetof(NativeStringDescription, code_points),
+                                          });
   table_ = RecordType<NativeTable<std::uint32_t>>("vela.table", std::array{pointer_, count},
                                                   std::array{
                                                       offsetof(NativeTable<std::uint32_t>, data),
@@ -603,6 +612,15 @@ llvm::Constant* ImageEmitter::Texts(std::span<const NativeText> values, ImageDat
   return Table(text_, constants, kind);
 }
 
+llvm::Constant* ImageEmitter::Strings(std::span<const NativeStringDescription> values) {
+  std::vector<llvm::Constant*> constants;
+  constants.reserve(values.size());
+  for (const auto& value : values) {
+    constants.push_back(Record(string_, {Text(value.bytes.text()), Word(value.code_points)}));
+  }
+  return Table(string_, constants);
+}
+
 llvm::Constant* ImageEmitter::Type(const NativeTypeDescription& type) {
   return Record(type_, {
                            Word(static_cast<std::uint32_t>(type.kind)),
@@ -857,7 +875,7 @@ std::expected<llvm::Constant*, std::string> ImageEmitter::Emit(const NativeImage
                                          Table(type_, types),
                                          Numbers(image.array_types.values()),
                                          Numbers(image.collection_types.values()),
-                                         Texts(image.strings.values()),
+                                         Strings(image.strings.values()),
                                          Texts(image.source_paths.values()),
                                          Functions(image.functions.values(), entries),
                                          Members(image.members.values()),

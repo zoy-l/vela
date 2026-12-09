@@ -53,6 +53,11 @@ struct NativeText final {
   [[nodiscard]] std::string_view text() const noexcept { return {data, size}; }
 };
 
+struct NativeStringDescription final {
+  NativeText bytes;
+  std::uint32_t code_points = 0;
+};
+
 struct NativeTypeDescription final {
   std::uint32_t kind = 0;
   std::uint32_t nullable = 0;
@@ -370,7 +375,7 @@ struct NativeImage final {
   NativeTable<NativeTypeDescription> types;
   NativeTable<std::uint32_t> array_types;
   NativeTable<std::uint32_t> collection_types;
-  NativeTable<NativeText> strings;
+  NativeTable<NativeStringDescription> strings;
   NativeTable<NativeText> source_paths;
   NativeTable<NativeFunctionDescription> functions;
   NativeTable<NativeMemberDescription> members;

@@ -124,7 +124,7 @@ func functionDemo(): void {
 
 Function types list parameter types in order without parameter names, such as
 `(int, int) => int`. Calls through these types use positional arguments.
-Function declarations and lambdas still declare named parameters. Lambda
+Function declarations and arrow lambdas declare named parameters. Lambda
 annotations can be inferred from their expected function type, such as
 `const twice: (int) => int = value => value * 2`. Without parameter context,
 `(value: int) => value * 2` infers its return type from the body. See
@@ -134,6 +134,27 @@ block bodies are supported. Parameters and return types remain explicit in
 function declarations. Captures use lexical bindings: mutation of a captured `let` is
 shared, and its lifetime extends beyond the defining call. Capturing a `const`
 does not make its referenced object immutable.
+
+`{ ... }` is a closure expression that omits its entire parameter list. The
+[lambda parameter rules](type_inference.md#lambda-parameters) define its signature.
+Block statements require semicolons
+and returned values require `return`; the last expression is never returned
+implicitly. A standalone `{ ... };` creates a closure without invoking it.
+Standalone immediate scope blocks are removed; function, control-flow, constructor,
+computed and exception-handler bodies retain their statement blocks.
+
+```vela
+const handler: (int, string) => void = { print('clicked'); };
+const answer = { return 42; };
+const makeMap = { return ['answer': 42]; };
+Reactive.update { menuOpen = !menuOpen; };
+ToolbarButton(menuIcon, { Reactive.update { menuOpen = !menuOpen; }; });
+```
+
+`f(args) { ... }` appends the closure as the last argument, equivalent to
+`f(args, { ... })`; `f { ... }` means `f({ ... })`. The opening `{` must be on
+the same line as the preceding call syntax; the body may span multiple lines.
+Ordinary argument binding, evaluation order and captures apply.
 
 Use inference or an alias to avoid repeating a long function type:
 
@@ -352,6 +373,9 @@ func requireRectangle(value: Measurable): Rectangle {
 `as` checks the type and reports a runtime cast failure on mismatch. Neither
 performs a numeric conversion. Numeric conversions remain explicit
 `toInt()`/`toDouble()` operations.
+
+When the operand or target itself is a type parameter, the upper bound determines
+which tests are valid. See [generic type tests](generics.md#generic-type-tests).
 
 In `value is T ? a : b`, the expression after `?` starts the true branch.
 `value is T?` tests a nullable target, and `value is T? ? a : b` uses that
@@ -700,7 +724,7 @@ names.clear();                       // void
 const count: int = names.size;
 const items: string[] = names.values();
 
-const scores: Map<string, int> = {'Vela': 42};
+const scores: Map<string, int> = ['Vela': 42];
 scores.set('Dart', 40);              // void
 const score: int? = scores.get("Vela");
 const keys: string[] = scores.keys();
@@ -736,18 +760,20 @@ is introduced. See [growable arrays](arrays.md).
 
 ### Map literals
 
-`{key: value}` creates an ordinary `Map<K, V>`, with trailing commas and nested
+`[key: value]` creates an ordinary `Map<K, V>`, with trailing commas and nested
 arrays or maps. Both sides are expressions: `key` reads a variable, while `'key'`
 is a string. A `Map<K, V>` context checks each entry; otherwise key and value
 types are inferred independently without merging int/double or heterogeneous
-types. Empty `{}` requires a Map context; dynamic alone does not determine its
-arguments. Null needs an established nullable or dynamic type; void is invalid.
+types. Empty Maps use `[:]` and require a Map context; `[]` always denotes an
+array. Dynamic alone does not determine an empty Map's arguments. Null can infer
+the `null` type independently and must satisfy any established nullable or dynamic
+entry context; void is invalid.
 
 ```vela
-const names = {'language': 'Vela'};
-const empty: Map<string, int> = {};
-const payload: Map<string, dynamic> = {'name': 'Vela', 'age': 7};
-const make: (int) => Map<string, int> = value => ({'answer': value});
+const names = ['language': 'Vela'];
+const empty: Map<string, int> = [:];
+const payload: Map<string, dynamic> = ['name': 'Vela', 'age': 7];
+const make: (int) => Map<string, int> = value => ['answer': value];
 ```
 
 Each evaluation creates a fresh Map, then evaluates each key, checks its
@@ -757,10 +783,10 @@ retaining first insertion order, and still evaluate every expression. Failure
 stops later entries and preserves external effects. Reference values are shared
 as with `set`; const does not freeze the collection.
 
-A statement beginning with `{` and a lambda's `=> {` always open blocks. Standalone
-Map expression statements and Map lambda expression bodies require parentheses.
-`=> {}` is an empty block; `() => ({})` returns an empty Map with a Map result
-context. Leading `<K, V>{...}`, field shorthand, Set literals, destructuring and
+Map expression statements and arrow lambda expression bodies use brackets directly,
+without extra parentheses. `() => [:]` returns an empty Map with a Map result
+context. Bare `{ ... }` denotes a closure. Old brace Map literals, leading literal
+type arguments, field shorthand, Set literals, destructuring and
 collection spread are unsupported. See the [Map literal design (Chinese)](../zh-CN/destructuring_spread.md)
 for execution and tooling contracts.
 

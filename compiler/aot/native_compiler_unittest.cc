@@ -42,6 +42,7 @@
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Casting.h>
+#include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
 
 #include "base/builtin.h"
@@ -241,6 +242,22 @@ void WithGeneratedRangeFunctions(const RangeSpecializationCase& scenario, Verify
   ASSERT_NE(generic, nullptr);
   ASSERT_NE(specialized, nullptr);
   verify(prepared.program, *generic, *specialized, name);
+}
+
+TEST(NativeCompilerTest, GenericTypeRefinementsVerifyBeforeDeadBranchesAreOptimizedAway) {
+  for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
+    const auto lowered =
+        ir::test::LowerBeforeOptimization(ir::test::kGenericTypeRefinementSource, mode);
+    ASSERT_TRUE(lowered.Succeeded()) << frontend::DiagnosticsText(lowered.diagnostics);
+    for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
+      for (const auto tier : {NativeCodeTier::Baseline, NativeCodeTier::Optimized}) {
+        const auto generated =
+            GenerateForTest(lowered.program, "generic_type_tests", placement, tier);
+        ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+        EXPECT_FALSE(llvm::verifyModule(*generated->module, &llvm::errs()));
+      }
+    }
+  }
 }
 
 TEST(NativeCompilerTest, CheckpointTierIsInitializedBeforePollingAndNeverResetOnPublication) {
@@ -993,6 +1010,7 @@ TEST(NativeCompilerTest, EmitsConcreteGenericMethodsAndInterfaceSelectors) {
   for (const auto source : {
            ::vela::compiler::test::kGenericMethodsSource,
            ::vela::compiler::test::kMapLiteralSource,
+           ::vela::compiler::test::kBlockClosureSource,
            ::vela::compiler::test::kMapLiteralAsyncSource,
            ::vela::compiler::test::kWrappedGenericMethodValuesSource,
        }) {
@@ -2467,8 +2485,10 @@ export func addInt(set: Set<int>, key: int): bool { return set.add(key); }
 export func addString(set: Set<string>, key: string): bool { return set.add(key); }
 export func addDynamic(set: Set<dynamic>, key: dynamic): bool { return set.add(key); }
 export func getInt(map: Map<int, int>, key: int): int? { return map.get(key); }
+export func getDouble(map: Map<double, int>, key: double): int? { return map.get(key); }
 export func getString(map: Map<string, string>, key: string): string? { return map.get(key); }
 export func setInt(map: Map<int, int>, key: int, value: int): void { map.set(key, value); }
+export func setDouble(map: Map<double, int>, key: double, value: int): void { map.set(key, value); }
 export func setString(map: Map<string, string>, key: string, value: string): void { map.set(key, value); }
 export func size(set: Set<int>): int { return set.size; }
 )");
@@ -2487,8 +2507,10 @@ export func size(set: Set<int>): int { return set.size; }
                                                               "addString",
                                                               "addDynamic",
                                                               "getInt",
+                                                              "getDouble",
                                                               "getString",
                                                               "setInt",
+                                                              "setDouble",
                                                               "setString",
                                                               "size",
                                                           },
@@ -2503,13 +2525,15 @@ export func size(set: Set<int>): int { return set.size; }
              runtime::kNativeCollectionHasSymbol,
              runtime::kNativeIntegerCollectionHasSymbol,
              runtime::kNativeStringCollectionHasSymbol,
-             runtime::kNativeObjectCollectionHasSymbol,
+             runtime::kNativeIdentityCollectionHasSymbol,
              runtime::kNativeStructCollectionHasSymbol,
              runtime::kNativeIntegerStructHasSymbol,
              runtime::kNativeIntegerSetAddSymbol,
              runtime::kNativeStringSetAddSymbol,
              runtime::kNativeSetAddSymbol,
              runtime::kNativeIntegerMapGetSymbol,
+             runtime::kNativeDoubleMapGetSymbol,
+             runtime::kNativeDoubleMapSetSymbol,
              runtime::kNativeStringMapGetSymbol,
              runtime::kNativeMapSetSymbol,
              runtime::kNativeCollectionSizeSymbol,
@@ -2600,6 +2624,19 @@ export async func complete(value: int): Future<int> { return value; }
       EXPECT_FALSE(generic->use_empty());
     }
   }
+}
+
+TEST(NativeCompilerTest, CallsTypedCancellationEntriesForStaticTokenContracts) {
+  const auto prepared = Prepare(R"(
+export func cancel(token: CancellationToken): bool {
+  token.cancel(); token.cancel(); return token.isCancelled;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"cancel"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  EXPECT_NE(result->llvm_ir.find(runtime::kNativeCancelTokenSymbol), std::string::npos);
+  EXPECT_NE(result->llvm_ir.find(runtime::kNativeTokenIsCancelledSymbol), std::string::npos);
 }
 
 TEST(NativeCompilerTest, InlinesFixedInterpolationWindowsOnlyIntoLinkedReleaseCode) {

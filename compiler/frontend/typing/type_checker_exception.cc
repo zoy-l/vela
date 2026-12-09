@@ -1,3 +1,4 @@
+#include "base/type_kind.h"
 #include "compiler/frontend/typing/type_checker.h"
 
 #include <string>
@@ -10,8 +11,7 @@
 namespace vela::frontend {
 
 bool TypeChecker::IsThrowable(const Type& type) {
-  return type.kind == Type::Kind::Dynamic ||
-         (!type.nullable && (type.kind == Type::Kind::Class || type.kind == Type::Kind::Interface));
+  return type.kind == Type::Kind::Dynamic || (!type.nullable && IsNominalType(type.kind));
 }
 
 StatementFlow TypeChecker::CheckTry(const Statement& statement, const Type& return_type) {

@@ -1,6 +1,7 @@
 #include "compiler/ir/lowerer.h"
 #include "base/declaration.h"
 #include "base/member.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/syntax/names.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include "base/reactivity.h"
 #include "compiler/frontend/builtins/standard_environment.h"
 #include "compiler/frontend/diagnostic.h"
+#include "compiler/frontend/flow/control_flow.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
@@ -935,17 +937,15 @@ Lowerer::LoweredValue Lowerer::LowerConversion(LoweredValue value,
     return value;
   }
   if (target.kind == frontend::TypeDescriptor::Kind::Dynamic) {
-    if (value.type.value_layout != nullptr) {
+    if (value.type.kind != frontend::TypeDescriptor::Kind::Enum) {
       const auto boxed = AllocateRegister(location);
       RecordValueType(boxed, target);
       Emit({.opcode = Opcode::Move, .dst = boxed, .lhs = value.reg, .location = location});
       return {.reg = boxed, .type = target};
     }
-    if (value.type.kind != frontend::TypeDescriptor::Kind::Enum) {
-      return {.reg = value.reg, .type = target};
-    }
     const auto layout = RegisterEnumType(value.type);
     const auto boxed = AllocateRegister(location);
+    RecordValueType(boxed, target);
     std::optional<std::size_t> null_jump;
     if (value.type.nullable) {
       Emit({.opcode = Opcode::LoadNull, .dst = boxed, .location = location});
@@ -1026,13 +1026,7 @@ Lowerer::LoweredValue Lowerer::LowerExpressionValue(const frontend::Expression& 
     case frontend::Expression::Kind::IntegerLiteral:
       return LowerIntegerLiteral(expression);
     case frontend::Expression::Kind::BooleanLiteral: {
-      const RegisterId reg = AllocateRegister(expression.location);
-      Emit({
-          .opcode = Opcode::LoadBool,
-          .dst = reg,
-          .immediate = expression.boolean_value ? 1 : 0,
-          .location = expression.location,
-      });
+      const auto reg = EmitBooleanConstant(expression.boolean_value, expression.location);
       return {
           .reg = reg,
           .type = {.kind = frontend::TypeDescriptor::Kind::Bool, .name = frontend::kBoolTypeName},
@@ -1109,9 +1103,23 @@ Lowerer::LoweredValue Lowerer::LowerName(const frontend::Expression& expression)
   }
   auto value = ReadLocal(*local, expression.location);
   const auto& refined = model_.expression_types.at(&expression);
-  if (value.type.kind == frontend::TypeDescriptor::Kind::Dynamic &&
-      refined.kind != frontend::TypeDescriptor::Kind::Dynamic) {
-    return LowerConversion(value, refined, expression.location);
+  return LowerRefinement(value, refined, expression.location);
+}
+
+Lowerer::LoweredValue Lowerer::LowerRefinement(LoweredValue value,
+                                               const frontend::TypeDescriptor& refined,
+                                               frontend::SourceLocation location) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const bool source_nominal = IsNominalType(value.type.kind);
+  const bool target_nominal = IsNominalType(refined.kind);
+  const bool changes_kind = value.type.kind != refined.kind && !(source_nominal && target_nominal);
+  if (changes_kind || value.type.value_layout != refined.value_layout) {
+    // 特化后的不可达收窄也必须产生合法表示；dynamic 中间寄存器承担装箱和解码。
+    if (value.type.kind != Kind::Dynamic) {
+      value = LowerConversion(value, {.kind = Kind::Dynamic, .name = frontend::kDynamicTypeName},
+                              location);
+    }
+    return LowerConversion(value, refined, location);
   }
   value.type = refined;
   return value;
@@ -1170,7 +1178,7 @@ Lowerer::LoweredValue Lowerer::LowerNameAssignment(const frontend::Expression& e
     const auto value = LowerExpression(right);
     const auto& global = model_.globals.at(left.text);
     const auto target = LowerGlobalMutationTarget(global, left.location, MutationAccess::Write);
-    StoreMutationTarget(target, value.reg, left.location);
+    StoreMutationTarget(target, value, left.location);
     return {.reg = value.reg, .type = global.type};
   }
   const LoweredValue value = LowerExpression(right);
@@ -1198,13 +1206,12 @@ Lowerer::LoweredValue Lowerer::LowerMemberAssignment(const frontend::Expression&
     });
     return value;
   }
-  const auto* receiver_type = model_.super_members.contains(&left)
-                                  ? nullptr
-                                  : model_.FindValueType(*left.object);
+  const auto* receiver_type =
+      model_.super_members.contains(&left) ? nullptr : model_.FindValueType(*left.object);
   if (receiver_type != nullptr && receiver_type->value_layout != nullptr) {
     const auto destination = LowerMemberMutationTarget(left, MutationAccess::Write);
     const auto value = LowerExpression(right);
-    StoreMutationTarget(destination, value.reg, left.location);
+    StoreMutationTarget(destination, value, left.location);
     return value;
   }
   const LoweredValue object = SnapshotBefore(LowerMemberReceiver(left), right);
@@ -1504,8 +1511,11 @@ Lowerer::LoweredValue Lowerer::LowerMutableMemberReceiver(const frontend::Expres
   if (!model_.super_members.contains(&member) &&
       model_.mutable_struct_places.contains(member.object.get())) {
     const auto target = LowerMutationTarget(*member.object);
-    place = DescribeStructReceiver(target);
-    return target.value;
+    const auto& value = target.value;
+    if (!target.IsTypedLocal() || target.receiver.type.value_layout == value.type.value_layout) {
+      place = DescribeStructReceiver(target);
+    }
+    return value;
   }
   return LowerMemberReceiver(member);
 }
@@ -2119,7 +2129,7 @@ Lowerer::LoweredValue Lowerer::LowerIncrement(const frontend::Expression& expres
         .location = expression.location,
     });
   }
-  StoreMutationTarget(destination, result, expression.location);
+  StoreMutationTarget(destination, {.reg = result, .type = operand.type}, expression.location);
   return {.reg = returned, .type = operand.type};
 }
 
@@ -2129,12 +2139,14 @@ StructReceiver Lowerer::DescribeStructReceiver(const MutationTarget& target) {
     place.fields.push_back(target.slot);
     return place;
   }
+  // 可空局部的位置保留原槽表示；dynamic 槽中的 struct 使用收窄后的装箱载荷类型。
+  const auto& storage_type = target.IsTypedLocal() ? target.receiver.type : target.value.type;
   StructReceiver place{
       .receiver = target.receiver.reg,
       .index = target.index,
       .slot = target.slot,
       .declaration = std::nullopt,
-      .type = target.value.type,
+      .type = storage_type,
       .fields = {},
   };
   switch (target.kind) {
@@ -2207,9 +2219,11 @@ Lowerer::MutationTarget Lowerer::LowerMutationTarget(const frontend::Expression&
       };
       destination.value = ReadLocal(*local, target.location);
     } else {
-      return LowerGlobalMutationTarget(model_.globals.at(target.text), target.location,
-                                       MutationAccess::Read);
+      destination = LowerGlobalMutationTarget(model_.globals.at(target.text), target.location,
+                                              MutationAccess::Read);
     }
+    destination.value =
+        LowerRefinement(destination.value, *model_.FindValueType(target), target.location);
     return destination;
   }
   const auto static_member = model_.static_members.find(&target);
@@ -2259,9 +2273,8 @@ Lowerer::MutationTarget Lowerer::LowerMemberMutationTarget(const frontend::Expre
     return destination;
   }
   LoweredValue receiver;
-  const auto* receiver_type = model_.super_members.contains(&target)
-                                  ? nullptr
-                                  : model_.FindValueType(*target.object);
+  const auto* receiver_type =
+      model_.super_members.contains(&target) ? nullptr : model_.FindValueType(*target.object);
   if (receiver_type != nullptr && receiver_type->value_layout != nullptr) {
     destination.parent = std::make_unique<MutationTarget>(LowerMutationTarget(*target.object));
     receiver = destination.parent->value;
@@ -2337,8 +2350,9 @@ void Lowerer::EmitSetterCall(MethodCallTarget target,
 }
 
 void Lowerer::StoreMutationTarget(const MutationTarget& destination,
-                                  RegisterId value,
+                                  const LoweredValue& stored,
                                   frontend::SourceLocation location) {
+  const auto value = stored.reg;
   if (destination.parent != nullptr) {
     if (destination.kind == MutationTarget::Kind::Setter) {
       const auto place = DescribeStructReceiver(*destination.parent);
@@ -2357,7 +2371,7 @@ void Lowerer::StoreMutationTarget(const MutationTarget& destination,
         .location = location,
         .field_declaration = FieldDeclaration(current.type, destination.slot),
     });
-    StoreMutationTarget(*destination.parent, current.reg, location);
+    StoreMutationTarget(*destination.parent, current, location);
     return;
   }
   const auto& receiver = destination.receiver;
@@ -2373,14 +2387,21 @@ void Lowerer::StoreMutationTarget(const MutationTarget& destination,
     case MutationTarget::Kind::Setter:
       EmitSetterCall(destination.method, receiver, value, location);
       return;
-    case MutationTarget::Kind::Local:
+    case MutationTarget::Kind::Local: {
+      // Move 已按目标寄存器表示编码普通标量；写回 dynamic 槽无需另造装箱临时寄存器。
+      // Enum 和内联 struct 仍须执行各自的物化转换。
+      const auto direct = receiver.type.kind == frontend::TypeDescriptor::Kind::Dynamic &&
+                          stored.type.kind != frontend::TypeDescriptor::Kind::Enum &&
+                          stored.type.value_layout == nullptr;
+      const auto converted = direct ? stored : LowerRefinement(stored, receiver.type, location);
       Emit({
           .opcode = Opcode::Move,
           .dst = receiver.reg,
-          .lhs = value,
+          .lhs = converted.reg,
           .location = location,
       });
       return;
+    }
     case MutationTarget::Kind::Field:
       Emit({
           .opcode = Opcode::SetField,
@@ -2409,7 +2430,7 @@ Lowerer::LoweredValue Lowerer::ReadMutationTarget(const MutationTarget& target,
     receiver = ReadMutationTarget(*target.parent, location);
   }
   if (target.kind == MutationTarget::Kind::Local) {
-    return receiver;
+    return LowerRefinement(receiver, target.value.type, location);
   }
   const auto value = AllocateRegister(location);
   RecordValueType(value, target.value.type);
@@ -2614,8 +2635,9 @@ Lowerer::LoweredValue Lowerer::LowerCompoundAssignment(const frontend::Expressio
       .rhs = right.reg,
       .location = expression.location,
   });
-  StoreMutationTarget(target, result, expression.location);
-  return {.reg = result, .type = target.value.type};
+  const LoweredValue value{.reg = result, .type = target.value.type};
+  StoreMutationTarget(target, value, expression.location);
+  return value;
 }
 
 Lowerer::LoweredValue Lowerer::LowerBinaryValue(const frontend::Expression& expression) {
@@ -2663,32 +2685,29 @@ Lowerer::LoweredValue Lowerer::LowerBinaryValue(const frontend::Expression& expr
 
 Lowerer::LoweredValue Lowerer::LowerConditional(const frontend::Expression& expression) {
   const auto condition = LowerExpression(*expression.operand);
+  const auto truth = model_.LoweringCondition(*expression.operand);
   return LowerBranchValue(
       expression, Opcode::JumpIfFalse, condition.reg,
       [&] { return LowerExpression(*expression.left); },
-      [&] { return LowerExpression(*expression.right); });
+      [&] { return LowerExpression(*expression.right); }, truth);
 }
 
 Lowerer::LoweredValue Lowerer::LowerLogical(const frontend::Expression& expression) {
   const LoweredValue left = LowerExpression(*expression.left);
   const auto right = [&] { return LowerExpression(*expression.right); };
   const auto constant = [&] -> LoweredValue {
-    const auto reg = AllocateRegister(expression.location);
-    Emit({
-        .opcode = Opcode::LoadBool,
-        .dst = reg,
-        .immediate = expression.operation == TokenKind::OrOr ? 1 : 0,
-        .location = expression.location,
-    });
+    const auto reg =
+        EmitBooleanConstant(expression.operation == TokenKind::OrOr, expression.location);
     return {
         .reg = reg,
         .type = {.kind = frontend::TypeDescriptor::Kind::Bool, .name = frontend::kBoolTypeName},
     };
   };
+  const auto truth = model_.LoweringCondition(*expression.left);
   if (expression.operation == TokenKind::AndAnd) {
-    return LowerBranchValue(expression, Opcode::JumpIfFalse, left.reg, right, constant);
+    return LowerBranchValue(expression, Opcode::JumpIfFalse, left.reg, right, constant, truth);
   }
-  return LowerBranchValue(expression, Opcode::JumpIfFalse, left.reg, constant, right);
+  return LowerBranchValue(expression, Opcode::JumpIfFalse, left.reg, constant, right, truth);
 }
 
 }  // namespace vela::ir

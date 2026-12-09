@@ -91,6 +91,43 @@ Aliases validate their own bounds and every application in their expanded target
 For example, an unconstrained alias cannot forward T to a declaration requiring
 `T extends Reader<int>`. Aliases do not create runtime nominal types.
 
+### Generic type tests
+
+`is` can inspect the concrete type of a parameter value and expose that type's
+capabilities on the matching branch:
+
+```vela
+func textLength<K>(key: K): int {
+  return key is string ? key.length : 0;
+}
+
+func absent<K>(key: K): bool { return key is null; }
+func matches<K>(value: dynamic): bool { return value is K; }
+```
+
+The relaxation applies when the operand type or target itself is a type parameter.
+Definition checking follows both upper-bound chains to their capability types.
+If either chain ends without a bound, the test accepts the other valid value type.
+This includes `U extends T` when T is unbounded. If both capability types are
+concrete, the existing related-type check applies: `K extends Base` may test a
+derived class, while `K extends int` cannot test string. A parameter nested only
+inside a composite type, such as `T[] is string[]`, retains the existing rules.
+Neither the operand value nor the target may be void.
+
+Concrete tests retain their static restrictions even inside a generic function:
+`123 is string` remains invalid. `as` receives no relaxation. An unbounded
+parameter cannot be cast directly to string, and passing string at a particular
+call does not make an invalid definition valid.
+
+A valid parameter-dependent test remains valid after specialization.
+`textLength<int>(42)` returns 0 and `textLength<string>('vela')` returns 4.
+A specialization making a branch always false or true does not produce a source
+unreachable-code diagnostic. Folding requires a proven result;
+`absent<string?>(value)` and `textLength<dynamic>(value)` still inspect the actual
+value. Folding evaluates the operand once and preserves evaluation order, side
+effects, exceptions, and short-circuit behavior. A successful test does not change
+the caller's selected type arguments or provide an unchecked conversion.
+
 ## Inference and function values
 
 Explicit arguments fix their parameters. Otherwise argument types, expected

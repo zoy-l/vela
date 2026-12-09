@@ -14,11 +14,48 @@
 #include "runtime/heap/host_memory.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/strings/string.h"
+#include "runtime/testing/gc_test_support.h"
+#include "runtime/testing/heap_memory_test_support.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
 namespace {
+
+constexpr auto kFirstByte = std::byte{0x17};
+
+TEST(HeapAllocationTest, LargeBlockRetirementFinishesWithoutMovingLiveStorage) {
+  constexpr std::size_t kLargeBytes = 4ULL * 1024 * 1024;
+  Heap heap(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  ASSERT_NE(heap.AllocateByteArray(kLargeBytes), nullptr);
+  auto* live = heap.AllocateByteArray(kLargeBytes);
+  ASSERT_NE(live, nullptr);
+  auto bytes = Heap::ByteArrayBytes(*live);
+  bytes.front() = test::kFirstSentinelValue;
+  bytes.back() = test::kLastSentinelValue;
+  const auto rooted = Value::Object(live);
+  const RootRange root(heap, &rooted, 1);
+  heap.StartCollection();
+  heap.Step(1);
+  while (heap.object_count() != 1) {
+    heap.Step(1);
+  }
+#ifdef _WIN32
+  const auto committed_before_step = heap.committed_bytes();
+  heap.Step(std::numeric_limits<std::size_t>::max());
+  // 即使请求无限预算，一次调用也只归还一片，保留活块与退休链首页。
+  const auto released_bytes = committed_before_step - heap.committed_bytes();
+  EXPECT_GT(released_bytes, 0U);
+  EXPECT_LE(released_bytes, internal::kHeapLargeBlockReleaseBytes);
+  EXPECT_TRUE(heap.IsCollecting());
+#endif
+  heap.FinishCollection();
+  EXPECT_EQ(rooted.AsObject(), live);
+  EXPECT_EQ(bytes.front(), test::kFirstSentinelValue);
+  EXPECT_EQ(bytes.back(), test::kLastSentinelValue);
+  EXPECT_GE(heap.committed_bytes(), kLargeBytes);
+  EXPECT_LT(heap.committed_bytes(), 2 * kLargeBytes);
+}
 
 TEST(HeapAllocationTest, BlockPagesHaveIndependentAlignedWritableStorage) {
   constexpr auto kPageBytes = internal::kHeapBlockPageBytes;
@@ -34,7 +71,7 @@ TEST(HeapAllocationTest, BlockPagesHaveIndependentAlignedWritableStorage) {
   const std::span first_bytes(static_cast<std::byte*>(first), kPageBytes);
   const std::span second_bytes(static_cast<std::byte*>(second), kPageBytes);
   constexpr auto kFirstValue = std::byte{0x42};
-  constexpr auto kSecondValue = std::byte{0x17};
+  constexpr auto kSecondValue = kFirstByte;
   first_bytes.front() = kFirstValue;
   first_bytes.back() = kFirstValue;
   second_bytes.front() = kSecondValue;
@@ -56,7 +93,7 @@ TEST(HeapAllocationTest, ReservationCommitsNewPrefixesWithoutChangingPreviousSto
   ASSERT_EQ(internal::CommitHeapBlockPage(memory, kInitial), internal::HeapPageCommit::Committed);
   const std::span bytes(static_cast<std::byte*>(memory), kReservation);
   constexpr auto kFirst = std::byte{0x42};
-  constexpr auto kLast = std::byte{0x17};
+  constexpr auto kLast = kFirstByte;
   bytes.front() = kFirst;
   bytes[kInitial - 1U] = kFirst;
   ASSERT_EQ(internal::CommitHeapBlockPage(bytes.subspan(kInitial).data(), kReservation - kInitial),
@@ -136,6 +173,28 @@ TEST(HeapAllocationTest, HostDrivenCollectionDoesNotAdvanceDuringAllocation) {
   EXPECT_EQ(heap.object_count(), 0U);
 }
 
+class AllocationHeadroomTest : public testing::TestWithParam<std::array<std::size_t, 2>> {};
+
+TEST_P(AllocationHeadroomTest, CollectionRetainsTheConfiguredMinimumAllocationHeadroom) {
+  constexpr std::size_t kMinimumThreshold = 1024U;
+  const auto [live_multiple, burst_multiple] = GetParam();
+  Heap heap(kMinimumThreshold, GcScheduling::kHostDriven);
+  const HostMemory live(heap, live_multiple * kMinimumThreshold);
+  ASSERT_TRUE(live.IsReserved());
+  heap.FinishCollection();
+  const HostMemory burst(heap, burst_multiple * kMinimumThreshold);
+  ASSERT_TRUE(burst.IsReserved());
+  EXPECT_EQ(heap.phase(), GcPhase::Idle);
+  const HostMemory excess(heap, 1U);
+  ASSERT_TRUE(excess.IsReserved());
+  EXPECT_EQ(heap.phase(), GcPhase::Mark);
+}
+
+INSTANTIATE_TEST_SUITE_P(WorkingSetSizes,
+                         AllocationHeadroomTest,
+                         testing::Values(std::array<std::size_t, 2>{2U, 1U},
+                                         std::array<std::size_t, 2>{64U, 12U}));
+
 TEST(HeapAllocationTest, HostDrivenStepPreservesObjectsPublishedDuringSweep) {
   constexpr std::size_t kRetainedObjects = 64U;
   constexpr std::int64_t kPayload = 42;
@@ -159,9 +218,7 @@ TEST(HeapAllocationTest, HostDrivenStepPreservesObjectsPublishedDuringSweep) {
   EXPECT_EQ(heap.phase(), GcPhase::Idle);
   values.fill(Value::Null());
   heap.StartCollection();
-  while (heap.phase() == GcPhase::Mark) {
-    heap.Step(1U);
-  }
+  test::FinishMarking(heap);
   ASSERT_EQ(heap.phase(), GcPhase::Sweep);
   auto* published = heap.AllocateInstance(*layout);
   ASSERT_NE(published, nullptr);
@@ -190,7 +247,6 @@ TEST(HeapAllocationTest, ReclaimsEmptyPagesIncrementallyAfterWorkingSetShrinks) 
   std::array<Value, kObjects> values;
   const RootRange roots(heap, values.data(), values.size());
   values.front() = Value::Object(heap.AllocateInstance(*layout));
-  const auto single_page = heap.committed_bytes();
   for (std::size_t index = 1U; index < values.size(); ++index) {
     values[index] = Value::Object(heap.AllocateInstance(index % 2U == 0U ? *layout : *larger));
   }
@@ -225,7 +281,7 @@ TEST(HeapAllocationTest, ReclaimsEmptyPagesIncrementallyAfterWorkingSetShrinks) 
   values.front() = Value::Object(retained);
   heap.FinishCollection();
   EXPECT_LT(heap.committed_bytes(), high_water);
-  EXPECT_LE(heap.committed_bytes(), single_page + kMinimumCache);
+  EXPECT_LE(heap.committed_bytes(), internal::kHeapBlockPageBytes + kMinimumCache);
   EXPECT_EQ(heap.object_count(), 1U);
   heap.Collect();
   EXPECT_EQ(heap.object_count(), 1U);
@@ -298,16 +354,18 @@ TEST(HeapAllocationTest, LargeBlockCacheIsBoundedAndRetiresThroughIncrementalSwe
     ASSERT_NE(block, nullptr);
   }
   const auto block_bytes = heap.allocated_bytes() / storage.size();
+  const auto committed = internal::HeapLargeBlockCommittedBytes(block_bytes);
   heap.FinishCollection();
   for (auto* block : storage) {
     heap.FreeNative(block);
   }
   EXPECT_EQ(heap.allocated_bytes(), 0U);
-  EXPECT_EQ(heap.committed_bytes(), 2U * block_bytes);
+  EXPECT_EQ(heap.committed_bytes(), 2U * committed);
 
   heap.StartCollection();
+  test::FinishMarking(heap);
   heap.Step(1U);
-  EXPECT_EQ(heap.committed_bytes(), block_bytes);
+  EXPECT_EQ(heap.committed_bytes(), committed);
   EXPECT_TRUE(heap.IsCollecting());
   heap.FinishCollection();
   EXPECT_EQ(heap.committed_bytes(), 0U);

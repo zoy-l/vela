@@ -16,7 +16,7 @@ namespace {
 TEST(SemanticReferenceTest, DistinguishesShadowedBindingsAndIncludesWritesAndNamedArguments) {
   const std::string source = R"(func consume(value: int): int {
   value = 2;
-  { const value = 3; print(value); }
+  if (true) { const value = 3; print(value); }
   return value;
 }
 func main(): int { return consume(value: 1); }

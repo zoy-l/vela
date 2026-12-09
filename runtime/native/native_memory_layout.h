@@ -17,6 +17,7 @@
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_instance.h"
 #include "runtime/native/native_program_state.h"
+#include "runtime/strings/string.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -30,6 +31,7 @@ struct NativeMemoryLayout final {
   static constexpr auto kObjectLength = offsetof(HeapObject, length);
   static constexpr auto kObjectAllocationSize = offsetof(HeapObject, allocation_size);
   static constexpr auto kStringLength = offsetof(HeapObject, auxiliary_length);
+  static constexpr auto kStringData = offsetof(StringObject, data_);
   static constexpr auto kObjectFieldCount = offsetof(HeapObject, auxiliary_length);
   static constexpr auto kObjectNativePayload = offsetof(HeapObject, type_metadata);
   static constexpr auto kInlineObjectFields = kObjectNativePayload;

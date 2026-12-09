@@ -43,7 +43,7 @@ namespace internal {
 class NativeArrayEntry final {
  public:
   NativeArrayEntry(NativeInstance& instance,
-                   const NativeFunctionDescription& function,
+                   std::uint32_t function,
                    const ArrayLayout& array,
                    NativeHostEntry selected_host) noexcept;
 
@@ -106,7 +106,7 @@ class NativeArrayEntry final {
                                                               const NativeValue* output) const;
 
   NativeInstance* instance_;
-  const NativeFunctionDescription* function_;
+  std::uint32_t function_;
   const ArrayLayout* array_;
   NativeHostEntry host_;
   const GcBarrierState* barrier_;

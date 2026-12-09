@@ -449,11 +449,7 @@ Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters
   Emit({.opcode = Opcode::JumpIfFalse, .lhs = present, .location = location});
   auto value = algorithm == ArrayAlgorithm::Find ? key : index;
   if (algorithm == ArrayAlgorithm::Some || algorithm == ArrayAlgorithm::Every) {
-    value = EmitTemporary({
-        .opcode = Opcode::LoadBool,
-        .immediate = algorithm == ArrayAlgorithm::Some ? 1 : 0,
-        .location = location,
-    });
+    value = EmitBooleanConstant(algorithm == ArrayAlgorithm::Some, location);
   }
   Emit({.opcode = Opcode::Move, .dst = result, .lhs = value, .location = location});
   const auto found = current_function_->instructions.size();

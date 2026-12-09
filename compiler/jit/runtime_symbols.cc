@@ -100,6 +100,9 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeSleepSymbol, &runtime::vela_native_v1_sleep);
   bind(runtime::kNativeAsyncCallSymbol, &runtime::vela_native_v1_async_call);
   bind(runtime::kNativeNewCompleterSymbol, &runtime::vela_native_v1_new_completer);
+  bind(runtime::kNativeNewCancellationTokenSymbol, &runtime::vela_native_v1_new_cancellation_token);
+  bind(runtime::kNativeCancelTokenSymbol, &runtime::vela_native_v1_cancel_token);
+  bind(runtime::kNativeTokenIsCancelledSymbol, &runtime::vela_native_v1_token_is_cancelled);
   bind(runtime::kNativeCompleterFutureSymbol, &runtime::vela_native_v1_completer_future);
   bind(runtime::kNativeCompleteIntegerSymbol, &runtime::vela_native_v1_complete_integer);
   bind(runtime::kNativeResumeIntegerSymbol, &runtime::vela_native_v1_resume_integer);
@@ -128,17 +131,24 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeScalarToStringSymbol, &runtime::vela_native_v10_scalar_to_string);
   bind(runtime::kNativeMapGetSymbol, &runtime::vela_native_v11_map_get);
   bind(runtime::kNativeIntegerMapGetSymbol, &runtime::vela_native_v1_integer_map_get);
+  bind(runtime::kNativeDoubleMapGetSymbol, &runtime::vela_native_v1_double_map_get);
+  bind(runtime::kNativeDoubleMapSetSymbol, &runtime::vela_native_v1_double_map_set);
   bind(runtime::kNativeStringMapGetSymbol, &runtime::vela_native_v1_string_map_get);
   bind(runtime::kNativeStructMapGetSymbol, &runtime::vela_native_v1_struct_map_get);
   bind(runtime::kNativeMapSetSymbol, &runtime::vela_native_v11_map_set);
   bind(runtime::kNativeSetAddSymbol, &runtime::vela_native_v1_set_add);
   bind(runtime::kNativeIntegerSetAddSymbol, &runtime::vela_native_v1_integer_set_add);
   bind(runtime::kNativeStringSetAddSymbol, &runtime::vela_native_v1_string_set_add);
+  bind(runtime::kNativeObjectSetAddSymbol, &runtime::vela_native_v1_object_set_add);
+  bind(runtime::kNativeObjectCollectionDeleteSymbol,
+       &runtime::vela_native_v1_object_collection_delete);
   bind(runtime::kNativeCollectionHasSymbol, &runtime::vela_native_v1_collection_has);
   bind(runtime::kNativeCollectionSizeSymbol, &runtime::vela_native_v1_collection_size);
   bind(runtime::kNativeIntegerCollectionHasSymbol, &runtime::vela_native_v1_integer_collection_has);
   bind(runtime::kNativeStringCollectionHasSymbol, &runtime::vela_native_v1_string_collection_has);
   bind(runtime::kNativeObjectCollectionHasSymbol, &runtime::vela_native_v1_object_collection_has);
+  bind(runtime::kNativeIdentityCollectionHasSymbol,
+       &runtime::vela_native_v1_identity_collection_has);
   bind(runtime::kNativeStructCollectionHasSymbol, &runtime::vela_native_v1_struct_collection_has);
   bind(runtime::kNativeIntegerStructHasSymbol, &runtime::vela_native_v1_integer_struct_has);
   bind(runtime::kNativeStructCollectionDeleteSymbol,

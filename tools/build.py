@@ -13,7 +13,7 @@ import sys
 from tools.config import BUILD_VARIANTS, ROOT, add_compiler_wrapper_argument, build_tool, configure
 
 
-ROOT_TARGETS = {"default", "tests", "benchmarks", "embedding"}
+ROOT_TARGETS = {"default", "tests", "benchmarks", "memory_benchmarks", "embedding"}
 
 
 def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:

@@ -26,6 +26,9 @@ RegisterId Lowerer::EmitConstantValue(const frontend::ConstantValue& constant,
   if (const auto* number = std::get_if<double>(&constant)) {
     return EmitDoubleConstant(*number, location).reg;
   }
+  if (const auto* boolean = std::get_if<bool>(&constant)) {
+    return EmitBooleanConstant(*boolean, location);
+  }
   const auto result = AllocateRegister(location);
   if (const auto* integer = std::get_if<std::int64_t>(&constant)) {
     Emit({
@@ -34,17 +37,15 @@ RegisterId Lowerer::EmitConstantValue(const frontend::ConstantValue& constant,
         .immediate = *integer,
         .location = location,
     });
-  } else if (const auto* boolean = std::get_if<bool>(&constant)) {
-    Emit({
-        .opcode = Opcode::LoadBool,
-        .dst = result,
-        .immediate = *boolean ? 1 : 0,
-        .location = location,
-    });
   } else {
     Emit({.opcode = Opcode::LoadNull, .dst = result, .location = location});
   }
   return result;
+}
+
+RegisterId Lowerer::EmitBooleanConstant(bool value, frontend::SourceLocation location) {
+  return EmitTemporary(
+      {.opcode = Opcode::LoadBool, .immediate = value ? 1 : 0, .location = location});
 }
 
 std::size_t Lowerer::LowerLabelMismatch(const LoweredValue& selector,

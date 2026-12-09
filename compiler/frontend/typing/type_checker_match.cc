@@ -118,39 +118,54 @@ TypeChecker::Type TypeChecker::CompleteMatchResults(MatchResults& results) {
   return result;
 }
 
+TypeChecker::Type TypeChecker::EnterPreparedMatchArm(const Expression& selector,
+                                                     PreparedMatchArm prepared) {
+  scopes_.back() = std::move(prepared.scope);
+  RefineMatchOperand(selector, prepared.narrowed);
+  return std::move(prepared.narrowed);
+}
+
 TypeChecker::Type TypeChecker::EnterMatchArm(const Expression& selector_expression,
                                              const MatchArm& arm,
                                              const Type& selector,
                                              MatchCoverage& coverage,
                                              PreparedMatchArm* prepared) {
-  Type narrowed;
   if (prepared != nullptr) {
-    narrowed = prepared->narrowed;
-    scopes_.back() = std::move(prepared->scope);
-  } else {
-    if (IsMatchComplete(selector, coverage)) {
-      AddDiagnostic(arm.location, "unreachable match arm");
-    }
-    narrowed = CheckMatchPattern(arm, selector, coverage);
+    return EnterPreparedMatchArm(selector_expression, std::move(*prepared));
   }
+  if (IsMatchComplete(selector, coverage)) {
+    AddDiagnostic(arm.location, "unreachable match arm");
+  }
+  auto narrowed = CheckMatchPattern(arm, selector, coverage);
+  RefineMatchOperand(selector_expression, narrowed);
+  return narrowed;
+}
+
+void TypeChecker::RefineMatchOperand(const Expression& selector_expression, const Type& narrowed) {
   if (selector_expression.kind == Expression::Kind::Name &&
       !facts_.reactive_loads.contains(&selector_expression)) {
     if (const auto* binding = LookupLocal(selector_expression.text)) {
       refinements_.Set(binding->id, narrowed);
     }
   }
-  return narrowed;
+}
+
+void TypeChecker::EnsurePreparedMatch(const Expression& expression) {
+  if (!prepared_matches_.contains(&expression)) {
+    static_cast<void>(CheckMatch(expression, nullptr, MatchPhase::Prepare));
+  }
 }
 
 std::vector<std::size_t> TypeChecker::MatchResultOrder(const Expression& expression,
                                                        const Type* expected,
                                                        MatchPhase phase) {
   const bool inferred = phase == MatchPhase::Complete && expected == nullptr;
-  if (inferred && !prepared_matches_.contains(&expression) &&
-      std::ranges::any_of(expression.arms, [&](const auto& arm) {
-        return !CanCheckExpression(*arm.value, nullptr);
-      })) {
-    static_cast<void>(CheckMatch(expression, nullptr, MatchPhase::Prepare));
+  if (inferred && !prepared_matches_.contains(&expression)) {
+    const auto has_deferred_arm = std::ranges::any_of(
+        expression.arms, [&](const auto& arm) { return !CanCheckExpression(*arm.value, nullptr); });
+    if (has_deferred_arm) {
+      EnsurePreparedMatch(expression);
+    }
   }
   const auto prepared = prepared_matches_.find(&expression);
   std::vector<std::size_t> order;
@@ -197,8 +212,8 @@ TypeChecker::Type TypeChecker::CheckMatch(const Expression& expression,
     const auto& arm = expression.arms.at(index);
     const auto branch = refinements_.BeginBranch();
     BeginScope();
-    const auto narrowed = EnterMatchArm(operand, arm, selector, coverage,
-                                        resumed ? &prepared.at(index) : nullptr);
+    const auto narrowed =
+        EnterMatchArm(operand, arm, selector, coverage, resumed ? &prepared.at(index) : nullptr);
     if (preparing) {
       PrepareInferenceReceiver(*arm.value);
       prepared.push_back({.narrowed = narrowed, .scope = scopes_.back()});

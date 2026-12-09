@@ -47,7 +47,7 @@ llvm::Value* FunctionEmitter::StructReceiverPlace(const ir::StructReceiver& plac
       if (place.receiver == 0 && struct_receiver_ != nullptr) {
         return struct_receiver_;
       }
-      if (IsRecovering()) {
+      if (IsRecovering() || source_.value_types.at(place.receiver).kind == Kind::Dynamic) {
         return BoxSlotStructPlace(builder_, slots_.at(place.receiver), place.type);
       }
       const auto root = roots_.slots.find(place.receiver);

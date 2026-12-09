@@ -18,6 +18,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
@@ -44,6 +45,7 @@ struct FutureTaskRun;
 class FutureRunScope;
 class ReactiveContext;
 struct NativeManagedAwaitPlan;
+struct NativeFoldedAsyncPlan;
 
 enum class FutureState : std::uint8_t { Pending, Succeeded, Failed };
 enum class FutureCompletionError : std::uint8_t {
@@ -106,13 +108,27 @@ struct FutureResult final {
 // 续延位于结果对象中；源和排队任务在各自负责的阶段保活该对象。
 struct ManagedFutureAwait final {
   enum class Completion : std::uint8_t { NeedsResume, Completed };
+  struct ManagedAwaitSource final {
+    HeapObject* source;
+    Future* input;
+    const NativeManagedAwaitPlan* plan;
+  };
+  using ManagedContinuation =
+      std::variant<ManagedAwaitSource, std::reference_wrapper<const NativeFoldedAsyncPlan>>;
 
   HeapObject* output = nullptr;
   HeapObject* program = nullptr;
-  HeapObject* source = nullptr;
-  Future* input = nullptr;
-  const NativeManagedAwaitPlan* plan = nullptr;
+  ManagedContinuation continuation;
   std::span<Value> saved;
+
+  [[nodiscard]] const ManagedAwaitSource* awaited_source() const noexcept {
+    return std::get_if<ManagedAwaitSource>(&continuation);
+  }
+  [[nodiscard]] const NativeFoldedAsyncPlan* folded_plan() const noexcept {
+    const auto* plan =
+        std::get_if<std::reference_wrapper<const NativeFoldedAsyncPlan>>(&continuation);
+    return plan == nullptr ? nullptr : &plan->get();
+  }
 
   [[nodiscard]] static constexpr std::size_t Bytes(std::size_t count) noexcept {
     return sizeof(ManagedFutureAwait) + (count * sizeof(Value));
@@ -548,6 +564,8 @@ class FutureScheduler final {
   [[nodiscard]] std::size_t suspended_frame_count() const noexcept { return suspended_frames_; }
   [[nodiscard]] std::size_t saved_state_bytes() const noexcept { return saved_state_bytes_; }
   [[nodiscard]] ExternalResources& external_resources() noexcept { return external_resources_; }
+  // 输入续延已发布到结果 Future 的尾部；队列在执行或清理前精确追踪其拥有者。
+  void PostManagedMicrotask(ManagedFutureAwait& await);
   void AppendExternalResources(std::vector<ExternalResourceInfo>& result) const;
   [[nodiscard]] std::weak_ptr<std::counting_semaphore<>> wakeup() const noexcept { return wakeup_; }
 
@@ -619,7 +637,6 @@ class FutureScheduler final {
     enqueue();
     NotifyHostOnOwner(WakeupReason::Microtask);
   }
-  void PostManagedMicrotask(ManagedFutureAwait& await);
   void TraceManagedMicrotasks(Heap& heap) const noexcept;
   void DiscardMicrotasks() noexcept;
   void ExecuteManagedMicrotask(const ManagedFutureAwait& await);

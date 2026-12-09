@@ -60,7 +60,8 @@ class Parser final {
       : tokens_(tokens), context_(context) {}
 
   // 可选输出为逻辑表达式的源码字节区间 [begin, end) 及其 &&、|| 的位置。
-  [[nodiscard]] ParseResult Parse(std::vector<LogicalExpressionSpan>* logical_expressions = nullptr);
+  [[nodiscard]] ParseResult Parse(
+      std::vector<LogicalExpressionSpan>* logical_expressions = nullptr);
   [[nodiscard]] std::expected<TypeName, Diagnostics> ParseTypeExpression();
 
  private:
@@ -142,12 +143,13 @@ class Parser final {
   std::optional<std::vector<TypeParameter>> ParseTypeParameters();
   std::vector<TypeName> ParseTypeArguments();
   [[nodiscard]] bool IsTypeApplication();
+  [[nodiscard]] static bool IsTrailingClosure(const Token& opening, const Token& previous);
   void IndexTypeApplications();
   bool MatchTypeGreater();
   [[nodiscard]] bool IsVariableDeclaration() const;
-  enum class BlockKind : std::uint8_t { Ordinary, Lambda };
   static std::unique_ptr<Statement> MakeBlockStatement(SourceLocation location);
-  std::unique_ptr<Statement> ParseBlock(BlockKind kind = BlockKind::Ordinary);
+  std::unique_ptr<Statement> ParseBlock();
+  std::unique_ptr<Statement> ParseControlBody();
   std::unique_ptr<Statement> ParseStatement();
   std::unique_ptr<Statement> ParseVariableDeclaration();
   std::unique_ptr<Statement> ParseReturnStatement();
@@ -177,8 +179,8 @@ class Parser final {
     Integer,
     Double,
     String,
-    Array,
-    Map,
+    Collection,
+    Lambda,
     Boolean,
     Name,
     Parenthesis,
@@ -196,10 +198,10 @@ class Parser final {
   std::unique_ptr<Expression> ParsePrimary(ExpressionStart start);
   [[nodiscard]] bool IsLambda() const;
   [[nodiscard]] bool IsLambdaReturnType(std::size_t begin) const;
-  std::unique_ptr<Expression> ParseArrayLiteral();
-  std::unique_ptr<Expression> ParseMapLiteral();
-  enum class LambdaParameters : std::uint8_t { Parenthesized, Single };
-  std::unique_ptr<Expression> ParseLambda(LambdaParameters parameters);
+  std::unique_ptr<Expression> ParseCollectionLiteral();
+  std::unique_ptr<Expression> ParseMapValue();
+  enum class LambdaSyntax : std::uint8_t { Parenthesized, Single, Block, TrailingBlock };
+  std::unique_ptr<Expression> ParseLambda(LambdaSyntax syntax);
   std::unique_ptr<Expression> ParseMatch();
   std::unique_ptr<Expression> ParseDoubleLiteral();
   std::unique_ptr<Expression> ParseString();

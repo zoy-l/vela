@@ -1,2253 +1,2025 @@
 {
   "previous": {
+    "cases": {
+      "production/cpp/longrun/ring/64/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 3355.518880305735,
+        "min_ns": 3311.9187652962,
+        "max_ns": 3461.3714382153316,
+        "wall_cv": 0.014172798385563741,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 368800.0,
+          "p50_ns": 3200.0,
+          "p95_ns": 3200.0,
+          "p99_ns": 4800.0,
+          "process_peak_growth_bytes": 36864.0,
+          "process_peak_resident_bytes": 7008256.0,
+          "process_resident_bytes": 7008256.0,
+          "resident_baseline_bytes": 6971392.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.3190814999998429
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 4352.0,
+          "allocations_per_invocation": 77.0,
+          "baseline_bytes": 57696.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 1288.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 57696.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/json_decode/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 3401.512605199114,
+        "min_ns": 3290.6137352244737,
+        "max_ns": 3522.5789626910246,
+        "wall_cv": 0.02412442508323683,
+        "expected_result": 95680.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 373200.0,
+          "p50_ns": 3200.0,
+          "p95_ns": 3300.0,
+          "p99_ns": 4900.0,
+          "process_peak_growth_bytes": 167936.0,
+          "process_peak_resident_bytes": 7131136.0,
+          "process_resident_bytes": 7131136.0,
+          "resident_baseline_bytes": 6963200.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.32694429999985875
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 16645.0,
+          "allocations_per_invocation": 4.0,
+          "baseline_bytes": 0.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 13573.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 0.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/collections/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 386.9372603886198,
+        "min_ns": 368.5105176687746,
+        "max_ns": 399.9614889224493,
+        "wall_cv": 0.02624977016041164,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 55800.0,
+          "p50_ns": 400.0,
+          "p95_ns": 400.0,
+          "p99_ns": 600.0,
+          "process_peak_growth_bytes": 16384.0,
+          "process_peak_resident_bytes": 6938624.0,
+          "process_resident_bytes": 6938624.0,
+          "resident_baseline_bytes": 6922240.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.03901780000000282
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 1536.0,
+          "allocations_per_invocation": 3.0,
+          "baseline_bytes": 10384.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 1536.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 10384.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/ring/64/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 6205.482880575865,
+        "min_ns": 6040.302431126653,
+        "max_ns": 7920.936737657514,
+        "wall_cv": 0.10312653674184215,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 385000.0,
+          "p50_ns": 4400.0,
+          "p95_ns": 12300.0,
+          "p99_ns": 13400.0,
+          "process_peak_growth_bytes": 32768.0,
+          "process_peak_resident_bytes": 7835648.0,
+          "process_resident_bytes": 7835648.0,
+          "resident_baseline_bytes": 7802880.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.5965766000002707,
+          "maximum_observed_peak_resident_bytes": 7843840.0
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 11584.0,
+          "allocations_per_invocation": 136.0,
+          "baseline_bytes": 70890.0,
+          "expected_retained_bytes": 17130.0,
+          "peak_live_growth_bytes": 86848.0,
+          "retained_bytes": 17130.0,
+          "steady_live_bytes": 70890.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/json_decode/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 3997.4996292596106,
+        "min_ns": 3819.2872259442793,
+        "max_ns": 4053.842213787556,
+        "wall_cv": 0.019702390059837552,
+        "expected_result": 95680.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 385800.0,
+          "p50_ns": 3200.0,
+          "p95_ns": 6800.0,
+          "p99_ns": 8200.0,
+          "process_peak_growth_bytes": 28672.0,
+          "process_peak_resident_bytes": 7938048.0,
+          "process_resident_bytes": 7938048.0,
+          "resident_baseline_bytes": 7909376.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.3760536999997153,
+          "maximum_observed_peak_resident_bytes": 7942144.0
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 31632.0,
+          "allocations_per_invocation": 70.0,
+          "baseline_bytes": 17002.0,
+          "expected_retained_bytes": 17002.0,
+          "peak_live_growth_bytes": 88272.0,
+          "retained_bytes": 17002.0,
+          "steady_live_bytes": 17002.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/suspended_tasks/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 116.90780299868142,
+        "min_ns": 110.41061247655367,
+        "max_ns": 118.16559912057457,
+        "wall_cv": 0.02268761467864418,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 22700.0,
+          "p50_ns": 100.0,
+          "p95_ns": 200.0,
+          "p99_ns": 200.0,
+          "process_peak_growth_bytes": 12288.0,
+          "process_peak_resident_bytes": 6942720.0,
+          "process_resident_bytes": 6942720.0,
+          "resident_baseline_bytes": 6930432.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.01223509999999143
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 168.0,
+          "allocations_per_invocation": 4.0,
+          "baseline_bytes": 12384.0,
+          "expected_retained_bytes": 16.0,
+          "peak_live_growth_bytes": 152.0,
+          "retained_bytes": 16.0,
+          "steady_live_bytes": 12384.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/collections/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 412.1325474362574,
+        "min_ns": 409.76076361325937,
+        "max_ns": 416.7337935310541,
+        "wall_cv": 0.0064353932095068365,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 57300.0,
+          "p50_ns": 400.0,
+          "p95_ns": 800.0,
+          "p99_ns": 900.0,
+          "process_peak_growth_bytes": 49152.0,
+          "process_peak_resident_bytes": 7819264.0,
+          "process_resident_bytes": 7819264.0,
+          "resident_baseline_bytes": 7770112.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.041760300000029525,
+          "maximum_observed_peak_resident_bytes": 7823360.0
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 1824.0,
+          "allocations_per_invocation": 6.0,
+          "baseline_bytes": 26602.0,
+          "expected_retained_bytes": 17386.0,
+          "peak_live_growth_bytes": 40736.0,
+          "retained_bytes": 17386.0,
+          "steady_live_bytes": 26602.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/suspended_tasks/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 149.58343702174568,
+        "min_ns": 143.01364231646517,
+        "max_ns": 154.19815866158555,
+        "wall_cv": 0.028442192588199397,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 33400.0,
+          "p50_ns": 100.0,
+          "p95_ns": 400.0,
+          "p99_ns": 600.0,
+          "process_peak_growth_bytes": 12288.0,
+          "process_peak_resident_bytes": 7802880.0,
+          "process_resident_bytes": 7802880.0,
+          "resident_baseline_bytes": 7790592.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.015584399999986426,
+          "maximum_observed_peak_resident_bytes": 7811072.0
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 480.0,
+          "allocations_per_invocation": 3.0,
+          "baseline_bytes": 36714.0,
+          "expected_retained_bytes": 17258.0,
+          "peak_live_growth_bytes": 51264.0,
+          "retained_bytes": 17258.0,
+          "steady_live_bytes": 36714.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/ring/1024/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 25433.800515816052,
+        "min_ns": 24191.57351711717,
+        "max_ns": 25912.355976181243,
+        "wall_cv": 0.026788836358755737,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 480100.0,
+          "p50_ns": 22400.0,
+          "p95_ns": 35900.0,
+          "p99_ns": 39700.0,
+          "process_peak_growth_bytes": 753664.0,
+          "process_peak_resident_bytes": 9183232.0,
+          "process_resident_bytes": 9183232.0,
+          "resident_baseline_bytes": 8429568.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 2.4219544000000672,
+          "maximum_observed_peak_resident_bytes": 9187328.0
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 26944.0,
+          "allocations_per_invocation": 140.0,
+          "baseline_bytes": 562410.0,
+          "expected_retained_bytes": 17130.0,
+          "peak_live_growth_bytes": 666976.0,
+          "retained_bytes": 17130.0,
+          "steady_live_bytes": 562410.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/ring/1024/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 16872.81553339995,
+        "min_ns": 16664.556883572735,
+        "max_ns": 16954.269355427514,
+        "wall_cv": 0.005934403309231151,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 473000.0,
+          "p50_ns": 15800.0,
+          "p95_ns": 16400.0,
+          "p99_ns": 23400.0,
+          "process_peak_growth_bytes": 176128.0,
+          "process_peak_resident_bytes": 7778304.0,
+          "process_resident_bytes": 7778304.0,
+          "resident_baseline_bytes": 7606272.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 1.6096029999990902
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 27704.0,
+          "allocations_per_invocation": 83.0,
+          "baseline_bytes": 555360.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 14248.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 555360.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "gc/cohort/8192/64/64/manual_time": {
+        "suite": "gc-cohort",
+        "unit": "ns per complete cycle",
+        "median_ns": 89103.3406181701,
+        "wall_cv": 0.05423938076432543,
+        "min_ns": 86507.68029971811,
+        "max_ns": 100965.5947549172,
+        "samples": 7,
+        "counters": {
+          "old_objects": 8192.0,
+          "new_objects": 4096.0,
+          "new_survivors": 64.0,
+          "start_ns": 206.71245707149546,
+          "p95_step_ns": 433.3125195129566,
+          "maximum_step_ns": 884400.0,
+          "steps_per_cycle": 321.0,
+          "heap_before_bytes": 917504.0,
+          "heap_live_bytes": 530432.0,
+          "heap_committed_bytes": 925696.0,
+          "reclaimed_bytes": 387072.0,
+          "reclaimed_objects": 4032.0
+        }
+      },
+      "gc/cohort/8192/64/16/manual_time": {
+        "suite": "gc-cohort",
+        "unit": "ns per complete cycle",
+        "median_ns": 118682.96557811224,
+        "wall_cv": 0.02046979301075435,
+        "min_ns": 116909.22330097205,
+        "max_ns": 123182.87731685938,
+        "samples": 7,
+        "counters": {
+          "old_objects": 8192.0,
+          "new_objects": 4096.0,
+          "new_survivors": 64.0,
+          "start_ns": 198.85260370697264,
+          "p95_step_ns": 110.41482789055604,
+          "maximum_step_ns": 749400.0,
+          "steps_per_cycle": 1281.0,
+          "heap_before_bytes": 917504.0,
+          "heap_live_bytes": 530432.0,
+          "heap_committed_bytes": 925696.0,
+          "reclaimed_bytes": 387072.0,
+          "reclaimed_objects": 4032.0
+        }
+      },
+      "gc/cohort/8192/4096/16/manual_time": {
+        "suite": "gc-cohort",
+        "unit": "ns per complete cycle",
+        "median_ns": 118326.29328773096,
+        "wall_cv": 0.020335766652484114,
+        "min_ns": 116123.0440359139,
+        "max_ns": 122527.61864044542,
+        "samples": 7,
+        "counters": {
+          "old_objects": 8192.0,
+          "new_objects": 4096.0,
+          "new_survivors": 4096.0,
+          "start_ns": 7597.221034630184,
+          "p95_step_ns": 114.2796066695169,
+          "maximum_step_ns": 494100.0,
+          "steps_per_cycle": 1281.0,
+          "heap_before_bytes": 917504.0,
+          "heap_live_bytes": 917504.0,
+          "heap_committed_bytes": 925696.0,
+          "reclaimed_bytes": 0.0,
+          "reclaimed_objects": 0.0
+        }
+      },
+      "gc/cohort/0/64/16/manual_time": {
+        "suite": "gc-cohort",
+        "unit": "ns per complete cycle",
+        "median_ns": 28184.940973219418,
+        "wall_cv": 0.024041490124830533,
+        "min_ns": 26461.12870716802,
+        "max_ns": 28361.64699107167,
+        "samples": 7,
+        "counters": {
+          "old_objects": 0.0,
+          "new_objects": 4096.0,
+          "new_survivors": 64.0,
+          "start_ns": 173.91304347826087,
+          "p95_step_ns": 108.41731452154717,
+          "maximum_step_ns": 677700.0,
+          "steps_per_cycle": 257.0,
+          "heap_before_bytes": 393216.0,
+          "heap_live_bytes": 6144.0,
+          "heap_committed_bytes": 397312.0,
+          "reclaimed_bytes": 387072.0,
+          "reclaimed_objects": 4032.0
+        }
+      },
+      "gc/root_scan/4096/manual_time": {
+        "suite": "gc-pause-shapes",
+        "unit": "ns per measured pause",
+        "median_ns": 5237.189324750866,
+        "wall_cv": 0.019735014228163934,
+        "min_ns": 5217.860083846588,
+        "max_ns": 5481.705719416874,
+        "samples": 7,
+        "counters": {
+          "references": 4096.0,
+          "heap_live_bytes": 96.0,
+          "maximum_pause_ns": 658700.0
+        }
+      },
+      "gc/root_scan/65536/manual_time": {
+        "suite": "gc-pause-shapes",
+        "unit": "ns per measured pause",
+        "median_ns": 87812.46485473217,
+        "wall_cv": 0.006350293472461568,
+        "min_ns": 87460.54358013422,
+        "max_ns": 88881.88066229636,
+        "samples": 7,
+        "counters": {
+          "references": 65536.0,
+          "heap_live_bytes": 96.0,
+          "maximum_pause_ns": 558000.0
+        }
+      },
+      "gc/root_scan/1048576/manual_time": {
+        "suite": "gc-pause-shapes",
+        "unit": "ns per measured pause",
+        "median_ns": 1398072.4999999988,
+        "wall_cv": 0.004897405253370589,
+        "min_ns": 1387726.0,
+        "max_ns": 1407700.5000000007,
+        "samples": 7,
+        "counters": {
+          "references": 1048576.0,
+          "heap_live_bytes": 96.0,
+          "maximum_pause_ns": 2537100.0
+        }
+      },
+      "gc/wide_array/4096/iterations:100/manual_time": {
+        "suite": "gc-pause-shapes",
+        "unit": "ns per measured pause",
+        "median_ns": 295.00000000000034,
+        "wall_cv": 0.0924322589786337,
+        "min_ns": 292.00000000000034,
+        "max_ns": 370.00000000000045,
+        "samples": 7,
+        "counters": {
+          "references": 4096.0,
+          "heap_live_bytes": 32960.0,
+          "maximum_pause_ns": 7800.0,
+          "cycle_ns": 4793.0
+        }
+      },
+      "gc/wide_array/65536/iterations:100/manual_time": {
+        "suite": "gc-pause-shapes",
+        "unit": "ns per measured pause",
+        "median_ns": 298.00000000000034,
+        "wall_cv": 0.012907876045564608,
+        "min_ns": 296.00000000000034,
+        "max_ns": 307.00000000000034,
+        "samples": 7,
+        "counters": {
+          "references": 65536.0,
+          "heap_live_bytes": 524480.0,
+          "maximum_pause_ns": 1000.0,
+          "cycle_ns": 76249.0
+        }
+      },
+      "gc/wide_array/1048576/iterations:100/manual_time": {
+        "suite": "gc-pause-shapes",
+        "unit": "ns per measured pause",
+        "median_ns": 335.0000000000003,
+        "wall_cv": 0.02117592225665628,
+        "min_ns": 323.00000000000034,
+        "max_ns": 343.0000000000003,
+        "samples": 7,
+        "counters": {
+          "references": 1048576.0,
+          "heap_live_bytes": 8388800.0,
+          "maximum_pause_ns": 900.0,
+          "cycle_ns": 1220373.0
+        }
+      }
+    },
+    "workload_pairs": [
+      {
+        "workload": "longrun/collections",
+        "cpp_reference": "cpp",
+        "unit": "ns per complete workload",
+        "backends": {
+          "cpp": {
+            "case": "production/cpp/longrun/collections/real_time",
+            "median_ns": 386.9372603886198,
+            "wall_cv": 0.02624977016041164
+          },
+          "aot": {
+            "case": "production/aot/longrun/collections/real_time",
+            "median_ns": 412.1325474362574,
+            "wall_cv": 0.0064353932095068365
+          }
+        },
+        "ratios_to_cpp": {
+          "aot": 1.0651146571470858
+        }
+      },
+      {
+        "workload": "longrun/json_decode",
+        "cpp_reference": "cpp",
+        "unit": "ns per complete workload",
+        "backends": {
+          "cpp": {
+            "case": "production/cpp/longrun/json_decode/real_time",
+            "median_ns": 3401.512605199114,
+            "wall_cv": 0.02412442508323683
+          },
+          "aot": {
+            "case": "production/aot/longrun/json_decode/real_time",
+            "median_ns": 3997.4996292596106,
+            "wall_cv": 0.019702390059837552
+          }
+        },
+        "ratios_to_cpp": {
+          "aot": 1.1752123520428963
+        }
+      },
+      {
+        "workload": "longrun/ring/1024",
+        "cpp_reference": "cpp",
+        "unit": "ns per complete workload",
+        "backends": {
+          "cpp": {
+            "case": "production/cpp/longrun/ring/1024/real_time",
+            "median_ns": 16872.81553339995,
+            "wall_cv": 0.005934403309231151
+          },
+          "aot": {
+            "case": "production/aot/longrun/ring/1024/real_time",
+            "median_ns": 25433.800515816052,
+            "wall_cv": 0.026788836358755737
+          }
+        },
+        "ratios_to_cpp": {
+          "aot": 1.5073833092923659
+        }
+      },
+      {
+        "workload": "longrun/ring/64",
+        "cpp_reference": "cpp",
+        "unit": "ns per complete workload",
+        "backends": {
+          "cpp": {
+            "case": "production/cpp/longrun/ring/64/real_time",
+            "median_ns": 3355.518880305735,
+            "wall_cv": 0.014172798385563741
+          },
+          "aot": {
+            "case": "production/aot/longrun/ring/64/real_time",
+            "median_ns": 6205.482880575865,
+            "wall_cv": 0.10312653674184215
+          }
+        },
+        "ratios_to_cpp": {
+          "aot": 1.8493363029477154
+        }
+      },
+      {
+        "workload": "longrun/suspended_tasks",
+        "cpp_reference": "cpp",
+        "unit": "ns per complete workload",
+        "backends": {
+          "cpp": {
+            "case": "production/cpp/longrun/suspended_tasks/real_time",
+            "median_ns": 116.90780299868142,
+            "wall_cv": 0.02268761467864418
+          },
+          "aot": {
+            "case": "production/aot/longrun/suspended_tasks/real_time",
+            "median_ns": 149.58343702174568,
+            "wall_cv": 0.028442192588199397
+          }
+        },
+        "ratios_to_cpp": {
+          "aot": 1.2794991710128434
+        }
+      }
+    ],
+    "native_call_pairs": [],
+    "native_class_cpp_pairs": [],
+    "ratio_summary": {
+      "complete_workloads": {
+        "aot": {
+          "comparisons": 5,
+          "median": 1.2794991710128434,
+          "geometric_mean": 1.3488338703771339,
+          "min": 1.0651146571470858,
+          "max": 1.8493363029477154
+        }
+      },
+      "native_free_calls": {},
+      "native_class_calls": {}
+    },
+    "all_expected_cases_passed": true,
+    "validation": {
+      "all_expected_cases_and_repetitions_passed": true,
+      "all_paired_checksums": true,
+      "all_isolated_profiles_and_cleanup_passed": true,
+      "complete_gc_cohorts_passed": true,
+      "pause_shape_checks_passed": true,
+      "regression_logs": {
+        "runtime": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\final-runtime.log",
+        "native_image_codec": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\final-codec.log",
+        "compiler_language": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\completion-compiler.log",
+        "jit_recheck": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\final-jit-recheck.log",
+        "tooling": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\final-tooling.log",
+        "lint_repairs": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\lint-recheck.log",
+        "lint_final_heap": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\heap-final-lint.log"
+      },
+      "full_lint_log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\completion-lint.log",
+      "lint_result": "All 1102 source/header files checked; six failures corrected and rechecked; zero unresolved findings",
+      "jit_result": "643/654 passed on initial full run; all 15 external compiler tests passed with required output-directory cwd; final 17-case recheck passed"
+    },
     "schema_version": 1,
-    "suite": "reactivity-native-throughput",
-    "run_date": "2026-12-04",
-    "timezone": "Asia/Shanghai",
-    "benchmark_started_at": "2026-12-04T09:29:39.615424+00:00",
+    "suite": "runtime-gc-memory",
+    "run_date": "2026-12-08",
+    "benchmark_started_at": "2026-12-08T07:28:58+08:00",
+    "benchmark_context": {
+      "date": "2026-12-08T07:28:58+08:00",
+      "host_name": "DESKTOP-E7S678P",
+      "executable": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela_production_benchmarks.exe",
+      "num_cpus": 24,
+      "mhz_per_cpu": 4700,
+      "caches": [
+        {
+          "type": "Data",
+          "level": 1,
+          "size": 32768,
+          "num_sharing": 2
+        },
+        {
+          "type": "Instruction",
+          "level": 1,
+          "size": 32768,
+          "num_sharing": 2
+        },
+        {
+          "type": "Unified",
+          "level": 2,
+          "size": 1048576,
+          "num_sharing": 2
+        },
+        {
+          "type": "Unified",
+          "level": 3,
+          "size": 33554432,
+          "num_sharing": 12
+        }
+      ],
+      "load_avg": [],
+      "library_version": "1.9.5",
+      "library_build_type": "release",
+      "json_schema_version": 1,
+      "measurement_mode": "throughput",
+      "production_contract": "paired-aot-cpp/owned-results/v1"
+    },
     "source": {
-      "revision": "51c1a89df8004c9ad4cfaa0cb26485b5a27dc16b",
-      "working_tree": " M .agents/architecture.md\n M base/reactivity.h\n M benchmarks/README.md\n M benchmarks/reactivity_upstream/run.py\n M benchmarks/results/rolling_summary.json\n M benchmarks/workloads/dynamic_dispatch.vela\n M benchmarks/workloads/sieve.vela\n M compiler/BUILD.gn\n M compiler/aot/build_command.cc\n M compiler/aot/native_call_optimizer.cc\n M compiler/aot/native_compiler_unittest.cc\n M compiler/frontend/builtins/standard_environment.cc\n M compiler/frontend/typing/declarations_unittest.cc\n M compiler/frontend/typing/type_checker.cc\n M compiler/frontend/typing/type_checker_functions.cc\n M compiler/ir/analysis_unittest.cc\n M compiler/ir/lowerer.cc\n M compiler/ir/lowerer.h\n M compiler/ir/lowerer_array_algorithms.cc\n M compiler/ir/optimizer.cc\n M compiler/ir/preparation.cc\n M compiler/ir/preparation.h\n M compiler/ir/preparation_unittest.cc\n M compiler/jit/runtime_symbols.cc\n M compiler/jit/source_compiler.cc\n M compiler/language/debugger_unittest.cc\n M compiler/language/reactivity_graph_unittest.cc\n M compiler/language/standard_library_unittest.cc\n M compiler/native/array_reduction_optimizer.cc\n M compiler/native/borrow_analysis.cc\n M compiler/native/call_emitter.cc\n M compiler/native/call_targets.cc\n M compiler/native/call_targets.h\n M compiler/native/call_targets_unittest.cc\n M compiler/native/closure_update_specializer.h\n M compiler/native/code_generator.cc\n M compiler/native/debug_emitter.cc\n M compiler/native/escape_analysis.cc\n M compiler/native/escape_analysis.h\n M compiler/native/escape_analysis_unittest.cc\n M compiler/native/escape_dataflow.h\n M compiler/native/escape_rewriter.cc\n M compiler/native/frame_emitter.cc\n M compiler/native/function_emitter.cc\n M compiler/native/function_emitter.h\n M compiler/native/host_call_emitter.cc\n M compiler/native/host_entry_emitter.cc\n M compiler/native/integer_loop_optimizer.cc\n M compiler/native/integer_loop_optimizer.h\n M compiler/native/integer_loop_optimizer_unittest.cc\n M compiler/native/native_image_codec.cc\n M compiler/native/native_image_data.cc\n M compiler/native/native_image_emitter.cc\n M compiler/native/native_roots.cc\n M compiler/native/native_roots.h\n M compiler/native/native_roots_unittest.cc\n M compiler/native/native_values.cc\n M compiler/native/reference_emitter.cc\n M llms-full.txt\n M runtime/BUILD.gn\n M runtime/async/future.h\n M runtime/async/future_scheduler.cc\n M runtime/heap/field_storage.h\n M runtime/heap/field_storage_unittest.cc\n M runtime/heap/heap.cc\n M runtime/heap/heap.h\n M runtime/heap/heap_instance.cc\n M runtime/heap/heap_reactive_dependency.cc\n M runtime/native/host_callback.h\n M runtime/native/native_abi_unittest.cc\n M runtime/native/native_async.cc\n M runtime/native/native_call.cc\n M runtime/native/native_control.cc\n M runtime/native/native_control.h\n M runtime/native/native_control_unittest.cc\n M runtime/native/native_debugger.cc\n M runtime/native/native_execution.cc\n M runtime/native/native_function.h\n M runtime/native/native_image.h\n M runtime/native/native_memory_layout.h\n M runtime/native/native_symbols.h\n M runtime/reactivity/context.cc\n M runtime/reactivity/context.h\n M runtime/reactivity/context_unittest.cc\n M runtime/reactivity/dependency_storage.h\n M runtime/reactivity/graph.cc\n M runtime/reactivity/graph.h\n M runtime/reactivity/list.cc\n M runtime/reactivity/native_computed.cc\n M runtime/reactivity/native_computed.h\n M runtime/reactivity/native_fields.cc\n M runtime/reactivity/native_fields.h\n M runtime/reactivity/native_update.cc\n M runtime/reactivity/native_update.h\n M runtime/reactivity/native_watch.cc\n M runtime/reactivity/sources.cc\n M runtime/reactivity/sources.h\n M runtime/reactivity/storage.h\n M tools/aot_closure_loop_fixture.py\n M tools/aot_reactivity_fixture.py\n M tools/aot_unittest.py\n M tools/development_unittest.py\n M tools/production_catalog.py\n M tools/production_report_unittest.py\n?? compiler/ir/lowerer_array_reduction.cc\n?? runtime/heap/native_stack_roots.h\n?? runtime/reactivity/native_update_borrowed.cc\n?? tools/production_catalog_unittest.py",
-      "tracked_diff_sha256": "ab51b1473c7e6f610e08f3ca9558a8115c408153549c51499f2e7ad1f3033352"
+      "revision": "b9e2918e5c0b5f1ad35f7510252600c5f5918258",
+      "working_tree": "M .agents/architecture.md\n M benchmarks/README.md\n M benchmarks/gc_strategy_benchmark.cc\n M benchmarks/results/rolling_summary.json\n M build/config/BUILD.gn\n M compiler/jit/image_ownership.cc\n M compiler/language/string_gc_unittest.cc\n M compiler/native/code_generator_unittest.cc\n M compiler/native/native_image_codec.cc\n M compiler/native/native_image_data.cc\n M compiler/native/native_image_emitter.cc\n M compiler/native/reference_emitter.cc\n M runtime/collections/array_unittest.cc\n M runtime/heap/array_storage.h\n M runtime/heap/heap.cc\n M runtime/heap/heap.h\n M runtime/heap/heap_array.cc\n M runtime/heap/heap_string.cc\n M runtime/native/native_image.h\n M runtime/native/native_image_lifetime_unittest.cc\n M runtime/native/native_image_test_support.h\n M runtime/native/native_instance.cc\n M runtime/native/native_instance_unittest.cc\n M runtime/native/native_memory_layout.h\n M runtime/strings/string.cc\n M runtime/strings/string.h\n M tools/config.py\n?? docs/zh-CN/non_moving_gc.md",
+      "tracked_diff_sha256": "eee8d96bf5b6c64afcb1c262d196fbcb8135fa1c2bae0707ea22e1558fc31afa",
+      "benchmark_file_sha256": {
+        "benchmarks/algorithms/algorithms_benchmark.cc": "6c796e8a581f628cf028a4d7cff5ffa48652b71bc2698bf9877f5d56b227202f",
+        "benchmarks/algorithms/cases.json": "6e607c88412fd3d1963820dee51d2a9fe10bbd73eaca15d629562b7b209ebe70",
+        "benchmarks/algorithms/host_kernel.cc": "ca2a0ed17f2215c774c97c3eda0045855d75cc15f23536b18d6e63aa2c118f6d",
+        "benchmarks/algorithms/workloads.cc": "b569dfd001e2fb5ffad03dc2fd215c61806bfc537652fdac13a82758290f3231",
+        "benchmarks/algorithms/workloads.h": "45c696e0ae0f375fb1d4097b9e5520a9713967777ef3ce6b928ded20820b8810",
+        "benchmarks/algorithms/workloads.vela": "bac026b24d3553c5914c7be5130f2d4fe1cd8786436fcf582a2f685b2f03d7da",
+        "benchmarks/allocation_gc.vela": "27f21dd279f42e842e5fcf5d6240fa60929fdf355cb5b81735af1a4fd1008337",
+        "benchmarks/aot_benchmark.cc": "15fa07869bbb760bdf78e859761261c820d13d01214257fb4c0597689762771c",
+        "benchmarks/aot_benchmark_kernels.cc": "9db8caa9020f27bb62a820507f1b0b9b11a849914628c6180a813248d55943fe",
+        "benchmarks/aot_benchmark_kernels.h": "882ce0fb02f8e2ef4577261b24c768c901d017ba43bd6c141096af4c0a0e501d",
+        "benchmarks/aot_benchmark_main.cc": "899d4465b544ae4189b72d12192cdea4114cf67761aeb1ae166ff66e98ccc5cf",
+        "benchmarks/aot_benchmark_memory.cc": "2dd3afeaa9e5f6825dbf78bdd8966fd8159fc732605a81f9be7d1a63d2ea300c",
+        "benchmarks/aot_benchmark_memory.h": "f5cf309a6a3d0757d2fa6f2a859ee9ef8049a5e61d7c452ae6387ef09fe4c7d3",
+        "benchmarks/aot_benchmark_types.h": "7d90c204bbde8e58c0a05db879e99d38bbeb48839e21272074b324cb52a51306",
+        "benchmarks/aot_benchmark_unittest.cc": "85cb226f3317395ba0a2401254afa4bc81129151073edf800b25ace2923fad1d",
+        "benchmarks/aot_cases.json": "74ee96bf6163e8f37d96aba998bc26ff9d9863d0cb3f71e9a6fd3450dc69a4e8",
+        "benchmarks/aot_workloads.vela": "337c2008f3c24397a54d38a11e2b4367f8cafc6015482d4cc23c7b65be129c8b",
+        "benchmarks/array_algorithms.vela": "09f32db888431141fc937d1549fa33ea4e3562cdcd36198e8dfc94068ab6821a",
+        "benchmarks/array_allocation.vela": "1c986cc22a2c79f1a300165f87fbc1fb7c69a806dab3b78ea5595dbd249958e8",
+        "benchmarks/array_fill_benchmark.cc": "b1e50ac6f22f126676bcdb1353ef1eae8d6b6efb36b12564cf8eefb758ad1781",
+        "benchmarks/array_search_benchmark.cc": "2a93c4c4d1f01583eb9249d58c0f5a88026b6f33ebdaa5f1c17393c4b869b0a3",
+        "benchmarks/array_traversal.vela": "fd8889ba57e382a9fa1fa9ae4b498f377e547fca404b2619de8ac90084c851c5",
+        "benchmarks/async_benchmark.cc": "60f4e0c1b5b202d5c7ac5ac1dbd24e284b44051d53c3e43fcc9afefb7526f89b",
+        "benchmarks/BUILD.gn": "8f00b073656641e45cbb94a5a221160300ce74b1d52ecc2018f7d2c8e0e63e3f",
+        "benchmarks/byte_data_benchmark.cc": "08c79c9b0adfc16b546a6b93ac060a65780aaaf5b3940ff55912e9b2473adbff",
+        "benchmarks/closure_calls.vela": "490fc03e2f90c42522ba38739591eb737861808ee09a36af338a3ff78a5c5535",
+        "benchmarks/compilation_cache_benchmark.cc": "ad26affb74ff62563309c27b74db58b6bba03591f52ccd3d5e0ad2f053163a80",
+        "benchmarks/completion_benchmark.cc": "7bfa433b6909a6d5b9e4ffdc553f46e21a8a4843661c4cfa09df3ae67d99de02",
+        "benchmarks/contract_preparation_benchmark.cc": "e02a2c7cc16982e38acb0f7733ff18dda10a6c4eb0faf6d69883b23e0ccbbc76",
+        "benchmarks/documentation_benchmark.cc": "3db7d0d216fb21e877d6d16133457b4cc70952b18e32269a283ec35b95f8e2b5",
+        "benchmarks/double_array.vela": "99013a960b1ff876ce54b49cf43747c2fb4a1871615ffa538e18b6ab7019284c",
+        "benchmarks/double_loop.vela": "2b559ea4a152311a16bf81dbd9f832df7340bd82604f4bbe4b0dbdad687157d7",
+        "benchmarks/escape_benchmark.cc": "3079694bc0529dfbc968ba39261e62a8ee9103203c89f340665a7131ec50d16a",
+        "benchmarks/exception_caught.vela": "b42d6a9ee311b07f077d962b49e8410fab3b88af9e56883c6c29c89725fff6de",
+        "benchmarks/exception_no_throw.vela": "3208a97f8d0df1e1279616a033403f201ad71c5332b4a9617b66cbf5c99daeba",
+        "benchmarks/execution_benchmark.cc": "851b422afa39cf4766a1cfb07c8f1db706e00f812a05162bd1b6a6f1398e11e1",
+        "benchmarks/field_access.vela": "4862efe4760ebf9c9a07b4a8d3e5f2e843680dfa8cfa0c0156377a23b04a2d10",
+        "benchmarks/file_capture_benchmark.cc": "af3cd8052fdf83588be0ee23c853f03998845f2d64c113551845a1dac82cbaf6",
+        "benchmarks/function_calls.vela": "8d1a5322087b57138d181ed4b451f5fdf7e255a502c230a5a398cdce4e3d9988",
+        "benchmarks/gc_strategy_benchmark.cc": "8eab0698f61539beb9d201b38b986d1f8d601dac02d4b0d761d552540675393e",
+        "benchmarks/generics_benchmark.cc": "735671b4e0f4c62e21371d0d8ad0489988cdc149b05481041b293f7a6aa9fc2b",
+        "benchmarks/heap_metrics.cc": "fb6000655cd95aa2afef31e8af2519879e93fdaee2fe60948ceea6a01540a5bb",
+        "benchmarks/heap_metrics.h": "e7c01baf6baccf0e9bb7c608f779ae0ffc9e3e69e8c22120bcade5ef67620bf5",
+        "benchmarks/host_interop.vela": "0f89d8dfc01e89c99e856e159e90999eb795988d2a3763dc8f6bf2a765c4a347",
+        "benchmarks/host_interop_benchmark.cc": "0b164780ddcf0d67dc9bcc11bb3eafc709f64d0151f9a22557fcfd9efc5bb845",
+        "benchmarks/if_dispatch.vela": "e46de595dc59496d5cd38c7a1f18ab1ff131f5612616750082a95820885a2323",
+        "benchmarks/integer_loop.vela": "37d29a6ed03436d98eaad79222e3b4c08413a2a11b03417e228bdbb1715e39b3",
+        "benchmarks/interface_calls.vela": "1a86515e756c56627a1a26364c964868a8807b8568ac52a8d8fda3fa785a29ea",
+        "benchmarks/jit_benchmark.cc": "35cfeaa567fb4296bf4bafaf8a147cab377fc7c12f846b68d427dfc4ae1a9a65",
+        "benchmarks/jit_benchmark.h": "0fc1faa5eb685363852bcbf8fb62f9340190bc809a99e47f44b0bf4c8b010f4c",
+        "benchmarks/jit_benchmark_unittest.cc": "c9e33079ebbbe00687bb95a659d267b2371b33ee07a5cabd55c564a13110410f",
+        "benchmarks/jit_policy_benchmark.cc": "6a427e31f2d24840328723f625e84870fc0e857d30ffdb0a40588e6c73da9277",
+        "benchmarks/json_benchmark.cc": "d212fbc082dd8b503f4acef10909a076d01521ecc9bf2883caa7d36cc0c97404",
+        "benchmarks/library_linking.vela": "de063c7046dbbfb4af9fc96d341e333167088f86823970725f86a11d530bf733",
+        "benchmarks/liveness_benchmark.cc": "5af13ae92ef8a3b80286fb4faba20a0927fe314e57c104f6f031dc19eefd9d8d",
+        "benchmarks/map_literal_benchmark.cc": "4670a9e9b45e6a3abfebc704d7c47156ad301ee82f68a89f0a039255d4fb7b9b",
+        "benchmarks/map_literal_benchmark.h": "1f4511dd3856bf9b613f0c492d01b33a38ccb0d4e2b9b526a317c7fe4dfb08bc",
+        "benchmarks/map_lookup.vela": "a06eb3c512f08e7ebf07bf0ee9e773e56fe6480247837a2208f798f0251e22d6",
+        "benchmarks/match_dispatch.vela": "ec18bf941653f3ebfb08286e13cef0239086071a394fd6446546c246bb4b518f",
+        "benchmarks/mock_api.vela": "d176bc90bb6e948b4774f80b082a41083c2e68065058454dea6b0bf718addaf8",
+        "benchmarks/mock_benchmark.cc": "56b14afdeb5f755842e92feab281146b4ea6f418bf52c4451796ece05fb1eab2",
+        "benchmarks/mock_workload.vela": "f29bf1bb273263c9d5d6b976827ce29d7f730e136ddac72a504fda39635d5492",
+        "benchmarks/native_analysis_benchmark.cc": "e9812652242070dbf9fc03d560614159b6a67833db9e260180bbced4b5a14039",
+        "benchmarks/native_call_benchmark.cc": "f3c67cdf50adeb301b571abe4f2867cfe3091aeff4dffedd13a9cf96573a59f2",
+        "benchmarks/native_call_kernels.cc": "f48cad5ca53cc89138c449b5d394921adf29c5b45fb593e7127ce679af22a2da",
+        "benchmarks/native_call_kernels.h": "dcfdd58b4899095e287eccbebd00d3ad18352d981b93e64680b58bc1b1c7753b",
+        "benchmarks/native_class_benchmark.cc": "a2d54e3bbb02dc2c963ec1cc9a7015757e0d39dde19fabc8054b709ffc0cfffc",
+        "benchmarks/native_class_host.cc": "76f3e2e1dd734465d22f854abf84f5a3d070f6d92adafa4c508fe1b02f7adf85",
+        "benchmarks/native_class_host.h": "7198874865eaa3cd238914895c765f5a15610d63354f9dde8dab99b26522037c",
+        "benchmarks/native_standard_workloads.cc": "9bfe9684211d7b79ce80733a5b0630c22fc86f056a52ee283d3fc2ce81cb3410",
+        "benchmarks/native_standard_workloads.h": "41677219ebf49276cca066246dd21c61d74e512847e9395eb2e5019a098b8b03",
+        "benchmarks/native_workloads.cc": "3193e5ec66ed41db287ba437d4ea278d56dc387c880e7475e3ec4ab3438a8a5e",
+        "benchmarks/native_workloads.h": "74742031ba3db98841de1d72b1a49aa971ee1ce950967cb6ae750e469b480231",
+        "benchmarks/nullable_calls.vela": "0976520ceaa2f94609973d7d3fb9a1e83ad9c02326bb1c627489da5a139a09ca",
+        "benchmarks/number_join.vela": "8b911a558d9c3f3ca29ea863c9458fb92dfb335bd4766fb900d88a71fa0097d7",
+        "benchmarks/numeric_conversions.vela": "d542bf4537c6a12f845d14cedadf1bf292c7ac9cdd01254b15b852a202fb776f",
+        "benchmarks/process_memory.h": "179357eead47d67c03e2a3ad1107dea68ba7730604c9a83d6eedc32eb36f1601",
+        "benchmarks/process_memory_linux.cc": "a895909a00adfe83757fc025acd1ed15e5c09cdbda01ae6378f0b8573bce50cb",
+        "benchmarks/process_memory_mac.cc": "909533871b26cb282a836262c281591bbef6cbd902f8fef63540b55030ca8b7f",
+        "benchmarks/process_memory_win.cc": "b61eb257ef122410d0f4ec711806711255cc7d39b42855fe38169f5a417f41c1",
+        "benchmarks/production/allocation.cc": "52163a788c7f511f40ad1efcd4b96ec8bc13bd9fc4cf4514ef095f298f286456",
+        "benchmarks/production/allocation.h": "c929d1899ea032f13eebd207a8edb598073991a0986d67a88ac9352c3547b073",
+        "benchmarks/production/aot.cc": "fb8415a2c9f52b4df56f133bfed19997519b04ccd177f76cd205d7096f6102ac",
+        "benchmarks/production/aot.h": "b457823b518707a9603f82b5655fdfa04df020d030790d83ae131187e63b20ca",
+        "benchmarks/production/arrays.cc": "b90366262f2d98b76e6e6d4d8781cf17a83119b4cfec536887090b3ad63976a9",
+        "benchmarks/production/arrays.h": "eed3217b51f43bb8470cecea09a407329e4319a6f6ef0ec300c222fc9f23b2fb",
+        "benchmarks/production/async.cc": "71b381cc05570a1136e14ce5826fa73c7121f93eeb008401c0c900d4f7317579",
+        "benchmarks/production/async.h": "9b4315318ebde9ea121e89fce7853bd10794186f67d6fde379cf344d198a4440",
+        "benchmarks/production/async_failures.h": "9c26fc563faad3ab52e1c60df6fec26597f2a3e70b5832864dfc9f1f44506a3d",
+        "benchmarks/production/async_runtime.h": "5ef7f9d2766e0eb0ba8be11018e9961713f6f8d5d381efc275cbc05fa6a1947b",
+        "benchmarks/production/checksum.h": "452ecd2d8646a66c613c1cd3e704c6220a1658edc89c5d916bb226ed81d5f95f",
+        "benchmarks/production/churn.cc": "893b7fe687f13a5c821342a62f92f34eb0dcf992c7311d9b8a39fc4366b7418c",
+        "benchmarks/production/churn.h": "4bbb25f0f370168ecb0ff9a2428bfb003a1f4115a5611ff5d05fcba38e8ee164",
+        "benchmarks/production/collections.cc": "7187474efdc3e2314594db4654939d6e0dc0204feddca708a666d8bf27771f10",
+        "benchmarks/production/collections.h": "977c5cfec5cbcc110434614f23ebd651dbbe98570d61c44a95a78e667c8068e2",
+        "benchmarks/production/containers.cc": "23997f65b06b4d194f81dcf294648bcab5a7088a5f2643fa3718d03496c0e5cd",
+        "benchmarks/production/containers.h": "5f0bb50c1b814903e954ec91e064487d3f8f70438a881d7c7c03478863d79116",
+        "benchmarks/production/contract.h": "e90d89c32d5083cff24c11834e4445ce08dc5052c4b01c962c2e4423c15e8f2d",
+        "benchmarks/production/deadline_probe.h": "65984982ecb6f7ee7323245b58b738fd205c06fd3bcda16851cdc0fb884890b4",
+        "benchmarks/production/json.cc": "380350927dc5de9e6b7ce067dd0f611fb6f42ccfcdfa88c58d724b4ee018b6e1",
+        "benchmarks/production/json.h": "6fc3cad915647ab065c6ad9671dd8ef224d8947253adcd3e3c5e7472b080071c",
+        "benchmarks/production/main.cc": "1e6cfeea4f3cabbb78f6af13476c21deb2930e635aa2b820fc12881ba0e60341",
+        "benchmarks/production/measurement.cc": "07eaf46d7619130ced85572105fd8c7215b4c0bbdf5174c5a762bbaf453db283",
+        "benchmarks/production/measurement.h": "7beb7da4a3fd073614f5b6641d0f64338aa318bf3755f412a89dabaabe1f6c18",
+        "benchmarks/production/measurement_unittest.cc": "846afcd6c9cdf664969783a2d6ba0758a5a5bae8eac5d3ebffb1d27eb5db3f35",
+        "benchmarks/production/ordered_collection.h": "aad48b577481974aed883ed012a5964e6d63084ba7c588bdac4b88aa6017bdeb",
+        "benchmarks/production/ordered_collection_unittest.cc": "a935398d141bf1ed0c70e2bec26ae2cb308a529f7412b308c012e4b9de8e1169",
+        "benchmarks/production/soak.cc": "1f8f5c42247c8ad3b2b77e39c584e11c22802ae51ceb051976743d87b3d1b3c9",
+        "benchmarks/production/soak.h": "603a31a2d353fa915bf67ea88838fc466ca768ccde62e6b2552edbd872a262ad",
+        "benchmarks/production/strings.cc": "83dff701ff1cf404c356fbe4225783d8f839412b9475e28e340a7018a4148eff",
+        "benchmarks/production/strings.h": "cd8f61a01e4de6efc74045c7e46b207362d91460fb6f3677750cdb258054facd",
+        "benchmarks/reactive_list_benchmark.cc": "6df2848a0db671f4b297ecd447aebba36128c2c8a38440fd4fd9d506dd34e869",
+        "benchmarks/reactivity_benchmark.cc": "17493524b72b4076ddb3b2ff059d33c8d53fe862cb779c4b8d7fc662173c2558",
+        "benchmarks/reactivity_upstream/runner.cc": "b21c6f8aa6f3b14a19e310d55f1b198e5d2b923ea826aa2907b5c059bbef53bb",
+        "benchmarks/reflection/cases.json": "679264cb4126417dc7ef7c340065c7f9796978c9e2142eb0aacfd2590fdaf0bd",
+        "benchmarks/reflection/operations.vela": "7f81e3524cd538c1d61849c07d529f755e9cd10048942967b8310fe71def772c",
+        "benchmarks/reflection/plain.vela": "b85ee6d40df1e5873a5cafce9e3eb6bdf980363382d784a67da7a692a9e2fe3d",
+        "benchmarks/reflection_benchmark.cc": "71daf9bf33bd0488d29cc3fcfbf1a158305ec79d415830361fe92b5cbc35fac1",
+        "benchmarks/reflection_benchmark.h": "141043b14e91a613d0aa0f6114445e4e6b6a4a25c381dd1c688a0996422949a3",
+        "benchmarks/reflection_cpp_benchmark.cc": "1bf6164fcf4d1e95e6883b0104aa52532f6234ad1b2cb0ed41233015ef24fd84",
+        "benchmarks/regexp_benchmark.cc": "bcf0acc95424dd2fcd56dae91fc5a0f5d351d460eb29b4d6a07abe77d17f7de6",
+        "benchmarks/reload_benchmark.cc": "1c0d333fcebf1e8735ea6c2031be84f4f2cbe3263147a0f0bf077b65ebec566b",
+        "benchmarks/reload_scaling_benchmark.cc": "5f41caceb791085f24cf129a2b7f0b8076afa3f32643407be3ccbe7fddfced72",
+        "benchmarks/repeated_field_benchmark.cc": "10e1edde2c9bc525d2ce2f11ce5543a02c9ffedbc413cfbc1e149e5844e19493",
+        "benchmarks/repl_benchmark.cc": "e7ae500c761380287a6aff1b405abc7f5356743e21097e2a9b88d2af6f93bfe4",
+        "benchmarks/representative_aot_benchmark.cc": "325602f8b7d02d8635b895bb42fedd7fcdf32c3f8ec9c26dd660ada96442b27e",
+        "benchmarks/representative_benchmark.cc": "b1c7491a4abd90dac126578d58135e3b0cfb3b14207330f5858fb0890b13ff23",
+        "benchmarks/representative_workloads.json": "3b5444d99f24b48b793bd3ce0fdf05127ffd38d616c2e9d9bc98ff4424056268",
+        "benchmarks/set_membership.vela": "bb5693852bc0b4ce170e716bbe27d3f58300e22aea5c11d87b6c432c65e81e48",
+        "benchmarks/set_operations.vela": "b546c65a2189d71632263c5ecc711c8d097670d16bd2e443465b3e2120e66a6a",
+        "benchmarks/source.cc": "05af61e83cb1aeaae8b5c3324acc7230713dc64d76116a715e11ac7f960733e2",
+        "benchmarks/source.h": "3365a017efeed0ff8b0159542ef0006a29b213ee051a22476bb2ad2c2cfb589a",
+        "benchmarks/specialization_benchmark.cc": "4a951c150f1febd6ddb0a995f8254e5812aa812ef3f9648026d36545944156de",
+        "benchmarks/spectral_norm.vela": "290b8725ef3c89ca5d0a1f5513f5f03eaec5139e9b8e5efaba632249e7bc2de4",
+        "benchmarks/standard_api_workloads.cc": "105868f6241e86d310a4e4664ebabdd05595a71c69ea02d0727ef4caa42df7c4",
+        "benchmarks/standard_api_workloads.h": "3442a3b206ccb7b60b21af1dffa459f5c70756f57c481fbf3bcc7d20bc4a655c",
+        "benchmarks/standard_value_benchmark.cc": "6a0d0aca8b540fa338b8fbf0d015201a6ee9d0b43a7a96fadd47a24862338a14",
+        "benchmarks/standard_value_benchmark.h": "ff5bb222dc39df3f3c8490d2d6698355790066c1c70a1b058857fc8e51bb6687",
+        "benchmarks/string_builder.vela": "28468ea060e8239b7e24f1588b4d962950dcfe9d5d212082dc24c35e525703cf",
+        "benchmarks/string_builder_large.vela": "0ca5b2d9d5adb7c606689737381a0988e87b6c322cf993826efd11c1c2d4830c",
+        "benchmarks/string_concat.vela": "2374abc3afeb11c2f6f32f90e93024e4b8c5df48f5ea137615ae910a2d039f6a",
+        "benchmarks/string_format.vela": "be3860f84d922d58607ace48d9f603dc38a4640f804e6116a5dbffd8ac26daca",
+        "benchmarks/string_format_explicit.vela": "cead2eb81cb4bfe4ac15603db28a07f2da4e24384d62ca82093aaa1beec8d6b0",
+        "benchmarks/string_growth.vela": "37da9fbf71eefd5f5f39c4da79b01cccfc2166fff95a97d0e6337228e9bcdbcc",
+        "benchmarks/string_growth_large.vela": "cd636b3e5382de1194bbf9f3a86ff21ac5b5ff2e3978c5b69fb00977aebf33e7",
+        "benchmarks/string_index_benchmark.cc": "0a542bd8d43d1be91394df138f86bdcc77bfeed51505a8c493932ff20ac03dcd",
+        "benchmarks/string_interpolation.vela": "f256b12d1eff1cbf0ad5d26b437b10b4096af0d736d11e19499092458a8a0daf",
+        "benchmarks/string_join.vela": "a90505c87ea455bf74603a9cee7a63157b5f2a3743f56687d6e2283793b43a56",
+        "benchmarks/string_parts_concat.vela": "4d1efd278135e897307557ede9256b83fd8333d7266eeb0ae92d3f6d22477d69",
+        "benchmarks/string_unicode.vela": "ebd44d7dabcb73c2b75601a276d0c9206d9595dc1d5d2ef34ba1ece940a45c73",
+        "benchmarks/switch_dispatch.vela": "0d1382da90e9aa15d6c376723c42f96296f7e8ae0cedc48cb6408d1e91cc024a",
+        "benchmarks/symbol_tables_benchmark.cc": "66e711b7fc75c673829376158e239894ff6ba5f5dd4ccf6ec3fe3bc8fbc97b72",
+        "benchmarks/temporary_directory.cc": "59f8ff9d310d0669d93819c0cc3d5e28400329d0ddeba3fea9e601b0fd29c019",
+        "benchmarks/temporary_directory.h": "881268fd1663b3648fe607d1c146589bfb3ca4ec362360f9ae7290bdb35bcf12",
+        "benchmarks/testing_benchmark.cc": "8ded93930eb0a62296e481b8cdbe503910e88d0e8cb26d20e9ea66611da1d89c",
+        "benchmarks/testing_workload.vela": "0c279298a8d1379aacd2ccba7bcd45e663c06a1318f81e1b30406c6b69811b4e",
+        "benchmarks/typed_json_benchmark.cc": "0df16657da6a7bd68994143cf768aefbede91a9e950dc610e752ef7328693752",
+        "benchmarks/unicode_graphemes.vela": "683ba8a01c0dbf428fcf64c74d2cecc40ce5e429be730377e684ee1a79c307c3",
+        "benchmarks/workload.h": "1ad96b9e9f3de91b745e495319a4d150d62b8bfd615e8de001eb056a5c2f8dec",
+        "benchmarks/workload_benchmark.cc": "fc67bb04bfaf90a96b552ad96d2bb669b5e80c288481f7d7c7829cde04d96481",
+        "benchmarks/workload_benchmark.h": "25037a498d0d99b4eab58a12c2a9e9b7afeebd7a71a75fc911fe6efae13d3b50",
+        "benchmarks/workloads/array_growth.vela": "fd820edd1d22df7d15c1763f8184153ab3878642563148e0a47d94992346dfab",
+        "benchmarks/workloads/array_growth_reserved.vela": "b5f95896bb8a76460788114cb5625b15bcdc0c252f6c85dc6c67b12989038bc1",
+        "benchmarks/workloads/ascii_case.vela": "8d27b9e98c59535b5ce9c82e1fb77dbc851b97dda4f906892da23ae35965ed55",
+        "benchmarks/workloads/binary_trees.vela": "d8b548b0bf424a8a3e4777d32fd4f828438a9e9f4a235753710956eb702255a8",
+        "benchmarks/workloads/byte_data_big.vela": "d742d312dc950c760249ca906ea9d50c6751305d5a18f1f365594c6174a8af9b",
+        "benchmarks/workloads/byte_data_little.vela": "03db837d3b94c6d74c0e71b393be15db1a25aaa51451133ced8056b7fabe25a5",
+        "benchmarks/workloads/closure_pipeline.vela": "fbc941b510054dcf271e893e49e205d40e2c949aeb0cb66e7b7cb2f68f8b4874",
+        "benchmarks/workloads/dynamic_dispatch.vela": "a6dbcee24150fe8887413d3e97c70b3497cdb62ddb42809836d51a0b7c6b0ad3",
+        "benchmarks/workloads/dynamic_values.vela": "d4024cf0b8a89872ada4f72072baa5dcb8f2a75a60e419618c19b22621d383b1",
+        "benchmarks/workloads/input.vela": "3be38b67bb68b7d7affb92e2b5d4c828503118aa55ee1391bc3f78e99672a534",
+        "benchmarks/workloads/json_roundtrip.vela": "fd0ffec5c59c64589afc74b46edd006a93b60804d53344ebd65d9ae91c522193",
+        "benchmarks/workloads/mandelbrot.vela": "731bea3085c8985927e2d0c0169a882429257e509a6e96863f978ce35d1f1032",
+        "benchmarks/workloads/math_atan2.vela": "38dda788bbbaae81e61d083c78d473bef2fb978137c85969635a3cec794c29b4",
+        "benchmarks/workloads/math_cbrt.vela": "07939834c0cd55189d6c650b64d80cfcbda2120d18a3096be3100156ef019b39",
+        "benchmarks/workloads/math_hypot.vela": "1a9590305e26e88f0edcb36077ed98ac53c329c134280337c6d49f332d0eeda7",
+        "benchmarks/workloads/math_remainder.vela": "03366a6b4a206aa8d2c4d73c090ce9513eb8d5e0e1f55b595d5645fae2ceed24",
+        "benchmarks/workloads/numeric_parse.vela": "91015696c142d087907df30525cd142737b3bd2f35bfafc5249660dbbae5c19f",
+        "benchmarks/workloads/particles.vela": "50614264c34fc14e314e1e5afa9c67107b66f58d83e13311ba6e64d21138260d",
+        "benchmarks/workloads/quicksort.vela": "b6a6fcc48b6695148743ffb75fcc393b7168f096f7a8b8568e2741bd949b8c8c",
+        "benchmarks/workloads/regexp_records.vela": "6c3431ddf10870f8f5245465049bc3c339bdb46a117ba2d3bef0232385156888",
+        "benchmarks/workloads/sieve.vela": "9e276eaae61f3f28c650975f532b0cc8a85c0777efcdbbcb2fd9c28ed4ef0232",
+        "benchmarks/workloads/string_boundary.vela": "665afbbd19e4e3a62f8d37b874062dd5b7aa74657d4b39faf8d51fd9255503d4",
+        "benchmarks/workloads/string_byte_offset.vela": "443e0cbfa0ac10386284de1a43300022def1dfe037a2d753564f41817cc54d27",
+        "benchmarks/workloads/string_replace_bytes.vela": "5ee39884ee23a8c9ed55992f688a9418818b41cb253acd6c9299d218e0db1861",
+        "benchmarks/workloads/string_slice_bytes.vela": "ac25bc594a6223de23ca52c7cd7e41602741d3aed9fdbc30c72a514c28cce3e3",
+        "benchmarks/workloads/string_trim.vela": "008ad46a620e891605e89cc0168f0be59675763e1d799f6006a83d5347c2c8a2",
+        "benchmarks/workloads/utc_roundtrip.vela": "067cf49242ccb495ea8a3abfad7bcbc30f791c8444b4af8acc1ed5c12ea880c6",
+        "benchmarks/workloads/word_count.vela": "c8d12ac1e2d0b811f678d0ad3edad8ab912af9eafa57a6905e6caa048cd66e27",
+        "tools/aot_benchmarks.py": "17230776447c0b9714e8997a666a14236a410c0f06d65f627d839e933110221b",
+        "tools/bench.py": "d94436b32f4a82d66fd72e7e7be1f96d1b9e91d5f7a580a8a486acf8a129a68c",
+        "tools/bench_unittest.py": "2921667b06f90806617f7c1234cfd1c0092d8963341398c7a1f7ff4842403ada",
+        "tools/benchmark_report.py": "4402744651a6548ff5edb805d483151b1e398444f0833328a195ef751690e264",
+        "tools/escape_benchmark_report.py": "2a33afb80f4be1ad7fb246570155417f0bb94c9fd9ad7f5c683ff94faf6466c9",
+        "tools/gc_benchmark_report.py": "ac47de7af6431f716bde67caf92136e548cf8ce7b9ba78b22f21d87b37068d19",
+        "tools/host_interop_benchmarks.py": "d567bf5a7d9075decff38a34bc8de308731b9e023c38f1a555cba2e698d3b850",
+        "tools/map_literal_benchmarks.py": "6792cc4dbe172bd59c2ce681b887fb9e0e4524e615da1a4558fb105c8cd420ce",
+        "tools/native_call_benchmarks.py": "fc4ef092ab8392c8c006447058128092399374ad0c03156fa02781a29a74f4f9",
+        "tools/native_class_benchmark_report.py": "72d8f4419c62dea574f5e18075b4e4a90483e43c8b0eb10629052bfba59cd210",
+        "tools/native_class_benchmarks.py": "f8ead7b3ad5df846b8ca2b02adf295f33a8260164b03981c0488f69c28523e2d",
+        "tools/production_array_cases.py": "4d0eb26ec3f6c515bc6e1d7c52c490e3844a0fabffa821733f04a6250e1cdf39",
+        "tools/production_async_cases.py": "3aa7faa90f5220fa42a349dce79b9cb36229017042d3a52290431082b177df43",
+        "tools/production_benchmarks.py": "25270e23d3ec05f1eb396ca81054e8ae50a52a1dcb3dad0519c6174ccc1d9956",
+        "tools/production_cases.py": "9c019d01c7ba8c4c301377c9b7870b92735798a121cfe6c56204ab400eded5a9",
+        "tools/production_catalog.py": "bba6f771a182df8fb4043cb8db36c2f5de85b43b50d7555d7900acd250c97a1e",
+        "tools/production_catalog_unittest.py": "21148b7b19a3e64cd99b1323313820277f8755ebc8354c3de0f162e0f8802a7e",
+        "tools/production_churn_cases.py": "e3e472ffeaae09f8d0ee99101104262a30b2d7442ed037d01bb8fe914d8e0917",
+        "tools/production_collection_cases.py": "bc7a23fa48a7e63d15bea7544a77e35f3b95c2138b2b2d81f47f482c3ac3b9f2",
+        "tools/production_coverage_unittest.py": "e815c0dbaf0e1f4ea8483eecc4827c010dca55792ea6d6b86973e0dfbbebe287",
+        "tools/production_json_cases.py": "f770062f2741e4b6ee018725325dadeabf989e3ada0644277ca79718884782d2",
+        "tools/production_json_more_cases.py": "797084c271c8519866ab93a82db5087dd2996a788ef502317ed6bbb9c090427a",
+        "tools/production_report.py": "32c62ecccc23ac8409905f0e88e52d6a54dde0cbaa77f45caaafd8ab807fd097",
+        "tools/production_report_unittest.py": "4c240db4771c17155d02d0d27b5674980e14816de031fbc979086d822afa6a59",
+        "tools/production_soak.py": "fb3c6ac6589780475f13516b19548ebf6305f8340c02b7677a96b7795d2f72a9",
+        "tools/production_string_cases.py": "c85c40bf7c065a653b94d7b179b26d8afbbadc100bb81c839c72ab276ac9e19c",
+        "tools/reflection_benchmark_report.py": "76bd38075f3312d8051fb84cc54dd284bd43ab1ce6a8fab8f95ee6269457a242",
+        "tools/reflection_benchmarks.py": "317f984ed2162a30d8b1c004ca01821f17f5eb9c7cffd6df1904d544efb12292",
+        "tools/representative_benchmarks.py": "d6c40671748ca40bf365da8f65322bfdd2d97b22311beb20608f868563eb2b8e"
+      }
     },
     "machine": {
       "os": "Windows-11-10.0.26300-SP0",
       "architecture": "AMD64",
       "cpu": "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD",
-      "cpu_model": "AMD Ryzen 9 7900X",
-      "logical_processors": 24
+      "cpu_model": "AMD Ryzen 9 7900X 12-Core Processor"
     },
     "toolchain": {
-      "cxx": "C:\\Users\\zoy\\Documents\\Vela\\third_party\\build_tools\\llvm_toolchain\\23.1.5\\windows-amd64\\bin\\clang-cl.exe",
-      "version": "clang version 23.1.5 (https://github.com/llvm/llvm-project 392dfff97d29b59d77e5cac6d4b6ef2585fe7117)",
-      "runtime_abi": [
-        "9104e0f7bde6a81c711d6a40f8e09a2da7c50403bde601e709c409545a3d9ef4/release"
-      ],
-      "baseline_runtime_abi": [
-        "770f268b150d1efb76cc5033e573eb04202f888ae4dd2af9ba74238055431a07/release"
-      ]
+      "cxx": "clang version 23.1.5 (https://github.com/llvm/llvm-project 392dfff97d29b59d77e5cac6d4b6ef2585fe7117)\nTarget: x86_64-pc-windows-msvc\nThread model: posix\nInstalledDir: C:\\Users\\zoy\\Documents\\Vela\\third_party\\build_tools\\llvm_toolchain\\23.1.5\\windows-amd64\\bin\nBuild config: +alloc:rpmalloc",
+      "toolchain_build": "79b5f3646216bcc2767c16ba626a0435",
+      "target": "x86_64-pc-windows-msvc",
+      "runtime_abi": "64c0f477a95670794fd88bf3fba9b7e71d538c05a9d847eedc0a83bd3a9f885e/release"
     },
     "configuration": {
-      "mode": "Release native AOT",
-      "host_stack_reserve_bytes": 1048576,
-      "host_cxx_flags": [
-        "/MT",
-        "/clang:-O3",
-        "/clang:-std=c++23",
-        "/D_ITERATOR_DEBUG_LEVEL=0",
-        "/D_HAS_EXCEPTIONS=0"
-      ],
-      "public_entries_per_timed_sample": 1,
-      "automatic_gc": true
-    },
-    "settings": {
-      "native_workloads": {
-        "identity": "complete-script-loop-with-safepoint-delivery",
-        "repeats": 3,
-        "ranking_statistic": "median of five three-sample minima per workload",
-        "aggregate": "median of five arithmetic means of 34 per-workload minima",
-        "unit": "milliseconds per original default workload",
-        "warmup": "one original workload; one outer iteration for kairo, iter(1) for mol",
-        "gc": "explicit outside timing; automatic GC remains enabled inside timing",
-        "execution": "one public native run entry per sample; update/read loops execute in Vela",
-        "transaction": "native update scope; observed workloads drain the scheduler at a requested safepoint after each batch",
-        "checkpoint_bridge": "host callback requests a safepoint; one bounded Vela backedge consumes it after the host callback returns; bridge costs included",
-        "effects": "watch read performs the effect body and returns a fixed value; empty onChanged is never invoked",
-        "setup": "dynamic graph build is timed; other graph preparation is outside timing; dynamic rows stay retained through the run",
-        "validation": "kairo read checks are inside timing; returned checksums, final watch-read counts and cellx before/after checks are outside timing",
-        "adaptations": "native Vela syntax and containers; no JS framework implementation or reference benchmark execution",
-        "pairing": "five batches; alternate the frozen baseline and final candidate for each workload",
-        "repeats_per_process": 3,
-        "assembly": "both versions compiled the same source files at the same absolute paths",
-        "comparison_statistic": "median of paired differences of three-sample minima"
-      },
-      "paired_batches": 5,
-      "samples_discarded": false
-    },
-    "coverage": {
-      "expected_cases": 34,
-      "passed_cases": 34,
-      "timed_samples_per_version": 510,
-      "warmups_per_version": 170
-    },
-    "cases": {
-      "reactivity/native-aot/kairo/avoidablePropagation": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 87818000.0,
-        "wall_cv": 0.07956372278201515,
-        "median_batch_minimum_ms": 87.0834,
-        "batch_minimum_cv": 0.01646300158794518,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/kairo/broadPropagation": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 191354600.0,
-        "wall_cv": 0.03591051974099805,
-        "median_batch_minimum_ms": 190.9942,
-        "batch_minimum_cv": 0.0065356971428828774,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 2500.0
-      },
-      "reactivity/native-aot/kairo/deepPropagation": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 88191700.0,
-        "wall_cv": 0.0799907492534318,
-        "median_batch_minimum_ms": 87.6201,
-        "batch_minimum_cv": 0.026445392699660657,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 50.0
-      },
-      "reactivity/native-aot/kairo/diamond": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 107965700.0,
-        "wall_cv": 0.04698748578334488,
-        "median_batch_minimum_ms": 107.0215,
-        "batch_minimum_cv": 0.009039223347870431,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 500.0
-      },
-      "reactivity/native-aot/kairo/mux": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 148019900.0,
-        "wall_cv": 0.05113230401534176,
-        "median_batch_minimum_ms": 146.2894,
-        "batch_minimum_cv": 0.013862981427170733,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/kairo/repeatedObservers": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 19332500.0,
-        "wall_cv": 0.11332692066899895,
-        "median_batch_minimum_ms": 18.8065,
-        "batch_minimum_cv": 0.02290919385442271,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 100.0
-      },
-      "reactivity/native-aot/kairo/triangle": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 56611300.0,
-        "wall_cv": 0.06655635421708818,
-        "median_batch_minimum_ms": 56.4881,
-        "batch_minimum_cv": 0.014216076137137445,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 100.0
-      },
-      "reactivity/native-aot/kairo/unstable": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 74413600.0,
-        "wall_cv": 0.0999862505858012,
-        "median_batch_minimum_ms": 71.9524,
-        "batch_minimum_cv": 0.017710411677375835,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 100.0
-      },
-      "reactivity/native-aot/mol/molBench": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 101747000.0,
-        "wall_cv": 0.029728214307987996,
-        "median_batch_minimum_ms": 101.6694,
-        "batch_minimum_cv": 0.0013397295568513378,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createDataSignals": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 6167600.0,
-        "wall_cv": 0.039911109419023406,
-        "median_batch_minimum_ms": 5.8926,
-        "batch_minimum_cv": 0.027339870057840658,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 4999950000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations0to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 11356600.0,
-        "wall_cv": 0.02443282253201182,
-        "median_batch_minimum_ms": 11.3516,
-        "batch_minimum_cv": 0.023346852218224044,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 36718700.0,
-        "wall_cv": 0.027677714494781267,
-        "median_batch_minimum_ms": 35.5654,
-        "batch_minimum_cv": 0.02634169906216484,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations2to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 31666500.0,
-        "wall_cv": 0.04844119404026305,
-        "median_batch_minimum_ms": 30.0585,
-        "batch_minimum_cv": 0.04691315357100558,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations4to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 26586500.0,
-        "wall_cv": 0.047086135205423416,
-        "median_batch_minimum_ms": 25.4907,
-        "batch_minimum_cv": 0.01769342267012245,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1000to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 20687300.0,
-        "wall_cv": 0.028606329132413667,
-        "median_batch_minimum_ms": 20.0511,
-        "batch_minimum_cv": 0.017401588640601887,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to2": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 26591500.0,
-        "wall_cv": 0.07509511002952583,
-        "median_batch_minimum_ms": 26.3422,
-        "batch_minimum_cv": 0.021509630911641077,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to4": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 22059800.0,
-        "wall_cv": 0.25827301676142655,
-        "median_batch_minimum_ms": 21.9692,
-        "batch_minimum_cv": 0.016164176608163338,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to8": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 20309600.0,
-        "wall_cv": 0.06736311436704356,
-        "median_batch_minimum_ms": 20.0038,
-        "batch_minimum_cv": 0.016059921511936665,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to1000": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 15077800.0,
-        "wall_cv": 0.1796565544854743,
-        "median_batch_minimum_ms": 15.0263,
-        "batch_minimum_cv": 0.014860993873269576,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 23775100.0,
-        "wall_cv": 0.13770524465014225,
-        "median_batch_minimum_ms": 23.6893,
-        "batch_minimum_cv": 0.019621841744856885,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 79999800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations2to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 12144000.0,
-        "wall_cv": 0.056431885319521514,
-        "median_batch_minimum_ms": 12.0587,
-        "batch_minimum_cv": 0.04806123788185729,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 20000100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations4to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 6790900.0,
-        "wall_cv": 0.019804326779308244,
-        "median_batch_minimum_ms": 6.745,
-        "batch_minimum_cv": 0.016691030793849464,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 5000250000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1000to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 1487900.0,
-        "wall_cv": 0.01638311391632522,
-        "median_batch_minimum_ms": 1.4731,
-        "batch_minimum_cv": 0.008610874488657732,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 479400.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to2": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 19933000.0,
-        "wall_cv": 0.018370998940820928,
-        "median_batch_minimum_ms": 19.758,
-        "batch_minimum_cv": 0.018015371567378865,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 39999800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to4": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 18041600.0,
-        "wall_cv": 0.07527819064327063,
-        "median_batch_minimum_ms": 17.8919,
-        "batch_minimum_cv": 0.01306633842649992,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 19999800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to1000": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 16682500.000000002,
-        "wall_cv": 0.1332895389043678,
-        "median_batch_minimum_ms": 16.6678,
-        "batch_minimum_cv": 0.006296242286892371,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 79800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/dynamic/simple component": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 156052400.0,
-        "wall_cv": 0.04532973217910462,
-        "median_batch_minimum_ms": 153.3045,
-        "batch_minimum_cv": 0.022759242706389043,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 19199828.0,
-        "workload_counter": 3180010.0
-      },
-      "reactivity/native-aot/dynamic/dynamic component": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 79144500.0,
-        "wall_cv": 0.09092392367084966,
-        "median_batch_minimum_ms": 77.1991,
-        "batch_minimum_cv": 0.01055264734854224,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 302310477860.0,
-        "workload_counter": 1140002.0
-      },
-      "reactivity/native-aot/dynamic/large web app": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 169981100.0,
-        "wall_cv": 0.04008802654469466,
-        "median_batch_minimum_ms": 167.3749,
-        "batch_minimum_cv": 0.0075887288540201076,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 29355933696000.0,
-        "workload_counter": 1473783.0
-      },
-      "reactivity/native-aot/dynamic/wide dense": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 190717500.0,
-        "wall_cv": 0.03786148216727643,
-        "median_batch_minimum_ms": 187.6817,
-        "batch_minimum_cv": 0.0069988218811715954,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 1171484375000.0,
-        "workload_counter": 735756.0
-      },
-      "reactivity/native-aot/dynamic/deep": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 107509300.0,
-        "wall_cv": 0.05304265181501672,
-        "median_batch_minimum_ms": 105.8905,
-        "batch_minimum_cv": 0.013079849509512118,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 3.0239642676898464e+241,
-        "workload_counter": 1246502.0
-      },
-      "reactivity/native-aot/cellx/cellx10": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 4200.0,
-        "wall_cv": 0.3372294883615947,
-        "median_batch_minimum_ms": 0.0039,
-        "batch_minimum_cv": 0.037986369408872483,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/cellx/cellx20": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 7800.0,
-        "wall_cv": 0.14701083320116978,
-        "median_batch_minimum_ms": 0.0073,
-        "batch_minimum_cv": 0.013893786140579794,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/cellx/cellx30": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 12300.0,
-        "wall_cv": 0.08051501956650371,
-        "median_batch_minimum_ms": 0.0121,
-        "batch_minimum_cv": 0.012227070263476768,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      }
-    },
-    "all_expected_cases_passed": true,
-    "chart_aggregate": {
-      "unit": "ms",
-      "cases": 34,
-      "method": "Median of five suite means; each suite mean uses the three-sample minimum per case.",
-      "before_ms": 58.134379411764705,
-      "after_ms": 55.27160882352941,
-      "before_cv": 0.008023744304851962,
-      "after_cv": 0.003819609667461815,
-      "median_paired_saved_ms": 2.9022794117647095,
-      "percent_reduction_of_medians": 4.924402078773982,
-      "pairs_faster": 5,
-      "pairs": 5
-    },
-    "performance_comparison": {
-      "comparable_per_case": true,
-      "baseline": "Frozen Release AOT at the start of the four-hotspot optimization",
-      "cases": {
-        "reactivity/native-aot/kairo/avoidablePropagation": {
-          "before_ms": 109.7354,
-          "after_ms": 87.0834,
-          "median_paired_saved_ms": 23.166799999999995,
-          "before_cv": 0.009009357904353655,
-          "after_cv": 0.01646300158794518,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/broadPropagation": {
-          "before_ms": 226.4265,
-          "after_ms": 190.9942,
-          "median_paired_saved_ms": 35.998999999999995,
-          "before_cv": 0.011039620614977812,
-          "after_cv": 0.0065356971428828774,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/deepPropagation": {
-          "before_ms": 91.2713,
-          "after_ms": 87.6201,
-          "median_paired_saved_ms": 3.542900000000003,
-          "before_cv": 0.0050758473318549,
-          "after_cv": 0.026445392699660657,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/diamond": {
-          "before_ms": 125.4444,
-          "after_ms": 107.0215,
-          "median_paired_saved_ms": 18.021600000000007,
-          "before_cv": 0.0358459849544878,
-          "after_cv": 0.009039223347870431,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/mux": {
-          "before_ms": 146.8176,
-          "after_ms": 146.2894,
-          "median_paired_saved_ms": -1.0648999999999944,
-          "before_cv": 0.01166502162281745,
-          "after_cv": 0.013862981427170733,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/repeatedObservers": {
-          "before_ms": 18.4359,
-          "after_ms": 18.8065,
-          "median_paired_saved_ms": -0.21890000000000143,
-          "before_cv": 0.004034358993426903,
-          "after_cv": 0.02290919385442271,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/triangle": {
-          "before_ms": 50.7862,
-          "after_ms": 56.4881,
-          "median_paired_saved_ms": -5.054499999999997,
-          "before_cv": 0.04966005003314973,
-          "after_cv": 0.014216076137137445,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/unstable": {
-          "before_ms": 71.6898,
-          "after_ms": 71.9524,
-          "median_paired_saved_ms": -0.3878999999999877,
-          "before_cv": 0.09801047754601952,
-          "after_cv": 0.017710411677375835,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/mol/molBench": {
-          "before_ms": 100.8669,
-          "after_ms": 101.6694,
-          "median_paired_saved_ms": -0.7533999999999992,
-          "before_cv": 0.003715893712812223,
-          "after_cv": 0.0013397295568513378,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createDataSignals": {
-          "before_ms": 6.2651,
-          "after_ms": 5.8926,
-          "median_paired_saved_ms": 0.11370000000000058,
-          "before_cv": 0.05012488162863641,
-          "after_cv": 0.027339870057840658,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations0to1": {
-          "before_ms": 11.0764,
-          "after_ms": 11.3516,
-          "median_paired_saved_ms": -0.10630000000000095,
-          "before_cv": 0.014629077323734897,
-          "after_cv": 0.023346852218224044,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to1": {
-          "before_ms": 35.9324,
-          "after_ms": 35.5654,
-          "median_paired_saved_ms": -0.41689999999999827,
-          "before_cv": 0.027200985060454833,
-          "after_cv": 0.02634169906216484,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations2to1": {
-          "before_ms": 31.1972,
-          "after_ms": 30.0585,
-          "median_paired_saved_ms": 1.0144999999999982,
-          "before_cv": 0.035148472063632884,
-          "after_cv": 0.04691315357100558,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations4to1": {
-          "before_ms": 25.99,
-          "after_ms": 25.4907,
-          "median_paired_saved_ms": 0.4992999999999981,
-          "before_cv": 0.022407236955747797,
-          "after_cv": 0.01769342267012245,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1000to1": {
-          "before_ms": 20.8614,
-          "after_ms": 20.0511,
-          "median_paired_saved_ms": 0.5760999999999967,
-          "before_cv": 0.009896087517268603,
-          "after_cv": 0.017401588640601887,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to2": {
-          "before_ms": 25.6698,
-          "after_ms": 26.3422,
-          "median_paired_saved_ms": -0.4559999999999995,
-          "before_cv": 0.01352334659158744,
-          "after_cv": 0.021509630911641077,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to4": {
-          "before_ms": 21.6078,
-          "after_ms": 21.9692,
-          "median_paired_saved_ms": -0.11779999999999902,
-          "before_cv": 0.00912799429369534,
-          "after_cv": 0.016164176608163338,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to8": {
-          "before_ms": 19.6685,
-          "after_ms": 20.0038,
-          "median_paired_saved_ms": 0.11530000000000129,
-          "before_cv": 0.01825338556952796,
-          "after_cv": 0.016059921511936665,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to1000": {
-          "before_ms": 15.4951,
-          "after_ms": 15.0263,
-          "median_paired_saved_ms": 0.09579999999999878,
-          "before_cv": 0.03609491952235754,
-          "after_cv": 0.014860993873269576,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to1": {
-          "before_ms": 24.7911,
-          "after_ms": 23.6893,
-          "median_paired_saved_ms": 1.187700000000003,
-          "before_cv": 0.023072922654932555,
-          "after_cv": 0.019621841744856885,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations2to1": {
-          "before_ms": 12.7215,
-          "after_ms": 12.0587,
-          "median_paired_saved_ms": 0.27200000000000024,
-          "before_cv": 0.08918453188367205,
-          "after_cv": 0.04806123788185729,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations4to1": {
-          "before_ms": 6.8717,
-          "after_ms": 6.745,
-          "median_paired_saved_ms": 0.11150000000000038,
-          "before_cv": 0.005280594432284187,
-          "after_cv": 0.016691030793849464,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1000to1": {
-          "before_ms": 1.4609,
-          "after_ms": 1.4731,
-          "median_paired_saved_ms": -0.009600000000000053,
-          "before_cv": 0.023482994073250225,
-          "after_cv": 0.008610874488657732,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to2": {
-          "before_ms": 20.7806,
-          "after_ms": 19.758,
-          "median_paired_saved_ms": 0.9101999999999997,
-          "before_cv": 0.00865915171334747,
-          "after_cv": 0.018015371567378865,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to4": {
-          "before_ms": 18.791,
-          "after_ms": 17.8919,
-          "median_paired_saved_ms": 0.8692000000000029,
-          "before_cv": 0.007372772607468367,
-          "after_cv": 0.01306633842649992,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to1000": {
-          "before_ms": 17.4845,
-          "after_ms": 16.6678,
-          "median_paired_saved_ms": 0.7760999999999996,
-          "before_cv": 0.012708672223422672,
-          "after_cv": 0.006296242286892371,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/simple component": {
-          "before_ms": 157.3994,
-          "after_ms": 153.3045,
-          "median_paired_saved_ms": 4.674500000000023,
-          "before_cv": 0.00819200526373573,
-          "after_cv": 0.022759242706389043,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/dynamic component": {
-          "before_ms": 79.6139,
-          "after_ms": 77.1991,
-          "median_paired_saved_ms": 2.04440000000001,
-          "before_cv": 0.002863205773810511,
-          "after_cv": 0.01055264734854224,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/large web app": {
-          "before_ms": 168.8709,
-          "after_ms": 167.3749,
-          "median_paired_saved_ms": 1.4960000000000093,
-          "before_cv": 0.01653322018803533,
-          "after_cv": 0.0075887288540201076,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/wide dense": {
-          "before_ms": 192.5663,
-          "after_ms": 187.6817,
-          "median_paired_saved_ms": 3.42349999999999,
-          "before_cv": 0.006309505567932261,
-          "after_cv": 0.0069988218811715954,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/deep": {
-          "before_ms": 111.0257,
-          "after_ms": 105.8905,
-          "median_paired_saved_ms": 6.0184,
-          "before_cv": 0.022724000699638286,
-          "after_cv": 0.013079849509512118,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/cellx/cellx10": {
-          "before_ms": 0.004,
-          "after_ms": 0.0039,
-          "median_paired_saved_ms": 0.00010000000000000026,
-          "before_cv": 0.028583097523751468,
-          "after_cv": 0.037986369408872483,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/cellx/cellx20": {
-          "before_ms": 0.0079,
-          "after_ms": 0.0073,
-          "median_paired_saved_ms": 0.0007000000000000001,
-          "before_cv": 0.01704103010835497,
-          "after_cv": 0.013893786140579794,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/cellx/cellx30": {
-          "before_ms": 0.0124,
-          "after_ms": 0.0121,
-          "median_paired_saved_ms": 0.0002999999999999999,
-          "before_cv": 0.028999002992873075,
-          "after_cv": 0.012227070263476768,
-          "pairs_faster": 4,
-          "pairs": 5
-        }
-      }
-    },
-    "upstream_workload_provenance": {
-      "root": "C:\\Users\\zoy\\Downloads\\js-reactivity-benchmark-main\\js-reactivity-benchmark-main",
-      "adapted_source_sha256": {
-        "kairo-avoidablePropagation.vela": "42d6013e6ec149df5c2b7a4afcb3453467a3fc98d847526c6ece96ea99fcb700",
-        "kairo-broadPropagation.vela": "c2c46c1ff322d41f2f96e29cba3f7e3b3b7f7df4a993b430f309bc1702f3c469",
-        "kairo-deepPropagation.vela": "72ad5af846b74a3b1bfae704dedee4953b9d90a90633c6518a905c1250c04850",
-        "kairo-diamond.vela": "cea779f291b2d36b1f719172c547d94b7c35d3d6cb069d82079b3c53f5198002",
-        "kairo-mux.vela": "b93d955d7cb4ee2a776e13ba8a114cf8f4ea0c3c1a46bdcf37b8c3dd3bac5678",
-        "kairo-repeatedObservers.vela": "e8f99574bf12d8f4b56315505a50a4559ef18410edf123e751104c92de715217",
-        "kairo-triangle.vela": "4711517c7a8df1a2a46935b7432980901f859bd2ad031a0d32a0c34b3541bb27",
-        "kairo-unstable.vela": "62158251db2fbe602b968654ee8e64e1adadf042826aae3a4033f343512cd0d3",
-        "mol-molBench.vela": "0f36e96ad986cb580564afd5185f4683425abdb522dbb9fd740a7e8a455afe64",
-        "s-createDataSignals.vela": "7f9915b89ca53736081a1931067b6a3ec1c528c8d46bfd689145b49123494275",
-        "s-createComputations0to1.vela": "997255dbc026e533c828134db8900dbbe881c74dd3736a7bbd2e0f2bf0d4a6e4",
-        "s-createComputations1to1.vela": "5d3435b813f13ad3f05c9b2283aff935c1459fd6e321a0bb16d91ae7db2f45c7",
-        "s-createComputations2to1.vela": "b750f2c2830118544636e28f0df16e19cbed85a045765b925679ddf9514d3dc3",
-        "s-createComputations4to1.vela": "aea90ba7b74b85a18cfcdc7dafe6457a32bdeed5ab0231699eee6192c918cfcf",
-        "s-createComputations1000to1.vela": "ad78e0974691df07e863bc0a103eaa9a2dce66c07421720bc231761da9a01f2d",
-        "s-createComputations1to2.vela": "0e0fa63fc3c81d5f34206a8a5c88139644527220074761e1e810124fe9b48b19",
-        "s-createComputations1to4.vela": "1f8958b1870535ec079c05a17e250e3f7f325b455f12509bb73b7c0128da80be",
-        "s-createComputations1to8.vela": "b71f74381a9f9325977ee32728f365e56e34ce7511409b33057c6d135d5d9a94",
-        "s-createComputations1to1000.vela": "ad640b91ae2eec0f00a1dc45f076b479194d64e3e85315827f74933c7ed22910",
-        "s-updateComputations1to1.vela": "cea75f5bde9f4e311209210dce5400ece0b2a04ce9d6cdfa0f1050124c519ce4",
-        "s-updateComputations2to1.vela": "122de0f8d1066b22a0a6751c295d47a66840cb2c500c77c438de840778d29949",
-        "s-updateComputations4to1.vela": "5560bb6c9288589e8e99b95b8e0f8f7d5a1fd763e179577852ba88636a780b74",
-        "s-updateComputations1000to1.vela": "d6adf134cc2749ea62218b8de312aac1795f98505204d620bd6f56042d5c9dde",
-        "s-updateComputations1to2.vela": "378f3dd3f42d3b601a3392b5248ef4a6c189360ca463a30c51b326d3e548eb37",
-        "s-updateComputations1to4.vela": "2418ab455fc195d2ef84540d32940d5c4462c8bf608ee211c763ac4ffb661572",
-        "s-updateComputations1to1000.vela": "697b2cc46e862f097536543bcca232a94668f066b977478bfcee050e4b49ab6c",
-        "dynamic-simple_component.vela": "1a123f8255dd7a82c6b51c219d47e2ecf449158788c3d4f28360d9810b21a30e",
-        "dynamic-dynamic_component.vela": "f658fc348f46fd7acfdfbaa7800b43386cbe8ad62685e33d47ebeea929c83be9",
-        "dynamic-large_web_app.vela": "2c31f4516de941198651a3de89a986f21ba257a0a3a4db87c31768a052482a19",
-        "dynamic-wide_dense.vela": "dd6308650d6c603edd84293bbd1997bba392f2f6b30f91b61f530c34e2fe393c",
-        "dynamic-deep.vela": "8ce3072e8bfda950ec315bb569ef856e1dffc9574369d09e18f1fb2680ac112a",
-        "cellx-cellx10.vela": "3277f4e4e0dbc019d5ff864a273e115e1d2661d3e35f4330cd9ead0111655d64",
-        "cellx-cellx20.vela": "2f2a2171d19d6845bd4b69487dc55db1abab765ca5cbbdaf99eb92ae6be63dbb",
-        "cellx-cellx30.vela": "01acd60c277d43bd48eabc70e171122c3d5fa970310f029219f0575a28873a80"
-      },
-      "harness_sha256": "b21c6f8aa6f3b14a19e310d55f1b198e5d2b923ea826aa2907b5c059bbef53bb",
-      "all_sources_identical_to_baseline": true,
-      "diamond_preserves_original_map_reduce": true
-    },
-    "algorithm_reference": {
-      "engine": "Node v24.13.1 with TurboFan inlining enabled",
-      "framework": "alien-signals 3.2.1",
-      "scope": "Previously measured JS results reused at user request; native results measured in this run",
-      "same_run_pairing": false,
-      "full_34_mean_ms": 58.40417647058823,
-      "vela_34_over_historical_js": 0.9463639788049002,
-      "single_case_comparisons": {
-        "broadPropagation": {
-          "vela_ms": 190.9942,
-          "historical_js_ms": 148.9044,
-          "vela_minus_historical_js_ms": 42.0898,
-          "vela_over_historical_js": 1.2826632389640602,
-          "historical_js_cv": 0.0684838389213003,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        },
-        "avoidablePropagation": {
-          "vela_ms": 87.0834,
-          "historical_js_ms": 67.32695,
-          "vela_minus_historical_js_ms": 19.75645,
-          "vela_over_historical_js": 1.293440442497395,
-          "historical_js_cv": 0.014751631472477463,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        },
-        "diamond": {
-          "vela_ms": 107.0215,
-          "historical_js_ms": 78.3449,
-          "vela_minus_historical_js_ms": 28.676600000000008,
-          "vela_over_historical_js": 1.366030207454474,
-          "historical_js_cv": 0.04728158154466416,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        },
-        "simple component": {
-          "vela_ms": 153.3045,
-          "historical_js_ms": 120.19314999999997,
-          "vela_minus_historical_js_ms": 33.111350000000016,
-          "vela_over_historical_js": 1.2754845014046143,
-          "historical_js_cv": 0.01596754922288124,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        }
-      },
-      "full_34_reference": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-js-goal-20261203\\progress_evidence.json",
-      "full_34_reference_sha256": "0cdc1c365a8a0bf63712d3ab2cc74c91b050630cc300396793546b43b29b6b98",
-      "single_case_reference": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-remaining-20261204\\paired-summary.json",
-      "single_case_reference_sha256": "752d76f8b5581dea6c259c69fe8a72b19c20928dcd756a914a53af02a60545ac"
-    },
-    "validation": {
-      "identical_checksum_and_workload_count": true,
-      "operation_counts": {
-        "avoidablePropagation": {
-          "before": {
-            "total": [
-              [
-                2002000,
-                0,
-                0
-              ],
-              [
-                2002000,
-                0,
-                0
-              ],
-              [
-                2002000,
-                0,
-                0
-              ]
-            ],
-            "pump": [
-              [
-                1001000,
-                1001000,
-                2002000,
-                0,
-                0
-              ],
-              [
-                1001000,
-                1001000,
-                2002000,
-                0,
-                0
-              ],
-              [
-                1001000,
-                1001000,
-                2002000,
-                0,
-                0
-              ]
-            ]
-          },
-          "after": {
-            "total": [
-              2002000,
-              0,
-              0
-            ],
-            "pump": [
-              1001000,
-              1001000,
-              2002000,
-              0,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        },
-        "broadPropagation": {
-          "before": {
-            "total": [
-              [
-                7650000,
-                2550000,
-                0
-              ],
-              [
-                7650000,
-                2550000,
-                0
-              ],
-              [
-                7650000,
-                2550000,
-                0
-              ]
-            ],
-            "pump": [
-              [
-                51000,
-                51000,
-                7650000,
-                2550000,
-                0
-              ],
-              [
-                51000,
-                51000,
-                7650000,
-                2550000,
-                0
-              ],
-              [
-                51000,
-                51000,
-                7650000,
-                2550000,
-                0
-              ]
-            ]
-          },
-          "after": {
-            "total": [
-              7650000,
-              5100000,
-              0
-            ],
-            "pump": [
-              51000,
-              51000,
-              7650000,
-              5100000,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        },
-        "diamond": {
-          "before": {
-            "total": [
-              [
-                3507000,
-                501000,
-                0
-              ],
-              [
-                3507000,
-                501000,
-                0
-              ],
-              [
-                3507000,
-                501000,
-                0
-              ]
-            ],
-            "pump": [
-              [
-                501000,
-                501000,
-                3507000,
-                501000,
-                0
-              ],
-              [
-                501000,
-                501000,
-                3507000,
-                501000,
-                0
-              ],
-              [
-                501000,
-                501000,
-                3507000,
-                501000,
-                0
-              ]
-            ]
-          },
-          "after": {
-            "total": [
-              3507000,
-              501000,
-              0
-            ],
-            "pump": [
-              501000,
-              501000,
-              3507000,
-              501000,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        },
-        "simple component": {
-          "before": {
-            "total": [
-              [
-                3180012,
-                1320012,
-                0
-              ],
-              [
-                3180012,
-                1320012,
-                0
-              ],
-              [
-                3180012,
-                1320012,
-                0
-              ]
-            ],
-            "pump": [
-              [
-                600000,
-                419999,
-                0,
-                0,
-                0
-              ],
-              [
-                600000,
-                419999,
-                0,
-                0,
-                0
-              ],
-              [
-                600000,
-                419999,
-                0,
-                0,
-                0
-              ]
-            ]
-          },
-          "after": {
-            "total": [
-              3180012,
-              1320012,
-              0
-            ],
-            "pump": [
-              600000,
-              419999,
-              0,
-              0,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        }
-      },
-      "cpp_regression_tests_passed": 3876,
-      "cpp_regression_build": "b14fc823da09e2ad0dea01f2237d4543165c038b0ed97858077d117e3ab79046/release",
-      "final_control_flow_cleanup": "Validated by original Release AOT workloads, operation counters and clang-tidy",
-      "standalone_reactivity_aot_tests_passed": 10,
-      "corpus_tests": "Stopped at user request",
-      "tooling_full_suite_completed": false,
-      "clang_tidy_files_checked": 1094,
-      "clang_tidy_failures_after_targeted_recheck": 0,
-      "git_diff_check_passed": true
+      "variant": "release",
+      "optimization": "O3"
     },
     "build": {
-      "runtime_sha256": "6a4e7f6022e17ad93b3e7aa0ac9b42c489df81fad4db61ef999602d37b01d7c5",
-      "compiler_sha256": "0f729bfb8412e31bb1f7a2c8519b4e4228c71834b5f1192b58b8f83d1ccd3361",
-      "runner_sha256": "4ad480edcba7d85900921830c4ec9df2b81b866ff84a664468c3d7eaa9054a69",
-      "baseline_runner_sha256": "6f214b1641343d1c5771c6da64133d820758c8387159e9458a6b6fe7cfa8eb08"
+      "variant": "release",
+      "target": "benchmarks",
+      "args_gn_sha256": "89d8112f8f2967b3daa6073e282a42c78a32bb9eeec80957ed7a53beb646174e",
+      "benchmark_binaries": {
+        "vela_production_benchmarks.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela_production_benchmarks.exe",
+          "sha256": "6fb215969231d015ef4fe821e88d25bc72810736b2f929db9096cbb2ddfc9992"
+        },
+        "vela_benchmarks.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela_benchmarks.exe",
+          "sha256": "8a261689b1c739e111333f996d00e17b040304c9a3cd5cc8668e07395775d8d7"
+        }
+      }
     },
-    "command": [
-      "C:\\Users\\zoy\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe",
-      "-u",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-hotpaths-ddda7ae\\compare_release.py",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-hotpaths-ddda7ae\\verified-propagation-all",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-hotpaths-ddda7ae\\goal-final-all34",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-goal-20261204\\final-all34-paired.json",
-      "--batches",
-      "5"
-    ],
-    "raw_samples": {
-      "release": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-goal-20261204\\final-all34-paired.json",
-      "retained_in_repository": false
+    "measurement": {
+      "minimum_time": "0.2s",
+      "repetitions": 7,
+      "random_interleaving": true,
+      "ratio": "Vela AOT median wall time / matching C++ median wall time",
+      "samples_discarded": false,
+      "overhead_subtracted": false,
+      "profiles": "one fresh process per backend/case/profile/repetition"
+    },
+    "settings": {
+      "repetitions": 7,
+      "profile_samples": 2048,
+      "allocation_samples": 256,
+      "longrun_samples": 100000,
+      "soak_seconds": 60,
+      "throughput_arguments": [
+        "--benchmark_filter=^production/(cpp|aot)/longrun/",
+        "--benchmark_min_time=0.2s",
+        "--benchmark_repetitions=7",
+        "--benchmark_enable_random_interleaving=true"
+      ],
+      "gc_repetitions": 7,
+      "gc_minimum_time": "0.2s",
+      "stress_repetitions": 7,
+      "wide_array_cycles": 100
+    },
+    "command": {
+      "final-memory": [
+        "C:\\Users\\zoy\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe",
+        "-m",
+        "tools.vl",
+        "bench",
+        "--production-compare",
+        "--longrun-samples=100000",
+        "--report",
+        "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\final-memory.json",
+        "--",
+        "--benchmark_filter=^production/(cpp|aot)/longrun/",
+        "--benchmark_min_time=0.2s",
+        "--benchmark_repetitions=7"
+      ],
+      "final-gc": [
+        "C:\\Users\\zoy\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe",
+        "-m",
+        "tools.vl",
+        "bench",
+        "--gc-report",
+        "--report",
+        "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\final-gc.json",
+        "--",
+        "--benchmark_min_time=0.2s",
+        "--benchmark_repetitions=7"
+      ],
+      "final-stress": [
+        "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela_benchmarks.exe",
+        "--benchmark_filter=^gc/(root_scan|wide_array)/",
+        "--benchmark_min_time=0.2s",
+        "--benchmark_repetitions=7",
+        "--benchmark_out=C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\final-stress.json",
+        "--benchmark_out_format=json"
+      ]
+    },
+    "raw_samples": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918",
+    "measurement_scope": "Five paired 100000-call profiles per repetition; four complete GC cohorts; root and wide-array pause shapes; seven repetitions",
+    "goal_results": {
+      "rss": {
+        "metric": "lifetime peak Windows process working set",
+        "threshold_bytes": 5242880,
+        "all_samples_within_target": false,
+        "maximum_by_case": {
+          "production/aot/longrun/ring/64/real_time": 7843840.0,
+          "production/aot/longrun/ring/1024/real_time": 9187328.0,
+          "production/aot/longrun/collections/real_time": 7823360.0,
+          "production/aot/longrun/suspended_tasks/real_time": 7811072.0,
+          "production/aot/longrun/json_decode/real_time": 7942144.0
+        },
+        "includes_initialization_warmup_and_sampling": true
+      },
+      "nonmoving_gc": {
+        "research": "docs/zh-CN/non_moving_gc.md",
+        "selected": "precise incremental mark-and-sweep with segmented array tracing",
+        "moving": false,
+        "prototype_validated": true
+      }
+    },
+    "rss_comparison_to_baseline": {
+      "production/aot/longrun/ring/64/real_time": {
+        "baseline_peak_median_bytes": 11923456.0,
+        "current_peak_median_bytes": 7835648.0
+      },
+      "production/aot/longrun/ring/1024/real_time": {
+        "baseline_peak_median_bytes": 13266944.0,
+        "current_peak_median_bytes": 9183232.0
+      },
+      "production/aot/longrun/collections/real_time": {
+        "baseline_peak_median_bytes": 11902976.0,
+        "current_peak_median_bytes": 7819264.0
+      },
+      "production/aot/longrun/suspended_tasks/real_time": {
+        "baseline_peak_median_bytes": 11890688.0,
+        "current_peak_median_bytes": 7802880.0
+      },
+      "production/aot/longrun/json_decode/real_time": {
+        "baseline_peak_median_bytes": 12001280.0,
+        "current_peak_median_bytes": 7938048.0
+      }
     },
     "comparison": {
       "comparable": false,
       "reason": "Different suite, coverage, machine, build or measurement settings",
-      "previous_summary_sha256": "4ed03d0420dd971b972cf33b7455eabe700aef6bfdca3956836f1eb135f896b6",
+      "previous_summary_sha256": "2223b5570d2260e84de349f46e0dab0d000c31c29550c538dca390aa924a819f",
       "previous_summary_encoding": "UTF-8 JSON; ensure_ascii=False; sort_keys=True; separators=(',', ':'); no trailing newline"
     }
   },
   "latest": {
     "schema_version": 1,
-    "suite": "reactivity-native-throughput",
-    "run_date": "2026-12-04",
-    "timezone": "Asia/Shanghai",
-    "benchmark_started_at": "2026-12-04T18:52:44.281156+08:00",
+    "suite": "standalone-production-memory",
+    "cases": {
+      "longrun/ring/64": {
+        "suite": "standalone-production-memory",
+        "unit": "bytes",
+        "median_peak_resident_bytes": 5124096,
+        "maximum_peak_resident_bytes": 5124096,
+        "minimum_peak_resident_bytes": 5120000,
+        "resident_cv": 0.000427422593874108,
+        "counters": {
+          "calls": 100000,
+          "baseline_bytes": 55230,
+          "steady_live_bytes": 55230,
+          "retained_bytes": 1470,
+          "expected_retained_bytes": 1470,
+          "peak_live_bytes": 127902,
+          "committed_bytes": 188416,
+          "allocation_bytes": 1158400000,
+          "allocation_count": 13600000
+        },
+        "samples": 7,
+        "within_rss_limit": true
+      },
+      "longrun/ring/1024": {
+        "suite": "standalone-production-memory",
+        "unit": "bytes",
+        "median_peak_resident_bytes": 5214208,
+        "maximum_peak_resident_bytes": 5214208,
+        "minimum_peak_resident_bytes": 5210112,
+        "resident_cv": 0.00029694178575360167,
+        "counters": {
+          "calls": 100000,
+          "baseline_bytes": 546750,
+          "steady_live_bytes": 546750,
+          "retained_bytes": 1470,
+          "expected_retained_bytes": 1470,
+          "peak_live_bytes": 677502,
+          "committed_bytes": 724992,
+          "allocation_bytes": 2694400000,
+          "allocation_count": 14000000
+        },
+        "samples": 7,
+        "within_rss_limit": true
+      },
+      "longrun/collections": {
+        "suite": "standalone-production-memory",
+        "unit": "bytes",
+        "median_peak_resident_bytes": 5140480,
+        "maximum_peak_resident_bytes": 5140480,
+        "minimum_peak_resident_bytes": 5136384,
+        "resident_cv": 0.00042605982541265555,
+        "counters": {
+          "calls": 100000,
+          "baseline_bytes": 10830,
+          "steady_live_bytes": 10830,
+          "retained_bytes": 1614,
+          "expected_retained_bytes": 1614,
+          "peak_live_bytes": 81966,
+          "committed_bytes": 167936,
+          "allocation_bytes": 182400000,
+          "allocation_count": 600000
+        },
+        "samples": 7,
+        "within_rss_limit": true
+      },
+      "longrun/suspended_tasks": {
+        "suite": "standalone-production-memory",
+        "unit": "bytes",
+        "median_peak_resident_bytes": 5185536,
+        "maximum_peak_resident_bytes": 5185536,
+        "minimum_peak_resident_bytes": 5181440,
+        "resident_cv": 0.0004223566301810522,
+        "counters": {
+          "calls": 100000,
+          "baseline_bytes": 20958,
+          "steady_live_bytes": 20958,
+          "retained_bytes": 1502,
+          "expected_retained_bytes": 1502,
+          "peak_live_bytes": 95262,
+          "committed_bytes": 126976,
+          "allocation_bytes": 48000000,
+          "allocation_count": 300000
+        },
+        "samples": 7,
+        "within_rss_limit": true
+      },
+      "longrun/json_decode": {
+        "suite": "standalone-production-memory",
+        "unit": "bytes",
+        "median_peak_resident_bytes": 5169152,
+        "maximum_peak_resident_bytes": 5169152,
+        "minimum_peak_resident_bytes": 5160960,
+        "resident_cv": 0.0006237339238149606,
+        "counters": {
+          "calls": 100000,
+          "baseline_bytes": 1798,
+          "steady_live_bytes": 1798,
+          "retained_bytes": 1798,
+          "expected_retained_bytes": 1798,
+          "peak_live_bytes": 103542,
+          "committed_bytes": 131072,
+          "allocation_bytes": 3163200000,
+          "allocation_count": 7000000
+        },
+        "samples": 7,
+        "within_rss_limit": true
+      }
+    },
+    "all_expected_cases_passed": true,
+    "goal_results": {
+      "rss_limit_bytes": 5242880,
+      "all_samples_within_rss_limit": true,
+      "gc": {
+        "moving": false,
+        "selected": "Precise incremental mark-and-sweep with segmented arrays",
+        "analysis": "docs/zh-CN/non_moving_gc.md",
+        "validated": true
+      }
+    },
+    "validation": {
+      "all_five_workloads_complete": true,
+      "all_checksums_and_cleanup_passed": true,
+      "checks": {
+        "base": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-base_tests.log",
+          "passed": true
+        },
+        "benchmarks": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-vela_benchmark_tests.log",
+          "passed": true
+        },
+        "frontend": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-vela_frontend_tests.log",
+          "passed": true
+        },
+        "ir": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-vela_ir_tests.log",
+          "passed": true
+        },
+        "runtime": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\fifth-runtime-tests.log",
+          "passed": true
+        },
+        "aot": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-vela_aot_tests.log",
+          "passed": true
+        },
+        "jit": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-vela_jit_tests.log",
+          "passed": true
+        },
+        "language_full": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-vela_compiler_tests.log",
+          "passed": true
+        },
+        "language_cleanup_recheck": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\async-cleanup-recheck.log",
+          "passed": true
+        },
+        "final_lifetime_recheck": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\fifth-lifetime-tests.log",
+          "passed": true
+        },
+        "tooling": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\accepted-tooling.log",
+          "passed": true
+        },
+        "lint_repair": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-cli-lint.log",
+          "passed": true
+        },
+        "lint_repair_remaining": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\memory-final-lint.log",
+          "passed": true
+        },
+        "final_lint": {
+          "log": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\fifth-lint.log",
+          "passed": true
+        }
+      },
+      "language_note": "Full run: 1826 pass, one assertion completed a pre-marked cycle. Cleanup helper now finishes the old cycle before collecting current roots; all 8 affected lifetime cases passed.",
+      "lint_note": "All 1103 project sources/headers checked; two new-file findings fixed and rechecked, no remaining diagnostics."
+    },
+    "workload_pairs": [],
+    "native_call_pairs": [],
+    "native_class_cpp_pairs": [],
+    "ratio_summary": {
+      "complete_workloads": {},
+      "native_free_calls": {},
+      "native_class_calls": {}
+    },
+    "run_date": "2026-12-08",
+    "started_at": "2026-12-08T08:36:56.917419+08:00",
+    "completed_at": "2026-12-08T08:37:27.078851+08:00",
     "source": {
-      "revision": "51c1a89df8004c9ad4cfaa0cb26485b5a27dc16b",
-      "working_tree": "M .agents/architecture.md\n M base/reactivity.h\n M benchmarks/README.md\n M benchmarks/reactivity_upstream/run.py\n M benchmarks/results/rolling_summary.json\n M benchmarks/workloads/dynamic_dispatch.vela\n M benchmarks/workloads/sieve.vela\n M compiler/BUILD.gn\n M compiler/aot/build_command.cc\n M compiler/aot/native_call_optimizer.cc\n M compiler/aot/native_compiler_unittest.cc\n M compiler/frontend/builtins/standard_environment.cc\n M compiler/frontend/typing/declarations_unittest.cc\n M compiler/frontend/typing/type_checker.cc\n M compiler/frontend/typing/type_checker_functions.cc\n M compiler/ir/analysis_unittest.cc\n M compiler/ir/lowerer.cc\n M compiler/ir/lowerer.h\n M compiler/ir/lowerer_array_algorithms.cc\n M compiler/ir/optimizer.cc\n M compiler/ir/preparation.cc\n M compiler/ir/preparation.h\n M compiler/ir/preparation_unittest.cc\n M compiler/jit/runtime_symbols.cc\n M compiler/jit/source_compiler.cc\n M compiler/language/debugger_unittest.cc\n M compiler/language/reactivity_graph_unittest.cc\n M compiler/language/standard_library_unittest.cc\n M compiler/native/array_reduction_optimizer.cc\n M compiler/native/borrow_analysis.cc\n M compiler/native/call_emitter.cc\n M compiler/native/call_targets.cc\n M compiler/native/call_targets.h\n M compiler/native/call_targets_unittest.cc\n M compiler/native/closure_update_specializer.h\n M compiler/native/code_generator.cc\n M compiler/native/debug_emitter.cc\n M compiler/native/escape_analysis.cc\n M compiler/native/escape_analysis.h\n M compiler/native/escape_analysis_unittest.cc\n M compiler/native/escape_dataflow.h\n M compiler/native/escape_rewriter.cc\n M compiler/native/frame_emitter.cc\n M compiler/native/function_emitter.cc\n M compiler/native/function_emitter.h\n M compiler/native/host_call_emitter.cc\n M compiler/native/host_entry_emitter.cc\n M compiler/native/integer_loop_optimizer.cc\n M compiler/native/integer_loop_optimizer.h\n M compiler/native/integer_loop_optimizer_unittest.cc\n M compiler/native/native_image_codec.cc\n M compiler/native/native_image_data.cc\n M compiler/native/native_image_emitter.cc\n M compiler/native/native_roots.cc\n M compiler/native/native_roots.h\n M compiler/native/native_roots_unittest.cc\n M compiler/native/native_values.cc\n M compiler/native/reference_emitter.cc\n M llms-full.txt\n M runtime/BUILD.gn\n M runtime/async/future.h\n M runtime/async/future_scheduler.cc\n M runtime/heap/field_storage.h\n M runtime/heap/field_storage_unittest.cc\n M runtime/heap/heap.cc\n M runtime/heap/heap.h\n M runtime/heap/heap_instance.cc\n M runtime/heap/heap_reactive_dependency.cc\n M runtime/native/host_callback.h\n M runtime/native/native_abi_unittest.cc\n M runtime/native/native_async.cc\n M runtime/native/native_call.cc\n M runtime/native/native_control.cc\n M runtime/native/native_control.h\n M runtime/native/native_control_unittest.cc\n M runtime/native/native_debugger.cc\n M runtime/native/native_execution.cc\n M runtime/native/native_function.h\n M runtime/native/native_image.h\n M runtime/native/native_memory_layout.h\n M runtime/native/native_symbols.h\n M runtime/reactivity/context.cc\n M runtime/reactivity/context.h\n M runtime/reactivity/context_unittest.cc\n M runtime/reactivity/dependency_storage.h\n M runtime/reactivity/graph.cc\n M runtime/reactivity/graph.h\n M runtime/reactivity/list.cc\n M runtime/reactivity/native_computed.cc\n M runtime/reactivity/native_computed.h\n M runtime/reactivity/native_fields.cc\n M runtime/reactivity/native_fields.h\n M runtime/reactivity/native_update.cc\n M runtime/reactivity/native_update.h\n M runtime/reactivity/native_watch.cc\n M runtime/reactivity/sources.cc\n M runtime/reactivity/sources.h\n M runtime/reactivity/storage.h\n M tools/aot_closure_loop_fixture.py\n M tools/aot_reactivity_fixture.py\n M tools/aot_unittest.py\n M tools/development_unittest.py\n M tools/production_catalog.py\n M tools/production_report_unittest.py\n?? compiler/ir/lowerer_array_reduction.cc\n?? runtime/heap/native_stack_roots.h\n?? runtime/reactivity/native_update_borrowed.cc\n?? tools/production_catalog_unittest.py",
-      "tracked_diff_sha256": "092ec0618d850dbfede7e375fcd19ff403ca619090b6a969be71bd190a29af28"
+      "revision": "b9e2918e5c0b5f1ad35f7510252600c5f5918258",
+      "working_tree": "M .agents/architecture.md\n M .agents/development_workflow.md\n M BUILD.gn\n M benchmarks/BUILD.gn\n M benchmarks/README.md\n M benchmarks/gc_strategy_benchmark.cc\n M benchmarks/results/rolling_summary.json\n M build/BUILDCONFIG.gn\n M build/config/BUILD.gn\n M compiler/jit/image_ownership.cc\n M compiler/language/async_contract_unittest.cc\n M compiler/language/string_gc_unittest.cc\n M compiler/native/code_generator_unittest.cc\n M compiler/native/native_image_codec.cc\n M compiler/native/native_image_data.cc\n M compiler/native/native_image_emitter.cc\n M compiler/native/reference_emitter.cc\n M runtime/collections/array_unittest.cc\n M runtime/heap/array_storage.h\n M runtime/heap/block_page_memory.h\n M runtime/heap/block_page_memory_posix.cc\n M runtime/heap/block_page_memory_win.cc\n M runtime/heap/heap.cc\n M runtime/heap/heap.h\n M runtime/heap/heap_allocation_unittest.cc\n M runtime/heap/heap_array.cc\n M runtime/heap/heap_string.cc\n M runtime/native/native_image.h\n M runtime/native/native_image_lifetime_unittest.cc\n M runtime/native/native_image_test_support.h\n M runtime/native/native_instance.cc\n M runtime/native/native_instance_unittest.cc\n M runtime/native/native_memory_layout.h\n M runtime/strings/string.cc\n M runtime/strings/string.h\n M runtime/strings/string_unittest.cc\n M tools/bench.py\n M tools/build.py\n M tools/config.py\n M tools/production_benchmarks.py\n M tools/vl.py\n?? benchmarks/production/memory_main.cc\n?? build/windows_application.manifest\n?? docs/zh-CN/non_moving_gc.md\n?? tools/production_memory.py\n?? tools/production_memory_unittest.py",
+      "tracked_diff_sha256": "024708a538f097aa7ab63d529e8825f3c34979c3b9ca153c5046808c0af30c31",
+      "measurement_file_sha256": {
+        "BUILD.gn": "831081001d2b811ec74c7c825130f8aeb1c1750f61f7ae6854ad362d2bf004e5",
+        "benchmarks/production/memory_main.cc": "d971980909706d496d0e10cd1443a515c8604e9d12e7cbf253cc8533daeccb4c",
+        "benchmarks/production/contract.h": "e90d89c32d5083cff24c11834e4445ce08dc5052c4b01c962c2e4423c15e8f2d",
+        "benchmarks/BUILD.gn": "f9855bcdf6768beb3f38b28fcc2f52934a0f36441118aa14b1476dbdb0251156",
+        "build/config/BUILD.gn": "4c1e6b11e73253a118b0f2a9e4bac1d5e1abce69ffccb9836c6b6ff9acee1183",
+        "build/windows_application.manifest": "c7f48c73a1a82e9d9887aa026497d0f498eac2a7f8c91f1cb72ab5a58692a509",
+        "tools/production_benchmarks.py": "28fadd06dab0dd82943aec66de3d809a37c3eef6dfbe2edaff671f8fb5025dad",
+        "tools/production_churn_cases.py": "e3e472ffeaae09f8d0ee99101104262a30b2d7442ed037d01bb8fe914d8e0917",
+        "tools/production_memory.py": "8a23346b26d901125fe4676b8525547cd0e1bffd670b79eef1cb5831adef50a3"
+      }
     },
     "machine": {
       "os": "Windows-11-10.0.26300-SP0",
       "architecture": "AMD64",
-      "cpu": "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD",
-      "cpu_model": "AMD Ryzen 9 7900X",
-      "logical_processors": 24
+      "cpu": "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD"
     },
     "toolchain": {
-      "cxx": "C:\\Users\\zoy\\Documents\\Vela\\third_party\\build_tools\\llvm_toolchain\\23.1.5\\windows-amd64\\bin\\clang-cl.exe",
-      "version": "clang version 23.1.5 (https://github.com/llvm/llvm-project 392dfff97d29b59d77e5cac6d4b6ef2585fe7117)",
-      "runtime_abi": [
-        "cd31448663e356ddb08c8dd5c207cf386c9a66fbb43962380a0c10e67800ad4f/release"
-      ],
-      "baseline_runtime_abi": [
-        "9104e0f7bde6a81c711d6a40f8e09a2da7c50403bde601e709c409545a3d9ef4/release"
-      ]
+      "cxx": "clang version 23.1.5 (https://github.com/llvm/llvm-project 392dfff97d29b59d77e5cac6d4b6ef2585fe7117)\nTarget: x86_64-pc-windows-msvc\nThread model: posix\nInstalledDir: C:\\Users\\zoy\\Documents\\Vela\\third_party\\build_tools\\llvm_toolchain\\23.1.5\\windows-amd64\\bin\nBuild config: +alloc:rpmalloc",
+      "workload_builds": {
+        "longrun/ring/64": {
+          "command": [
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela.exe",
+            "build",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\ring_64\\workload.vela",
+            "--emit=obj",
+            "--export=cleanupRing",
+            "--export=prepare0",
+            "--export=entry0",
+            "-o",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\ring_64\\workload.obj"
+          ],
+          "compilation_and_publication_seconds": 0.2223163000016939,
+          "object_bytes": 81153,
+          "runtime_abi": "bef6ac1f4c3f28e75aa847de9dbb8c58a723444a8cb3d8faff8eaa91878f189c/release",
+          "toolchain_build": "345ed77bbf9ec329599820d39a342cea",
+          "target": "x86_64-pc-windows-msvc",
+          "optimization": "O3"
+        },
+        "longrun/ring/1024": {
+          "command": [
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela.exe",
+            "build",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\ring_1024\\workload.vela",
+            "--emit=obj",
+            "--export=cleanupRing",
+            "--export=prepare0",
+            "--export=entry0",
+            "-o",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\ring_1024\\workload.obj"
+          ],
+          "compilation_and_publication_seconds": 0.22738379999645986,
+          "object_bytes": 81169,
+          "runtime_abi": "bef6ac1f4c3f28e75aa847de9dbb8c58a723444a8cb3d8faff8eaa91878f189c/release",
+          "toolchain_build": "345ed77bbf9ec329599820d39a342cea",
+          "target": "x86_64-pc-windows-msvc",
+          "optimization": "O3"
+        },
+        "longrun/collections": {
+          "command": [
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela.exe",
+            "build",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\collections\\workload.vela",
+            "--emit=obj",
+            "--export=cleanupCollections",
+            "--export=prepare0",
+            "--export=entry0",
+            "-o",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\collections\\workload.obj"
+          ],
+          "compilation_and_publication_seconds": 1.0197537000058219,
+          "object_bytes": 171704,
+          "runtime_abi": "bef6ac1f4c3f28e75aa847de9dbb8c58a723444a8cb3d8faff8eaa91878f189c/release",
+          "toolchain_build": "345ed77bbf9ec329599820d39a342cea",
+          "target": "x86_64-pc-windows-msvc",
+          "optimization": "O3"
+        },
+        "longrun/suspended_tasks": {
+          "command": [
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela.exe",
+            "build",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\suspended_tasks\\workload.vela",
+            "--emit=obj",
+            "--export=cleanupTasks",
+            "--export=prepare0",
+            "--export=entry0",
+            "-o",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\suspended_tasks\\workload.obj"
+          ],
+          "compilation_and_publication_seconds": 0.9072228000004543,
+          "object_bytes": 145327,
+          "runtime_abi": "bef6ac1f4c3f28e75aa847de9dbb8c58a723444a8cb3d8faff8eaa91878f189c/release",
+          "toolchain_build": "345ed77bbf9ec329599820d39a342cea",
+          "target": "x86_64-pc-windows-msvc",
+          "optimization": "O3"
+        },
+        "longrun/json_decode": {
+          "command": [
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela.exe",
+            "build",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\json_decode\\workload.vela",
+            "--emit=obj",
+            "--export=cleanupNone",
+            "--export=prepare0",
+            "--export=entry0",
+            "-o",
+            "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\gen\\benchmarks\\memory\\json_decode\\workload.obj"
+          ],
+          "compilation_and_publication_seconds": 1.7994961999938823,
+          "object_bytes": 246356,
+          "runtime_abi": "bef6ac1f4c3f28e75aa847de9dbb8c58a723444a8cb3d8faff8eaa91878f189c/release",
+          "toolchain_build": "345ed77bbf9ec329599820d39a342cea",
+          "target": "x86_64-pc-windows-msvc",
+          "optimization": "O3"
+        }
+      }
     },
     "configuration": {
-      "mode": "Release native AOT",
-      "host_stack_reserve_bytes": 1048576,
-      "host_cxx_flags": [
-        "/MT",
-        "/clang:-O3",
-        "/clang:-std=c++23",
-        "/D_ITERATOR_DEBUG_LEVEL=0",
-        "/D_HAS_EXCEPTIONS=0"
-      ],
-      "public_entries_per_timed_sample": 1,
-      "automatic_gc": true
-    },
-    "settings": {
-      "native_workloads": {
-        "identity": "complete-script-loop-with-safepoint-delivery",
-        "repeats": 3,
-        "ranking_statistic": "median of five three-sample minima per workload",
-        "aggregate": "median of five arithmetic means of 34 per-workload minima",
-        "unit": "milliseconds per original default workload",
-        "warmup": "one original workload; one outer iteration for kairo, iter(1) for mol",
-        "gc": "explicit outside timing; automatic GC remains enabled inside timing",
-        "execution": "one public native run entry per sample; update/read loops execute in Vela",
-        "transaction": "native update scope; observed workloads drain the scheduler at a requested safepoint after each batch",
-        "checkpoint_bridge": "host callback requests a safepoint; one bounded Vela backedge consumes it after the host callback returns; bridge costs included",
-        "effects": "watch read performs the effect body and returns a fixed value; empty onChanged is never invoked",
-        "setup": "dynamic graph build is timed; other graph preparation is outside timing; dynamic rows stay retained through the run",
-        "validation": "kairo read checks are inside timing; returned checksums, final watch-read counts and cellx before/after checks are outside timing",
-        "adaptations": "native Vela syntax and containers; no JS framework implementation or reference benchmark execution",
-        "pairing": "five batches; alternate the frozen baseline and final candidate for each workload",
-        "repeats_per_process": 3,
-        "assembly": "both versions compiled the same source files at the same absolute paths",
-        "comparison_statistic": "median of paired differences of three-sample minima"
-      },
-      "paired_batches": 5,
-      "samples_discarded": false
-    },
-    "coverage": {
-      "expected_cases": 34,
-      "passed_cases": 34,
-      "timed_samples_per_version": 510,
-      "warmups_per_version": 170
-    },
-    "cases": {
-      "reactivity/native-aot/kairo/avoidablePropagation": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 83269400.0,
-        "wall_cv": 0.06356968066868116,
-        "median_batch_minimum_ms": 82.7174,
-        "batch_minimum_cv": 0.06516282267018143,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/kairo/broadPropagation": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 178812700.0,
-        "wall_cv": 0.029793337118796878,
-        "median_batch_minimum_ms": 177.7451,
-        "batch_minimum_cv": 0.012544494055554804,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 2500.0
-      },
-      "reactivity/native-aot/kairo/deepPropagation": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 87470600.0,
-        "wall_cv": 0.04675225071466723,
-        "median_batch_minimum_ms": 86.9203,
-        "batch_minimum_cv": 0.02493629937322297,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 50.0
-      },
-      "reactivity/native-aot/kairo/diamond": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 100323700.0,
-        "wall_cv": 0.033033182268580215,
-        "median_batch_minimum_ms": 100.213,
-        "batch_minimum_cv": 0.007420426546675429,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 500.0
-      },
-      "reactivity/native-aot/kairo/mux": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 146052400.0,
-        "wall_cv": 0.022253773607314873,
-        "median_batch_minimum_ms": 145.1862,
-        "batch_minimum_cv": 0.017602642631564865,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/kairo/repeatedObservers": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 18779800.0,
-        "wall_cv": 0.08913859538370893,
-        "median_batch_minimum_ms": 18.5633,
-        "batch_minimum_cv": 0.009249343813776104,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 100.0
-      },
-      "reactivity/native-aot/kairo/triangle": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 52900800.0,
-        "wall_cv": 0.0695576310807079,
-        "median_batch_minimum_ms": 52.7027,
-        "batch_minimum_cv": 0.05820721438460726,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 100.0
-      },
-      "reactivity/native-aot/kairo/unstable": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 71702800.0,
-        "wall_cv": 0.05145966882000941,
-        "median_batch_minimum_ms": 71.2431,
-        "batch_minimum_cv": 0.005121054235984743,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 100.0
-      },
-      "reactivity/native-aot/mol/molBench": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 100996500.0,
-        "wall_cv": 0.01631193893384327,
-        "median_batch_minimum_ms": 100.8716,
-        "batch_minimum_cv": 0.003272717058121408,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createDataSignals": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 6308400.0,
-        "wall_cv": 0.21896476650238936,
-        "median_batch_minimum_ms": 6.2239,
-        "batch_minimum_cv": 0.03610314154284756,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 4999950000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations0to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 11031800.0,
-        "wall_cv": 0.02117983264188022,
-        "median_batch_minimum_ms": 11.0224,
-        "batch_minimum_cv": 0.02133392220993295,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 35570100.0,
-        "wall_cv": 0.03623949914578543,
-        "median_batch_minimum_ms": 34.705,
-        "batch_minimum_cv": 0.02594413795329862,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations2to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 31389300.0,
-        "wall_cv": 0.07676415425119534,
-        "median_batch_minimum_ms": 30.8275,
-        "batch_minimum_cv": 0.02210617887189941,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations4to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 27311200.0,
-        "wall_cv": 0.07850242734248745,
-        "median_batch_minimum_ms": 25.4968,
-        "batch_minimum_cv": 0.02857429336510857,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1000to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 20623000.0,
-        "wall_cv": 0.02076008385630908,
-        "median_batch_minimum_ms": 20.1961,
-        "batch_minimum_cv": 0.011419556044470756,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to2": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 26598900.0,
-        "wall_cv": 0.07808854506173407,
-        "median_batch_minimum_ms": 25.6252,
-        "batch_minimum_cv": 0.022546020722120072,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to4": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 21187900.0,
-        "wall_cv": 0.09202643000795867,
-        "median_batch_minimum_ms": 20.9354,
-        "batch_minimum_cv": 0.005399675623307075,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to8": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 19868900.0,
-        "wall_cv": 0.011880289735767758,
-        "median_batch_minimum_ms": 19.7106,
-        "batch_minimum_cv": 0.010958834059925416,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/createComputations1to1000": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 15168500.0,
-        "wall_cv": 0.23679315527573092,
-        "median_batch_minimum_ms": 15.0364,
-        "batch_minimum_cv": 0.005787054797089145,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 23490900.0,
-        "wall_cv": 0.021297340099871696,
-        "median_batch_minimum_ms": 23.1728,
-        "batch_minimum_cv": 0.018983888992815653,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 79999800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations2to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 11732800.0,
-        "wall_cv": 0.06455367913348704,
-        "median_batch_minimum_ms": 11.6882,
-        "batch_minimum_cv": 0.06615180684789876,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 20000100000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations4to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 6381700.0,
-        "wall_cv": 0.02583961800244788,
-        "median_batch_minimum_ms": 6.3716,
-        "batch_minimum_cv": 0.023698222801797744,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 5000250000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1000to1": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 1501800.0,
-        "wall_cv": 0.013278589903515981,
-        "median_batch_minimum_ms": 1.4907,
-        "batch_minimum_cv": 0.010694156467278098,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 479400.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to2": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 19703200.0,
-        "wall_cv": 0.12657188047320206,
-        "median_batch_minimum_ms": 19.6117,
-        "batch_minimum_cv": 0.08137235123189362,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 39999800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to4": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 17935900.0,
-        "wall_cv": 0.02839179588317659,
-        "median_batch_minimum_ms": 17.8506,
-        "batch_minimum_cv": 0.020543472426679633,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 19999800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/s/updateComputations1to1000": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 16702300.000000002,
-        "wall_cv": 0.008328339839506229,
-        "median_batch_minimum_ms": 16.6056,
-        "batch_minimum_cv": 0.005434504598114498,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 79800000.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/dynamic/simple component": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 126353000.0,
-        "wall_cv": 0.024995112476206442,
-        "median_batch_minimum_ms": 126.0615,
-        "batch_minimum_cv": 0.0030394038107670043,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 19199828.0,
-        "workload_counter": 3180010.0
-      },
-      "reactivity/native-aot/dynamic/dynamic component": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 78634200.0,
-        "wall_cv": 0.05609209282869727,
-        "median_batch_minimum_ms": 77.2442,
-        "batch_minimum_cv": 0.025189971621849362,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 302310477860.0,
-        "workload_counter": 1140002.0
-      },
-      "reactivity/native-aot/dynamic/large web app": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 167418100.0,
-        "wall_cv": 0.042528087911711636,
-        "median_batch_minimum_ms": 165.9948,
-        "batch_minimum_cv": 0.01470881099777363,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 29355933696000.0,
-        "workload_counter": 1473783.0
-      },
-      "reactivity/native-aot/dynamic/wide dense": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 188256700.0,
-        "wall_cv": 0.038630203953767844,
-        "median_batch_minimum_ms": 186.3541,
-        "batch_minimum_cv": 0.0041174086419484895,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 1171484375000.0,
-        "workload_counter": 735756.0
-      },
-      "reactivity/native-aot/dynamic/deep": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 107472900.0,
-        "wall_cv": 0.05870791572230461,
-        "median_batch_minimum_ms": 107.1445,
-        "batch_minimum_cv": 0.012946985150610867,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 3.0239642676898464e+241,
-        "workload_counter": 1246502.0
-      },
-      "reactivity/native-aot/cellx/cellx10": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 4400.0,
-        "wall_cv": 0.9083162265130679,
-        "median_batch_minimum_ms": 0.0039,
-        "batch_minimum_cv": 0.05311979229866328,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/cellx/cellx20": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 8000.0,
-        "wall_cv": 0.11933507941773319,
-        "median_batch_minimum_ms": 0.0076,
-        "batch_minimum_cv": 0.019136638615493612,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      },
-      "reactivity/native-aot/cellx/cellx30": {
-        "suite": "js-reactivity-benchmark-native-workloads",
-        "unit": "ns per original default workload",
-        "median_ns": 12400.0,
-        "wall_cv": 0.11325552799289904,
-        "median_batch_minimum_ms": 0.0122,
-        "batch_minimum_cv": 0.01313628899835795,
-        "samples": 15,
-        "correctness_checked": true,
-        "checksum": 0.0,
-        "workload_counter": 0.0
-      }
-    },
-    "all_expected_cases_passed": true,
-    "chart_aggregate": {
-      "unit": "ms",
-      "cases": 34,
-      "method": "Median of five suite means; each suite mean uses the three-sample minimum per case.",
-      "before_ms": 55.213129411764704,
-      "after_ms": 53.422426470588235,
-      "before_cv": 0.008643447256385148,
-      "after_cv": 0.0035551811610711895,
-      "median_paired_saved_ms": 1.8171411764705852,
-      "percent_reduction_of_medians": 3.2432556535998636,
-      "pairs_faster": 5,
-      "pairs": 5
-    },
-    "performance_comparison": {
-      "comparable_per_case": true,
-      "baseline": "Frozen Release AOT used to locate the four remaining hotspots",
-      "cases": {
-        "reactivity/native-aot/kairo/avoidablePropagation": {
-          "before_ms": 86.2133,
-          "after_ms": 82.7174,
-          "median_paired_saved_ms": 3.565399999999997,
-          "before_cv": 0.08337302076809609,
-          "after_cv": 0.06516282267018143,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/broadPropagation": {
-          "before_ms": 192.1256,
-          "after_ms": 177.7451,
-          "median_paired_saved_ms": 13.312899999999985,
-          "before_cv": 0.020151314569414998,
-          "after_cv": 0.012544494055554804,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/deepPropagation": {
-          "before_ms": 86.4514,
-          "after_ms": 86.9203,
-          "median_paired_saved_ms": -0.2744999999999891,
-          "before_cv": 0.01681478931627048,
-          "after_cv": 0.02493629937322297,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/diamond": {
-          "before_ms": 106.9488,
-          "after_ms": 100.213,
-          "median_paired_saved_ms": 6.6466000000000065,
-          "before_cv": 0.004425925991433335,
-          "after_cv": 0.007420426546675429,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/mux": {
-          "before_ms": 144.3882,
-          "after_ms": 145.1862,
-          "median_paired_saved_ms": -2.139499999999998,
-          "before_cv": 0.016409780004502713,
-          "after_cv": 0.017602642631564865,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/repeatedObservers": {
-          "before_ms": 18.5991,
-          "after_ms": 18.5633,
-          "median_paired_saved_ms": 0.16539999999999822,
-          "before_cv": 0.10645093595428341,
-          "after_cv": 0.009249343813776104,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/triangle": {
-          "before_ms": 55.5892,
-          "after_ms": 52.7027,
-          "median_paired_saved_ms": 2.8156999999999996,
-          "before_cv": 0.06053006959319278,
-          "after_cv": 0.05820721438460726,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/kairo/unstable": {
-          "before_ms": 71.5622,
-          "after_ms": 71.2431,
-          "median_paired_saved_ms": 0.032099999999999795,
-          "before_cv": 0.007765102486952856,
-          "after_cv": 0.005121054235984743,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/mol/molBench": {
-          "before_ms": 101.2027,
-          "after_ms": 100.8716,
-          "median_paired_saved_ms": 0.471500000000006,
-          "before_cv": 0.005329239693934109,
-          "after_cv": 0.003272717058121408,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createDataSignals": {
-          "before_ms": 6.1931,
-          "after_ms": 6.2239,
-          "median_paired_saved_ms": 0.0343,
-          "before_cv": 0.029062677654902804,
-          "after_cv": 0.03610314154284756,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations0to1": {
-          "before_ms": 11.0817,
-          "after_ms": 11.0224,
-          "median_paired_saved_ms": 0.04540000000000077,
-          "before_cv": 0.009261923072330753,
-          "after_cv": 0.02133392220993295,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to1": {
-          "before_ms": 35.4357,
-          "after_ms": 34.705,
-          "median_paired_saved_ms": -0.18789999999999907,
-          "before_cv": 0.02746538205390519,
-          "after_cv": 0.02594413795329862,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations2to1": {
-          "before_ms": 31.8364,
-          "after_ms": 30.8275,
-          "median_paired_saved_ms": 1.0089000000000006,
-          "before_cv": 0.02684506991793889,
-          "after_cv": 0.02210617887189941,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations4to1": {
-          "before_ms": 25.8832,
-          "after_ms": 25.4968,
-          "median_paired_saved_ms": 0.5615999999999985,
-          "before_cv": 0.0699123490488673,
-          "after_cv": 0.02857429336510857,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1000to1": {
-          "before_ms": 20.5926,
-          "after_ms": 20.1961,
-          "median_paired_saved_ms": 0.4598000000000013,
-          "before_cv": 0.01592358427307814,
-          "after_cv": 0.011419556044470756,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to2": {
-          "before_ms": 26.0542,
-          "after_ms": 25.6252,
-          "median_paired_saved_ms": -0.06669999999999732,
-          "before_cv": 0.012393845909832396,
-          "after_cv": 0.022546020722120072,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to4": {
-          "before_ms": 21.2365,
-          "after_ms": 20.9354,
-          "median_paired_saved_ms": 0.3542999999999985,
-          "before_cv": 0.0160555373877271,
-          "after_cv": 0.005399675623307075,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to8": {
-          "before_ms": 19.6757,
-          "after_ms": 19.7106,
-          "median_paired_saved_ms": -0.22199999999999775,
-          "before_cv": 0.010840750410668782,
-          "after_cv": 0.010958834059925416,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/createComputations1to1000": {
-          "before_ms": 15.0459,
-          "after_ms": 15.0364,
-          "median_paired_saved_ms": -0.05150000000000077,
-          "before_cv": 0.02695911443507613,
-          "after_cv": 0.005787054797089145,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to1": {
-          "before_ms": 23.517,
-          "after_ms": 23.1728,
-          "median_paired_saved_ms": 0.3442000000000007,
-          "before_cv": 0.004112556105216974,
-          "after_cv": 0.018983888992815653,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations2to1": {
-          "before_ms": 11.9479,
-          "after_ms": 11.6882,
-          "median_paired_saved_ms": 0.17300000000000004,
-          "before_cv": 0.008066956469195148,
-          "after_cv": 0.06615180684789876,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations4to1": {
-          "before_ms": 6.6217,
-          "after_ms": 6.3716,
-          "median_paired_saved_ms": 0.31900000000000084,
-          "before_cv": 0.012097534921041203,
-          "after_cv": 0.023698222801797744,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1000to1": {
-          "before_ms": 1.4653,
-          "after_ms": 1.4907,
-          "median_paired_saved_ms": -0.021099999999999897,
-          "before_cv": 0.017015789575082232,
-          "after_cv": 0.010694156467278098,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to2": {
-          "before_ms": 19.7121,
-          "after_ms": 19.6117,
-          "median_paired_saved_ms": 0.10040000000000049,
-          "before_cv": 0.007991714383415222,
-          "after_cv": 0.08137235123189362,
-          "pairs_faster": 3,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to4": {
-          "before_ms": 17.7616,
-          "after_ms": 17.8506,
-          "median_paired_saved_ms": -0.09680000000000177,
-          "before_cv": 0.007526958524685046,
-          "after_cv": 0.020543472426679633,
-          "pairs_faster": 0,
-          "pairs": 5
-        },
-        "reactivity/native-aot/s/updateComputations1to1000": {
-          "before_ms": 16.4889,
-          "after_ms": 16.6056,
-          "median_paired_saved_ms": -0.08609999999999829,
-          "before_cv": 0.009594975580300596,
-          "after_cv": 0.005434504598114498,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/simple component": {
-          "before_ms": 154.2664,
-          "after_ms": 126.0615,
-          "median_paired_saved_ms": 28.20490000000001,
-          "before_cv": 0.040748387481196045,
-          "after_cv": 0.0030394038107670043,
-          "pairs_faster": 5,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/dynamic component": {
-          "before_ms": 78.3803,
-          "after_ms": 77.2442,
-          "median_paired_saved_ms": 1.2753000000000014,
-          "before_cv": 0.022746958437007917,
-          "after_cv": 0.025189971621849362,
-          "pairs_faster": 4,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/large web app": {
-          "before_ms": 164.4408,
-          "after_ms": 165.9948,
-          "median_paired_saved_ms": -0.9328000000000145,
-          "before_cv": 0.008786418057067707,
-          "after_cv": 0.01470881099777363,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/wide dense": {
-          "before_ms": 185.2585,
-          "after_ms": 186.3541,
-          "median_paired_saved_ms": -0.7511000000000081,
-          "before_cv": 0.008647317765790431,
-          "after_cv": 0.0041174086419484895,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/dynamic/deep": {
-          "before_ms": 106.7244,
-          "after_ms": 107.1445,
-          "median_paired_saved_ms": -0.2132999999999896,
-          "before_cv": 0.013985816166229188,
-          "after_cv": 0.012946985150610867,
-          "pairs_faster": 1,
-          "pairs": 5
-        },
-        "reactivity/native-aot/cellx/cellx10": {
-          "before_ms": 0.004,
-          "after_ms": 0.0039,
-          "median_paired_saved_ms": 0.0,
-          "before_cv": 0.029009710919628368,
-          "after_cv": 0.05311979229866328,
-          "pairs_faster": 2,
-          "pairs": 5
-        },
-        "reactivity/native-aot/cellx/cellx20": {
-          "before_ms": 0.0074,
-          "after_ms": 0.0076,
-          "median_paired_saved_ms": -0.0003999999999999993,
-          "before_cv": 0.01593156255422213,
-          "after_cv": 0.019136638615493612,
-          "pairs_faster": 0,
-          "pairs": 5
-        },
-        "reactivity/native-aot/cellx/cellx30": {
-          "before_ms": 0.0123,
-          "after_ms": 0.0122,
-          "median_paired_saved_ms": -9.99999999999994e-05,
-          "before_cv": 0.02881854313762094,
-          "after_cv": 0.01313628899835795,
-          "pairs_faster": 2,
-          "pairs": 5
-        }
-      }
-    },
-    "upstream_workload_provenance": {
-      "root": "C:\\Users\\zoy\\Downloads\\js-reactivity-benchmark-main\\js-reactivity-benchmark-main",
-      "adapted_source_sha256": {
-        "kairo-avoidablePropagation.vela": "42d6013e6ec149df5c2b7a4afcb3453467a3fc98d847526c6ece96ea99fcb700",
-        "kairo-broadPropagation.vela": "c2c46c1ff322d41f2f96e29cba3f7e3b3b7f7df4a993b430f309bc1702f3c469",
-        "kairo-deepPropagation.vela": "72ad5af846b74a3b1bfae704dedee4953b9d90a90633c6518a905c1250c04850",
-        "kairo-diamond.vela": "cea779f291b2d36b1f719172c547d94b7c35d3d6cb069d82079b3c53f5198002",
-        "kairo-mux.vela": "b93d955d7cb4ee2a776e13ba8a114cf8f4ea0c3c1a46bdcf37b8c3dd3bac5678",
-        "kairo-repeatedObservers.vela": "e8f99574bf12d8f4b56315505a50a4559ef18410edf123e751104c92de715217",
-        "kairo-triangle.vela": "4711517c7a8df1a2a46935b7432980901f859bd2ad031a0d32a0c34b3541bb27",
-        "kairo-unstable.vela": "62158251db2fbe602b968654ee8e64e1adadf042826aae3a4033f343512cd0d3",
-        "mol-molBench.vela": "0f36e96ad986cb580564afd5185f4683425abdb522dbb9fd740a7e8a455afe64",
-        "s-createDataSignals.vela": "7f9915b89ca53736081a1931067b6a3ec1c528c8d46bfd689145b49123494275",
-        "s-createComputations0to1.vela": "997255dbc026e533c828134db8900dbbe881c74dd3736a7bbd2e0f2bf0d4a6e4",
-        "s-createComputations1to1.vela": "5d3435b813f13ad3f05c9b2283aff935c1459fd6e321a0bb16d91ae7db2f45c7",
-        "s-createComputations2to1.vela": "b750f2c2830118544636e28f0df16e19cbed85a045765b925679ddf9514d3dc3",
-        "s-createComputations4to1.vela": "aea90ba7b74b85a18cfcdc7dafe6457a32bdeed5ab0231699eee6192c918cfcf",
-        "s-createComputations1000to1.vela": "ad78e0974691df07e863bc0a103eaa9a2dce66c07421720bc231761da9a01f2d",
-        "s-createComputations1to2.vela": "0e0fa63fc3c81d5f34206a8a5c88139644527220074761e1e810124fe9b48b19",
-        "s-createComputations1to4.vela": "1f8958b1870535ec079c05a17e250e3f7f325b455f12509bb73b7c0128da80be",
-        "s-createComputations1to8.vela": "b71f74381a9f9325977ee32728f365e56e34ce7511409b33057c6d135d5d9a94",
-        "s-createComputations1to1000.vela": "ad640b91ae2eec0f00a1dc45f076b479194d64e3e85315827f74933c7ed22910",
-        "s-updateComputations1to1.vela": "cea75f5bde9f4e311209210dce5400ece0b2a04ce9d6cdfa0f1050124c519ce4",
-        "s-updateComputations2to1.vela": "122de0f8d1066b22a0a6751c295d47a66840cb2c500c77c438de840778d29949",
-        "s-updateComputations4to1.vela": "5560bb6c9288589e8e99b95b8e0f8f7d5a1fd763e179577852ba88636a780b74",
-        "s-updateComputations1000to1.vela": "d6adf134cc2749ea62218b8de312aac1795f98505204d620bd6f56042d5c9dde",
-        "s-updateComputations1to2.vela": "378f3dd3f42d3b601a3392b5248ef4a6c189360ca463a30c51b326d3e548eb37",
-        "s-updateComputations1to4.vela": "2418ab455fc195d2ef84540d32940d5c4462c8bf608ee211c763ac4ffb661572",
-        "s-updateComputations1to1000.vela": "697b2cc46e862f097536543bcca232a94668f066b977478bfcee050e4b49ab6c",
-        "dynamic-simple_component.vela": "1a123f8255dd7a82c6b51c219d47e2ecf449158788c3d4f28360d9810b21a30e",
-        "dynamic-dynamic_component.vela": "f658fc348f46fd7acfdfbaa7800b43386cbe8ad62685e33d47ebeea929c83be9",
-        "dynamic-large_web_app.vela": "2c31f4516de941198651a3de89a986f21ba257a0a3a4db87c31768a052482a19",
-        "dynamic-wide_dense.vela": "dd6308650d6c603edd84293bbd1997bba392f2f6b30f91b61f530c34e2fe393c",
-        "dynamic-deep.vela": "8ce3072e8bfda950ec315bb569ef856e1dffc9574369d09e18f1fb2680ac112a",
-        "cellx-cellx10.vela": "3277f4e4e0dbc019d5ff864a273e115e1d2661d3e35f4330cd9ead0111655d64",
-        "cellx-cellx20.vela": "2f2a2171d19d6845bd4b69487dc55db1abab765ca5cbbdaf99eb92ae6be63dbb",
-        "cellx-cellx30.vela": "01acd60c277d43bd48eabc70e171122c3d5fa970310f029219f0575a28873a80"
-      },
-      "harness_sha256": "b21c6f8aa6f3b14a19e310d55f1b198e5d2b923ea826aa2907b5c059bbef53bb",
-      "all_sources_identical_to_baseline": true,
-      "diamond_preserves_original_map_reduce": true
-    },
-    "algorithm_reference": {
-      "engine": "Node v24.13.1 with TurboFan inlining enabled",
-      "framework": "alien-signals 3.2.1",
-      "scope": "Previously measured JS results reused at user request; native results measured in this run",
-      "same_run_pairing": false,
-      "full_34_mean_ms": 58.40417647058823,
-      "vela_34_over_historical_js": 0.9147021617108366,
-      "single_case_comparisons": {
-        "broadPropagation": {
-          "vela_ms": 177.7451,
-          "historical_js_ms": 148.9044,
-          "vela_minus_historical_js_ms": 28.8407,
-          "vela_over_historical_js": 1.1936860159941547,
-          "historical_js_cv": 0.0684838389213003,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        },
-        "avoidablePropagation": {
-          "vela_ms": 82.7174,
-          "historical_js_ms": 67.32695,
-          "vela_minus_historical_js_ms": 15.390450000000001,
-          "vela_over_historical_js": 1.2285927106455885,
-          "historical_js_cv": 0.014751631472477463,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        },
-        "diamond": {
-          "vela_ms": 100.213,
-          "historical_js_ms": 78.3449,
-          "vela_minus_historical_js_ms": 21.8681,
-          "vela_over_historical_js": 1.2791260184134512,
-          "historical_js_cv": 0.04728158154466416,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        },
-        "simple component": {
-          "vela_ms": 126.0615,
-          "historical_js_ms": 120.19314999999997,
-          "vela_minus_historical_js_ms": 5.868350000000021,
-          "vela_over_historical_js": 1.0488243298390967,
-          "historical_js_cv": 0.01596754922288124,
-          "historical_js_batches": 12,
-          "same_run_pairing": false
-        }
-      },
-      "full_34_reference": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-js-goal-20261203\\progress_evidence.json",
-      "full_34_reference_sha256": "0cdc1c365a8a0bf63712d3ab2cc74c91b050630cc300396793546b43b29b6b98",
-      "single_case_reference": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-remaining-20261204\\paired-summary.json",
-      "single_case_reference_sha256": "752d76f8b5581dea6c259c69fe8a72b19c20928dcd756a914a53af02a60545ac"
-    },
-    "validation": {
-      "runtime_abi": "cd31448663e356ddb08c8dd5c207cf386c9a66fbb43962380a0c10e67800ad4f/release",
-      "aot_reactivity_host_cases": 10,
-      "cpp_passed": 1114,
-      "targeted_tests": {
-        "runtime_tests": 563,
-        "vela_aot_tests": 391,
-        "vela_compiler_tests": 129,
-        "vela_jit_tests": 31
-      },
-      "jit_reflection_recheck": {
-        "case": "ReflectionTiers/ReflectionReloadTest.SuspendedFramesDiscoverAttributesFromTheCurrentPublication/1",
-        "initial_error": "Attempt to access invalid address",
-        "repeat_runs_per_tier_passed": 6
-      },
-      "clang_tidy_workspace_pass_files": 1094,
-      "clang_tidy_final_rechecked_files": 17,
-      "clang_tidy_failures": 0,
-      "identical_checksum_and_workload_count": true,
-      "operation_counts": {
-        "avoidablePropagation": {
-          "before": {
-            "total": [
-              2002000,
-              0,
-              0
-            ],
-            "pump": [
-              1001000,
-              1001000,
-              2002000,
-              0,
-              0
-            ]
-          },
-          "after": {
-            "total": [
-              2002000,
-              0,
-              0
-            ],
-            "pump": [
-              1001000,
-              1001000,
-              2002000,
-              0,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        },
-        "broadPropagation": {
-          "before": {
-            "total": [
-              7650000,
-              5100000,
-              0
-            ],
-            "pump": [
-              51000,
-              51000,
-              7650000,
-              5100000,
-              0
-            ]
-          },
-          "after": {
-            "total": [
-              7650000,
-              2550000,
-              0
-            ],
-            "pump": [
-              51000,
-              51000,
-              7650000,
-              2550000,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        },
-        "diamond": {
-          "before": {
-            "total": [
-              3507000,
-              501000,
-              0
-            ],
-            "pump": [
-              501000,
-              501000,
-              3507000,
-              501000,
-              0
-            ]
-          },
-          "after": {
-            "total": [
-              3507000,
-              501000,
-              0
-            ],
-            "pump": [
-              501000,
-              501000,
-              3507000,
-              501000,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        },
-        "simple component": {
-          "before": {
-            "total": [
-              3180012,
-              1320012,
-              0
-            ],
-            "pump": [
-              600000,
-              419999,
-              0,
-              0,
-              0
-            ]
-          },
-          "after": {
-            "total": [
-              3180012,
-              1320012,
-              0
-            ],
-            "pump": [
-              600000,
-              419999,
-              0,
-              0,
-              0
-            ]
-          },
-          "native_result_and_workload_count_verified": true
-        }
-      },
-      "corpus_tests": "Excluded by request",
-      "js_rerun": false,
-      "git_diff_check_passed": true
+      "variant": "release",
+      "optimization": "O3"
     },
     "build": {
-      "runtime_sha256": "ba87130e66200550037939ceb46b5b659c42bfa80a2f903ffbaa95d3a009ae8b",
-      "compiler_sha256": "67c70accd94ca7779cae407aec0a47d906e3b7c7f136166b3a08242d9efcb28f",
-      "runner_sha256": "beb7cb6155b2fbed27e75365268844623725075c0613957eed05586b53a5882b",
-      "baseline_runner_sha256": "4ad480edcba7d85900921830c4ec9df2b81b866ff84a664468c3d7eaa9054a69"
+      "target": "memory_benchmarks",
+      "benchmark_binaries": {
+        "memory_ring_64.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_ring_64.exe",
+          "sha256": "8c766fd53195501a0d7f5ad251d99af995608b0f7852e5fe1799d9350e23d068"
+        },
+        "memory_ring_1024.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_ring_1024.exe",
+          "sha256": "5019e767e6e6f40ea8692603480fbe03dd8b200c0f6b6383420e85dd3b383695"
+        },
+        "memory_collections.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_collections.exe",
+          "sha256": "b6243084925b57eec436b4f632190999d07e1eae7016376bcf436e865dfd8b47"
+        },
+        "memory_suspended_tasks.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_suspended_tasks.exe",
+          "sha256": "ef552c0a21e04e7eacd0a5d292ba823376349cef01eaf1a204f4c6ce4ab74d13"
+        },
+        "memory_json_decode.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_json_decode.exe",
+          "sha256": "5a4e5813cdb0d3f7a5b325b283bf5b9ecb046b35e4ae1503159ee34f0c66b45b"
+        },
+        "vela_benchmarks.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela_benchmarks.exe",
+          "sha256": "d8cfc2ec9eb2cb7c305c4d9549bc39e5f582aab1286aa62fd60d22b5cd8c8899"
+        },
+        "vela_production_benchmarks.exe": {
+          "path": "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela_production_benchmarks.exe",
+          "sha256": "4b9af35b7afde05d321c4f6f6a7318a6be31656e2c35f0fd912474b259f6d681"
+        }
+      },
+      "args_gn_sha256": "a82af2d0e407c0dc39bca887b79d0ddbb0afa3a9e629199b246d7bee51adbb36"
     },
+    "settings": {
+      "repetitions": 7,
+      "calls_per_process": 100000
+    },
+    "commands": [
+      [
+        "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_ring_64.exe",
+        "100000"
+      ],
+      [
+        "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_ring_1024.exe",
+        "100000"
+      ],
+      [
+        "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_collections.exe",
+        "100000"
+      ],
+      [
+        "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_suspended_tasks.exe",
+        "100000"
+      ],
+      [
+        "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\memory_json_decode.exe",
+        "100000"
+      ]
+    ],
     "command": [
       "C:\\Users\\zoy\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe",
-      "-B",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-hotpaths-ddda7ae\\compare_release.py",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-hotpaths-ddda7ae\\goal-final-all34",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-hotpaths-ddda7ae\\round2-verified-all34",
-      "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-second-goal-20261204\\round2-verified-all34-paired.json",
-      "--batches",
-      "5"
+      "-m",
+      "tools.vl",
+      "bench",
+      "--memory-report",
+      "--longrun-samples=100000",
+      "--report=C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\accepted-memory.json",
+      "--",
+      "--benchmark_repetitions=7"
     ],
-    "raw_samples": {
-      "release": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-second-goal-20261204\\round2-verified-all34-paired.json",
-      "operation_counts": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-reactive-second-goal-20261204\\operation-counts.json",
-      "retained_in_repository": false
+    "raw_samples": "C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\accepted-memory-samples",
+    "measurement_scope": "Lifetime peak RSS of one standalone AOT workload per process, without subtracting any memory",
+    "collector_cycles": {
+      "gc/cohort/8192/64/64/manual_time": {
+        "median_ns": 94634.30156658018,
+        "wall_cv": 0.02624812542975495,
+        "counters": {
+          "old_objects": 8192.0,
+          "new_objects": 4096.0,
+          "new_survivors": 64.0,
+          "start_ns": 200.0,
+          "p95_step_ns": 446.40992167101825,
+          "maximum_step_ns": 677100.0,
+          "steps_per_cycle": 321.0,
+          "heap_before_bytes": 917504.0,
+          "heap_live_bytes": 530432.0,
+          "heap_committed_bytes": 925696.0,
+          "reclaimed_bytes": 387072.0,
+          "reclaimed_objects": 4032.0
+        }
+      },
+      "gc/cohort/0/64/16/manual_time": {
+        "median_ns": 29535.639097745756,
+        "wall_cv": 0.06554812402161984,
+        "counters": {
+          "old_objects": 0.0,
+          "new_objects": 4096.0,
+          "new_survivors": 64.0,
+          "start_ns": 160.81632653061226,
+          "p95_step_ns": 108.36734693877551,
+          "maximum_step_ns": 532500.0,
+          "steps_per_cycle": 257.0,
+          "heap_before_bytes": 393216.0,
+          "heap_live_bytes": 6144.0,
+          "heap_committed_bytes": 397312.0,
+          "reclaimed_bytes": 387072.0,
+          "reclaimed_objects": 4032.0
+        }
+      },
+      "gc/cohort/8192/64/16/manual_time": {
+        "median_ns": 121905.89510186465,
+        "wall_cv": 0.037108585419694015,
+        "counters": {
+          "old_objects": 8192.0,
+          "new_objects": 4096.0,
+          "new_survivors": 64.0,
+          "start_ns": 192.32769830949286,
+          "p95_step_ns": 114.21759861291721,
+          "maximum_step_ns": 516800.0,
+          "steps_per_cycle": 1281.0,
+          "heap_before_bytes": 917504.0,
+          "heap_live_bytes": 530432.0,
+          "heap_committed_bytes": 925696.0,
+          "reclaimed_bytes": 387072.0,
+          "reclaimed_objects": 4032.0
+        }
+      },
+      "gc/cohort/8192/4096/16/manual_time": {
+        "median_ns": 118225.79975072716,
+        "wall_cv": 0.029684436376309097,
+        "counters": {
+          "old_objects": 8192.0,
+          "new_objects": 4096.0,
+          "new_survivors": 4096.0,
+          "start_ns": 6820.4403822185295,
+          "p95_step_ns": 111.75737432488575,
+          "maximum_step_ns": 559700.0,
+          "steps_per_cycle": 1281.0,
+          "heap_before_bytes": 917504.0,
+          "heap_live_bytes": 917504.0,
+          "heap_committed_bytes": 925696.0,
+          "reclaimed_bytes": 0.0,
+          "reclaimed_objects": 0.0
+        }
+      }
+    },
+    "collector_pauses": {
+      "gc/root_scan/4096/manual_time": {
+        "median_ns": 5336.722832262872,
+        "wall_cv": 0.005927429163378836,
+        "maximum_ns": 1172100.0,
+        "cycle_ns": null
+      },
+      "gc/root_scan/65536/manual_time": {
+        "median_ns": 84505.48890221864,
+        "wall_cv": 0.004009258642458569,
+        "maximum_ns": 1047100.0,
+        "cycle_ns": null
+      },
+      "gc/root_scan/1048576/manual_time": {
+        "median_ns": 1345751.904761905,
+        "wall_cv": 0.0026545054649236527,
+        "maximum_ns": 2122000.0,
+        "cycle_ns": null
+      },
+      "gc/wide_array/4096/iterations:100/manual_time": {
+        "median_ns": 338.0000000000003,
+        "wall_cv": 0.03742744999623475,
+        "maximum_ns": 2700.0,
+        "cycle_ns": 5442.0
+      },
+      "gc/wide_array/65536/iterations:100/manual_time": {
+        "median_ns": 330.00000000000006,
+        "wall_cv": 0.04325338398840069,
+        "maximum_ns": 2700.0,
+        "cycle_ns": 85980.0
+      },
+      "gc/wide_array/1048576/iterations:100/manual_time": {
+        "median_ns": 355.0000000000002,
+        "wall_cv": 0.01571234350856364,
+        "maximum_ns": 1000.0,
+        "cycle_ns": 1380551.0
+      }
+    },
+    "production_performance": {
+      "production/cpp/longrun/suspended_tasks/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 110.69547089246049,
+        "min_ns": 108.90534076955907,
+        "max_ns": 111.59818541510131,
+        "wall_cv": 0.009370978033668424,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 5800.0,
+          "p50_ns": 100.0,
+          "p95_ns": 200.0,
+          "p99_ns": 200.0,
+          "process_peak_growth_bytes": 12288.0,
+          "process_peak_resident_bytes": 6946816.0,
+          "process_resident_bytes": 6946816.0,
+          "resident_baseline_bytes": 6934528.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.012385799999990163
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 168.0,
+          "allocations_per_invocation": 4.0,
+          "baseline_bytes": 12384.0,
+          "expected_retained_bytes": 16.0,
+          "peak_live_growth_bytes": 152.0,
+          "retained_bytes": 16.0,
+          "steady_live_bytes": 12384.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/suspended_tasks/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 136.30539487132958,
+        "min_ns": 135.49511080730437,
+        "max_ns": 136.80228486577366,
+        "wall_cv": 0.0032872698894454815,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 42400.0,
+          "p50_ns": 100.0,
+          "p95_ns": 400.0,
+          "p99_ns": 500.0,
+          "process_peak_growth_bytes": 20480.0,
+          "process_peak_resident_bytes": 7860224.0,
+          "process_resident_bytes": 7860224.0,
+          "resident_baseline_bytes": 7839744.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.014898599999987137
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 480.0,
+          "allocations_per_invocation": 3.0,
+          "baseline_bytes": 36714.0,
+          "expected_retained_bytes": 17258.0,
+          "peak_live_growth_bytes": 75264.0,
+          "retained_bytes": 17258.0,
+          "steady_live_bytes": 36714.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/json_decode/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 3248.6176185173085,
+        "min_ns": 3240.657327168203,
+        "max_ns": 3342.440970444353,
+        "wall_cv": 0.011038252869713584,
+        "expected_result": 95680.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 438800.0,
+          "p50_ns": 3200.0,
+          "p95_ns": 3300.0,
+          "p99_ns": 3500.0,
+          "process_peak_growth_bytes": 167936.0,
+          "process_peak_resident_bytes": 7131136.0,
+          "process_resident_bytes": 7131136.0,
+          "resident_baseline_bytes": 6963200.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.3264049999998495
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 16645.0,
+          "allocations_per_invocation": 4.0,
+          "baseline_bytes": 0.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 13573.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 0.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/collections/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 373.89972041903656,
+        "min_ns": 372.23707569466256,
+        "max_ns": 375.48728564852235,
+        "wall_cv": 0.002850383726563483,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 50400.0,
+          "p50_ns": 400.0,
+          "p95_ns": 400.0,
+          "p99_ns": 400.0,
+          "process_peak_growth_bytes": 16384.0,
+          "process_peak_resident_bytes": 6946816.0,
+          "process_resident_bytes": 6946816.0,
+          "resident_baseline_bytes": 6930432.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.03878900000000384
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 1536.0,
+          "allocations_per_invocation": 3.0,
+          "baseline_bytes": 10384.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 1536.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 10384.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/ring/1024/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 16244.479403449322,
+        "min_ns": 16103.880439980412,
+        "max_ns": 16394.913476759524,
+        "wall_cv": 0.007027406195894551,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 489800.0,
+          "p50_ns": 16100.0,
+          "p95_ns": 16500.0,
+          "p99_ns": 21800.0,
+          "process_peak_growth_bytes": 167936.0,
+          "process_peak_resident_bytes": 7786496.0,
+          "process_resident_bytes": 7786496.0,
+          "resident_baseline_bytes": 7618560.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 1.6348756000003304
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 27704.0,
+          "allocations_per_invocation": 83.0,
+          "baseline_bytes": 555360.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 14248.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 555360.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/cpp/longrun/ring/64/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 3188.3936617679187,
+        "min_ns": 3177.491187559203,
+        "max_ns": 3304.6840598042654,
+        "wall_cv": 0.014856410495200261,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 434800.0,
+          "p50_ns": 3200.0,
+          "p95_ns": 3300.0,
+          "p99_ns": 3500.0,
+          "process_peak_growth_bytes": 36864.0,
+          "process_peak_resident_bytes": 7016448.0,
+          "process_resident_bytes": 7016448.0,
+          "resident_baseline_bytes": 6979584.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.3227724999998416
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 4352.0,
+          "allocations_per_invocation": 77.0,
+          "baseline_bytes": 57696.0,
+          "expected_retained_bytes": 0.0,
+          "peak_live_growth_bytes": 1288.0,
+          "retained_bytes": 0.0,
+          "steady_live_bytes": 57696.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/collections/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 391.7095263277737,
+        "min_ns": 389.95195429457783,
+        "max_ns": 396.50402385862424,
+        "wall_cv": 0.00578122087814138,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 60100.0,
+          "p50_ns": 400.0,
+          "p95_ns": 900.0,
+          "p99_ns": 900.0,
+          "process_peak_growth_bytes": 77824.0,
+          "process_peak_resident_bytes": 7880704.0,
+          "process_resident_bytes": 7880704.0,
+          "resident_baseline_bytes": 7802880.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.04077330000003058
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 1824.0,
+          "allocations_per_invocation": 6.0,
+          "baseline_bytes": 26602.0,
+          "expected_retained_bytes": 17386.0,
+          "peak_live_growth_bytes": 74784.0,
+          "retained_bytes": 17386.0,
+          "steady_live_bytes": 26602.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/ring/64/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 6124.063764213131,
+        "min_ns": 6068.587708113871,
+        "max_ns": 6204.390848321884,
+        "wall_cv": 0.007880783199961668,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 521500.0,
+          "p50_ns": 4400.0,
+          "p95_ns": 12100.0,
+          "p99_ns": 12500.0,
+          "process_peak_growth_bytes": 24576.0,
+          "process_peak_resident_bytes": 7864320.0,
+          "process_resident_bytes": 7864320.0,
+          "resident_baseline_bytes": 7839744.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.6155422000002176
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 11584.0,
+          "allocations_per_invocation": 136.0,
+          "baseline_bytes": 70890.0,
+          "expected_retained_bytes": 17130.0,
+          "peak_live_growth_bytes": 73312.0,
+          "retained_bytes": 17130.0,
+          "steady_live_bytes": 70890.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/ring/1024/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 26238.675433429315,
+        "min_ns": 26064.875528613127,
+        "max_ns": 26349.441052430662,
+        "wall_cv": 0.0037940228924627528,
+        "expected_result": 42.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 547800.0,
+          "p50_ns": 23000.0,
+          "p95_ns": 34600.0,
+          "p99_ns": 38000.0,
+          "process_peak_growth_bytes": 102400.0,
+          "process_peak_resident_bytes": 8433664.0,
+          "process_resident_bytes": 8433664.0,
+          "resident_baseline_bytes": 8331264.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 2.6357117000001207
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 26944.0,
+          "allocations_per_invocation": 140.0,
+          "baseline_bytes": 562410.0,
+          "expected_retained_bytes": 17130.0,
+          "peak_live_growth_bytes": 131392.0,
+          "retained_bytes": 17130.0,
+          "steady_live_bytes": 562410.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      },
+      "production/aot/longrun/json_decode/real_time": {
+        "suite": "production_compare",
+        "unit": "ns per complete workload",
+        "median_ns": 3833.538050034897,
+        "min_ns": 3825.451741479192,
+        "max_ns": 3861.776667725475,
+        "wall_cv": 0.003194623494212515,
+        "expected_result": 95680.0,
+        "samples": 7,
+        "latency": {
+          "latency_samples": 100000.0,
+          "maximum_ns": 509500.0,
+          "p50_ns": 3200.0,
+          "p95_ns": 7900.0,
+          "p99_ns": 8700.0,
+          "process_peak_growth_bytes": 32768.0,
+          "process_peak_resident_bytes": 7974912.0,
+          "process_resident_bytes": 7974912.0,
+          "resident_baseline_bytes": 7942144.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000,
+          "measured_seconds_per_repetition": 0.3841078999996705
+        },
+        "allocations": {
+          "allocation_bytes_per_invocation": 31632.0,
+          "allocations_per_invocation": 70.0,
+          "baseline_bytes": 17002.0,
+          "expected_retained_bytes": 17002.0,
+          "peak_live_growth_bytes": 98384.0,
+          "retained_bytes": 17002.0,
+          "steady_live_bytes": 17002.0,
+          "invocations_per_repetition": 100000,
+          "total_invocations": 700000
+        }
+      }
+    },
+    "verification_commands": {
+      "accepted-memory": [
+        "C:\\Users\\zoy\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe",
+        "-m",
+        "tools.vl",
+        "bench",
+        "--memory-report",
+        "--longrun-samples=100000",
+        "--report=C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\accepted-memory.json",
+        "--",
+        "--benchmark_repetitions=7"
+      ],
+      "accepted-throughput": [
+        "C:\\Users\\zoy\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe",
+        "-m",
+        "tools.vl",
+        "bench",
+        "--production-compare",
+        "--longrun-samples=100000",
+        "--report=C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\accepted-throughput.json",
+        "--",
+        "--benchmark_filter=^production/(cpp|aot)/longrun/",
+        "--benchmark_min_time=0.2s",
+        "--benchmark_repetitions=7"
+      ],
+      "accepted-gc": [
+        "C:\\Users\\zoy\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\python.exe",
+        "-m",
+        "tools.vl",
+        "bench",
+        "--gc-report",
+        "--report=C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\accepted-gc.json",
+        "--",
+        "--benchmark_min_time=0.2s",
+        "--benchmark_repetitions=7"
+      ],
+      "accepted-pause": [
+        "C:\\Users\\zoy\\.codex\\worktrees\\gc-memory-measurement\\Vela\\out\\release\\vela_benchmarks.exe",
+        "--benchmark_filter=^gc/(root_scan|wide_array)/",
+        "--benchmark_min_time=0.2s",
+        "--benchmark_repetitions=7",
+        "--benchmark_out=C:\\Users\\zoy\\AppData\\Local\\Temp\\vela-rss-goal-b9e2918\\accepted-pause.json",
+        "--benchmark_out_format=json"
+      ]
+    },
+    "performance_comparison": {
+      "production/aot/longrun/suspended_tasks/real_time": {
+        "before_ns": 149.58343702174568,
+        "after_ns": 136.30539487132958,
+        "ratio": 0.9112332059298397
+      },
+      "production/aot/longrun/collections/real_time": {
+        "before_ns": 412.1325474362574,
+        "after_ns": 391.7095263277737,
+        "ratio": 0.9504455029443107
+      },
+      "production/aot/longrun/ring/64/real_time": {
+        "before_ns": 6205.482880575865,
+        "after_ns": 6124.063764213131,
+        "ratio": 0.9868794873937066
+      },
+      "production/aot/longrun/ring/1024/real_time": {
+        "before_ns": 25433.800515816052,
+        "after_ns": 26238.675433429315,
+        "ratio": 1.031645876797404
+      },
+      "production/aot/longrun/json_decode/real_time": {
+        "before_ns": 3997.4996292596106,
+        "after_ns": 3833.538050034897,
+        "ratio": 0.9589839663712285
+      }
     },
     "comparison": {
       "comparable": false,
       "reason": "Different suite, coverage, machine, build or measurement settings",
-      "previous_summary_sha256": "cf4781b1985eb036edee2d803f53405082482c7d121c9458b006c5d7eff4dade",
+      "previous_summary_sha256": "7622a40960acd8d61d4ec7718df391bcf1f1c9cac583b536f4e12b4e24ba8ac5",
       "previous_summary_encoding": "UTF-8 JSON; ensure_ascii=False; sort_keys=True; separators=(',', ':'); no trailing newline"
     }
   }

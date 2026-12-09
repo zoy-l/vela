@@ -7,15 +7,15 @@ func key(): int { calls++; return 1; }
 func item(): int { calls++; return 42; }
 export func calculate(operation: int): int {
   if (operation == 0) { return calls; }
-  if (operation == 1) { const map = {key(): item()}; return map.size; }
-  const map = {freeze(): item(), key(): item()};
+  if (operation == 1) { const map = [key(): item()]; return map.size; }
+  const map = [freeze(): item(), key(): item()];
   return map.size;
 }
 """
 
 VALUE_SOURCE = """
 export func calculate(value: Map<string, int>?): Map<string, int> {
-  return value ?? {'answer': 42};
+  return value ?? ['answer': 42];
 }
 """
 

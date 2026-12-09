@@ -113,7 +113,7 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerCapturedIntegerSum(
   const auto sum = AllocateRegister(location);
   EmitBuiltinCall(Builtin::ArrayTrySumInt, sum, args, location);
   const auto ordinary = BeginNullSafe(sum, location);
-  StoreMutationTarget(destination, sum, location);
+  StoreMutationTarget(destination, {.reg = sum, .type = destination.value.type}, location);
   const auto next =
       EmitTemporary({.opcode = Opcode::AddInt, .lhs = index, .rhs = chunk, .location = location});
   const auto more = EmitTemporary(

@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "base/async_operation.h"
 #include "base/builtin.h"
@@ -37,6 +38,7 @@
 #include "compiler/native/native_values.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_function.h"
+#include "runtime/native/native_image.h"
 
 namespace llvm {
 class Function;
@@ -217,6 +219,7 @@ class FunctionEmitter final {
                   const ir::Program& program,
                   const NativeCallPlan& calls,
                   llvm::Constant* image,
+                  std::span<llvm::Constant* const> json_constructors,
                   std::size_t function_index,
                   const EscapePlan& escape,
                   std::span<const GeneratedFunction> generated,
@@ -228,6 +231,7 @@ class FunctionEmitter final {
         program_(program),
         calls_(calls),
         image_(image),
+        json_constructors_(json_constructors),
         escape_(escape),
         source_(escape.function.get()),
         origins_(escape.origins),
@@ -269,6 +273,7 @@ class FunctionEmitter final {
   llvm::Value* Reference(ir::RegisterId reg);
   llvm::Value* CheckedReference(ir::RegisterId reg);
   const std::string* StringConstant(ir::RegisterId reg) const;
+  llvm::Value* StringData(llvm::Value* string);
   void Store(ir::RegisterId reg, llvm::Value* value, const SourceType& type);
   void Check(llvm::Value* condition, ExecutionStatus failure);
   void CheckReference(llvm::Value* reference);
@@ -506,7 +511,15 @@ class FunctionEmitter final {
   void EmitStringBoundary(const ir::Instruction& instruction);
   void EmitAppendCodePoint(const ir::Instruction& instruction);
   void EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  void EmitTypedCollectionBuiltin(const ir::Instruction& instruction,
+                                  Builtin builtin,
+                                  llvm::Value* map);
+  void EmitMapValueRead(const ir::Instruction& instruction,
+                        llvm::Value* map,
+                        llvm::Value* key,
+                        std::string_view symbol);
   llvm::Value* BorrowStructKey(ir::RegisterId reg);
+  void StoreBoolean(ir::RegisterId target, llvm::Value* byte);
   void EmitBorrowedCollectionBuiltin(const ir::Instruction& instruction,
                                      Builtin builtin,
                                      llvm::Value* collection);
@@ -666,6 +679,7 @@ class FunctionEmitter final {
   void EmitAsyncReturn(const ir::Instruction& instruction);
   void EmitAsyncInstruction(const ir::Instruction& instruction);
   void EmitTypedCompleter(const ir::Instruction& instruction, AsyncOperation operation);
+  void EmitTypedCancellationToken(const ir::Instruction& instruction, AsyncOperation operation);
   void PlanTimerHandles();
   void PlanCompleterFutureViews();
   void PlanDirectSleepAwaits();
@@ -681,6 +695,7 @@ class FunctionEmitter final {
   const ir::Program& program_;
   const NativeCallPlan& calls_;
   llvm::Value* image_;
+  std::span<llvm::Constant* const> json_constructors_;
   const EscapePlan& escape_;
   const ir::Function& source_;
   std::span<const std::size_t> origins_;
@@ -819,6 +834,11 @@ struct NativeFunctionAnalysis final {
   std::optional<FrameLocalArray> frame_array;
 };
 
+std::vector<llvm::Constant*> EmitJSONConstructorTable(llvm::Module& module,
+                                                      const ir::Program& program,
+                                                      const runtime::NativeImage& image,
+                                                      std::span<const GeneratedFunction> generated);
+
 [[nodiscard]] NativeFunctionAnalysis PlanFunctionAnalysis(
     const ir::Program& program,
     const FieldTargets& field_targets,
@@ -838,6 +858,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
     ArrayEmissionFacts array_access,
     const GlobalAccessFacts& global_access,
     llvm::Constant* image,
+    std::span<llvm::Constant* const> json_constructors,
     std::size_t function_index,
     const NativeFunctionAnalysis& analysis,
     std::span<const GeneratedFunction> generated,
@@ -854,6 +875,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitBorrowedFunction(
     ArrayEmissionFacts array_access,
     const GlobalAccessFacts& global_access,
     llvm::Constant* image,
+    std::span<llvm::Constant* const> json_constructors,
     std::size_t function_index,
     const EscapePlan& plan,
     std::span<const GeneratedFunction> generated,

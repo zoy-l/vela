@@ -1,17 +1,17 @@
 # Map 字面量设计
 
-> 状态：M0–M5 已实现并完成 Windows x64 验收。本文定义 Vela 的 Map 字面量，包括语法、类型推导、求值顺序及编译和运行时交付。解构与集合展开暂不纳入本设计；`Map<K, V>()` 和 `set` 仍是普通集合 API。
+本文定义 Vela 的方括号 Map 字面量，包括语法、类型推导、求值顺序及编译和运行时交付。空 Map 使用 `[:]`，数组保持 `[]`，裸花括号用于闭包。解构与集合展开不纳入本设计；`Map<K, V>()` 和 `set` 仍是普通集合 API。
 
 ```vela
-const scores: Map<string, int> = {'Vela': 42, 'Dart': 40};
-const names = {'language': 'Vela', 'version': 'next'};
-const empty: Map<string, int> = {};
+const scores: Map<string, int> = ['Vela': 42, 'Dart': 40];
+const names = ['language': 'Vela', 'version': 'next'];
+const empty: Map<string, int> = [:];
 
 let key = 'name';
-const data: Map<string, dynamic> = {key: 'Vela', 'age': 7};
+const data: Map<string, dynamic> = [key: 'Vela', 'age': 7];
 ```
 
-字面量产生普通的 `Map<K, V>`，沿用现有键相等性、插入顺序、类型不变性、引用与内存管理规则。`{key: value}` 使用表达式 `key` 的值作为键；`{'key': value}` 使用字符串 `'key'`。
+字面量产生普通的 `Map<K, V>`，沿用现有键相等性、插入顺序、类型不变性、引用与内存管理规则。`[key: value]` 使用表达式 `key` 的值作为键；`['key': value]` 使用字符串 `'key'`。
 
 ## 1. 当前基础与支持范围
 
@@ -22,7 +22,7 @@ const data: Map<string, dynamic> = {key: 'Vela', 'age': 7};
 | Map 显式构造、键值类型和有序 `set` | 字面量复用同一类型、构造和插入契约 |
 | [`SemanticModel`](../../compiler/frontend/typing/type_checker.h) 发布表达式类型、调用与转换事实 | 发布字面量的具体 Map 类型和各条目的受检查转换 |
 | IR 与后端的集合构造和 Map 写入路径 | 按源码顺序生成构造、键求值、值求值和插入，显式记录写入操作的 void 结果类型 |
-| 格式化、语义索引、文档工具和 REPL | 遍历键值表达式，保留 lambda 括号、文档键值结构及未完成输入，变量改名按模块返回编辑 |
+| 格式化、语义索引、文档工具和 REPL | 遍历键值表达式，保留方括号、文档键值结构及未完成输入，变量改名按模块返回编辑 |
 
 Map 字面量可用于初始化器、赋值右侧、实参、返回值、字段默认值及其它接受表达式的位置，支持嵌套 Map 和数组值。它不创建匿名 class 或独立的 JSON 对象类型。
 
@@ -31,43 +31,44 @@ Map 字面量可用于初始化器、赋值右侧、实参、返回值、字段�
 ## 2. 语法与解析
 
 ```text
-MapLiteral := '{' (MapEntry (',' MapEntry)* ','?)? '}'
+MapLiteral := '[' ':' ']'
+            | '[' MapEntry (',' MapEntry)* ','? ']'
 MapEntry   := Expression ':' Expression
 ```
 
-键和值都是普通表达式，允许函数调用、变量引用、条件表达式及嵌套集合。每个条目必须同时具有键、冒号和值，允许尾逗号，不允许逗号空位或 `{name}` 简写。裸标识符键按正常名称解析规则读取变量或常量，不隐式转成同名字符串。
+键和值都是普通表达式，允许函数调用、变量引用、条件表达式及嵌套集合。首个表达式后的键值冒号区分 Map 和数组；条件表达式自身的冒号仍属于条件表达式。每个条目必须同时具有键、冒号和值，允许尾逗号，不允许逗号空位或键名简写，数组元素不能与 Map 条目混用。裸标识符键按正常名称解析规则读取变量或常量，不隐式转成同名字符串。
 
 ```vela
-const values: Map<string, int> = {
+const values: Map<string, int> = [
   selectedKey(): calculateValue(),
   'fallback': 0,
-};
+];
 ```
 
-语句起始的 `{` 继续表示代码块。单独作为表达式语句的 Map 字面量须加括号，例如 `({'key': value});`。声明或赋值的右侧、实参和 `return` 之后已经处于表达式位置，可直接书写字面量。
+Map 字面量在表达式位置直接书写，独立表达式语句也可使用 `['key': value];`。`[]` 始终是数组，`[:]` 始终是 Map，不根据上下文切换类型。旧花括号 Map 语法已删除。
 
-Lambda 的 `=> {` 始终开始代码块，不根据预期返回类型或后续条目改判为 Map。表达式体直接返回 Map 时必须加括号；代码块体使用显式 `return`：
+Lambda 的表达式体可以直接返回方括号 Map；块体使用显式 `return`：
 
 ```vela
-const makeMap: (int) => Map<string, int> = x => ({'key': x});
-const makeEmpty: () => Map<string, int> = () => ({});
+const makeMap: (int) => Map<string, int> = x => ['key': x];
+const makeEmpty: () => Map<string, int> = { return [:]; };
 const makeMapWithBlock: (int) => Map<string, int> = x => {
-  return {'key': x};
+  return ['key': x];
 };
 ```
 
-`=> {}` 是合法空代码块。格式化、增量解析和 REPL 使用相同规则，不把非法代码块自动恢复为可执行的 Map 表达式。
+`=> {}` 是合法空代码块，裸 `{}` 是空闭包表达式。块内严格要求分号和显式 `return`。格式化、增量解析和 REPL 使用相同规则，不把闭包改判为 Map。
 
 ## 3. 类型检查与推导
 
 ### 3.1 有预期类型
 
-存在 `Map<K, V>` 上下文时，每个键按 `K` 检查，每个值按 `V` 检查。别名先按现有规则解析；嵌套字面量、lambda 和泛型调用复用现有上下文与延迟推导，不建立字面量专用的第二套推导器。类型实参由上下文或条目推导确定，不新增 `<K, V>{key: value}` 这样的前置类型实参语法。`void` 不能用作键或值。
+存在 `Map<K, V>` 上下文时，每个键按 `K` 检查，每个值按 `V` 检查。别名先按现有规则解析；嵌套字面量、lambda 和泛型调用复用现有上下文与延迟推导，不建立字面量专用的第二套推导器。类型实参由上下文或条目推导确定，不增加字面量前置类型实参语法。`void` 不能用作键或值。
 
 ```vela
-const items: Map<string, int[]> = {'first': [1, 2], 'empty': []};
-const payload: Map<string, dynamic> = {'name': 'Vela', 'age': 7, 'active': true};
-const nullableKeys: Map<string?, int> = {null: 1, 'name': 2};
+const items: Map<string, int[]> = ['first': [1, 2], 'empty': []];
+const payload: Map<string, dynamic> = ['name': 'Vela', 'age': 7, 'active': true];
+const nullableKeys: Map<string?, int> = [null: 1, 'name': 2];
 ```
 
 `dynamic` 键和值沿用既有受检查转换及诊断策略。进入具体键值类型时不能依据运行时当前内容猜测类型，也不执行隐式数值转换。泛型定义中的字面量在抽象参数环境下检查，执行前再接入规范化的具体 Map 类型。
@@ -76,11 +77,11 @@ const nullableKeys: Map<string?, int> = {null: 1, 'name': 2};
 
 ### 3.2 无预期类型
 
-非空字面量的键类型和值类型分别按现有严格同类型规则确定。`{'name': 'Vela'}` 推导为 `Map<string, string>`，`{1: 'one', 2: 'two'}` 推导为 `Map<int, string>`。不同键类型或不同值类型不自动归并为 dynamic，`int` 和 `double` 不隐式合并；需要异构内容时提供明确的 `Map<K, V>` 上下文或显式 dynamic 值。
+非空字面量的键类型和值类型分别按现有严格同类型规则确定。`['name': 'Vela']` 推导为 `Map<string, string>`，`[1: 'one', 2: 'two']` 推导为 `Map<int, string>`。不同键类型或不同值类型不自动归并为 dynamic，`int` 和 `double` 不隐式合并；需要异构内容时提供明确的 `Map<K, V>` 上下文或显式 dynamic 值。
 
-null 只能进入已经确定且允许 null 的键或值类型。无上下文时，null 不提供类型推断起点，也不把其它条目推断出的类型自动提升为可空类型，与现有数组元素规则一致。
+null 可以独立推导为 `null` 类型，例如 `[null: 1]` 的键类型为 `null`。已有其它条目类型时，null 必须满足其可空或 dynamic 契约，不自动把其它条目推断出的类型提升为可空类型。
 
-空 `{}` 需要明确的 Map 上下文；缺少上下文时报告 `empty map requires an expected map type`。单独的 dynamic 上下文不确定 `K` 和 `V`，不能使空字面量自动变成 `Map<dynamic, dynamic>`。本设计不引入 Set 或匿名对象与空 Map 之间的推断歧义。
+空 `[:]` 需要明确的 Map 上下文；缺少上下文时报告 `empty map requires an expected map type`。单独的 dynamic 上下文不确定 `K` 和 `V`，不能使空字面量自动变成 `Map<dynamic, dynamic>`。本设计不引入 Set 或匿名对象与空 Map 之间的推断歧义。
 
 ## 4. 求值、键语义与失败
 
@@ -91,7 +92,7 @@ Map 键相等性复用现有集合契约：字符串按内容比较，普通引�
 允许重复键，后者覆盖前者的值，位置保持该键第一次插入的位置。即使键是可证明重复的常量，也必须保留各条目表达式的正常求值及副作用。
 
 ```vela
-const result = {'first': 1, 'second': 2, 'first': 3};
+const result = ['first': 1, 'second': 2, 'first': 3];
 // get('first') 为 3，keys() 的顺序为 ['first', 'second']。
 ```
 
@@ -127,17 +128,17 @@ Map 字面量是普通初始化表达式。局部变量、字段和全局变量�
 
 LSP 对键和值中的变量、类型、调用及成员访问提供正常的查询与重命名。字符串键是数据，不伪造成 class 成员；变量键则保留其真实符号身份。文档生成保留字面量的键值结构，不执行表达式。
 
-格式化、语义 token、编辑器高亮与 REPL 多行输入须识别空字面量、嵌套条目和尾逗号。格式化表达式体 lambda 时保留必需括号，格式化后再次解析不得改变 Map 表达式与代码块的含义。
+格式化、语义 token、编辑器高亮与 REPL 多行输入须识别 `[:]`、嵌套条目和尾逗号。格式化后再次解析不得改变 Map、数组或闭包的含义。
 
 诊断至少覆盖缺少键、冒号或值，连续逗号，键值类型不匹配，null 缺少可空上下文，以及空 Map 缺少预期类型。错误位置落在对应键、值或分隔符；未完成输入和错误恢复不得静默丢弃条目后发布可执行结果。
 
-Lambda 代码块开头若出现 `'key': value` 或变量键条目等 Map 字面量语法，报告 `map literal in a lambda expression body requires parentheses`，并给出 `=> ({'key': value})` 的修复示例。`=> {}` 仍是代码块，不能仅凭返回类型改判为空 Map。解构和 `...` 展开语法不作为本功能的一部分被接受。
+花括号中的键值条目属于非法块语句，不恢复为 Map。缺键或值的方括号 Map 保留已知表达式，供编辑器查询，但带有语法诊断的结果不能执行。解构和 `...` 展开语法不作为本功能的一部分被接受。
 
 ## 8. 与 Dart 集合语法的关系
 
 | 项目 | Vela 的取舍 |
 | --- | --- |
-| Map 字面量 | 采用 `{key: value}` 和尾逗号，结果为现有 `Map<K, V>` |
+| Map 字面量 | 采用 `[key: value]` 和尾逗号，结果为现有 `Map<K, V>` |
 | 类型 | 保留严格同类型推断、容器不变性及显式数值转换；异构内容需要明确类型 |
 | 重复键 | 按既有 `Map.set` 规则覆盖值并保留首次插入位置，各条目正常求值 |
 | 空字面量 | 需要 Map 上下文，不推断 Set 或自动补 dynamic 类型实参 |
@@ -148,7 +149,7 @@ Lambda 代码块开头若出现 `'key': value` 或变量键条目等 Map 字面�
 
 | 阶段 | 生产路径 | 完成条件 |
 | --- | --- | --- |
-| M0：语法与 AST | Map 条目、表达式/代码块区分、lambda 括号、错误恢复和统一遍历 | 空、非空及嵌套结构可准确表示，非法输入不会被静默丢弃 |
+| M0：语法与 AST | 方括号 Map 与数组区分、空 `[:]`、错误恢复和统一遍历 | 空、非空及嵌套结构可准确表示，非法输入不会被静默丢弃 |
 | M1：静态契约 | 上下文类型、独立键值推断、null、dynamic、别名与泛型定义 | 与既有 Map 构造和赋值关系一致，不产生无依据的类型降级 |
 | M2：IR 与原生执行 | 集合构造、逐项求值和插入、受检查转换、GC 与异常边 | 每项只执行一次，顺序、重复键、身份和失败行为符合契约 |
 | M3：原生与状态 | AOT、JIT 两层、async、去优化、缓存、镜像及热重载 | 各执行配置一致，恢复不重放副作用，旧帧保持原版本语义 |
@@ -159,7 +160,7 @@ Lambda 代码块开头若出现 `'key': value` 或变量键条目等 Map 字面�
 
 ### 9.1 正确性矩阵
 
-- **解析**：空与非空 Map、嵌套 Map/数组、变量键和表达式键、尾逗号、语句块区分、lambda 的括号与显式 `return`、缺失键/冒号/值及未完成输入恢复；拒绝集合展开和新增解构语法。
+- **解析**：空与非空 Map、嵌套 Map/数组、变量键和条件表达式键、尾逗号、闭包区分、lambda 直接返回 Map 与显式 `return`、缺失键/冒号/值及未完成输入恢复；拒绝集合混写、旧花括号 Map、集合展开和新增解构语法。
 - **类型**：明确上下文与无上下文推断、空 Map 缺少预期类型、嵌套上下文、可空键值、dynamic 转换、异构内容、拒绝 void 键和值、严格数值类型、容器不变性、别名、泛型定义及具体化。
 - **顺序与错误**：键先于值、条目按源码顺序、每个表达式一次、重复键仍执行所有表达式、转换和插入失败后停止后续条目、外部副作用保留；跨 `await`、异常和去优化不重放。
 - **键语义与资源**：字符串、引用身份、名义枚举、NaN、正负零、null 和动态数值种类；覆盖值与首次插入位置；新容器身份、共享引用值、高压 GC、扩容及真实分配失败边界。

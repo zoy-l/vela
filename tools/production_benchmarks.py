@@ -30,9 +30,15 @@ def cpp_string(value: str) -> str:
     return 'R"json(' + value + ')json"'
 
 
-def generate(compiler: Path, output: Path) -> None:
-    output.mkdir(parents=True, exist_ok=True)
+def generate(compiler: Path, output: Path, workloads: list[str] | None = None) -> None:
     records = cases()
+    if workloads is not None:
+        selected = set(workloads)
+        unknown = selected - {record['name'] for record in records}
+        if unknown:
+            raise ValueError('Expected registered workload names; unknown: ' + ', '.join(sorted(unknown)))
+        records = [record for record in records if record['name'] in selected]
+    output.mkdir(parents=True, exist_ok=True)
     definitions = [
         DECLARATIONS,
         JSON_DECLARATIONS,
@@ -44,7 +50,7 @@ def generate(compiler: Path, output: Path) -> None:
         "let jsonSource: string = '';",
         CLEANUP,
     ]
-    exports = ['cleanupNone', 'cleanupRing', 'cleanupCollections', 'cleanupTasks']
+    exports = list(dict.fromkeys(record.get('cleanup', 'cleanupNone') for record in records))
     for index, case in enumerate(records):
         definitions.append(case.get('declarations', ''))
         prepare = f'prepare{index}'
@@ -94,8 +100,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--workload', action='append', help='Compile only these registered workloads')
     arguments = parser.parse_args()
-    generate(arguments.compiler.resolve(), arguments.output.resolve())
+    generate(arguments.compiler.resolve(), arguments.output.resolve(), arguments.workload)
 
 
 if __name__ == '__main__':

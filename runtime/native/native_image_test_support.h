@@ -2,9 +2,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string_view>
 
+#include "base/utf8.h"
 #include "runtime/heap/heap.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_image.h"
@@ -17,6 +19,10 @@ namespace vela::runtime::test {
 // 映像表只借用测试拥有的存储；调用方覆盖实例和捕获版本的整个使用期。
 inline NativeText Text(std::string_view value) {
   return {.data = value.data(), .size = value.size()};
+}
+
+inline NativeStringDescription String(std::string_view value) {
+  return {.bytes = Text(value), .code_points = static_cast<std::uint32_t>(Utf8Length(value))};
 }
 
 inline NativeImage EmptyImage() {

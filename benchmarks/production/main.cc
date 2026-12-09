@@ -33,7 +33,11 @@ static std::expected<Options, std::string> ReadOptions(int& argc, char** argv) {
   constexpr std::string_view kSamples = "--profile-samples=";
   for (int index = 1; index < argc; ++index) {
     const std::string_view argument(arguments[static_cast<std::size_t>(index)]);
-    if (argument == "--profile=latency") {
+    if (argument == "--gc=generational") {
+      options.collector = Collector::Generational;
+    } else if (argument == "--gc=incremental") {
+      return std::unexpected("--gc=incremental is the default; omit it");
+    } else if (argument == "--profile=latency") {
       options.measurement = Measurement::Latency;
     } else if (argument == "--profile=allocations") {
       options.measurement = Measurement::Allocations;
@@ -146,6 +150,10 @@ int main(int argc, char** argv) {
     return 2;
   }
   benchmark::AddCustomContext("production_contract", "paired-aot-cpp/owned-results/v1");
+  benchmark::AddCustomContext(
+      "collector", options->collector == vela::benchmarks::production::Collector::Generational
+                       ? "generational"
+                       : "incremental");
   benchmark::AddCustomContext(
       "measurement_mode",
       std::string(vela::benchmarks::production::ModeName(options->measurement)));

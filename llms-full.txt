@@ -553,7 +553,7 @@ func functionDemo(): void {
 
 Function types list parameter types in order without parameter names, such as
 `(int, int) => int`. Calls through these types use positional arguments.
-Function declarations and lambdas still declare named parameters. Lambda
+Function declarations and arrow lambdas declare named parameters. Lambda
 annotations can be inferred from their expected function type, such as
 `const twice: (int) => int = value => value * 2`. Without parameter context,
 `(value: int) => value * 2` infers its return type from the body. See
@@ -563,6 +563,27 @@ block bodies are supported. Parameters and return types remain explicit in
 function declarations. Captures use lexical bindings: mutation of a captured `let` is
 shared, and its lifetime extends beyond the defining call. Capturing a `const`
 does not make its referenced object immutable.
+
+`{ ... }` is a closure expression that omits its entire parameter list. The
+[lambda parameter rules](type_inference.md#lambda-parameters) define its signature.
+Block statements require semicolons
+and returned values require `return`; the last expression is never returned
+implicitly. A standalone `{ ... };` creates a closure without invoking it.
+Standalone immediate scope blocks are removed; function, control-flow, constructor,
+computed and exception-handler bodies retain their statement blocks.
+
+```vela
+const handler: (int, string) => void = { print('clicked'); };
+const answer = { return 42; };
+const makeMap = { return ['answer': 42]; };
+Reactive.update { menuOpen = !menuOpen; };
+ToolbarButton(menuIcon, { Reactive.update { menuOpen = !menuOpen; }; });
+```
+
+`f(args) { ... }` appends the closure as the last argument, equivalent to
+`f(args, { ... })`; `f { ... }` means `f({ ... })`. The opening `{` must be on
+the same line as the preceding call syntax; the body may span multiple lines.
+Ordinary argument binding, evaluation order and captures apply.
 
 Use inference or an alias to avoid repeating a long function type:
 
@@ -781,6 +802,9 @@ func requireRectangle(value: Measurable): Rectangle {
 `as` checks the type and reports a runtime cast failure on mismatch. Neither
 performs a numeric conversion. Numeric conversions remain explicit
 `toInt()`/`toDouble()` operations.
+
+When the operand or target itself is a type parameter, the upper bound determines
+which tests are valid. See [generic type tests](generics.md#generic-type-tests).
 
 In `value is T ? a : b`, the expression after `?` starts the true branch.
 `value is T?` tests a nullable target, and `value is T? ? a : b` uses that
@@ -1129,7 +1153,7 @@ names.clear();                       // void
 const count: int = names.size;
 const items: string[] = names.values();
 
-const scores: Map<string, int> = {'Vela': 42};
+const scores: Map<string, int> = ['Vela': 42];
 scores.set('Dart', 40);              // void
 const score: int? = scores.get("Vela");
 const keys: string[] = scores.keys();
@@ -1165,18 +1189,20 @@ is introduced. See [growable arrays](arrays.md).
 
 ### Map literals
 
-`{key: value}` creates an ordinary `Map<K, V>`, with trailing commas and nested
+`[key: value]` creates an ordinary `Map<K, V>`, with trailing commas and nested
 arrays or maps. Both sides are expressions: `key` reads a variable, while `'key'`
 is a string. A `Map<K, V>` context checks each entry; otherwise key and value
 types are inferred independently without merging int/double or heterogeneous
-types. Empty `{}` requires a Map context; dynamic alone does not determine its
-arguments. Null needs an established nullable or dynamic type; void is invalid.
+types. Empty Maps use `[:]` and require a Map context; `[]` always denotes an
+array. Dynamic alone does not determine an empty Map's arguments. Null can infer
+the `null` type independently and must satisfy any established nullable or dynamic
+entry context; void is invalid.
 
 ```vela
-const names = {'language': 'Vela'};
-const empty: Map<string, int> = {};
-const payload: Map<string, dynamic> = {'name': 'Vela', 'age': 7};
-const make: (int) => Map<string, int> = value => ({'answer': value});
+const names = ['language': 'Vela'];
+const empty: Map<string, int> = [:];
+const payload: Map<string, dynamic> = ['name': 'Vela', 'age': 7];
+const make: (int) => Map<string, int> = value => ['answer': value];
 ```
 
 Each evaluation creates a fresh Map, then evaluates each key, checks its
@@ -1186,10 +1212,10 @@ retaining first insertion order, and still evaluate every expression. Failure
 stops later entries and preserves external effects. Reference values are shared
 as with `set`; const does not freeze the collection.
 
-A statement beginning with `{` and a lambda's `=> {` always open blocks. Standalone
-Map expression statements and Map lambda expression bodies require parentheses.
-`=> {}` is an empty block; `() => ({})` returns an empty Map with a Map result
-context. Leading `<K, V>{...}`, field shorthand, Set literals, destructuring and
+Map expression statements and arrow lambda expression bodies use brackets directly,
+without extra parentheses. `() => [:]` returns an empty Map with a Map result
+context. Bare `{ ... }` denotes a closure. Old brace Map literals, leading literal
+type arguments, field shorthand, Set literals, destructuring and
 collection spread are unsupported. See the [Map literal design (Chinese)](../zh-CN/destructuring_spread.md)
 for execution and tooling contracts.
 
@@ -1262,8 +1288,9 @@ func pad(left: int, right = left): int { return right; }
 
 Here `width` has type `AxisSize`, `factor` has type `double`, and `right` has
 type `int`. Omission selects the default. Passing `null` requires a type that
-accepts it, such as `factor: double? = 1.0`. Use an explicit annotation when
-the only evidence is `null`, `[]`, or `{}`, and for fields without initializers.
+accepts it, such as `factor: double? = 1.0`. Empty `[]` and `[:]` need element or
+key/value type context; `null` can independently infer the `null` type. Fields
+without initializers require annotations.
 A contextual lambda parameter gets its type from the expected signature first.
 External parameters and named function return types require annotations.
 Named script functions, methods, and explicit constructors also require a type
@@ -1327,9 +1354,11 @@ the final assignment relation still has to hold.
 
 Array `map/reduce`, Set/Map/Completer construction, Future factories, and user
 generics share the constraint solver. Future adoption and the array result of
-`wait` remain intrinsic API semantics. Ordinary callbacks require exact arity,
-array callbacks may omit trailing parameters, and exception callbacks filter by
-their declared throwable type. These contracts do not create separate inference rules.
+`wait` remain intrinsic API semantics. Ordinary callbacks with declared parameter
+lists require exact arity, and array callbacks may omit trailing parameters.
+Bare `{ ... }` closures adopt the complete contextual signature and ignore all
+inputs. Exception callbacks filter by their declared throwable type. These
+contracts do not create separate inference rules.
 
 Without a relevant declaration bound, inference merges equal types and existing
 nullable relationships. Bounds can additionally supply evidence through actual
@@ -1364,22 +1393,44 @@ at that position. Runtime evaluation remains exactly once, from left to right.
 
 An expected `Map<K, V>` passes separate contexts into every key and value,
 including aliases, nullable containers, nested empty collections, lambdas and
-generic function values. Empty `{}` can wait for another generic argument to
-supply context: `apply({}, 42)` infers int for `T` in
+generic function values. Empty `[:]` can wait for another generic argument to
+supply context: `apply([:], 42)` infers int for `T` in
 `apply<T>(values: Map<string, T>, value: T): T`.
 
 Without context, nonempty literals infer keys and values independently, without
 merging int/double or defaulting to dynamic. A null entry can infer `null`.
-Both `const m = {}` and `const m: dynamic = {}` report
+Both `const m = [:]` and `const m: dynamic = [:]` report
 `empty map requires an expected map type`. Heterogeneous entries require explicit
 dynamic key/value types. Container arguments remain invariant; literal contexts
 check and convert entries without converting existing containers.
 
-A lambda returning a Map directly uses `value => ({'answer': value})`;
-`=> {}` always denotes a block. Map entries and nested expressions share the
+A lambda returning a Map directly uses `value => ['answer': value]`;
+a block closure uses `{ return ['answer': 42]; }`. `[]` always denotes an array
+and `{}` a closure. Map entries and nested expressions share the
 constraint solver and flow facts. Checking never changes runtime key/value order.
 
 ## Lambda parameters
+
+Bare `{ ... }` omits the complete parameter list. With function context, the final
+signature contains every contextual parameter, but the body binds none of them.
+Callers still pass the complete argument list, and ignored inputs produce no
+unused-parameter diagnostics. Without context the closure infers zero parameters;
+later assignments cannot change its arity. Explicit `() => { ... }` still declares
+zero parameters.
+
+```vela
+const handler: (int, string) => int = { return 42; };
+func apply<T>(callback: (T) => T, value: T): T { return callback(value); }
+const result = apply({ return 42; }, 7);
+```
+
+Ignored inputs supply no generic type evidence. Other arguments, result context
+and explicit closure returns use the shared solver; the complete signature is
+published after solving. Overload selection uses available argument and type
+evidence, reporting ambiguity when no unique candidate remains.
+
+Block bodies and trailing closure arguments use the syntax in
+[functions, function values, and closures](core_language.md#functions-function-values-and-closures).
 
 An expected function type supplies the types of omitted lambda parameters by
 position. This applies uniformly to annotated local/global variables, assignments,
@@ -1567,6 +1618,43 @@ rules; no general function subtyping is introduced.
 Aliases validate their own bounds and every application in their expanded target.
 For example, an unconstrained alias cannot forward T to a declaration requiring
 `T extends Reader<int>`. Aliases do not create runtime nominal types.
+
+### Generic type tests
+
+`is` can inspect the concrete type of a parameter value and expose that type's
+capabilities on the matching branch:
+
+```vela
+func textLength<K>(key: K): int {
+  return key is string ? key.length : 0;
+}
+
+func absent<K>(key: K): bool { return key is null; }
+func matches<K>(value: dynamic): bool { return value is K; }
+```
+
+The relaxation applies when the operand type or target itself is a type parameter.
+Definition checking follows both upper-bound chains to their capability types.
+If either chain ends without a bound, the test accepts the other valid value type.
+This includes `U extends T` when T is unbounded. If both capability types are
+concrete, the existing related-type check applies: `K extends Base` may test a
+derived class, while `K extends int` cannot test string. A parameter nested only
+inside a composite type, such as `T[] is string[]`, retains the existing rules.
+Neither the operand value nor the target may be void.
+
+Concrete tests retain their static restrictions even inside a generic function:
+`123 is string` remains invalid. `as` receives no relaxation. An unbounded
+parameter cannot be cast directly to string, and passing string at a particular
+call does not make an invalid definition valid.
+
+A valid parameter-dependent test remains valid after specialization.
+`textLength<int>(42)` returns 0 and `textLength<string>('vela')` returns 4.
+A specialization making a branch always false or true does not produce a source
+unreachable-code diagnostic. Folding requires a proven result;
+`absent<string?>(value)` and `textLength<dynamic>(value)` still inspect the actual
+value. Folding evaluates the operand once and preserves evaluation order, side
+effects, exceptions, and short-circuit behavior. A successful test does not change
+the caller's selected type arguments or provide an unchecked conversion.
 
 ## Inference and function values
 
@@ -3709,7 +3797,7 @@ class or node-construction API.
 
 ```vela
 func main(): void {
-  const payload: Map<string, dynamic> = {'name': 'Vela', 'items': [1, true, null]};
+  const payload: Map<string, dynamic> = ['name': 'Vela', 'items': [1, true, null]];
 
   const text: string = JSON.stringify(payload);
   const root: dynamic = JSON.parse(text);
@@ -3913,7 +4001,7 @@ class User {
   age: int;
 
   toJson(): Map<string, dynamic> {
-    return {'name': this.name, 'age': this.age};
+    return ['name': this.name, 'age': this.age];
   }
 }
 
@@ -8044,9 +8132,12 @@ temporarily inconsistent types can still be formatted because the formatter
 checks syntax only.
 
 Map literals keep short entries on one line and use multiple lines for existing
-line breaks or long entries. Empty maps remain `{}`. Colons
-separate key/value expressions with a following space. Required lambda parentheses,
-as in `value => ({'answer': value})`, remain intact.
+line breaks or long entries. Empty Maps use `[:]`. Colons separate key/value
+expressions with a following space. Lambdas can return Maps directly, as in
+`value => ['answer': value]`.
+Formatting preserves omitted parameter lists and keeps a trailing closure's opening
+`{` on the same line as the call. Ignored inputs introduce no completion, reference,
+rename or unused-parameter symbols.
 
 ## API documentation
 

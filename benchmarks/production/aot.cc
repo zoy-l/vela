@@ -1,34 +1,26 @@
 #include "benchmarks/production/aot.h"
 
-#include <array>
-#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include <benchmark/benchmark.h>
 
-#include "base/execution_status.h"
 #include "benchmarks/process_memory.h"
+#include "benchmarks/production/aot_workload.h"
 #include "benchmarks/production/contract.h"
 #include "benchmarks/production/deadline_probe.h"
 #include "benchmarks/production/measurement.h"
 #include "benchmarks/production/soak.h"
 #include "benchmarks/production_native/entries.h"
-#include "runtime/async/future.h"
-#include "runtime/async/future_operations.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/host_data.h"
 #include "runtime/isolate/isolate.h"
-#include "runtime/native/native_abi.h"
-#include "runtime/native/native_call.h"
 #include "runtime/native/native_context.h"
 #include "runtime/native/native_execution.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_instance.h"
-#include "runtime/value/value.h"
 
 namespace vela::benchmarks::production {
 
@@ -40,161 +32,61 @@ static void ProductionArrived(runtime::NativeContext& context, std::int64_t targ
   runtime::HostData::Find<DeadlineProbe>(context.isolate())->Arrived(target);
 }
 
-static void DrainReady(runtime::Isolate& isolate) {
-  while (isolate.scheduler().PumpOne(runtime::FuturePumpMode::ReadyWork) ==
-         runtime::FuturePumpStep::Executed) {
+static void ReportAotRetention(
+    benchmark::State& state,
+    const std::expected<WorkloadRetention, const char*>& retention) {
+  if (!retention) {
+    state.SkipWithError(retention.error());
+    return;
   }
-}
-
-static std::expected<runtime::Value, ExecutionStatus> Complete(
-    runtime::NativeExecution& execution,
-    std::expected<runtime::Value, ExecutionStatus> value) {
-  if (!value) {
-    return value;
-  }
-  auto* future = runtime::AsFuture(*value);
-  if (future == nullptr) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  if (const auto ready = future->succeeded_value()) {
-    return *ready;
-  }
-  auto& isolate = execution.isolate();
-  const runtime::RootRange root(isolate.heap(), &*value, 1, std::nullopt);
-  future->MarkObserved();
-  if (isolate.scheduler().PumpUntil(*future) == runtime::FuturePumpResult::Idle) {
-    return std::unexpected(ExecutionStatus::AsyncIdle);
-  }
-  if (const auto completed = future->succeeded_value()) {
-    return *completed;
-  }
-  return std::unexpected(execution.RestoreFutureError(future->result()));
-}
-
-static std::expected<runtime::Value, ExecutionStatus> Invoke(runtime::NativeExecution& execution,
-                                                             const Case& problem) {
-  auto value = runtime::InvokeNativeTarget(execution, problem.function, {});
-  return problem.completion == Completion::Future ? Complete(execution, value) : value;
+  state.counters["retained_bytes"] = static_cast<double>(retention->retained);
+  state.counters["expected_retained_bytes"] = static_cast<double>(retention->expected);
 }
 
 static void ReportAotAllocations(benchmark::State& state,
                                  runtime::Isolate& isolate,
                                  runtime::NativeExecution& execution,
                                  const Case& problem,
-                                 std::size_t baseline,
-                                 std::size_t empty_baseline) {
+                                 HeapBaselines baselines) {
   auto& heap = isolate.heap();
   const auto statistics = heap.allocation_statistics();
   const auto count = static_cast<double>(state.iterations());
   state.counters["allocations_per_invocation"] = static_cast<double>(statistics.count) / count;
   state.counters["allocation_bytes_per_invocation"] = static_cast<double>(statistics.bytes) / count;
   state.counters["peak_live_growth_bytes"] =
-      static_cast<double>(statistics.peak_live_bytes - baseline);
-  state.counters["baseline_bytes"] = static_cast<double>(baseline);
-  DrainReady(isolate);
-  heap.FinishCollection();
-  heap.Collect();
-  if (problem.family == Family::Churn) {
-    const auto steady = heap.allocated_bytes();
-    state.counters["steady_live_bytes"] = static_cast<double>(steady);
-    constexpr std::size_t kRingTextGrowthLimit = kRingCapacity * kRingCapacity;
-    if (steady > baseline + kRingTextGrowthLimit) {
-      state.SkipWithError("AOT ring memory exceeded its bounded plateau");
-    }
-    auto cleaned = runtime::InvokeNativeTarget(execution, problem.cleanup, {});
-    if (problem.cleanup_completion == Completion::Future) {
-      cleaned = Complete(execution, cleaned);
-    }
-    if (!cleaned) {
-      state.SkipWithError("AOT cleanup failed");
-      return;
-    }
-    DrainReady(isolate);
-    heap.FinishCollection();
-    heap.Collect();
+      static_cast<double>(statistics.peak_live_bytes - baselines.steady);
+  state.counters["baseline_bytes"] = static_cast<double>(baselines.steady);
+  const auto retention = FinishAotWorkload(execution, problem, baselines);
+  ReportAotRetention(state, retention);
+  if (state.skipped()) {
+    return;
   }
-  state.counters["retained_bytes"] = static_cast<double>(heap.allocated_bytes());
-  const auto expected_retained = problem.family == Family::Churn ? empty_baseline : baseline;
-  state.counters["expected_retained_bytes"] = static_cast<double>(expected_retained);
-  if (heap.allocated_bytes() != expected_retained) {
-    state.SkipWithError("AOT cleanup retained " + std::to_string(heap.allocated_bytes()) +
-                        " bytes; expected " + std::to_string(expected_retained));
+  if (problem.family == Family::Churn) {
+    state.counters["steady_live_bytes"] = static_cast<double>(retention->steady);
   }
   auto& scheduler = isolate.scheduler();
   state.counters["remaining_suspended_frames"] =
       static_cast<double>(scheduler.suspended_frame_count());
   state.counters["remaining_saved_bytes"] = static_cast<double>(scheduler.saved_state_bytes());
-  if (scheduler.suspended_frame_count() != 0 || scheduler.saved_state_bytes() != 0) {
-    state.SkipWithError("AOT completed async work retained suspended state");
-  }
 }
 
 static void FinishAotSoak(benchmark::State& state,
-                          runtime::Isolate& isolate,
                           runtime::NativeExecution& execution,
                           const Case& problem,
-                          std::size_t empty_baseline,
+                          HeapBaselines baselines,
                           SoakSamples& soak) {
   soak.Report(state);
-  auto cleaned = runtime::InvokeNativeTarget(execution, problem.cleanup, {});
-  if (problem.cleanup_completion == Completion::Future) {
-    cleaned = Complete(execution, cleaned);
-  }
-  if (!cleaned) {
-    state.SkipWithError("AOT soak cleanup failed");
-    return;
-  }
-  DrainReady(isolate);
-  auto& heap = isolate.heap();
-  heap.FinishCollection();
-  heap.Collect();
-  const auto retained = heap.allocated_bytes();
-  state.counters["retained_bytes"] = static_cast<double>(retained);
-  state.counters["expected_retained_bytes"] = static_cast<double>(empty_baseline);
-  auto& scheduler = isolate.scheduler();
-  if (retained != empty_baseline || scheduler.suspended_frame_count() != 0 ||
-      scheduler.saved_state_bytes() != 0) {
-    state.SkipWithError("AOT soak cleanup retained state");
-  }
-}
-
-struct HeapBaselines final {
-  std::size_t empty;
-  std::size_t steady;
-};
-
-static std::expected<HeapBaselines, std::string> PrepareAot(runtime::Isolate& isolate,
-                                                            runtime::NativeExecution& execution,
-                                                            const Case& problem) {
-  const std::array input{
-      runtime::EncodeNativeValue(runtime::Value::Integer(problem.size)),
-      runtime::EncodeNativeValue(runtime::Value::Integer(kSuccess)),
-  };
-  if (!runtime::InvokeNativeTarget(execution, problem.prepare, input)) {
-    return std::unexpected("AOT input preparation failed");
-  }
-  auto& heap = isolate.heap();
-  heap.FinishCollection();
-  heap.Collect();
-  const auto empty_baseline = heap.allocated_bytes();
-  const auto warmups = WarmupCount(problem);
-  for (std::size_t warmup = 0; warmup < warmups; ++warmup) {
-    const auto warm = Invoke(execution, problem);
-    if (!warm || !warm->IsInteger() || warm->AsInteger() != problem.expected) {
-      return std::unexpected("AOT warm-up checksum mismatch");
-    }
-  }
-  DrainReady(isolate);
-  heap.FinishCollection();
-  heap.Collect();
-  const auto baseline = heap.allocated_bytes();
-  heap.ResetAllocationStatistics();
-  return HeapBaselines{.empty = empty_baseline, .steady = baseline};
+  const auto retention = FinishAotWorkload(execution, problem, baselines);
+  ReportAotRetention(state, retention);
 }
 
 template <Measurement Mode>
 static void MeasureAot(benchmark::State& state, const Case& problem, const Options& options) {
-  runtime::Isolate isolate;
+  const auto strategy = options.collector == Collector::Generational
+                            ? runtime::GcStrategy::kGenerational
+                            : runtime::GcStrategy::kIncremental;
+  runtime::Isolate isolate(runtime::kDefaultGcThreshold, runtime::GcScheduling::kAutomatic,
+                           strategy);
   DeadlineProbe probe;
   const runtime::HostData attached(isolate, probe);
   if (!isolate.RegisterNative(
@@ -210,7 +102,7 @@ static void MeasureAot(benchmark::State& state, const Case& problem, const Optio
     return;
   }
   runtime::NativeExecution execution(**instance);
-  const auto baselines = PrepareAot(isolate, execution, problem);
+  const auto baselines = PrepareAotWorkload(execution, problem);
   if (!baselines) {
     state.SkipWithError(baselines.error());
     return;
@@ -237,12 +129,12 @@ static void MeasureAot(benchmark::State& state, const Case& problem, const Optio
     if constexpr (Mode == Measurement::Latency || Mode == Measurement::Soak) {
       started = LatencySamples::Clock::now();
     }
-    auto value = Invoke(execution, problem);
-    if (!value || !value->IsInteger() || value->AsInteger() != problem.expected) {
-      state.SkipWithError("AOT checksum mismatch");
+    auto value = InvokeCheckedAotWorkload(execution, problem);
+    if (!value) {
+      state.SkipWithError(value.error());
       return;
     }
-    auto result = value->AsInteger();
+    auto result = *value;
     benchmark::DoNotOptimize(result);
     if constexpr (Mode == Measurement::Latency) {
       samples.Record(state, started);
@@ -251,15 +143,18 @@ static void MeasureAot(benchmark::State& state, const Case& problem, const Optio
       soak->Record(state, started);
     }
   }
+  const auto& heap = isolate.heap();
+  state.counters["gc_minor_cycles"] = static_cast<double>(heap.minor_collections());
+  state.counters["gc_full_cycles"] = static_cast<double>(heap.full_collections());
   if constexpr (Mode == Measurement::Latency) {
     samples.Report(state);
     ReportResidentMemory(state, *resident);
   }
   if constexpr (Mode == Measurement::Allocations) {
-    ReportAotAllocations(state, isolate, execution, problem, baselines->steady, baselines->empty);
+    ReportAotAllocations(state, isolate, execution, problem, *baselines);
   }
   if constexpr (Mode == Measurement::Soak) {
-    FinishAotSoak(state, isolate, execution, problem, baselines->empty, *soak);
+    FinishAotSoak(state, execution, problem, *baselines, *soak);
   }
   state.counters["result"] = static_cast<double>(problem.expected);
   if (problem.kind == Kind::AsyncDeadline) {

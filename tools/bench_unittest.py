@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,12 +12,13 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from tools.bench import parse_arguments, run
+from tools.bench import gc_pause_cases, parse_arguments, run
 from tools.benchmark_report import (aot_comparison_report, comparison_report,
                                     default_jit_comparison_cases, jit_comparison_report,
                                     native_call_report)
 from tools.escape_benchmark_report import aggregate_escape_results
 from tools.gc_benchmark_report import gc_report
+from tools.gc_pause_report_unittest import sample as gc_pause_sample
 from tools.native_class_benchmark_report import aggregate_native_class_results
 from tools.reflection_benchmark_report import aggregate_reflection_results, reflection_comparison_report
 
@@ -623,6 +625,73 @@ class BenchmarkReportTest(unittest.TestCase):
         self.assertEqual(parsed.report_mode, "compare")
         self.assertEqual(parsed.variant, "release")
         self.assertEqual(parsed.benchmark_arguments, ["--benchmark_repetitions=3"])
+
+    def test_gc_priority_option_requires_windows_pause_report(self) -> None:
+        for option in ('--gc-highest-priority', '--gc-pro-audio-priority'):
+            with self.subTest(option=option):
+                self._check_gc_priority_option_boundaries(option)
+
+    def test_memory_platform_is_rejected_before_building(self) -> None:
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform=platform), patch('tools.bench.sys.platform', platform), \
+                    patch('sys.stderr', new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_arguments(['--memory-report'])
+
+    def test_pause_registry_includes_new_families_and_only_excludes_known_controls(self) -> None:
+        measured = ['gc/cohort/8192/64/16/manual_time', 'gc/future_collector/128/manual_time']
+        controls = ['gc/root_read_control/4096', 'gc/empty_probe_control/iterations:1',
+                    'gc/root_scan/1048576', 'gc/map_references/4096',
+                    'gc/array_mark_with_appends/4096']
+        self.assertEqual(gc_pause_cases(measured + controls), measured)
+
+    def _check_gc_priority_option_boundaries(self, option: str) -> None:
+        with patch("tools.bench.sys.platform", "win32"), \
+                self.assertRaisesRegex(SystemExit, "2"), \
+                patch("sys.stderr", new=io.StringIO()):
+            parse_arguments([option])
+        with patch("tools.bench.sys.platform", "linux"), \
+                self.assertRaisesRegex(SystemExit, "2"), \
+                patch("sys.stderr", new=io.StringIO()):
+            parse_arguments(["--gc-pause-report", option])
+
+    def test_gc_priority_reaches_measured_process_and_keeps_parent_environment(self) -> None:
+        for option in ('--gc-highest-priority', '--gc-pro-audio-priority'):
+            with self.subTest(option=option):
+                self._check_gc_priority_environment(option)
+
+    def _check_gc_priority_environment(self, option: str) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / "pause.json"
+            rows = []
+            for index in range(7):
+                row = gc_pause_sample(1000, index, 7)
+                rows.append(row)
+            parsed_args = ["--gc-pause-report", option, "--report", str(report)]
+            with patch("tools.bench.sys.platform", "win32"):
+                parsed = parse_arguments(parsed_args)
+
+            def execute(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+                if "--benchmark_list_tests=true" in command:
+                    self.assertNotIn("env", kwargs)
+                    return subprocess.CompletedProcess(command, 0, stdout=rows[0]['name'])
+                self.assertEqual(kwargs['env']['VELA_GC_HIGH_HIGHEST_PRIORITY'], '1')
+                if option == '--gc-pro-audio-priority':
+                    self.assertEqual(kwargs['env']['VELA_GC_PRO_AUDIO_PRIORITY'], '1')
+                self.assertEqual(kwargs['env']['GC_PRIORITY_TEST_PARENT'], 'preserved')
+                report.write_text(json.dumps({'benchmarks': rows}), encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0)
+
+            environment = {'GC_PRIORITY_TEST_PARENT': 'preserved'}
+            with patch("tools.bench.build", return_value=report.parent), \
+                    patch("tools.bench.executable_name", return_value='vela_benchmarks.exe'), \
+                    patch("tools.bench.subprocess.run", side_effect=execute), \
+                    patch.dict("tools.bench.os.environ", environment):
+                with redirect_stdout(io.StringIO()):
+                    run(parsed)
+                self.assertNotIn('VELA_GC_HIGH_HIGHEST_PRIORITY', os.environ)
+                self.assertNotIn('VELA_GC_PRO_AUDIO_PRIORITY', os.environ)
+            self.assertIn('PASS', report.with_suffix('.md').read_text(encoding='utf-8'))
 
     def test_native_report_normalizes_batches_and_labels_subtraction_and_heap_limits(self) -> None:
         rows = native_samples(3)

@@ -585,6 +585,39 @@ TEST(SourceSessionTest, RetainedGenericMembersRegenerateOnlyTheirRequiredSpecial
   EXPECT_EQ(Class(*next->snapshot().program, "Box<string>"), nullptr);
 }
 
+TEST(SourceSessionTest, RetainedGenericTypeTestsKeepDefinitionOriginsWhenCallersDisappear) {
+  SourceSession session("main.vela");
+  const std::string declarations =
+      "func length<K>(key:K):int{return key is string ? key.length : 0;} ";
+  const auto first = session.Prepare({
+      .changes =
+          {
+              {
+                  .path = "main.vela",
+                  .text = declarations + "func main():int{return length(42);}",
+              },
+          },
+      .added_roots = {},
+  });
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(session.Commit(*first));
+  const auto* function = Function(*first->snapshot().program, "length<int>");
+  ASSERT_NE(function, nullptr);
+  const std::array retained{function->identity.declaration};
+  const auto next = session.Prepare(
+      {
+          .base_revision = 1,
+          .changes = {{.path = "main.vela", .text = declarations + "func main():int{return 42;}"}},
+          .added_roots = {},
+      },
+      retained);
+  ASSERT_TRUE(next);
+  const auto* current = Function(*next->snapshot().program, "length<int>");
+  ASSERT_NE(current, nullptr);
+  EXPECT_EQ(current->identity.declaration, function->identity.declaration);
+  EXPECT_EQ(current->identity.revision, 2U);
+}
+
 TEST(SourceSessionTest, RetainedNestedTypeArgumentsRebindAcrossAliasesAndRemovedImports) {
   SourceSession session("main.vela");
   const auto first = session.Prepare({

@@ -338,6 +338,21 @@ extern "C" void vela_native_v1_integer_map_get(HeapObject* map,
   *result = EncodeNativeValue(Heap::LoadMapValue(*map, key));
 }
 
+extern "C" void vela_native_v1_double_map_get(HeapObject* map,
+                                              double key,
+                                              NativeValue* result) noexcept {
+  *result = EncodeNativeValue(Heap::LoadMapValue(*map, key));
+}
+
+extern "C" std::uint8_t vela_native_v1_double_map_set(NativeExecution* execution,
+                                                      HeapObject* map,
+                                                      double key,
+                                                      const NativeValue* value) noexcept {
+  const auto written =
+      execution->isolate().heap().StoreMapValue(*map, key, DecodeNativeValue(*value));
+  return ToNativeStatus(written);
+}
+
 extern "C" void vela_native_v1_string_map_get(HeapObject* map,
                                               StringObject* key,
                                               NativeValue* result) noexcept {
@@ -410,6 +425,23 @@ extern "C" std::uint8_t vela_native_v1_string_collection_has(const HeapObject* c
 extern "C" std::uint8_t vela_native_v1_object_collection_has(const HeapObject* collection,
                                                              HeapObject* key) noexcept {
   return Heap::HasTypedCollectionKey(*collection, key) ? 1 : 0;
+}
+
+extern "C" std::uint8_t vela_native_v1_identity_collection_has(const HeapObject* collection,
+                                                               HeapObject* key) noexcept {
+  return static_cast<std::uint8_t>(Heap::HasIdentityCollectionKey(*collection, key));
+}
+
+extern "C" std::uint8_t vela_native_v1_object_collection_delete(HeapObject* collection,
+                                                                HeapObject* key) noexcept {
+  return static_cast<std::uint8_t>(Heap::RemoveCollection(*collection, key) == Removal::Removed);
+}
+
+extern "C" std::uint8_t vela_native_v1_object_set_add(NativeExecution* execution,
+                                                      HeapObject* collection,
+                                                      HeapObject* key,
+                                                      std::uint8_t* inserted) noexcept {
+  return AddSetKey(*execution, *collection, key, *inserted);
 }
 
 extern "C" std::uint8_t vela_native_v1_struct_collection_has(const NativeProgramState* program,

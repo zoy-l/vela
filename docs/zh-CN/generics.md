@@ -137,6 +137,25 @@ func replace<T extends Reader<int>>(value: T, other: Reader<int>): T {
 
 类型别名先验证自己的参数和上界，再展开目标；目标类型应用也须对所有合法参数成立。例如 `Bounded<T extends Reader<int>>` 的别名不能写成无约束的 `type Alias<T> = Bounded<T>`，也不能因透明展开删除一次约束验证。别名不创建新的运行时名义类型。
 
+### 4.3 泛型类型测试
+
+`is` 允许在泛型定义内探测参数值的具体类型，并在匹配的分支中使用该类型的能力：
+
+```vela
+func textLength<K>(key: K): int {
+  return key is string ? key.length : 0;
+}
+
+func absent<K>(key: K): bool { return key is null; }
+func matches<K>(value: dynamic): bool { return value is K; }
+```
+
+放宽范围是操作数类型或目标类型本身为类型参数。定义检查沿两侧参数的上界链取得能力类型；只要其中一侧最终无上界，就允许与另一侧的合法值类型测试。`U extends T` 且 T 无上界时，U 遵守相同规则。两侧都有具体能力类型时，使用既有相关性检查：`K extends Base` 可以测试派生类，`K extends int` 不能测试 string。`T[] is string[]` 等仅在复合类型内部包含参数的测试继续使用既有规则。void 不能作为被测试的值或目标。
+
+无参数的具体测试保持原有静态限制，即使写在泛型函数中，`123 is string` 仍报错。`as` 不参与这项放宽：无上界参数不能直接转换为 string，具体调用恰好传入 string 也不能使非法定义通过检查。
+
+定义合法的参数测试在特化后继续合法。`textLength<int>(42)` 得到 0，`textLength<string>('vela')` 得到 4；编译器不会因为具体实参使某分支恒假或恒真而报告源码不可达。只有能证明结果时才折叠；例如 `absent<string?>(value)` 和 `textLength<dynamic>(value)` 按实际值判断。折叠仍对操作数求值一次，保留原顺序、副作用、异常及短路行为。测试通过不改变调用者选择的类型实参，也不提供未经检查的转换能力。
+
 ## 5. 统一推导与显式实参
 
 显式类型实参固定该参数，不允许推导改写。省略实参时，实参、预期类型、回调签名和声明上界进入同一个约束域。普通 API、SDK intrinsic、class/Set/Map/Future 等构造、方法、别名和泛型函数值继续使用统一求解器；不为上界建立第二套推导入口。

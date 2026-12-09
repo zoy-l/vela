@@ -628,25 +628,43 @@ void TypeChecker::CaptureLocal(const Expression& expression, const LocalBinding&
 }
 
 TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const Type* expected) {
+  if (expected == nullptr || expected->kind != Type::Kind::Function) {
+    return CheckLambdaWithSignature(expression, nullptr);
+  }
+  // 函数体检查可以登记新类型，跨检查持有独立的签名上下文。
+  const auto context = function_types_.at(NonNullableTypeName(*expected));
+  return CheckLambdaWithSignature(expression, &context);
+}
+
+TypeChecker::Type TypeChecker::CheckLambdaWithSignature(const Expression& expression,
+                                                        const FunctionInfo* context) {
+  auto& closure = CheckLambdaBody(expression, context);
+  auto& signature = closure.signature;
+  if (expression.IsOmittedParameterLambda() && context != nullptr) {
+    signature.parameters = context->parameters;
+    signature.parameter_indices = context->parameter_indices;
+  }
+  closure.type = context != nullptr
+                     ? FunctionValueType(signature, *context, signature.narrowed_parameter,
+                                         signature.false_narrowed_parameter)
+                     : FunctionType(signature);
+  return closure.type;
+}
+
+ClosureDescriptor& TypeChecker::CheckLambdaBody(const Expression& expression,
+                                                const FunctionInfo* context) {
   if (const auto found = facts_.lambda_indices.find(&expression);
       found != facts_.lambda_indices.end()) {
-    const auto index = found->second;
-    const auto type = FunctionValueType(facts_.closures.at(index).signature, expected);
-    facts_.closures.at(index).type = type;
-    return type;
+    return facts_.closures.at(found->second);
   }
   const auto& function = *expression.function;
   const bool previous_async = in_async_function_;
   in_async_function_ = function.is_async;
-  std::optional<FunctionInfo> context;
-  if (expected != nullptr && expected->kind == Type::Kind::Function) {
-    context = function_types_.at(NonNullable(*expected).name);
-    if (!AcceptsLambdaArity(function, context->parameters.size())) {
-      AddDiagnostic(function.location,
-                    "lambda parameter count does not match its function type context");
-    }
+  if (context != nullptr && !AcceptsLambdaArity(function, context->parameters.size())) {
+    AddDiagnostic(function.location,
+                  "lambda parameter count does not match its function type context");
   }
-  auto signature = ResolveSignature(function, context ? &*context : nullptr);
+  auto signature = ResolveSignature(function, context);
   if (function.is_async && signature.return_type.kind != Type::Kind::Future) {
     AddDiagnostic(function.location, "async lambda return type must be Future<T>");
   }
@@ -692,14 +710,10 @@ TypeChecker::Type TypeChecker::CheckLambda(const Expression& expression, const T
   auto captures = std::move(lambda_scopes_.back().captures);
   lambda_scopes_.pop_back();
   in_async_function_ = previous_async;
-  const auto type = context ? FunctionValueType(signature, *context, signature.narrowed_parameter,
-                                                signature.false_narrowed_parameter)
-                            : FunctionType(signature);
   auto& closure = facts_.closures.at(index);
   closure.signature = std::move(signature);
   closure.captures = std::move(captures);
-  closure.type = type;
-  return type;
+  return closure;
 }
 
 void TypeChecker::InferLambdaReturn(const Statement& statement) {

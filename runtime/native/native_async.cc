@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -317,6 +318,31 @@ ExecutionStatus FoldedStackStatus(const NativeControlState& control) {
   return HasNativeStackBudget(*limit) ? ExecutionStatus::Returned : ExecutionStatus::StackOverflow;
 }
 
+bool HasPendingFoldedObservation(const NativeControlState& control) {
+  return control.requests->Load(std::memory_order_relaxed) != 0 ||
+         FoldedStackStatus(control) != ExecutionStatus::Returned;
+}
+
+class FoldedTraceScope final {
+ public:
+  FoldedTraceScope(NativeExecution& execution,
+                   ExecutionStatus stack_status,
+                   std::span<const TracePosition> trace)
+      : scope_(execution,
+               frames_,
+               stack_status == ExecutionStatus::Returned ? trace.first(1) : trace) {}
+
+ private:
+  std::array<NativeTraceFrame, kNativeFoldedAsyncTraceCapacity> frames_;
+  NativeTraceScope scope_;
+};
+
+ExecutionStatus ProcessFoldedSafepoint(NativeExecution& execution, ExecutionStatus stack_status) {
+  return stack_status == ExecutionStatus::Returned
+             ? execution.isolate().native_control().ProcessSafepoint(&execution)
+             : execution.HandleFailure(stack_status);
+}
+
 class IntegerFieldSleep final {
  public:
   IntegerFieldSleep(NativeExecution& execution,
@@ -365,8 +391,7 @@ class IntegerFieldSleep final {
 
   void Resume() const {
     const auto& control = isolate_->native_control().state();
-    if (control.requests->Load(std::memory_order_relaxed) != 0 ||
-        FoldedStackStatus(control) != ExecutionStatus::Returned) [[unlikely]] {
+    if (HasPendingFoldedObservation(control)) [[unlikely]] {
       ResumeObserved();
       return;
     }
@@ -499,17 +524,11 @@ class FoldedAsyncFrame final {
     NativeExecution execution(instance);
     auto& output = future();
     const ExecutionContextScope context(isolate_->scheduler(), output.creation_context());
-    const bool stack_available = stack_status == ExecutionStatus::Returned;
-    std::array<NativeTraceFrame, kNativeFoldedAsyncTraceCapacity> frames;
-    const NativeTraceScope scope(execution, frames, stack_available ? trace.first(1) : trace);
-    auto status = stack_status;
-    if (!stack_available) {
-      status = execution.HandleFailure(stack_status);
-    } else if (kind == FoldedAsyncStep::TimerResult && failure_) {
-      status = execution.RestoreFutureError(failure_->result());
-    } else {
-      status = isolate_->native_control().ProcessSafepoint(&execution);
-    }
+    const FoldedTraceScope scope(execution, stack_status, trace);
+    const auto status = stack_status == ExecutionStatus::Returned &&
+                                kind == FoldedAsyncStep::TimerResult && failure_
+                            ? execution.RestoreFutureError(failure_->result())
+                            : ProcessFoldedSafepoint(execution, stack_status);
     if (kind == FoldedAsyncStep::TimerCallback && status != ExecutionStatus::Returned) {
       if (timer_->purpose == NativeFoldedTimerPurpose::Timeout) {
         // 替换回调的失败先进入 Future，再由转发任务和 await 恢复传递。
@@ -585,38 +604,87 @@ std::expected<Value, ExecutionStatus> Suspend(NativeExecution& execution,
   return output;
 }
 
+HeapObject* AllocateManagedAwait(NativeExecution& execution,
+                                 FutureScheduler& scheduler,
+                                 const TypeSignature& signature,
+                                 std::span<const NativeValue> saved,
+                                 ManagedFutureAwait::ManagedContinuation continuation) {
+  auto& heap = execution.isolate().heap();
+  return heap.AllocateManagedFutureFrame(
+      scheduler, signature, ManagedFutureAwait::Bytes(saved.size()),
+      [&](HeapObject& anchor, ManagedFutureAwait& storage) {
+        const std::span destination(StorageAfter<Value>(storage), saved.size());
+        for (std::size_t index = 0; index < saved.size(); ++index) {
+          std::construct_at(&destination[index], DecodeNativeValue(saved[index]));
+        }
+        std::construct_at(&storage, ManagedFutureAwait{
+                                        .output = &anchor,
+                                        .program = execution.instance().state().front().AsObject(),
+                                        .continuation = continuation,
+                                        .saved = destination,
+                                    });
+      });
+}
+
 }  // namespace
 
 ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() const {
   auto& future = *Heap::GetFuture(*output);
-  if (plan->completion != NativeAwaitCompletion::ConstantInteger ||
-      future.local_isolate_ == nullptr || !input->succeeded_value()) {
+  if (future.local_isolate_ == nullptr) {
     return Completion::NeedsResume;
   }
   const auto& control = future.local_isolate_->native_control().state();
+  if (const auto* folded = folded_plan()) {
+    if (HasPendingFoldedObservation(control)) {
+      return Completion::NeedsResume;
+    }
+    std::ignore = future.CompleteInteger(folded->value);
+    return Completion::Completed;
+  }
+  const auto& awaited = *awaited_source();
+  const auto& plan = *awaited.plan;
+  if (plan.completion != NativeAwaitCompletion::ConstantInteger ||
+      !awaited.input->succeeded_value()) {
+    return Completion::NeedsResume;
+  }
   const auto limit = CachedNativeStackLimit(control);
   if (control.requests->Load(std::memory_order_relaxed) != 0 ||
       limit == NativeControlState::kUnknownStackLimit ||
-      !HasNativeStackBudget(limit + plan->stack_reservation)) {
+      !HasNativeStackBudget(limit + plan.stack_reservation)) {
     return Completion::NeedsResume;
   }
-  std::ignore = future.CompleteInteger(plan->integer);
+  std::ignore = future.CompleteInteger(plan.integer);
   return Completion::Completed;
 }
 
 void ManagedFutureAwait::Resume() const {
   auto& future = *Heap::GetFuture(*output);
-  const auto value = input->succeeded_value();
   auto instance = NativeInstance::BorrowRooted(*program);
   auto execution = NativeExecution::ResumeInScheduler(instance);
+  if (const auto* folded = folded_plan()) {
+    const auto& plan = *folded;
+    const auto trace = plan.steps.values().front().trace.values();
+    const auto stack_status = FoldedStackStatus(instance.isolate().native_control().state());
+    const FoldedTraceScope scope(execution, stack_status, trace);
+    const auto status = ProcessFoldedSafepoint(execution, stack_status);
+    if (status == ExecutionStatus::Returned) {
+      std::ignore = future.CompleteInteger(plan.value);
+    } else {
+      std::ignore = PublishResumeFailure(execution, future, status);
+    }
+    return;
+  }
+  const auto& awaited = *awaited_source();
+  const auto& plan = *awaited.plan;
+  const auto value = awaited.input->succeeded_value();
   NativeResumeState state{
       .saved = saved.data(),
-      .failure = value ? nullptr : &input->result(),
-      .instruction = DecodeNativeTracePosition(plan->position).instruction,
+      .failure = value ? nullptr : &awaited.input->result(),
+      .instruction = DecodeNativeTracePosition(plan.position).instruction,
       .output = &future,
       .value = value.value_or(Value::Null()),
   };
-  const auto status = static_cast<ExecutionStatus>(plan->resume(&execution, &state));
+  const auto status = static_cast<ExecutionStatus>(plan.resume(&execution, &state));
   if (status != ExecutionStatus::Returned) [[unlikely]] {
     std::ignore = PublishResumeFailure(execution, future, status);
   }
@@ -646,6 +714,18 @@ extern "C" HeapObject* vela_native_v1_new_completer(NativeExecution* execution,
 extern "C" HeapObject* vela_native_v1_completer_future(NativeExecution* execution,
                                                        HeapObject* producer) {
   return execution->isolate().heap().AllocateCompleterView(*producer);
+}
+
+extern "C" HeapObject* vela_native_v1_new_cancellation_token(NativeExecution* execution) {
+  return execution->isolate().heap().AllocateCancellationToken(CancellationToken());
+}
+
+extern "C" void vela_native_v1_cancel_token(HeapObject* object) noexcept {
+  Heap::GetCancellationToken(*object)->Cancel();
+}
+
+extern "C" std::uint8_t vela_native_v1_token_is_cancelled(HeapObject* object) noexcept {
+  return static_cast<std::uint8_t>(Heap::GetCancellationToken(*object)->IsCancelled());
 }
 
 extern "C" std::uint8_t vela_native_v1_complete_integer(HeapObject* producer, std::int64_t value) {
@@ -793,8 +873,7 @@ extern "C" std::uint8_t vela_native_v1_suspend(NativeExecution* execution,
                                                NativeValue* result) {
   return StoreNativeResult(
       result, Suspend(*execution, function, {.entry = entry, .instruction = instruction},
-                      DecodeAwaitSource(*awaited_value), std::span(saved_values, count),
-                      capacity));
+                      DecodeAwaitSource(*awaited_value), std::span(saved_values, count), capacity));
 }
 
 extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* execution,
@@ -825,25 +904,10 @@ extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* executio
     *result = output->AsObject();
     return ToNativeStatus(ExecutionStatus::Returned);
   }
-  auto& heap = isolate.heap();
   const auto* signature = AsyncResultType(*execution, position.function).signature;
-  auto* output = heap.AllocateManagedFutureFrame(
-      scheduler, *signature, ManagedFutureAwait::Bytes(plan->saved),
-      [&](HeapObject& anchor, ManagedFutureAwait& storage) {
-        const auto input = std::span(saved, plan->saved);
-        const auto destination = std::span(StorageAfter<Value>(storage), input.size());
-        for (std::size_t index = 0; index < input.size(); ++index) {
-          std::construct_at(&destination[index], DecodeNativeValue(input[index]));
-        }
-        std::construct_at(&storage, ManagedFutureAwait{
-                                        .output = &anchor,
-                                        .program = execution->instance().state().front().AsObject(),
-                                        .source = source,
-                                        .input = future,
-                                        .plan = plan,
-                                        .saved = destination,
-                                    });
-      });
+  auto* output = AllocateManagedAwait(
+      *execution, scheduler, *signature, {saved, plan->saved},
+      ManagedFutureAwait::ManagedAwaitSource{.source = source, .input = future, .plan = plan});
   if (output == nullptr) [[unlikely]] {
     return ToNativeStatus(ExecutionStatus::OutOfMemory);
   }
@@ -924,7 +988,21 @@ static std::uint8_t StartFoldedAsync(NativeExecution& execution,
                                      const NativeFoldedTimerAsyncPlan* timer,
                                      HeapObject*& result) {
   auto& isolate = execution.isolate();
+  auto& scheduler = isolate.scheduler();
   const auto* signature = AsyncResultType(execution, plan.function).signature;
+  const auto steps = plan.steps.values();
+  if (timer == nullptr && scheduler.IsUnscoped() && steps.size() == 1 &&
+      plan.initial.microtasks == 1 && plan.initial.checkpoints == 0 &&
+      steps.front().queued.microtasks == 0 && steps.front().queued.checkpoints == 0) {
+    auto* output = AllocateManagedAwait(execution, scheduler, *signature, {}, std::cref(plan));
+    if (output == nullptr) {
+      return ToNativeStatus(execution.HandleLeafFailure(steps.front().trace.values().front(),
+                                                        ExecutionStatus::OutOfMemory, {}));
+    }
+    scheduler.PostManagedMicrotask(*StorageAfter<ManagedFutureAwait>(*Heap::GetFuture(*output)));
+    result = output;
+    return ToNativeStatus(ExecutionStatus::Returned);
+  }
   auto* object =
       isolate.heap().AllocateIntegerFuture(std::nullopt, signature, sizeof(FoldedAsyncFrame));
   if (object == nullptr) {

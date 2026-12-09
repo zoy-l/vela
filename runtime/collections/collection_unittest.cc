@@ -1,4 +1,5 @@
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -14,6 +15,7 @@
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/testing/gc_test_support.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "vela/types.h"
@@ -625,6 +627,96 @@ TEST(CollectionTest, SmallIntegerStructMembershipUsesTheBoxedKeyContract) {
     EXPECT_TRUE(Heap::HasIntegerStructKey(set, minimum, maximum, count));
     EXPECT_FALSE(Heap::HasIntegerStructKey(set, maximum, minimum, count));
     EXPECT_EQ(Heap::HasIntegerStructKey(set, minimum, minimum, count), count == 1);
+    ASSERT_TRUE(heap.SetField(key, 0, Value::Double(std::bit_cast<double>(minimum))));
+    EXPECT_FALSE(Heap::HasIntegerStructKey(set, minimum, maximum, count));
+    ASSERT_TRUE(heap.SetField(key, 0, Value::Integer(minimum)));
+    EXPECT_TRUE(Heap::HasIntegerStructKey(set, minimum, maximum, count));
+  }
+}
+
+TEST(CollectionTest, TypedObjectSetKeysKeepIdentityDuplicatesAndReinsertionOrder) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  const auto* type = isolate.CreateClassLayout(1, {});
+  const auto* layout = isolate.CreateCollectionLayout({
+      .keys = {.element = {.kind = ValueKind::Object, .nominal = &type->nominal_type()}},
+  });
+  std::array<Value, 3> roots;
+  const RootRange retained(heap, roots.data(), roots.size());
+  roots[0] = Value::Object(heap.AllocateCollection(*layout));
+  roots[1] = Value::Object(heap.AllocateInstance(*type));
+  roots[2] = Value::Object(heap.AllocateInstance(*type));
+  auto& set = *roots[0].AsObject();
+  auto* first = roots[1].AsObject();
+  auto* second = roots[2].AsObject();
+  ASSERT_TRUE(heap.SetField(*first, 0, Value::Integer(42)));
+  ASSERT_TRUE(heap.SetField(*second, 0, Value::Integer(42)));
+  EXPECT_EQ(heap.InsertSetKey(set, first), Insertion::Inserted);
+  EXPECT_EQ(heap.InsertSetKey(set, first), Insertion::Existing);
+  EXPECT_EQ(heap.InsertSetKey(set, second), Insertion::Inserted);
+  EXPECT_EQ(Heap::RemoveCollection(set, first), Removal::Removed);
+  EXPECT_EQ(Heap::RemoveCollection(set, first), Removal::Missing);
+  EXPECT_EQ(heap.InsertSetKey(set, first), Insertion::Inserted);
+  heap.Collect();
+  EXPECT_TRUE(Heap::HasTypedCollectionKey(set, first));
+  EXPECT_TRUE(Heap::HasTypedCollectionKey(set, second));
+  EXPECT_TRUE(Heap::HasIdentityCollectionKey(set, first));
+  EXPECT_TRUE(Heap::HasIdentityCollectionKey(set, second));
+  auto visited = Heap::IterateCollection(set);
+  ASSERT_TRUE(visited);
+  for (const auto* expected : {second, first}) {
+    const auto entry = visited->Next();
+    ASSERT_TRUE(entry);
+    ASSERT_TRUE(*entry);
+    EXPECT_EQ((*entry)->key.AsObject(), expected);
+  }
+  const auto finished = visited->Next();
+  ASSERT_TRUE(finished);
+  EXPECT_FALSE(*finished);
+}
+
+TEST(CollectionTest, TypedDoubleMapKeysPreserveNaNZeroAndNumericTagsAcrossGrowth) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  constexpr auto kNaNBits = std::uint64_t{0x7ff8000000000001};
+  constexpr std::int64_t kIntegerKeys = 128;
+  const auto nan = std::bit_cast<double>(kNaNBits);
+  for (const auto key_type : std::to_array<TypeConstraint>({
+           {.kind = ValueKind::Double},
+           {.kind = ValueKind::Double, .nullable = true},
+           {.category = TypeConstraint::Category::Dynamic},
+       })) {
+    const auto* layout = isolate.CreateCollectionLayout({
+        .keys = {.element = key_type},
+        .values = ArrayLayout{.element = {.kind = ValueKind::Integer}},
+    });
+    const auto retained = Value::Object(heap.AllocateCollection(*layout));
+    ASSERT_NE(retained.AsObject(), nullptr);
+    const RootRange root(heap, &retained, 1);
+    auto& map = *retained.AsObject();
+    ASSERT_TRUE(heap.StoreMapValue(map, nan, Value::Integer(1)));
+    ASSERT_TRUE(heap.StoreMapValue(map, -nan, Value::Integer(4)));
+    ASSERT_TRUE(heap.StoreMapValue(map, -0.0, Value::Integer(2)));
+    ASSERT_TRUE(heap.StoreMapValue(map, 0.0, Value::Integer(3)));
+    EXPECT_EQ(Heap::CollectionLength(map), 2U);
+    EXPECT_EQ(Heap::LoadMapValue(map, nan).AsInteger(), 4);
+    EXPECT_EQ(Heap::LoadMapValue(map, Value::Double(-0.0)).AsInteger(), 3);
+    for (std::int64_t key = 1; key < kIntegerKeys; ++key) {
+      ASSERT_TRUE(heap.StoreMapValue(map, static_cast<double>(key), Value::Integer(key)));
+    }
+    if (key_type.IsDynamic()) {
+      ASSERT_EQ(heap.InsertCollection(map, Value::Integer(1), Value::Integer(999)),
+                Insertion::Inserted);
+      EXPECT_EQ(Heap::LoadMapValue(map, Value::Integer(1)).AsInteger(), 999);
+      EXPECT_EQ(Heap::LoadMapValue(map, 1.0).AsInteger(), 1);
+    }
+    heap.Collect();
+    EXPECT_EQ(Heap::LoadMapValue(map, -nan).AsInteger(), 4);
+    EXPECT_EQ(Heap::LoadMapValue(map, -0.0).AsInteger(), 3);
+    ASSERT_TRUE(Heap::ClearCollection(map));
+    ASSERT_TRUE(heap.StoreMapValue(map, nan, Value::Integer(42)));
+    EXPECT_EQ(Heap::LoadMapValue(map, nan).AsInteger(), 42);
+    EXPECT_EQ(Heap::CollectionLength(map), 1U);
   }
 }
 
@@ -745,7 +837,7 @@ TEST_P(CollectionBarrierTest, SnapshotsPublishReferencesBeforeTheSourceIsCleared
   }
   heap.StartCollection();
   if (GetParam() == GcPhase::Sweep) {
-    heap.Step(heap.object_count() + 1);
+    test::FinishMarking(heap);
   }
   ASSERT_EQ(heap.phase(), GetParam());
   auto& collection = *values[0].AsObject();

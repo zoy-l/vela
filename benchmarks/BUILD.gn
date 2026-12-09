@@ -1,5 +1,106 @@
 import("//build/native_bindings.gni")
 
+production_compiler = "$root_out_dir/vela"
+production_object_extension = "o"
+if (target_os == "win") {
+  production_compiler += ".exe"
+  production_object_extension = "obj"
+}
+
+template("production_inputs") {
+  action(target_name) {
+    testonly = true
+    script = "//tools/production_benchmarks.py"
+    inputs = [
+      "//compiler/test_support/async_failure.vela",
+      "//tools/aot_benchmarks.py",
+      "//tools/production_cases.py",
+      "//tools/production_json_cases.py",
+      "//tools/production_json_more_cases.py",
+      "//tools/production_async_cases.py",
+      "//tools/production_churn_cases.py",
+      "//tools/production_collection_cases.py",
+      "//tools/production_array_cases.py",
+      "//tools/production_string_cases.py",
+    ]
+    directory = invoker.directory
+    object = "$directory/workload.$production_object_extension"
+    outputs = [
+      object,
+      "$object.h",
+      "$object.aot.json",
+      "$directory/workload.vela",
+      "$directory/entries.h",
+      "$directory/build_metrics.json",
+      "$directory/cases.json",
+    ]
+    args = [
+      "--compiler",
+      rebase_path(production_compiler, root_build_dir),
+      "--output",
+      rebase_path(directory, root_build_dir),
+    ]
+    if (defined(invoker.workload)) {
+      args += [
+        "--workload",
+        invoker.workload,
+      ]
+    }
+    deps = [ "//compiler:vela" ]
+  }
+}
+memory_workloads = [
+  {
+    name = "ring_64"
+    workload = "longrun/ring/64"
+  },
+  {
+    name = "ring_1024"
+    workload = "longrun/ring/1024"
+  },
+  {
+    name = "collections"
+    workload = "longrun/collections"
+  },
+  {
+    name = "suspended_tasks"
+    workload = "longrun/suspended_tasks"
+  },
+  {
+    name = "json_decode"
+    workload = "longrun/json_decode"
+  },
+]
+memory_targets = []
+foreach(problem, memory_workloads) {
+  name = problem.name
+  memory_directory = "$target_gen_dir/memory/$name"
+  production_inputs("memory_${name}_inputs") {
+    directory = memory_directory
+    workload = problem.workload
+  }
+  executable("memory_${name}") {
+    testonly = true
+    sources = [
+      "$memory_directory/workload.$production_object_extension",
+      "production/memory_main.cc",
+    ]
+    include_dirs = [ memory_directory ]
+    deps = [
+      ":memory_${name}_inputs",
+      ":production_aot_workload",
+      ":production_contract",
+      "//base:json",
+      "//runtime",
+    ]
+  }
+  memory_targets += [ ":memory_${name}" ]
+}
+group("memory_workloads") {
+  testonly = true
+  deps = memory_targets
+}
+
 generated_file("native_class_configuration") {
   testonly = true
   outputs = [ "$target_gen_dir/native_class.json" ]
@@ -43,12 +144,7 @@ source_set("native_class_host") {
   deps = [ "//third_party:benchmark" ]
 }
 
-native_class_object = "$target_gen_dir/native_class/workload.o"
-native_class_compiler = "$root_out_dir/vela"
-if (target_os == "win") {
-  native_class_object = "$target_gen_dir/native_class/workload.obj"
-  native_class_compiler += ".exe"
-}
+native_class_object = "$target_gen_dir/native_class/workload.$production_object_extension"
 
 action("native_class_inputs") {
   testonly = true
@@ -64,7 +160,7 @@ action("native_class_inputs") {
   ]
   args = [
     "--compiler",
-    rebase_path(native_class_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--output",
     rebase_path("$target_gen_dir/native_class", root_build_dir),
   ]
@@ -89,12 +185,6 @@ generated_file("native_class_paths") {
 }
 
 reflection_native_directory = "$target_gen_dir/reflection_native"
-reflection_compiler = "$root_out_dir/vela"
-reflection_extension = "o"
-if (target_os == "win") {
-  reflection_compiler += ".exe"
-  reflection_extension = "obj"
-}
 reflection_inputs = [
   "//tools/aot_benchmarks.py",
   "reflection/cases.json",
@@ -140,7 +230,7 @@ reflection_outputs = [ "$reflection_native_directory/entries.h" ]
 foreach(program, reflection_programs) {
   name = program.name
   directory = "$reflection_native_directory/$name"
-  object = "$directory/workload.$reflection_extension"
+  object = "$directory/workload.$production_object_extension"
   reflection_objects += [ object ]
   reflection_outputs += [
     object,
@@ -160,7 +250,7 @@ action("reflection_native_inputs") {
   outputs = reflection_outputs
   args = [
     "--compiler",
-    rebase_path(reflection_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--output",
     rebase_path(reflection_native_directory, root_build_dir),
   ]
@@ -198,6 +288,10 @@ executable("vela_benchmarks") {
     "documentation_benchmark.cc",
     "execution_benchmark.cc",
     "file_capture_benchmark.cc",
+    "gc_generational_benchmark.cc",
+    "gc_pause_profile.cc",
+    "gc_pause_profile.h",
+    "gc_root_buffer_benchmark.cc",
     "gc_strategy_benchmark.cc",
     "jit_policy_benchmark.cc",
     "json_benchmark.cc",
@@ -224,6 +318,13 @@ executable("vela_benchmarks") {
     "testing_benchmark.cc",
     "typed_json_benchmark.cc",
   ]
+  if (target_os == "win") {
+    sources += [ "gc_pause_profile_win.cc" ]
+    libs = [
+      "avrt.lib",
+      "ntdll.lib",
+    ]
+  }
   sources += reflection_objects
   include_dirs = [ root_gen_dir ]
   benchmark_source_dir = rebase_path("//benchmarks", "")
@@ -248,44 +349,29 @@ executable("vela_benchmarks") {
 }
 
 production_directory = "$target_gen_dir/production_native"
-production_object = "$production_directory/workload.o"
-production_compiler = "$root_out_dir/vela"
-if (target_os == "win") {
-  production_object = "$production_directory/workload.obj"
-  production_compiler += ".exe"
+production_object =
+    "$production_directory/workload.$production_object_extension"
+
+production_inputs("production_native_inputs") {
+  directory = production_directory
 }
 
-action("production_native_inputs") {
+source_set("production_contract") {
   testonly = true
-  script = "//tools/production_benchmarks.py"
-  inputs = [
-    "//compiler/test_support/async_failure.vela",
-    "//tools/aot_benchmarks.py",
-    "//tools/production_cases.py",
-    "//tools/production_json_cases.py",
-    "//tools/production_json_more_cases.py",
-    "//tools/production_async_cases.py",
-    "//tools/production_churn_cases.py",
-    "//tools/production_collection_cases.py",
-    "//tools/production_array_cases.py",
-    "//tools/production_string_cases.py",
+  sources = [ "production/contract.h" ]
+}
+
+source_set("production_aot_workload") {
+  testonly = true
+  sources = [
+    "production/aot_workload.cc",
+    "production/aot_workload.h",
   ]
-  outputs = [
-    production_object,
-    "$production_object.h",
-    "$production_object.aot.json",
-    "$production_directory/workload.vela",
-    "$production_directory/entries.h",
-    "$production_directory/build_metrics.json",
-    "$production_directory/cases.json",
+  public_deps = [
+    ":production_contract",
+    "//runtime",
   ]
-  args = [
-    "--compiler",
-    rebase_path(production_compiler, root_build_dir),
-    "--output",
-    rebase_path(production_directory, root_build_dir),
-  ]
-  deps = [ "//compiler:vela" ]
+  deps = [ "//base" ]
 }
 
 source_set("production_measurement") {
@@ -295,7 +381,6 @@ source_set("production_measurement") {
     "production/allocation.h",
     "production/async_failures.h",
     "production/async_runtime.h",
-    "production/contract.h",
     "production/deadline_probe.h",
     "production/measurement.cc",
     "production/measurement.h",
@@ -305,6 +390,7 @@ source_set("production_measurement") {
   ]
   public_deps = [
     ":process_memory",
+    ":production_contract",
     "//third_party:abseil",
     "//third_party:benchmark",
   ]
@@ -340,6 +426,7 @@ executable("vela_production_benchmarks") {
   include_dirs = [ root_gen_dir ]
   deps = [
     ":process_memory",
+    ":production_aot_workload",
     ":production_measurement",
     ":production_native_inputs",
     "//base:json",
@@ -351,15 +438,10 @@ executable("vela_production_benchmarks") {
 }
 
 aot_native_directory = "$target_gen_dir/aot_native"
-aot_object = "$aot_native_directory/workload.o"
+aot_object = "$aot_native_directory/workload.$production_object_extension"
 native_call_directory = "$target_gen_dir/native_call"
-native_call_object = "$native_call_directory/workload.o"
-aot_compiler = "$root_out_dir/vela"
-if (target_os == "win") {
-  aot_object = "$aot_native_directory/workload.obj"
-  native_call_object = "$native_call_directory/workload.obj"
-  aot_compiler += ".exe"
-}
+native_call_object =
+    "$native_call_directory/workload.$production_object_extension"
 
 action("aot_native_inputs") {
   testonly = true
@@ -379,7 +461,7 @@ action("aot_native_inputs") {
   args = [
     "--suite=aot",
     "--compiler",
-    rebase_path(aot_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--source",
     rebase_path("aot_workloads.vela", root_build_dir),
     "--cases",
@@ -404,7 +486,7 @@ action("native_call_inputs") {
   ]
   args = [
     "--compiler",
-    rebase_path(aot_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--output",
     rebase_path(native_call_directory, root_build_dir),
   ]
@@ -412,13 +494,9 @@ action("native_call_inputs") {
 }
 
 algorithms_directory = "$target_gen_dir/algorithms_native"
-algorithms_object = "$algorithms_directory/workload.o"
+algorithms_object = "$algorithms_directory/workload.$production_object_extension"
 map_literal_directory = "$target_gen_dir/map_literal_native"
-map_literal_object = "$map_literal_directory/workload.o"
-if (target_os == "win") {
-  algorithms_object = "$algorithms_directory/workload.obj"
-  map_literal_object = "$map_literal_directory/workload.obj"
-}
+map_literal_object = "$map_literal_directory/workload.$production_object_extension"
 
 action("map_literal_native_inputs") {
   testonly = true
@@ -434,7 +512,7 @@ action("map_literal_native_inputs") {
   ]
   args = [
     "--compiler",
-    rebase_path(aot_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--output",
     rebase_path(map_literal_directory, root_build_dir),
   ]
@@ -506,10 +584,7 @@ executable("vela_benchmark_tests") {
 }
 
 host_interop_directory = "$target_gen_dir/host_interop"
-host_interop_object = "$host_interop_directory/workload.o"
-if (target_os == "win") {
-  host_interop_object = "$host_interop_directory/workload.obj"
-}
+host_interop_object = "$host_interop_directory/workload.$production_object_extension"
 
 action("host_interop_inputs") {
   testonly = true
@@ -527,7 +602,7 @@ action("host_interop_inputs") {
   ]
   args = [
     "--compiler",
-    rebase_path(aot_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--source",
     rebase_path("host_interop.vela", root_build_dir),
     "--output",
@@ -537,10 +612,7 @@ action("host_interop_inputs") {
 }
 
 representative_directory = "$target_gen_dir/representative_native"
-representative_object = "$representative_directory/workload.o"
-if (target_os == "win") {
-  representative_object = "$representative_directory/workload.obj"
-}
+representative_object = "$representative_directory/workload.$production_object_extension"
 representative_names =
     [ "input" ] +
     exec_script("//tools/representative_benchmarks.py",
@@ -570,7 +642,7 @@ action("representative_native_inputs") {
   args = [
     "generate",
     "--compiler",
-    rebase_path(aot_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--output",
     rebase_path(representative_directory, root_build_dir),
     "--cases",
@@ -663,7 +735,7 @@ action("algorithms_native_inputs") {
   args = [
     "--suite=algorithms",
     "--compiler",
-    rebase_path(aot_compiler, root_build_dir),
+    rebase_path(production_compiler, root_build_dir),
     "--source",
     rebase_path("algorithms/workloads.vela", root_build_dir),
     "--cases",

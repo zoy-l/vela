@@ -463,6 +463,7 @@ void TypeChecker::CheckDefinitions(Program& program) {
     }
     CheckInterfaceTemplateAttributes(interface, interfaces_.at(interface.name).type);
   }
+  specializer_->FinishTypeTestClassification();
   definitions_ = std::exchange(facts_, {});
   facts_ = std::move(concrete);
   expression_flows_ = std::move(concrete_flows);

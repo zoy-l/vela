@@ -499,7 +499,7 @@ std::expected<Value, ExecutionStatus> ExecuteComposition(Isolate& isolate,
     }
     TypeSignature output;
     output.result = callback.signature->FlattenedResult();
-    result_type = isolate.CreateTypeSignature(std::move(output));
+    result_type = isolate.CreateTypeSignature(output);
   }
   if (result_type == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);

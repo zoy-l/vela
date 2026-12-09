@@ -112,7 +112,7 @@ TEST_F(DevelopmentReplTest, AppendsDeclarationsAndStatementsWithoutReplayingThei
 
 TEST_F(DevelopmentReplTest, RetiredEntryClosuresKeepTheirCaptureLayoutsUnderGcPressure) {
   Execute("let saved: () => int = (): int => 0;");
-  Execute("{ let n = 40; saved = (): int => { n = n + 1; return n; }; }");
+  Execute("if (true) { let n = 40; saved = (): int => { n = n + 1; return n; }; }");
   constexpr int kSubmissions = 12;
   Execute("saved();");
   Execute("saved();");

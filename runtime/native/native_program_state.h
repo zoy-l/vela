@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -14,6 +15,7 @@
 
 #include "base/callable.h"
 #include "base/declaration.h"
+#include "runtime/isolate/layout_pool.h"
 #include "runtime/isolate/member_table.h"
 #include "runtime/isolate/program_layouts.h"
 #include "runtime/native/native_function.h"
@@ -74,12 +76,15 @@ struct NativeProgramState final {
   const CodeIdentity* code_identity = nullptr;
   // 映像已拥有所有参数描述；仅动态/宿主调用需要带名称索引的拥有型契约。
   // 稀疏缓存随版本存活，普通直接调用不复制整个程序的签名和参数字符串。
-  std::vector<std::unique_ptr<CallSignature>> call_signatures;
+  // 固定地址池覆盖所有缓存契约的寿命，退休时逐项归还槽位。
+  LayoutPool<CallSignature> call_signature_pool;
+  std::vector<LayoutPool<CallSignature>::Owner> call_signatures;
   // 固定索引表直接借用已验证描述符；稀疏所有者保活绑定，两者随本状态一同释放。
   const NativeFunction::AotEntry** imports = nullptr;
   std::vector<std::shared_ptr<const NativeFunction>> import_owners;
   NativeFunctionRoot* function_roots = nullptr;
-  std::vector<std::vector<NativeFieldCache>> field_caches;
+  // 每个函数的缓存是 Heap 核算的固定原生存储，GC 退休和构造失败共用释放路径。
+  std::vector<std::span<NativeFieldCache>> field_caches;
   // 仅在稳定槽序与源描述完全一致时允许常量偏移访问；槽序演化的版本继续按声明解析。
   const ClassLayout** direct_field_layouts = nullptr;
   // 数量由不可变 image 确定；Heap 核算并由本状态独占的定长存储供生成代码直接读取。
@@ -90,8 +95,8 @@ struct NativeProgramState final {
   std::array<Value, kStateSlots> values;
   // 动态映像使用别名 shared_ptr 保活其代码、重定位及借用元数据；静态 AOT 映像无需所有者。
   std::shared_ptr<const NativeImage> image_owner;
-  std::vector<std::unique_ptr<ClassLayout>> owned_classes;
-  std::vector<std::unique_ptr<NominalType>> owned_nominals;
+  std::vector<LayoutPool<ClassLayout>::Owner> owned_classes;
+  std::vector<LayoutPool<NominalType>::Owner> owned_nominals;
   std::vector<std::unique_ptr<CodeIdentity>> owned_code_identities;
   // 清扫阶段先销毁对象载荷，再统一销毁版本元数据，避免死亡对象仍借用扫描描述。
   NativeProgramState* retired_next = nullptr;

@@ -1,5 +1,6 @@
 #include "runtime/heap/local_handle_stack.h"
 
+#include <cstddef>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -41,6 +42,8 @@ void LocalHandleStack::RewindPages() noexcept {
 }
 
 void LocalHandleStack::ReleasePages() noexcept {
+  // 最后一个作用域已释放；中止借用页的扫描游标，再归还所有溢出页。
+  tracing_page_ = nullptr;
   auto* page = inline_page_.next;
   inline_page_.next = nullptr;
   current_ = &inline_page_;
@@ -53,13 +56,22 @@ void LocalHandleStack::ReleasePages() noexcept {
   }
 }
 
-void LocalHandleStack::Trace() noexcept {
-  for (auto* page = &inline_page_; page != nullptr; page = page->next) {
-    auto* top = page == current_ ? top_ : page->top;
-    for (const auto& segment : std::span(page->segments.data(), top)) {
-      for (const auto value : std::span(segment.values).first(segment.count)) {
-        heap_->MarkValue(value);
-      }
+void LocalHandleStack::TraceStep() noexcept {
+  // 页地址稳定，已发布槽只读；新增值和目标槽写入继续经过根写屏障。
+  // 空页和空段也计入预算，非 LIFO 释放留下的空洞不会形成同步长遍历。
+  constexpr std::size_t kSegmentsPerStep = 16;
+  for (std::size_t work = 0; work < kSegmentsPerStep && tracing_page_ != nullptr; ++work) {
+    auto& page = *tracing_page_;
+    const auto* top = &page == current_ ? top_ : page.top;
+    const auto segments = std::span(page.segments.data(), top);
+    if (tracing_segment_ >= segments.size()) {
+      tracing_page_ = page.next;
+      tracing_segment_ = 0;
+      continue;
+    }
+    const auto& segment = segments[tracing_segment_++];
+    for (const auto value : std::span(segment.values).first(segment.count)) {
+      heap_->MarkValue(value);
     }
   }
 }

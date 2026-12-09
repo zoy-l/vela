@@ -19,6 +19,7 @@
 #include "runtime/dynamic/dynamic_call.h"
 #include "runtime/heap/heap.h"
 #include "runtime/isolate/isolate.h"
+#include "runtime/isolate/member_table.h"
 #include "runtime/native/dynamic_place.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_call.h"
@@ -54,10 +55,10 @@ auto InCurrentInstance(NativeExecution& execution, const Action& action) {
   return action();
 }
 
-const MemberDefinition* FindMember(const NativeInstance& instance,
-                                   Value receiver,
-                                   std::string_view name,
-                                   const TypeConstraint& contract) {
+const MemberTable::Member* FindMember(const NativeInstance& instance,
+                                      Value receiver,
+                                      std::string_view name,
+                                      const TypeConstraint& contract) {
   const auto& members = instance.members();
   return contract.interface != nullptr ? members.Find(contract, name)
                                        : members.Find(receiver, name);
@@ -140,7 +141,7 @@ std::expected<Value, ExecutionStatus> InvokeMemberTarget(NativeExecution& execut
 }
 
 std::expected<Value, ExecutionStatus> ReadMember(NativeExecution& execution,
-                                                 const MemberDefinition& member,
+                                                 const MemberTable::Member& member,
                                                  Value receiver,
                                                  Builtin operation,
                                                  Value place = Value::Null()) {
@@ -196,7 +197,7 @@ struct MemberWrite final {
 
 std::expected<Value, ExecutionStatus> WriteMember(NativeExecution& execution,
                                                   Value receiver,
-                                                  const MemberDefinition& member,
+                                                  const MemberTable::Member& member,
                                                   const MemberWrite& write) {
   const auto [original, place] = write;
   const auto& instance = execution.instance();

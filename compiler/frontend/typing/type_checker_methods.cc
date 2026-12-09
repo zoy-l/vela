@@ -1,6 +1,7 @@
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/node_hash_map.h>
 #include "base/builtin.h"
+#include "base/type_kind.h"
 #include "compiler/frontend/syntax/names.h"
 #include "compiler/frontend/syntax/token.h"
 #include "compiler/frontend/typing/semantic_model.h"
@@ -156,7 +157,7 @@ TypeChecker::InferenceMember TypeChecker::InferenceMethod(const Expression& memb
     return {.declaration = find_template(base.method_templates), .overloads = {}};
   }
   const auto receiver = NonNullable(InferenceReceiver(object));
-  if (receiver.kind == Type::Kind::Class || receiver.kind == Type::Kind::Interface) {
+  if (IsNominalType(receiver.kind)) {
     const auto& methods = receiver.kind == Type::Kind::Class
                               ? classes_.at(receiver.name).method_templates
                               : interfaces_.at(receiver.name).method_templates;
@@ -175,7 +176,11 @@ TypeChecker::Type TypeChecker::InferenceReceiver(const Expression& expression) {
       receiver = refined == nullptr ? binding->type : *refined;
     }
   }
-  receiver = ParameterCapability(receiver, expression.location);
+  const auto capability = ParameterCapability(receiver);
+  if (!capability) {
+    return InvalidType();
+  }
+  receiver = *capability;
   if (receiver.kind == Type::Kind::ReactiveRead && !receiver.nullable &&
       !facts_.reactive_loads.contains(&expression)) {
     return ReactiveReadPayload(receiver);
@@ -202,9 +207,7 @@ void TypeChecker::PrepareInferenceReceiver(const Expression& expression) {
     return;
   }
   if (expression.kind == Expression::Kind::Match) {
-    if (!prepared_matches_.contains(&expression)) {
-      static_cast<void>(CheckMatch(expression, nullptr, MatchPhase::Prepare));
-    }
+    EnsurePreparedMatch(expression);
     return;
   }
   if (expression.kind == Expression::Kind::Binary &&
@@ -264,14 +267,19 @@ void TypeChecker::PrepareInferenceMemberReceiver(const Expression& expression) {
   PrepareInferenceExpression(*receiver);
 }
 
-TypeChecker::Type TypeChecker::PrepareInferenceExpression(const Expression& expression) {
+TypeChecker::Type TypeChecker::PrepareInferenceExpression(const Expression& expression,
+                                                          InferenceInput input) {
   const auto branch = refinements_.BeginBranch();
-  const auto type = CheckValueExpression(expression);
+  const auto type = input == InferenceInput::Reader ? CheckReactiveRead(expression, {})
+                                                    : CheckValueExpression(expression);
   auto changes = refinements_.Capture(branch);
   refinements_.Apply(changes);
   // 保留接收者检查及流效果；上下文就绪后只继续方法具体化，不重新检查源码接收者。
-  prepared_expressions_.emplace(
-      &expression, PreparedExpression{.type = type, .refinements = std::move(changes)});
+  if (input == InferenceInput::Value ||
+      (IsValid(type) && !facts_.reactive_reads.contains(&expression))) {
+    prepared_expressions_.insert_or_assign(
+        &expression, PreparedExpression{.type = type, .refinements = std::move(changes)});
+  }
   return type;
 }
 
@@ -280,6 +288,9 @@ std::optional<std::size_t> TypeChecker::CallbackParameterCount(const Expression&
     return CallbackParameterCount(*expression.right);
   }
   if (expression.kind == Expression::Kind::Lambda) {
+    if (expression.IsOmittedParameterLambda()) {
+      return std::nullopt;
+    }
     return expression.function->parameters.size();
   }
   if (expression.kind == Expression::Kind::Member) {

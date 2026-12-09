@@ -53,6 +53,7 @@
 #include <llvm/Transforms/Scalar/SimpleLoopUnswitch.h>
 
 #include "base/callable.h"
+#include "base/builtin.h"
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
@@ -1177,6 +1178,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
     const ClosedArrayAccessFacts& closed_access,
     const GlobalAccessFacts& global_access,
     llvm::Constant* image,
+    std::span<llvm::Constant* const> json_constructors,
     std::size_t index,
     const FunctionDeclarations& declarations,
     std::vector<std::size_t>& body_dependencies,
@@ -1210,24 +1212,25 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
       PlanFunctionAnalysis(program, field_targets, index, debugging, emission_tier, escape,
                            global_access.readonly_slots, declarations.borrowable, placement);
   auto emitted = EmitFunction(module, program, calls, field_targets, root_access, global_access,
-                              image, index, analysis, emission_entries, body_dependencies,
-                              debugging, placement, emission_tier);
+                              image, json_constructors, index, analysis, emission_entries,
+                              body_dependencies, debugging, placement, emission_tier);
   if (!emitted) {
     return emitted;
   }
   if (has_range_specialization) {
-    const auto specialized = EmitFunction(
-        module, program, calls, field_targets, range_access, global_access, image, index, analysis,
-        declarations.specialized, body_dependencies, debugging, placement, emission_tier);
+    const auto specialized =
+        EmitFunction(module, program, calls, field_targets, range_access, global_access, image,
+                     json_constructors, index, analysis, declarations.specialized,
+                     body_dependencies, debugging, placement, emission_tier);
     if (!specialized) {
       return specialized;
     }
     emitted->frame_bytes = std::max(emitted->frame_bytes, specialized->frame_bytes);
   }
   if (const auto& borrow = borrows[index]) {
-    const auto borrowed =
-        EmitBorrowedFunction(module, program, calls, field_targets, generic_access, global_access,
-                             image, index, borrow->plan, generated, debugging, placement);
+    const auto borrowed = EmitBorrowedFunction(
+        module, program, calls, field_targets, generic_access, global_access, image,
+        json_constructors, index, borrow->plan, generated, debugging, placement);
     if (!borrowed) {
       return std::unexpected(borrowed.error());
     }
@@ -1241,8 +1244,8 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
                              escape, global_access.readonly_slots, {}, placement);
     auto optimized_metrics =
         EmitFunction(module, program, calls, field_targets, generic_access, global_access, image,
-                     index, optimized_analysis, optimized, body_dependencies, debugging, placement,
-                     NativeCodeTier::Optimized);
+                     json_constructors, index, optimized_analysis, optimized, body_dependencies,
+                     debugging, placement, NativeCodeTier::Optimized);
     if (!optimized_metrics) {
       return optimized_metrics;
     }
@@ -1586,6 +1589,19 @@ std::expected<BaselineCompilationPlan, frontend::Diagnostics> PlanBaselineCompil
     NativeDebugging debugging,
     EscapeOptimization escape,
     NativeOptimization optimization) {
+  const auto private_json = std::ranges::find_if(program.functions, [](const auto& function) {
+    return std::ranges::any_of(function.instructions, [](const auto& instruction) {
+      return ir::IsBuiltinCall(instruction, Builtin::JsonPrivateParse) ||
+             ir::IsBuiltinCall(instruction, Builtin::JsonPrivateRead) ||
+             ir::IsBuiltinCall(instruction, Builtin::JsonPrivateSafeParse) ||
+             ir::IsBuiltinCall(instruction, Builtin::JsonPrivateResultRead) ||
+             ir::IsBuiltinCall(instruction, Builtin::JsonPrivateErrorCompare);
+    });
+  });
+  if (private_json != program.functions.end()) {
+    return std::unexpected(MakeDiagnostics(
+        program, "Private JSON instructions require whole-program compilation", &*private_json));
+  }
   escape = EffectiveEscape(debugging, escape);
   BaselineCompilationPlan plan(debugging, escape, optimization);
   plan.cpu = TargetCpu(NativeCodePlacement::Dynamic);
@@ -1662,9 +1678,10 @@ std::expected<NativeModule, frontend::Diagnostics> GenerateBaselineFunction(
   }
   auto dependencies = plan.calls.dependencies[function];
   const GlobalAccessFacts globals;
+  // 按函数编译只接收 Reloadable baseline；Closed 私有 JSON 指令由 Generate 建表发射。
   const auto emitted = EmitDeclaredFunction(
       module, program, plan.calls, plan.fields, plan.arrays.generic[function], plan.arrays.closed,
-      globals, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*output.context)),
+      globals, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*output.context)), {},
       function, *declarations, dependencies, debugging, NativeCodeTier::Baseline, escape,
       NativeCodePlacement::Dynamic, plan.borrows);
   if (!emitted) {
@@ -1713,6 +1730,7 @@ static std::expected<void, std::string> EmitBorrowedVariants(
     std::span<const ArrayAccessFacts> arrays,
     const GlobalAccessFacts& globals,
     llvm::Constant* image,
+    std::span<llvm::Constant* const> json_constructors,
     std::span<const GeneratedFunction> generated,
     NativeDebugging debugging,
     NativeCodePlacement placement) {
@@ -1756,8 +1774,8 @@ static std::expected<void, std::string> EmitBorrowedVariants(
       variant->addFnAttr(llvm::Attribute::InlineHint);
       const auto array_access = update ? arrays[index].emission() : ArrayEmissionFacts{};
       const auto emitted =
-          EmitBorrowedFunction(module, program, calls, fields, array_access, globals, image, index,
-                               plan, entries, debugging, placement);
+          EmitBorrowedFunction(module, program, calls, fields, array_access, globals, image,
+                               json_constructors, index, plan, entries, debugging, placement);
       if (!emitted) {
         return std::unexpected(emitted.error());
       }
@@ -1818,6 +1836,8 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   }
   const auto& generated = declarations->baseline;
   const auto& optimized = declarations->optimized;
+  const auto json_constructors =
+      EmitJSONConstructorTable(module, program, *description->image(), generated);
   const auto emitted_image = EmitModuleImage(output, program, *declarations, std::move(description),
                                              module_name, debugging, tier);
   if (!emitted_image) {
@@ -1833,10 +1853,10 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
     }
     const auto& function = program.functions.at(index);
     auto& dependencies = output.body_dependencies.at(index);
-    auto emitted =
-        EmitDeclaredFunction(module, program, calls, field_targets, array_access.generic.at(index),
-                             closed_access, global_access, image, index, *declarations,
-                             dependencies, debugging, tier, escape, placement, borrows);
+    auto emitted = EmitDeclaredFunction(
+        module, program, calls, field_targets, array_access.generic.at(index), closed_access,
+        global_access, image, json_constructors, index, *declarations, dependencies, debugging,
+        tier, escape, placement, borrows);
     if (!emitted) {
       return diagnostic(emitted.error(), &function);
     }
@@ -1848,9 +1868,9 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
     // 各逻辑帧仍保留独立的恢复位置和活跃值，不展开基线动态分派。
     PlanRecursiveExpansion(output, program, index, *emitted, *declarations, placement, tier);
   }
-  if (const auto variants =
-          EmitBorrowedVariants(module, program, calls, field_targets, array_access.generic,
-                               global_access, image, generated, debugging, placement);
+  if (const auto variants = EmitBorrowedVariants(
+          module, program, calls, field_targets, array_access.generic, global_access, image,
+          json_constructors, generated, debugging, placement);
       !variants) {
     return diagnostic(variants.error());
   }

@@ -16,7 +16,7 @@ namespace {
 
 TEST(MapLiteralParserTest, PreservesEntriesLocationsAndClonesNestedExpressions) {
   const auto parsed =
-      ParseSource("func f(): void { const m = {key: [1], true ? 'a' : 'b': {'inner': 2},}; }");
+      ParseSource("func f(): void { const m = [key: [1], true ? 'a' : 'b': ['inner': 2],]; }");
   ASSERT_TRUE(parsed.diagnostics.empty()) << DiagnosticsText(parsed.diagnostics);
   const auto copy = CloneProgram(parsed.program, {});
   const auto& map = *copy.functions.front().body->statements.front()->expression;
@@ -33,7 +33,7 @@ TEST(MapLiteralParserTest, PreservesEntriesLocationsAndClonesNestedExpressions) 
 }
 
 TEST(MapLiteralParserTest, RetainsKnownKeysAndValuesInIncompleteEntries) {
-  const auto parsed = ParseSource("func f(): void { const m = {'a': 1, key:");
+  const auto parsed = ParseSource("func f(): void { const m = ['a': 1, key:");
   ASSERT_FALSE(parsed.diagnostics.empty());
   ASSERT_EQ(parsed.program.functions.size(), 1U);
   const auto& map = *parsed.program.functions.front().body->statements.front()->expression;
@@ -52,32 +52,34 @@ TEST_P(MapLiteralSyntaxErrorTest, RejectsMalformedOrExcludedSyntax) {
 
 INSTANTIATE_TEST_SUITE_P(MapSyntax,
                          MapLiteralSyntaxErrorTest,
-                         testing::Values("{'a' 1}",
-                                         "{: 1}",
-                                         "{'a':}",
-                                         "{,'a':1}",
-                                         "{'a':1,,}",
-                                         "{name}",
-                                         "{...other}",
-                                         "<string,int>{'a':1}",
-                                         "{'a':1"));
+                         testing::Values("['a' 1]",
+                                         "[: 1]",
+                                         "['a':]",
+                                         "[,'a':1]",
+                                         "['a':1,,]",
+                                         "[1, 2: 3]",
+                                         "['a':1, 2]",
+                                         "[...other]",
+                                         "<string,int>['a':1]",
+                                         "['a':1"));
 
-TEST(MapLiteralParserTest, LambdaBraceRemainsABlockAndMapRequiresParentheses) {
+TEST(MapLiteralParserTest, BracketsDistinguishMapsAndArraysFromClosuresWithoutParentheses) {
   const auto block = ParseSource("func f(): void { const operation = () => {}; }");
   ASSERT_TRUE(block.diagnostics.empty());
   const auto& lambda = *block.program.functions.front().body->statements.front()->expression;
   EXPECT_EQ(lambda.function->body->kind, Statement::Kind::Block);
-  for (const auto* key : {"'key'", "key", "key()"}) {
-    const auto invalid =
-        ParseSource("func f(): void { const operation = () => {" + std::string(key) + ": 1}; }");
-    EXPECT_TRUE(std::ranges::any_of(invalid.diagnostics, [](const auto& diagnostic) {
-      return diagnostic.message.contains(
-          "map literal in a lambda expression body requires parentheses");
-    })) << DiagnosticsText(invalid.diagnostics);
-  }
-  EXPECT_TRUE(ParseSource("func f(): void { const operation = () => ({'key': 1}); "
-                          "({'key': 1}); {} }")
+  const auto invalid = ParseSource("func f(): void { const operation = () => {'key': 1}; }");
+  EXPECT_FALSE(invalid.diagnostics.empty());
+  EXPECT_TRUE(ParseSource("func f(): void { const operation = () => ['key': 1]; "
+                          "['key': 1]; {}; const closure = { return [:]; }; }")
                   .diagnostics.empty());
+  const auto collections = ParseSource("const array = []; const map = [:]; const closure = {};");
+  ASSERT_TRUE(collections.diagnostics.empty());
+  const auto& globals = collections.program.globals;
+  ASSERT_EQ(globals.size(), 3U);
+  EXPECT_EQ(globals[0].initializer->kind, Expression::Kind::ArrayLiteral);
+  EXPECT_EQ(globals[1].initializer->kind, Expression::Kind::MapLiteral);
+  EXPECT_EQ(globals[2].initializer->kind, Expression::Kind::Lambda);
 }
 
 class MapLiteralTypeErrorTest
@@ -97,17 +99,20 @@ INSTANTIATE_TEST_SUITE_P(
     MapTypes,
     MapLiteralTypeErrorTest,
     testing::Values(
-        std::tuple{"const m = {};", "empty map requires an expected map type"},
-        std::tuple{"const m: dynamic = {};", "empty map requires an expected map type"},
-        std::tuple{"const m = {1: 1, 2.0: 2};", "map key type does not match 'int'"},
-        std::tuple{"const m = {1: 1, 2: 2.0};", "map value type does not match 'int'"},
-        std::tuple{"const m: Map<int, int> = {'x': 1};", "map key type does not match 'int'"},
-        std::tuple{"const m: Map<int, int> = {1: 'x'};", "map value type does not match 'int'"},
-        std::tuple{"const m = {nothing(): 1};", "map key must be a value"},
-        std::tuple{"const m = {1: nothing()};", "map value must be a value"},
-        std::tuple{"const m = {missing: 1};", "unknown"},
-        std::tuple{"const m = {1: 1, null: 2};", "map key type does not match"},
-        std::tuple{"const m: Map<string, dynamic> = {'x': 1}; "
+        std::tuple{"const m = [:];", "empty map requires an expected map type"},
+        std::tuple{"const m: dynamic = [:];", "empty map requires an expected map type"},
+        std::tuple{"const m: Map<string, int> = [];",
+                   "empty array requires an expected array type"},
+        std::tuple{"const m: Map<string, int> = {};", "cannot"},
+        std::tuple{"const m = [1: 1, 2.0: 2];", "map key type does not match 'int'"},
+        std::tuple{"const m = [1: 1, 2: 2.0];", "map value type does not match 'int'"},
+        std::tuple{"const m: Map<int, int> = ['x': 1];", "map key type does not match 'int'"},
+        std::tuple{"const m: Map<int, int> = [1: 'x'];", "map value type does not match 'int'"},
+        std::tuple{"const m = [nothing(): 1];", "map key must be a value"},
+        std::tuple{"const m = [1: nothing()];", "map value must be a value"},
+        std::tuple{"const m = [missing: 1];", "unknown"},
+        std::tuple{"const m = [1: 1, null: 2];", "map key type does not match"},
+        std::tuple{"const m: Map<string, dynamic> = ['x': 1]; "
                    "const n: Map<string, int> = m;",
                    "cannot"}));
 
@@ -116,22 +121,22 @@ TEST(MapLiteralTypeTest, UsesAliasesNestedContextsAndSharedGenericInference) {
 type Values<T> = Map<string, T>;
 func identity<T>(value: T): T { return value; }
 func apply<T>(_values: Map<string, T>, fallback: T): T { return fallback; }
-func make<K, V>(key: K, value: V): Map<K, V> { return {key: value}; }
+func make<K, V>(key: K, value: V): Map<K, V> { return [key: value]; }
 func callbacks<T>(_operations: Map<string, (T) => T>, value: T): T { return value; }
 func main(): void {
-  const null_key: Map<null, int> = {null: 1};
-  const null_value: Map<int, null> = {1: null};
-  const inferred_null_key = {null: 1};
+  const null_key: Map<null, int> = [null: 1];
+  const null_value: Map<int, null> = [1: null];
+  const inferred_null_key = [null: 1];
   const checked_null_key: Map<null, int> = inferred_null_key;
-  const inferred_null_value = {1: null};
+  const inferred_null_value = [1: null];
   const checked_null_value: Map<int, null> = inferred_null_value;
-  const empty: Values<int>? = {};
-  const nested: Map<string, int[][]> = {'items': [[], [1]]};
-  const nullable: Map<string?, int?> = {null: null, 'key': 1};
-  const erased: Map<dynamic, dynamic> = {1: 'one', 'two': 2, null: true};
-  const result = apply({}, 42);
-  const operations = callbacks({'next': value => value + 1, 'same': identity}, 41);
-  const returned: Values<int> = identity({});
+  const empty: Values<int>? = [:];
+  const nested: Map<string, int[][]> = ['items': [[], [1]]];
+  const nullable: Map<string?, int?> = [null: null, 'key': 1];
+  const erased: Map<dynamic, dynamic> = [1: 'one', 'two': 2, null: true];
+  const result = apply([:], 42);
+  const operations = callbacks(['next': value => value + 1, 'same': identity], 41);
+  const returned: Values<int> = identity([:]);
   const made = make('answer', result);
 }
 )");
@@ -139,9 +144,9 @@ func main(): void {
 }
 
 TEST(MapLiteralTypeTest, ChecksUnusedGenericDefinitionsAndInitializationInsideEntries) {
-  EXPECT_FALSE(CheckTestSource("func invalid<T>(key: T): Map<T, int> { return {key: 'wrong'}; }")
+  EXPECT_FALSE(CheckTestSource("func invalid<T>(key: T): Map<T, int> { return [key: 'wrong']; }")
                    .Succeeded());
-  EXPECT_FALSE(CheckTestSource("class Box { value: int; constructor() { const m = {'self': this}; "
+  EXPECT_FALSE(CheckTestSource("class Box { value: int; constructor() { const m = ['self': this]; "
                                "this.value = 42; } }")
                    .Succeeded());
 }

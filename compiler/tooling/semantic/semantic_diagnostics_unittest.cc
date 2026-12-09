@@ -22,7 +22,7 @@ func captured(value: int): () => int { return () => value; }
 func defaults(first: int, second: int = first): int { return second; }
 func ignored(_value: int): void {}
 func written(value: int): void { value = 1; }
-func shadowed(value: int): void { { const value = 1; print(value); } }
+func shadowed(value: int): void { if (true) { const value = 1; print(value); } }
 func generic<T>(value: T): void {}
 func named(value: int): void {}
 func main(): void { named(value: 1); }
@@ -39,6 +39,27 @@ func main(): void { named(value: 1); }
     EXPECT_EQ(diagnostic.location.line, kExpectedLines[position]);
     EXPECT_EQ(diagnostic.length, 5U);
   }
+}
+
+TEST(SemanticUnusedTest, DefaultInferenceAndSpecializationsShareOneSourceParameterDiagnostic) {
+  const std::string source = R"(
+class Service {
+  read<T>(value: T, step = 1): T { print(step); return value; }
+  ignored<T>(_value: T, step = 1): int { return 42; }
+}
+func main(): int {
+  const service = Service();
+  service.read(7); service.read('used');
+  return service.ignored(7) + service.ignored('ignored');
+}
+)";
+  const frontend::SourceInput input{.path = "main.vela", .text = source};
+  const SemanticIndex index(input.path, std::span(&input, 1));
+  const auto diagnostics = index.diagnostics();
+  ASSERT_EQ(diagnostics.size(), 1U);
+  EXPECT_EQ(diagnostics.front().code, frontend::DiagnosticCode::UnusedParameter);
+  EXPECT_EQ(diagnostics.front().location.line, 4U);
+  EXPECT_TRUE(diagnostics.front().message.contains("'step'"));
 }
 
 TEST(SemanticUnusedTest, CountsOnlyThisModulesBoundTypeAndValueReferencesForEachImport) {

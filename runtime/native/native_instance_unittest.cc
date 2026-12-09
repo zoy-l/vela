@@ -1,14 +1,18 @@
 #include "runtime/native/native_instance.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include <gtest/gtest.h>
 
 #include "base/layout_description.h"
+#include "base/member.h"
 #include "runtime/heap/heap.h"
 #include "runtime/heap/host_root.h"
 #include "runtime/isolate/external_resources.h"
@@ -163,7 +167,7 @@ TEST(NativeInstanceTest, ReusesCodeIdentityAndSeparatesConstantsAndIsolates) {
   type.name = Text("Box");
   type.field_count = 1;
   const std::array classes{type};
-  const std::array strings{Text("rooted")};
+  const std::array strings{test::String("rooted")};
   auto image = EmptyImage();
   image.classes = Table(classes);
   image.strings = Table(strings);
@@ -191,7 +195,66 @@ TEST(NativeInstanceTest, ReusesCodeIdentityAndSeparatesConstantsAndIsolates) {
   EXPECT_NE((*first)->layouts().classes.front(), (*third)->layouts().classes.front());
 }
 
+TEST(NativeInstanceTest, EscapedNativeStringRetainsItsImageBytesUntilCollection) {
+  struct OwnedImage final {
+    std::string text = std::string("Vela 中文\0tail", 16);
+    std::array<NativeStringDescription, 1> strings{test::String(text)};
+    NativeImage image = EmptyImage();
+  };
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  auto resource = std::make_shared<OwnedImage>();
+  resource->image.strings = Table(resource->strings);
+  const std::weak_ptr<OwnedImage> lifetime = resource;
+  std::shared_ptr<const NativeImage> image(resource, &resource->image);
+  auto created = NativeInstance::Instantiate(isolate, image);
+  ASSERT_TRUE(created);
+  auto instance = std::move(*created);
+  const auto constant = test::InstanceConstants(*instance).front();
+  auto* string = constant.AsString();
+  EXPECT_EQ(string->value().data(), resource->text.data());
+  EXPECT_EQ(string->length(), 12U);
+  auto root = HostRoot::Create(isolate, constant);
+  ASSERT_TRUE(root);
+  instance.reset();
+  image.reset();
+  resource.reset();
+  heap.Collect();
+  EXPECT_FALSE(lifetime.expired());
+  EXPECT_EQ(string->value(), std::string_view("Vela 中文\0tail", 16));
+  root->Reset();
+  heap.Collect();
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(heap.object_count(), 0U);
+}
+
+TEST(NativeInstanceTest, StaticNativeStringsDoNotCopyTheirLargePayload) {
+  Isolate isolate;
+  auto& heap = isolate.heap();
+  constexpr std::size_t kPayloadBytes = std::size_t{1024} * 1024;
+  const std::string text(kPayloadBytes, 'x');
+  const std::array strings{test::String(text)};
+  auto image = EmptyImage();
+  image.strings = Table(strings);
+  const auto before = heap.allocated_bytes();
+  const auto instance = NativeInstance::Instantiate(isolate, image);
+  ASSERT_TRUE(instance);
+  auto* string = test::InstanceConstants(**instance).front().AsString();
+  EXPECT_EQ(string->value().data(), text.data());
+  EXPECT_EQ(string->value().size(), kPayloadBytes);
+  EXPECT_LT(heap.allocated_bytes() - before, kPayloadBytes / 2);
+}
+
 TEST(NativeInstanceTest, DynamicImageOwnerIsRetainedByReachableCallableAndReleasedAfterCollection) {
+  struct OwnedImage final {
+    std::string member_name = "member_name_owned_by_the_native_image";
+    std::array<NativeMemberDescription, 1> members{
+        {
+            {.name = Text(member_name), .kind = static_cast<std::uint32_t>(MemberKind::Method)},
+        },
+    };
+    NativeImage image = EmptyImage();
+  };
   Isolate isolate(1);
   NativeFunctionDescription function;
   function.name = Text("function");
@@ -200,10 +263,17 @@ TEST(NativeInstanceTest, DynamicImageOwnerIsRetainedByReachableCallableAndReleas
   callable.name = Text("Closure");
   callable.callable_function = 0;
   const std::array classes{callable};
-  auto image = std::make_shared<NativeImage>(EmptyImage());
-  image->classes = Table(classes);
-  image->functions = Table(functions);
-  const std::weak_ptr<const NativeImage> lifetime = image;
+  const std::array types{
+      NativeTypeDescription{.kind = static_cast<std::uint32_t>(layout::Type::Kind::Int)},
+  };
+  auto resource = std::make_shared<OwnedImage>();
+  std::shared_ptr<const NativeImage> image(resource, &resource->image);
+  resource->image.types = Table(types);
+  resource->image.members = Table(resource->members);
+  resource->image.classes = Table(classes);
+  resource->image.functions = Table(functions);
+  const std::weak_ptr<OwnedImage> lifetime = resource;
+  const auto* member_bytes = resource->member_name.data();
   auto created = NativeInstance::Instantiate(isolate, image);
   ASSERT_TRUE(created);
   auto instance = std::move(*created);
@@ -218,10 +288,16 @@ TEST(NativeInstanceTest, DynamicImageOwnerIsRetainedByReachableCallableAndReleas
     const auto& root = *root_storage;
     instance.reset();
     image.reset();
+    resource.reset();
     heap.Collect();
     EXPECT_FALSE(lifetime.expired());
     auto borrowed = NativeInstance::Borrow(*Heap::NativeEnvironment(*root.value().AsObject()));
     EXPECT_EQ(borrowed.image().functions.values().front().name.text(), "function");
+    const auto* member =
+        borrowed.members().Find(Value::Integer(1), "member_name_owned_by_the_native_image");
+    ASSERT_NE(member, nullptr);
+    EXPECT_EQ(member->name.data(), member_bytes);
+    EXPECT_EQ(member->target, 0U);
   }
   heap.Collect();
   EXPECT_TRUE(lifetime.expired());
