@@ -37,12 +37,20 @@ async func main(): Future<int> {
 
 ## 语法与类型
 
-- async 函数、方法和闭包以 `async` 标记；其显式返回类型为 `Future<T>`，调用表达式的类型也是 `Future<T>`。
+- async 函数、方法和闭包以 `async` 标记，调用表达式的类型为 `Future<T>`。函数和方法显式声明返回类型。闭包可以从函数类型上下文取得返回类型，也可以从函数体推导。
+- 推导闭包返回类型时，返回的普通值和 Future 的完成值按同一套规则合并，再形成 `Future<T>`。正常结束且无返回值的闭包推导为 `Future<void>`。返回值的类型无法合并，或只有部分路径返回值时，编译器报告诊断。
 - async 函数体可以 `return` 一个 `T`，或返回另一个 `Future<T>`；外层 Future 采用该 Future 的完成结果。普通函数也可以显式返回 `Future<T>`。
 - 函数值统一使用实际调用结果表达类型，例如 `(int) => Future<User>`。`async` 不另行改变函数值类型，因此 async 函数与返回相同 Future 类型的普通函数可按同一函数契约调用。
 - `await e` 只能出现在 async 函数中。若 `e` 是 `Future<T>`，结果为 `T`；若 `e` 是普通值，结果类型不变。可空 Future 的空值经 await 后仍为空。
 - async lambda、实例方法、静态方法与接口实现遵循相同规则。构造函数、静态初始化器、模块初始化器不能是 async；模块顶层不允许 await。
 - `Future<T>` 是可存储、传递、返回和捕获的内置泛型引用类型。Future 只采用另一个 Vela `Future`，不检查任意对象的 `then` 成员。
+
+```vela
+const refresh = async { await sleep(0); };
+const answer = async { return (await Future.value(40)) + 2; };
+```
+
+`refresh` 推导为 `() => Future<void>`，`answer` 推导为 `() => Future<int>`。普通闭包也可以直接返回 Future，例如 `{ return Future.value(42); }`。
 
 ## Future API
 

@@ -730,6 +730,7 @@ class TypeChecker final : private InferenceTypeRelations {
   Type CheckCall(const Expression& expression, const Type* expected);
   Type CheckNamedCall(const Expression& expression, const Type* expected);
   Type CheckFutureCall(const Expression& expression, const Type* expected);
+  Type AwaitedType(const Type& operand);
   Type MakeFutureType(const Expression& expression, const Type& element);
   Type CheckFutureAggregation(const Expression& expression, const Type* expected);
   Type ProjectFutureAggregationContext(const Expression& expression, const Type* expected);

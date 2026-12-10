@@ -168,7 +168,7 @@ func main(): void {
         self.write("unit/late_test.vela", """import 'sdk:test';
 func main(): void {
   test('first', () => { Timer.after(5, () => { fail('late'); }); print('first output'); });
-  test('second', async (): Future<void> => { await sleep(20); print('second output'); });
+  test('second', async { await sleep(20); print('second output'); });
 }
 """)
         events = self.events(code=1)

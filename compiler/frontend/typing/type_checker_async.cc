@@ -48,20 +48,19 @@ TypeChecker::Type TypeChecker::RegisterAsyncCall(const Expression& expression,
   return result;
 }
 
+TypeChecker::Type TypeChecker::AwaitedType(const Type& operand) {
+  if (operand.kind != Kind::Future) {
+    return operand;
+  }
+  const auto payload = generic_arguments_.at(NonNullableTypeName(operand)).front();
+  return operand.nullable && payload.kind != Kind::Void ? NullableType(payload) : payload;
+}
+
 TypeChecker::Type TypeChecker::MakeFutureType(const Expression& expression, const Type& element) {
-  if (!IsValid(element)) {
-    return InvalidType();
+  if (!IsValid(element) || (element.kind == Kind::Future && !element.nullable)) {
+    return element;
   }
-  if (element.kind == Kind::Future) {
-    if (!element.nullable) {
-      return element;
-    }
-    auto value = generic_arguments_.at(NonNullable(element).name).front();
-    if (value.kind != Kind::Void) {
-      value = NullableType(value);
-    }
-    return MakeFutureType(expression, value);
-  }
+  const auto payload = AwaitedType(element);
   return ResolveGenericType({
       .name = std::string(kFutureTypeName),
       .location = expression.location,
@@ -69,7 +68,7 @@ TypeChecker::Type TypeChecker::MakeFutureType(const Expression& expression, cons
       .arguments =
           {
               {
-                  .name = std::string(element.name),
+                  .name = std::string(payload.name),
                   .location = expression.location,
                   .kind = TypeName::Kind::Named,
                   .arguments = {},

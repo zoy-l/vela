@@ -283,6 +283,40 @@ async func main(): Future<int> {
   return await Future.value(41);
 })",
                               42},
+                    AsyncCase{"InfersAsyncClosureResultsWithoutReturnContext", R"(
+func invoke<T>(callback: (int) => Future<T>): Future<T> { return callback(0); }
+async func main(): Future<int> {
+  let base = 18;
+  const settle = async { await 0; base += 2; };
+  const settled: Future<void> = settle();
+  await settled;
+  const add = async (offset: int) => base + offset;
+  const result = invoke(async { await 0; return add(22); });
+  return await result;
+})",
+                              42},
+                    AsyncCase{"InfersCommonAsyncPayloadFromValuesAndFutures", R"(
+async func main(): Future<int> {
+  const select = async (useFuture: bool) => {
+    if (useFuture) { return Future.value(40); }
+    return 2;
+  };
+  const empty = async { return; };
+  await empty();
+  return await select(true) + await select(false);
+})",
+                              42},
+                    AsyncCase{"InfersNullablePayloadWhenReturningANullableFuture", R"(
+func optionalTask(value: int?): Future<int>? {
+  if (value == null) { return null; }
+  return Future.value(value);
+}
+async func main(): Future<int> {
+  const forward = async (value: int?) => optionalTask(value);
+  const missing: Future<int?> = forward(null);
+  return (await missing ?? 0) + (await forward(42) ?? 0);
+})",
+                              42},
                     AsyncCase{"UnifiedInferenceAcrossFactoriesAndAsyncReturns", R"(
 func empty<T>(): T[] { return []; }
 func ready(): Future<int> { return Future.value(40); }
@@ -672,6 +706,11 @@ INSTANTIATE_TEST_SUITE_P(
         "func main(): void { Completer<int>().completeError(null); }",
         "func main(): Future<int> { return Future.value(1).timeout(0, onTimeout: () => 'wrong'); }",
         "func main(): void { Timer.after(0, () => 1); }",
+        "func main(): void { const task = async (): int => 42; task(); }",
+        "func main(): void { const task = async (take: bool) => { if (take) { return 1; } }; "
+        "task(true); }",
+        "func main(): void { const task = async (take: bool) => {"
+        " if (take) { return Future.value(1); } return 'wrong'; }; task(true); }",
         "func main(): Future<Future<int>> { return Future.value(1); }"));
 
 }  // namespace

@@ -102,7 +102,7 @@ export async func calculate(operation: int): Future<int> {
     return 42 + values.length;
   }
   if (operation == 14) {
-    const first = await Future.microtask<int>(() => Future.value(40));
+    const first = await Future.microtask<int>(async { await 0; return Future.value(40); });
     return first + await Future.delayed(0, () => 2);
   }
   if (operation == 15) { return await timerOrder(); }

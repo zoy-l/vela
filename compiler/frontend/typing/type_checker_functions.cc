@@ -665,7 +665,8 @@ ClosureDescriptor& TypeChecker::CheckLambdaBody(const Expression& expression,
                   "lambda parameter count does not match its function type context");
   }
   auto signature = ResolveSignature(function, context);
-  if (function.is_async && signature.return_type.kind != Type::Kind::Future) {
+  if (function.is_async && IsValid(signature.return_type) &&
+      signature.return_type.kind != Type::Kind::Future) {
     AddDiagnostic(function.location, "async lambda return type must be Future<T>");
   }
   const auto index = facts_.closures.size();
@@ -686,9 +687,10 @@ ClosureDescriptor& TypeChecker::CheckLambdaBody(const Expression& expression,
   const auto flow = CheckSequence(*function.body, signature.return_type);
   facts_.control_flow.insert_or_assign(function.body.get(), flow);
   if (!IsValid(signature.return_type)) {
-    signature.return_type = lambda_scopes_.back().inferred_return.value_or(
+    const auto inferred = lambda_scopes_.back().inferred_return.value_or(
         flow.can_fall_through ? Type{.kind = Type::Kind::Void, .name = kVoidTypeName}
                               : Type{.kind = Type::Kind::Never, .name = kNeverTypeName});
+    signature.return_type = function.is_async ? MakeFutureType(expression, inferred) : inferred;
   }
   if (!CanFallThrough(function, signature.return_type) && flow.can_fall_through) {
     AddDiagnostic(function.location, "non-void lambda may fall through without returning");
@@ -717,8 +719,10 @@ ClosureDescriptor& TypeChecker::CheckLambdaBody(const Expression& expression,
 }
 
 void TypeChecker::InferLambdaReturn(const Statement& statement) {
-  const auto value = statement.expression ? CheckExpression(*statement.expression, nullptr)
-                                          : Type{.kind = Type::Kind::Void, .name = kVoidTypeName};
+  const auto returned = statement.expression
+                            ? CheckExpression(*statement.expression, nullptr)
+                            : Type{.kind = Type::Kind::Void, .name = kVoidTypeName};
+  const auto value = in_async_function_ ? AwaitedType(returned) : returned;
   if (!IsValid(value)) {
     return;
   }

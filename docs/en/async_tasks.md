@@ -37,12 +37,21 @@ async func main(): Future<int> {
 
 ## Syntax and Types
 
-- Async functions, methods, and closures use the `async` modifier. Their explicit return type is `Future<T>`, and a call expression also has type `Future<T>`.
+- Async functions, methods, and closures use the `async` modifier and have a call result of type `Future<T>`. Functions and methods declare their return types explicitly. A closure can get its return type from a contextual function signature or infer it from its body.
+- Return inference for closures combines plain return values and the completion values of returned Futures before forming `Future<T>`. A closure that completes normally without a value infers `Future<void>`. Incompatible return types and paths that fall through when a value is required produce diagnostics.
 - An async body may return a `T` or another `Future<T>`; the outer Future adopts that Future's result. An ordinary function may also explicitly return `Future<T>`.
 - Function values express their actual call result, for example `(int) => Future<User>`. `async` does not change the function value type, so async functions and ordinary functions returning the same Future type share the same callable contract.
 - `await e` is valid only inside an async function. If `e` is `Future<T>`, the result is `T`; for a plain value, the result type is unchanged. Awaiting a nullable Future that is null produces null.
 - Async lambdas, instance methods, static methods, and interface implementations follow the same rules. Constructors, static initializers, and module initializers cannot be async; module top level does not allow await.
 - `Future<T>` is a built-in generic reference type that can be stored, passed, returned, and captured. A Future adopts only another Vela Future; it does not inspect an arbitrary object's `then` member.
+
+```vela
+const refresh = async { await sleep(0); };
+const answer = async { return (await Future.value(40)) + 2; };
+```
+
+The inferred signatures are `() => Future<void>` for `refresh` and `() => Future<int>` for `answer`.
+An ordinary closure can also return a Future directly, as in `{ return Future.value(42); }`.
 
 ## Future API
 

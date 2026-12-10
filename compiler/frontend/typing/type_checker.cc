@@ -529,12 +529,9 @@ TypeChecker::Type TypeChecker::CheckAwait(const Expression& expression, const Ty
   }
   RecordDeferredAwait(expression.location);
   const auto context = expected != nullptr ? MakeFutureType(expression, *expected) : InvalidType();
-  auto operand = CheckOperandCapability(*expression.operand, IsValid(context) ? &context : nullptr);
-  if (operand.kind != Type::Kind::Future) {
-    return operand;
-  }
-  const auto& element = generic_arguments_.at(NonNullableTypeName(operand)).front();
-  return operand.nullable && element.kind != Type::Kind::Void ? NullableType(element) : element;
+  const auto operand =
+      CheckOperandCapability(*expression.operand, IsValid(context) ? &context : nullptr);
+  return AwaitedType(operand);
 }
 
 void TypeChecker::RecordDeferredAwait(SourceLocation location) {

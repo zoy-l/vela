@@ -223,6 +223,10 @@ blocks must return or throw on every path; inference does not bypass flow checks
 Nested lambda results are collected independently, and closure capture rules
 remain unchanged.
 
+An async closure infers its result from plain return values or the completion
+values of returned Futures and publishes a `Future<T>` signature.
+See [async functions and Future semantics](async_tasks.md#syntax-and-types).
+
 ## Array callback contexts
 
 Array algorithms supply ordinary function signatures to the same checker; no
