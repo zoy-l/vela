@@ -634,6 +634,20 @@ void EmitExecutionBoundary(Builder& builder) {
   builder.SetInsertPoint(ready);
 }
 
+llvm::Value* EmitLeafFailure(Builder& builder, LeafFailure failure) {
+  auto* body = builder.GetInsertBlock()->getParent();
+  auto helper = body->getParent()->getOrInsertFunction(
+      runtime::kNativeLeafFailureSymbol, builder.getInt8Ty(), builder.getPtrTy(),
+      builder.getInt64Ty(), builder.getInt8Ty(), builder.getPtrTy(), builder.getInt64Ty());
+  return builder.CreateCall(helper, {
+                                        body->getArg(0),
+                                        failure.position,
+                                        failure.status,
+                                        failure.roots,
+                                        builder.getInt64(failure.count),
+                                    });
+}
+
 namespace {
 
 using ReflectionRecord = std::pair<llvm::Value*, llvm::Value*>;
@@ -1138,6 +1152,28 @@ llvm::Function* EntryForContract(const GeneratedFunction& function, NativeEntryC
   std::unreachable();
 }
 
+std::vector<llvm::Value*> WrapperArguments(Builder& builder,
+                                           llvm::Function& entry,
+                                           const ir::Program& program,
+                                           const ir::Function& source,
+                                           NativeEntryContract contract) {
+  switch (contract) {
+    case NativeEntryContract::External:
+      return ExternalArguments(builder, entry, source);
+    case NativeEntryContract::Reflection:
+      return ReflectionArguments(builder, entry, program, source);
+    case NativeEntryContract::Nullary: {
+      EmitExecutionBoundary(builder);
+      std::vector<llvm::Value*> arguments{entry.getArg(0)};
+      if (source.parameter_count != 0) {
+        arguments.push_back(entry.getArg(1));
+      }
+      return arguments;
+    }
+  }
+  std::unreachable();
+}
+
 }  // namespace
 
 void EmitWrapper(llvm::Module& module,
@@ -1174,6 +1210,17 @@ void EmitWrapper(llvm::Module& module,
     unmatched.CreateRet(unmatched.getInt8(runtime::kNativeReflectionCallMiss));
     // 调用点已验证本次边界没有请求并保存观察状态；有界体中没有成功的发布边界。
     // 初始化未完成时必须在任何副作用之前交还完整入口，不能执行后再重放。
+    auto* depth = builder.CreateLoad(
+        builder.getInt64Ty(),
+        builder.CreateConstGEP1_64(builder.getInt8Ty(), entry->getArg(0),
+                                   runtime::NativeMemoryLayout::kExecutionDepth));
+    auto* limit = builder.CreateConstGEP1_64(builder.getInt8Ty(), entry->getArg(0),
+                                             runtime::NativeMemoryLayout::kExecutionStackLimit);
+    auto* budgeted = llvm::BasicBlock::Create(context, "bounded.budgeted", entry);
+    builder.CreateCondBr(HasNativeStackBudget(builder, {.depth = depth, .limit_address = limit},
+                                              {.bytes = kMaximumNativeStackBytes}),
+                         budgeted, miss, llvm::MDBuilder(context).createLikelyBranchWeights());
+    builder.SetInsertPoint(budgeted);
     auto* storage = LoadInstanceStorage(builder, entry->getArg(1));
     auto* unready = LoadInstanceUnready(builder, storage);
     auto* initialized = llvm::BasicBlock::Create(context, "bounded.initialized", entry);
@@ -1181,22 +1228,15 @@ void EmitWrapper(llvm::Module& module,
                          llvm::MDBuilder(context).createLikelyBranchWeights());
     builder.SetInsertPoint(initialized);
   }
-  std::vector<llvm::Value*> arguments;
-  if (nullary) {
-    EmitExecutionBoundary(builder);
-    arguments.push_back(entry->getArg(0));
-    if (source.parameter_count != 0) {
-      arguments.push_back(entry->getArg(1));
-    }
-  } else {
-    arguments = external ? ExternalArguments(builder, *entry, source)
-                         : ReflectionArguments(builder, *entry, program, source);
-  }
+  auto arguments = WrapperArguments(builder, *entry, program, source, contract);
   auto* result_type = ValueType(context, source.return_type);
   // 实参检查会创建多个块；结果槽仍放在真实入口，供内联后的 SROA/SSA 提升，
   // 避免把固定大小结果误生成为每次调用都调整 SP 的动态栈分配。
   Builder allocation(&entry->getEntryBlock(), entry->getEntryBlock().begin());
-  auto* result = allocation.CreateAlloca(result_type);
+  // 有界入口失败时复用结果槽写入 64 位源位置，bool/void 也必须保留足够空间。
+  auto* result_storage =
+      bounded ? static_cast<llvm::Type*>(NativeRecordType(context)) : result_type;
+  auto* result = allocation.CreateAlloca(result_storage);
   if (!source.native_symbol.empty()) {
     arguments.push_back(LoadImport(builder, entry->getArg(0), function_index, placement));
   }
@@ -1229,6 +1269,23 @@ void EmitWrapper(llvm::Module& module,
       call->addFnAttr(llvm::Attribute::AlwaysInline);
     }
     status = call;
+  }
+  if (bounded) {
+    auto* failed = llvm::BasicBlock::Create(context, "bounded.failed", entry);
+    auto* returned = llvm::BasicBlock::Create(context, "bounded.returned", entry);
+    builder.CreateCondBr(builder.CreateICmpEQ(status, Status(builder, ExecutionStatus::Returned)),
+                         returned, failed, llvm::MDBuilder(context).createLikelyBranchWeights());
+    builder.SetInsertPoint(failed);
+    // 反射调用点已经保存根和观察状态；失败位置来自片段，不能重放已有字段写入。
+    auto* position = builder.CreateLoad(builder.getInt64Ty(), result);
+    builder.CreateRet(
+        EmitLeafFailure(builder, {
+                                     .status = status,
+                                     .position = position,
+                                     .roots = llvm::ConstantPointerNull::get(builder.getPtrTy()),
+                                     .count = 0,
+                                 }));
+    builder.SetInsertPoint(returned);
   }
   llvm::Value* destination = nullptr;
   if (!nullary) {

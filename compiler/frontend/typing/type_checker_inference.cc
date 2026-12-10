@@ -11,8 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include <absl/functional/function_ref.h>
-
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/syntax/ast.h"
 #include "compiler/frontend/typing/semantic_model.h"
@@ -532,14 +530,6 @@ TypeChecker::OmittedLambdaContext TypeChecker::VisitOmittedLambdaContexts(
       value.name != kMapTypeName) {
     return Context::Absent;
   }
-  auto outcome = Context::Absent;
-  const auto visit = [&](const Expression* child, const TypeName& nested) {
-    if (child != nullptr &&
-        VisitOmittedLambdaContexts(*child, nested, inference) == Context::Present) {
-      outcome = Context::Present;
-    }
-    return outcome == Context::Present && inference == nullptr;
-  };
   switch (expression.kind) {
     case Expression::Kind::Lambda:
       if (!expression.IsOmittedParameterLambda() || value.kind != TypeName::Kind::Function) {
@@ -550,37 +540,75 @@ TypeChecker::OmittedLambdaContext TypeChecker::VisitOmittedLambdaContexts(
       }
       return Context::Present;
     case Expression::Kind::ArrayLiteral:
-      if (value.kind == TypeName::Kind::Array) {
-        for (const auto& element : expression.elements) {
-          if (visit(element.get(), value.arguments.front())) {
-            break;
-          }
-        }
-      }
-      return outcome;
+      return VisitOmittedLambdaArray(expression, value, inference);
     case Expression::Kind::MapLiteral:
-      if (value.name == kMapTypeName) {
-        for (const auto& entry : expression.entries) {
-          if (visit(entry.key.get(), value.arguments.front()) ||
-              visit(entry.value.get(), value.arguments.back())) {
-            break;
-          }
-        }
-      }
-      return outcome;
+      return VisitOmittedLambdaMap(expression, value, inference);
     case Expression::Kind::Conditional:
     case Expression::Kind::Match:
       return VisitOmittedLambdaBranches(expression, value, inference);
     case Expression::Kind::NullSafeChain:
       return VisitOmittedLambdaContexts(*expression.right, value, inference);
-    case Expression::Kind::Binary:
-      if (expression.operation == TokenKind::QuestionQuestion &&
-          !visit(expression.left.get(), value)) {
-        visit(expression.right.get(), value);
+    case Expression::Kind::Binary: {
+      if (expression.operation != TokenKind::QuestionQuestion) {
+        return Context::Absent;
+      }
+      auto outcome = Context::Absent;
+      VisitOmittedLambdaChild(expression.left.get(), value, inference, outcome);
+      if (outcome != Context::Present || inference != nullptr) {
+        VisitOmittedLambdaChild(expression.right.get(), value, inference, outcome);
       }
       return outcome;
+    }
     default:
       return Context::Absent;
+  }
+}
+
+TypeChecker::OmittedLambdaContext TypeChecker::VisitOmittedLambdaArray(const Expression& expression,
+                                                                       const TypeName& pattern,
+                                                                       TypeInference* inference) {
+  using Context = OmittedLambdaContext;
+  if (pattern.kind != TypeName::Kind::Array) {
+    return Context::Absent;
+  }
+  auto outcome = Context::Absent;
+  for (const auto& element : expression.elements) {
+    VisitOmittedLambdaChild(element.get(), pattern.arguments.front(), inference, outcome);
+    if (outcome == Context::Present && inference == nullptr) {
+      break;
+    }
+  }
+  return outcome;
+}
+
+TypeChecker::OmittedLambdaContext TypeChecker::VisitOmittedLambdaMap(const Expression& expression,
+                                                                     const TypeName& pattern,
+                                                                     TypeInference* inference) {
+  using Context = OmittedLambdaContext;
+  if (pattern.name != kMapTypeName) {
+    return Context::Absent;
+  }
+  auto outcome = Context::Absent;
+  for (const auto& entry : expression.entries) {
+    VisitOmittedLambdaChild(entry.key.get(), pattern.arguments.front(), inference, outcome);
+    if (outcome == Context::Present && inference == nullptr) {
+      break;
+    }
+    VisitOmittedLambdaChild(entry.value.get(), pattern.arguments.back(), inference, outcome);
+    if (outcome == Context::Present && inference == nullptr) {
+      break;
+    }
+  }
+  return outcome;
+}
+
+void TypeChecker::VisitOmittedLambdaChild(const Expression* child,
+                                          const TypeName& pattern,
+                                          TypeInference* inference,
+                                          OmittedLambdaContext& outcome) {
+  if (child != nullptr &&
+      VisitOmittedLambdaContexts(*child, pattern, inference) == OmittedLambdaContext::Present) {
+    outcome = OmittedLambdaContext::Present;
   }
 }
 

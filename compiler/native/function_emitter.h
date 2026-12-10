@@ -278,13 +278,6 @@ class FunctionEmitter final {
   void Check(llvm::Value* condition, ExecutionStatus failure);
   void CheckReference(llvm::Value* reference);
   void CheckReference(llvm::Value* reference, ir::RegisterId reg);
-  struct LeafFailure final {
-    llvm::Value* status;
-    llvm::Value* position;
-    llvm::Value* roots;
-    std::size_t count;
-  };
-  llvm::Value* EmitLeafFailure(LeafFailure failure);
   llvm::Value* EmitFailure(llvm::Value* status);
   void CheckStatus(llvm::Value* status);
   void Fail(llvm::Value* status);

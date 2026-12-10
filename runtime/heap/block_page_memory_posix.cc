@@ -38,11 +38,6 @@ HeapPageCommit CommitHeapBlockPage(void* memory, std::size_t bytes) noexcept {
                                                               : HeapPageCommit::OutOfMemory;
 }
 
-void DecommitHeapBlockPage(void* memory, std::size_t bytes) noexcept {
-  mprotect(memory, bytes, PROT_NONE);
-  madvise(memory, bytes, MADV_DONTNEED);
-}
-
 void ReleaseHeapBlockPage(void* memory) noexcept {
   munmap(memory, kHeapBlockPageBytes);
 }

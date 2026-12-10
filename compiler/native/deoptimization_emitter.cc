@@ -40,7 +40,8 @@ bool FunctionEmitter::IsResuming() const noexcept {
 }
 
 bool FunctionEmitter::HasRecovery() const {
-  return generated_[function_index_].HasRecovery(tier_);
+  // 标量字段片段没有成功的观察边界；失败直接物化当前源帧，不恢复或重放字段写入。
+  return kind_ != NativeEntryKind::ScalarField && generated_[function_index_].HasRecovery(tier_);
 }
 
 llvm::Value* FunctionEmitter::ResumeState() {

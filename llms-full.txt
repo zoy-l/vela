@@ -8137,7 +8137,7 @@ expressions with a following space. Lambdas can return Maps directly, as in
 `value => ['answer': value]`.
 Formatting preserves omitted parameter lists and keeps a trailing closure's opening
 `{` on the same line as the call. Ignored inputs introduce no completion, reference,
-rename or unused-parameter symbols.
+or rename symbols and produce no unused-parameter diagnostics.
 
 ## API documentation
 

@@ -170,6 +170,76 @@ export func main(): int {
   ASSERT_TRUE(test::ReturnsInteger(*main, 42));
 }
 
+TEST(JitCompilerTest, NestedStructMethodUpdatesUseCurrentReceiverStorage) {
+  auto compiler = Compiler::Create();
+  ASSERT_TRUE(compiler);
+  const auto compiled = CompileText(**compiler, R"(
+struct Pair { x: double; y: double; }
+class Base { position: Pair; }
+class Body extends Base {
+  velocity: Pair;
+  step(dt: double): void {
+    this.position.x += this.velocity.x * dt;
+    this.position.y += this.velocity.y * dt;
+  }
+}
+export func main(): int {
+  const bodies: Body[] = [];
+  bodies.reserve(1000);
+  for (let i = 0; i < 1000; i++) {
+    bodies.push(Body(position: Pair(x: i.toDouble(), y: (i * 2).toDouble()),
+                     velocity: Pair(x: 1.0, y: 2.0)));
+  }
+  for (let round = 0; round < 16; round++) {
+    for (let i = 0; i < bodies.length; i++) { bodies[i].step(0.5); }
+  }
+  let sum = 0.0;
+  for (const body in bodies) { sum += body.position.x + body.position.y; }
+  return sum.toInt();
+}
+)",
+                                    NativeCodeTier::Optimized);
+  ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
+  runtime::Isolate isolate(1);
+  ASSERT_TRUE(test::PublishImage(isolate, compiled->image));
+  const auto main = isolate.native_dispatch().FindEntry("main.vela", "main");
+  ASSERT_TRUE(main);
+  ASSERT_TRUE(test::ReturnsInteger(*main, 1522500));
+}
+
+TEST(JitCompilerTest, ScalarFieldMethodFailuresRetainWritesFramesAndCallerRoots) {
+  auto compiler = Compiler::Create();
+  ASSERT_TRUE(compiler);
+  const auto compiled = CompileText(
+      **compiler, RootedFailureSource({.call = "repeat(0)", .error_code = "DivisionByZero"}) + R"(
+class Counter {
+  calls: int = 0;
+  value: int = 0;
+  text: string;
+  step(divisor: int): int {
+    this.calls++;
+    this.value++;
+    return this.value / divisor;
+  }
+}
+const counter = Counter(text: 42.toString());
+func repeat(divisor: int): int {
+  let sum = 0;
+  for (let index = 0; index < 3; index++) { sum += counter.step(divisor); }
+  return sum;
+}
+export func state(): int { return counter.calls * 10 + counter.value + counter.text.length; }
+)",
+      NativeCodeTier::Optimized);
+  ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
+  runtime::Isolate isolate(1);
+  ASSERT_TRUE(test::PublishImage(isolate, compiled->image));
+  ExpectRootedFailure(isolate, ExecutionStatus::DivisionByZero, {"Counter.step", "repeat", "fail"});
+  const auto state = isolate.native_dispatch().FindEntry("main.vela", "state");
+  ASSERT_TRUE(state);
+  ASSERT_TRUE(test::ReturnsInteger(*state, 24));
+}
+
 double HostSquareRoot(double value) noexcept {
   constexpr double kHostOverrideOffset = 40.0;
   return value + kHostOverrideOffset;

@@ -162,6 +162,46 @@ define internal i32 @address_only() {
   EXPECT_FALSE(module->getFunction("address_only")->isDeclaration());
 }
 
+TEST(ParallelOptimizerTest, ImportsAccessorsStoredInLocalDescriptors) {
+  llvm::LLVMContext context;
+  auto module = test::ParseModule(R"(
+define internal i32 @read(ptr %value) {
+  %result = load i32, ptr %value
+  ret i32 %result
+}
+define internal void @write(ptr %value, i32 %replacement) {
+  store i32 %replacement, ptr %value
+  ret void
+}
+define internal i32 @invoke(ptr %descriptor, ptr %value) alwaysinline {
+  %target = load ptr, ptr %descriptor
+  %result = call i32 %target(ptr %value)
+  ret i32 %result
+}
+define i32 @entry(ptr %value) {
+  %descriptor = alloca [2 x ptr]
+  store ptr @read, ptr %descriptor
+  %writer = getelementptr [2 x ptr], ptr %descriptor, i64 0, i64 1
+  store ptr @write, ptr %writer
+  %result = call i32 @invoke(ptr %descriptor, ptr %value)
+  ret i32 %result
+}
+)",
+                                  context);
+  ASSERT_NE(module, nullptr);
+  const auto optimized = OptimizeModulePartitions(
+      module, 4, [](llvm::Module& partition) -> std::expected<void, std::string> {
+        if (!partition.getFunction("entry")->isDeclaration()) {
+          EXPECT_FALSE(partition.getFunction("read")->isDeclaration());
+          EXPECT_FALSE(partition.getFunction("write")->isDeclaration());
+          EXPECT_FALSE(partition.getFunction("invoke")->isDeclaration());
+        }
+        return {};
+      });
+  ASSERT_TRUE(optimized) << optimized.error();
+  EXPECT_FALSE(llvm::verifyModule(*module));
+}
+
 TEST(ParallelOptimizerTest, ATrivialModuleUsesOneTask) {
   llvm::LLVMContext context;
   auto module = test::ParseModule("define i32 @answer() { ret i32 42 }", context);

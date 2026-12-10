@@ -491,8 +491,8 @@ void BoundModel(benchmark::State& state, ListWork work) {
   ListWorkload workload;
   workload.PrepareSorter(state, work);
   const auto reader = CompileBenchmarkSource(state,
-                                             "export func read(values: Reactive.list<int>): () => "
-                                             "Reactive.list<int> { return () => values; } "
+                                             "export func read(values: Reactive.list<int>): "
+                                             "Reactive.read<Reactive.list<int>> { return values; } "
                                              "func main(): int { return 42; }",
                                              workload.isolate, NativeCodeTier::Optimized);
   if (!reader || state.skipped()) {

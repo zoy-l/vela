@@ -143,6 +143,13 @@ struct GcMarkColor final {
     const auto preserved = static_cast<std::uint32_t>(object.mark_bit & preserve);
     object.mark_bit = static_cast<std::uint8_t>(preserved | mark | age);
   }
+  [[nodiscard]] std::size_t MarkLeaf(HeapObject& object, std::uint8_t age) const noexcept {
+    if (IsMarked(object)) {
+      return 0;
+    }
+    Apply(object, age);
+    return 1;
+  }
 };
 
 // Heap 独占更新；原生写屏障借用同一状态，不维护单独的 GC 阶段镜像。
@@ -151,6 +158,9 @@ struct GcBarrierState final {
   std::uint8_t mark_bit = 1;
   GcStrategy strategy = GcStrategy::kIncremental;
   GcMarkColor color;
+  [[nodiscard]] std::uint8_t survivor_age() const noexcept {
+    return strategy == GcStrategy::kGenerational ? kGcOldMask : 0;
+  }
 };
 
 // 自上次重置以来成功分配的总量和同时存活峰值，覆盖托管块及 Heap 核算的外部块。
@@ -725,7 +735,8 @@ class Heap final {
   }
   void MarkReference(StringObject* string) noexcept {
     if (string != nullptr) {
-      MarkObject(string->header_);
+      unmarked_objects_ -=
+          barrier_state_.color.MarkLeaf(string->header_, barrier_state_.survivor_age());
     }
   }
   template <class T>
@@ -753,7 +764,7 @@ class Heap final {
     HeapObject* object = nullptr;
     StringObject* string = nullptr;
   };
-  void MarkDistinctValue(Value value, ReferenceTrace& previous) noexcept {
+  [[clang::always_inline]] void MarkDistinctValue(Value value, ReferenceTrace& previous) noexcept {
     if (value.IsObject()) {
       MarkDistinctReference(value.AsObject(), previous.object);
     } else if (value.IsString()) {
@@ -765,8 +776,12 @@ class Heap final {
       MarkWhiteObject(object);
     }
   }
+  void ColorWhiteObject(HeapObject& object) noexcept;
   void MarkWhiteObject(HeapObject& object) noexcept;
-  [[nodiscard]] static bool IsInlineScalarInstance(const ClassLayout& layout) noexcept;
+  [[nodiscard]] static bool IsInlineScalarInstance(const ClassLayout& layout) noexcept {
+    return layout.storage_ == ClassStorage::Inline && layout.reference_fields_.empty() &&
+           !layout.callable_;
+  }
   [[nodiscard]] HeapObject* PopGrayObject() noexcept;
   void AdvanceSweepAfterRelease(HeapObject* next, std::size_t count) noexcept;
   void SkipMarkedSweepTail() noexcept;
@@ -795,9 +810,10 @@ class Heap final {
   void TraceObjectStep() noexcept;
   void QueueObjectTrace(HeapObject& object) noexcept;
   void TraceInstanceStep() noexcept;
-  void MarkInstanceReferences(const HeapObject& object,
-                              std::uint32_t field_count,
-                              std::span<const std::uint32_t> references) noexcept;
+  HeapObject* MarkInstanceReferences(const HeapObject& object,
+                                     std::uint32_t field_count,
+                                     std::span<const std::uint32_t> references,
+                                     const ClassLayout* chain_layout) noexcept;
   void MarkInstanceEnvironment(const HeapObject& object) noexcept;
   void TraceValueSlotsStep() noexcept;
   void StepMark(std::size_t& work_budget) noexcept;

@@ -1,14 +1,12 @@
 #include "runtime/native/native_instance.h"
 #include "base/inline_layout.h"
 #include "base/reactivity.h"
-#include "runtime/isolate/external_resources.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -27,11 +25,13 @@
 #include "base/layout_description.h"
 #include "base/member.h"
 #include "runtime/heap/heap.h"
+#include "runtime/isolate/external_resources.h"
 #include "runtime/isolate/isolate.h"
 #include "runtime/isolate/layout_transaction.h"
 #include "runtime/isolate/member_table.h"
 #include "runtime/isolate/program_layouts.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_array_internal.h"
 #include "runtime/native/native_dispatch.h"
 #include "runtime/native/native_function.h"
 #include "runtime/native/native_global_internal.h"
@@ -55,31 +55,14 @@ std::uint64_t NativeInstance::current_revision() const noexcept {
 }
 namespace {
 
-enum class NativeArrayInitialization : std::uint8_t { Value, Default };
+using internal::AllocateNativeArray;
+using internal::NativeArrayInitialization;
 
 std::unexpected<NativeInstantiationError> OutOfMemory(std::string message) {
   return std::unexpected(NativeInstantiationError{
       .status = NativeInstantiationStatus::OutOfMemory,
       .message = std::move(message),
   });
-}
-
-template <class T>
-T* AllocateNativeArray(Heap& heap,
-                       std::size_t count,
-                       NativeArrayInitialization initialization = NativeArrayInitialization::Value) {
-  if (count == 0 || count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
-    return nullptr;
-  }
-  auto* values = static_cast<T*>(heap.AllocateNative(count * sizeof(T)));
-  if (values != nullptr) {
-    if (initialization == NativeArrayInitialization::Value) {
-      std::uninitialized_value_construct_n(values, count);
-    } else {
-      std::uninitialized_default_construct_n(values, count);
-    }
-  }
-  return values;
 }
 
 template <class Target, class Source, class Convert>

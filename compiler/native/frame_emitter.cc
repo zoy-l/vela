@@ -87,7 +87,7 @@ llvm::Value* FunctionEmitter::HasStackBudget(llvm::Value* depth, std::uint64_t r
 }
 
 bool FunctionEmitter::CanUseLeafEntry() const {
-  if (kind_ == NativeEntryKind::HostLeaf) {
+  if (kind_ == NativeEntryKind::HostLeaf || kind_ == NativeEntryKind::ScalarField) {
     return CanUseSynchronousStackFrame();
   }
   const auto unmanaged_result = kind_ == NativeEntryKind::BorrowedLeaf &&
@@ -146,8 +146,7 @@ bool FunctionEmitter::CanDeferRoots() const {
 
 bool FunctionEmitter::CanDelayRootRegistration() const {
   const auto closed = IsClosedLinkedProgram(program_.native_mode, placement_);
-  if ((tier_ != NativeCodeTier::Optimized && !closed) ||
-      (kind_ != NativeEntryKind::Initial && kind_ != NativeEntryKind::ScalarField) ||
+  if ((tier_ != NativeCodeTier::Optimized && !closed) || kind_ != NativeEntryKind::Initial ||
       !roots_.bounded_polls || !CanUseSynchronousStackFrame()) {
     return false;
   }
@@ -233,7 +232,7 @@ llvm::PHINode* FunctionEmitter::EmitFrameBudget() {
                                        failure.getInt32(1));
     RecordHostFailure(failure, count, entry_position);
   }
-  if (IsLeafFragment()) {
+  if (IsLeafFragment() || kind_ == NativeEntryKind::ScalarField) {
     auto* position =
         failure.CreateStore(failure.getInt64(entry_position),
                             body_->getArg(static_cast<unsigned>(body_->arg_size() - 1)));
@@ -263,8 +262,9 @@ llvm::PHINode* FunctionEmitter::EmitFrameBudget() {
     budget =
         HasStackBudget(depth, kind_ == NativeEntryKind::HostLeaf ? 0 : kMaximumNativeStackBytes);
   }
-  if (kind_ == NativeEntryKind::HostLeaf || IsLeafFragment()) {
-    // 专用叶入口不分配栈段；调用点或 HostWrapper 已预留物理空间。
+  if (kind_ == NativeEntryKind::HostLeaf || IsLeafFragment() ||
+      kind_ == NativeEntryKind::ScalarField) {
+    // 有界入口不分配栈段；调用点或包装已验证物理空间，失败位置仍返回调用者。
     error->addIncoming(Status(builder_, ExecutionStatus::StackOverflow), builder_.GetInsertBlock());
     builder_.CreateCondBr(budget, available, failed,
                           llvm::MDBuilder(context).createLikelyBranchWeights());
@@ -431,7 +431,9 @@ void FunctionEmitter::PrepareErasedArguments(const ir::Instruction& instruction)
 }
 
 bool FunctionEmitter::HasErasedArguments(const ir::Instruction& instruction) const {
-  if (instruction.inline_value || ir::HasInlineArraySearchKey(source_, instruction)) {
+  // 调用点已验证字段布局和就绪状态；片段只传递标量及纯标量内联值，不装箱。
+  if (kind_ == NativeEntryKind::ScalarField || instruction.inline_value ||
+      ir::HasInlineArraySearchKey(source_, instruction)) {
     return false;
   }
   const auto is_struct = [&](ir::RegisterId reg) {

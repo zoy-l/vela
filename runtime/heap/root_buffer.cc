@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -96,26 +95,18 @@ void Heap::MarkRootValues(std::span<const Value> values) noexcept {
     MarkValue(values.front());
   } else {
     const auto color = barrier_state_.color;
-    const auto age = static_cast<std::uint8_t>(
-        barrier_state_.strategy == GcStrategy::kGenerational ? kGcOldMask : 0);
+    const auto age = barrier_state_.survivor_age();
     std::size_t leaf_roots = 0;
-    const auto mark_leaf = [&](HeapObject& object) {
-      if (!color.IsMarked(object)) {
-        // 无出边根共用本片颜色与计数更新；重复根只计数一次。
-        color.Apply(object, age);
-        ++leaf_roots;
-      }
-    };
     for (const auto value : values) {
       if (auto* string = value.IsString() ? value.AsString() : nullptr) {
-        mark_leaf(string->header_);
+        leaf_roots += color.MarkLeaf(string->header_, age);
         continue;
       }
       if (auto* object = value.IsObject() ? value.AsObject() : nullptr) {
         const auto* layout = object->kind == ObjectKind::Instance ? object->layout : nullptr;
         if (layout != nullptr && IsInlineScalarInstance(*layout) &&
             layout->program_owner_ == nullptr) {
-          mark_leaf(*object);
+          leaf_roots += color.MarkLeaf(*object, age);
         } else {
           MarkObject(*object);
         }

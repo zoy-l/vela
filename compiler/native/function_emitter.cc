@@ -63,13 +63,19 @@
 #include "runtime/value/value.h"
 
 namespace vela::compiler::native {
+void FunctionEmitter::StoreBoolean(ir::RegisterId target, llvm::Value* byte) {
+  Store(target, builder_.CreateICmpNE(byte, builder_.getInt8(0)),
+        {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
+}
+
 bool FunctionEmitter::IsLeafCall(std::optional<CallableTarget> target,
                                  std::size_t instruction) const {
   if (!target) {
     return false;
   }
   const auto entry = SelectCallEntry(*target, instruction).entry;
-  return entry == CallEntry::Leaf || entry == CallEntry::BorrowedLeaf;
+  return entry == CallEntry::Leaf || entry == CallEntry::BorrowedLeaf ||
+         entry == CallEntry::ScalarField;
 }
 
 bool FunctionEmitter::CanInlineReactiveRead(const ir::Instruction& instruction) const {
@@ -442,19 +448,6 @@ void FunctionEmitter::CheckReference(llvm::Value* reference) {
   Check(builder_.CreateIsNotNull(reference), ExecutionStatus::TypeError);
 }
 
-llvm::Value* FunctionEmitter::EmitLeafFailure(LeafFailure failure) {
-  auto helper = module_.getOrInsertFunction(
-      runtime::kNativeLeafFailureSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
-      builder_.getInt64Ty(), builder_.getInt8Ty(), builder_.getPtrTy(), builder_.getInt64Ty());
-  return builder_.CreateCall(helper, {
-                                         body_->getArg(0),
-                                         failure.position,
-                                         failure.status,
-                                         failure.roots,
-                                         builder_.getInt64(failure.count),
-                                     });
-}
-
 void FunctionEmitter::Fail(llvm::Value* status) {
   if (kind_ == NativeEntryKind::IntegerCallback) {
     ReturnIntegerCallback(builder_.getInt64(0), status);
@@ -467,7 +460,7 @@ void FunctionEmitter::Fail(llvm::Value* status) {
   }
   ReleaseBorrowedHostFrame();
   AbortConstructions();
-  if (IsLeafFragment()) {
+  if (IsLeafFragment() || kind_ == NativeEntryKind::ScalarField) {
     // 内部叶入口的失败结果复用 ABI 暂存槽保存源位置；此处禁止分配和进入运行时。
     StoreMemory(builder_.getInt64(TracePosition()), Output(), MemoryRegion::Values);
     Finish(status);
@@ -485,12 +478,12 @@ void FunctionEmitter::Fail(llvm::Value* status) {
     }
     auto* roots = live.empty() ? llvm::ConstantPointerNull::get(builder_.getPtrTy()) : root_slots_;
     if (leaf_entry_) {
-      Finish(EmitLeafFailure({
-          .status = status,
-          .position = builder_.getInt64(TracePosition()),
-          .roots = roots,
-          .count = root_count,
-      }));
+      Finish(EmitLeafFailure(builder_, {
+                                           .status = status,
+                                           .position = builder_.getInt64(TracePosition()),
+                                           .roots = roots,
+                                           .count = root_count,
+                                       }));
     } else {
       auto failure = module_.getOrInsertFunction(
           runtime::kNativeUnrootedFailureSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),

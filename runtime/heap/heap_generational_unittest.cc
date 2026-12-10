@@ -48,6 +48,36 @@ TEST(GenerationalHeapTest, MinorPreservesOldEdgesAndFullReclaimsOldGarbage) {
   EXPECT_EQ(heap.object_count(), 0U);
 }
 
+TEST(GenerationalHeapTest, SharedStringDiscoveredInFieldsIsPromotedBeforeTheNextMinor) {
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven,
+                  GcStrategy::kGenerational);
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateClassLayout(2, std::array<std::uint32_t, 2>{0, 1});
+  auto owner = Value::Object(heap.AllocateInstance(*layout));
+  ASSERT_NE(owner.AsObject(), nullptr);
+  const RootRange root(heap, &owner, 1);
+  heap.Collect();
+  const auto shared = Value::String(heap.AllocateString("promoted field"));
+  ASSERT_NE(shared.AsString(), nullptr);
+  ASSERT_TRUE(heap.SetField(*owner.AsObject(), 0, shared));
+  ASSERT_TRUE(heap.SetField(*owner.AsObject(), 1, shared));
+  heap.StartCollection(GcCollection::kScheduled);
+  heap.FinishCollection();
+  auto young_parent = Value::Object(heap.AllocateInstance(*layout, std::array{shared, shared}));
+  ASSERT_NE(young_parent.AsObject(), nullptr);
+  const RootRange young_root(heap, &young_parent, 1);
+  ASSERT_NE(heap.AllocateString("unreachable"), nullptr);
+  heap.StartCollection(GcCollection::kScheduled);
+  heap.FinishCollection();
+  ASSERT_EQ(heap.minor_collections(), 2U);
+  EXPECT_EQ(heap.object_count(), 3U);
+  EXPECT_EQ(Heap::LoadField(*young_parent.AsObject(), 1).AsString()->value(), "promoted field");
+  owner = Value::Null();
+  young_parent = Value::Null();
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 0U);
+}
+
 TEST(GenerationalHeapTest, RememberedArrayAndMapRetainYoungReferences) {
   Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven,
                   GcStrategy::kGenerational);

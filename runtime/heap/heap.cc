@@ -23,6 +23,7 @@
 #include "runtime/exceptions/exception.h"
 #include "runtime/heap/block_page_memory.h"
 #include "runtime/heap/field_storage.h"
+#include "runtime/heap/gc_work_budget.h"
 #include "runtime/heap/instance_storage.h"
 #include "runtime/heap/intrusive_link_internal.h"
 #include "runtime/isolate/external_resources.h"
@@ -586,8 +587,11 @@ std::size_t Heap::TraceGrayInstances() noexcept {
   std::uint32_t field_count = 0;
   bool callable = false;
   bool batchable_layout = false;
-  for (std::size_t count = 0; count < kObjectsPerTrace && gray_ != nullptr; ++count) {
-    auto* object = gray_;
+  HeapObject* next = nullptr;
+  std::size_t count = 0;
+  while (count < kObjectsPerTrace && references_remaining != 0 &&
+         (next != nullptr || gray_ != nullptr)) {
+    auto* object = next != nullptr ? next : gray_;
     const auto* layout = object->kind == ObjectKind::Instance ? object->layout : nullptr;
     const auto changed_layout = layout != previous_layout;
     if (changed_layout) {
@@ -603,22 +607,25 @@ std::size_t Heap::TraceGrayInstances() noexcept {
     const auto reference_count = references.size();
     const auto batchable = batchable_layout && reference_count <= references_remaining;
     if (!batchable) {
-      return count;
+      break;
     }
-    object = PopGrayObject();
+    if (next == nullptr) {
+      object = PopGrayObject();
+    }
     if (changed_layout) {
       MarkReference(layout->program_owner_);
     }
     if (callable) {
       MarkInstanceEnvironment(*object);
     }
-    MarkInstanceReferences(*object, field_count, references);
+    next = MarkInstanceReferences(*object, field_count, references, layout);
     references_remaining -= reference_count;
-    if (references_remaining == 0 || count + 1 == kObjectsPerTrace || gray_ == nullptr) {
-      return count + 1;
-    }
+    ++count;
   }
-  return 0;
+  if (next != nullptr) {
+    QueueObjectTrace(*next);
+  }
+  return count;
 }
 
 void Heap::TraceGrayStep() noexcept {
@@ -713,8 +720,8 @@ void Heap::TraceInstanceStep() noexcept {
   const auto references = layout.reference_fields();
   constexpr auto kFieldsPerStep = internal::kGcTraceBytesPerStep / sizeof(Value);
   const auto count = std::min(kFieldsPerStep, references.size() - object_scan_index_);
-  MarkInstanceReferences(object, layout.field_count(),
-                         references.subspan(object_scan_index_, count));
+  MarkInstanceReferences(object, layout.field_count(), references.subspan(object_scan_index_, count),
+                         nullptr);
   object_scan_index_ += static_cast<std::uint32_t>(count);
   if (object_scan_index_ == references.size()) {
     scanning_object_ = nullptr;
@@ -725,14 +732,30 @@ void Heap::MarkInstanceEnvironment(const HeapObject& object) noexcept {
   MarkReference(NativeEnvironment(object));
 }
 
-void Heap::MarkInstanceReferences(const HeapObject& object,
-                                  std::uint32_t field_count,
-                                  std::span<const std::uint32_t> references) noexcept {
+[[clang::always_inline]] HeapObject* Heap::MarkInstanceReferences(
+    const HeapObject& object,
+    std::uint32_t field_count,
+    std::span<const std::uint32_t> references,
+    const ClassLayout* chain_layout) noexcept {
   const auto fields = ObjectFieldStorage(object);
   ReferenceTrace previous;
+  HeapObject* next = nullptr;
   for (const auto index : references) {
-    MarkDistinctValue(FieldStorage::Load(fields, field_count, index), previous);
+    const auto value = FieldStorage::Load(fields, field_count, index);
+    if (chain_layout != nullptr && next == nullptr) {
+      auto* child = value.AsObjectOrNull();
+      if (child != nullptr && child->kind == ObjectKind::Instance &&
+          child->layout == chain_layout && !IsMarkedForCurrentCollection(*child)) {
+        // 同布局的白色子实例由当前批次直接追踪；预算用尽时由调用者发布到灰队列。
+        ColorWhiteObject(*child);
+        next = child;
+        previous.object = child;
+        continue;
+      }
+    }
+    MarkDistinctValue(value, previous);
   }
+  return next;
 }
 
 void Heap::TraceValueSlotsStep() noexcept {
@@ -778,9 +801,7 @@ void Heap::MarkRoots() noexcept {
     }
   }
   for (auto* frame = native_stack_roots_; frame != nullptr; frame = frame->previous) {
-    for (const Value value : std::span(frame->values, frame->count)) {
-      MarkValue(value);
-    }
+    MarkRootValues(std::span(frame->values, frame->count));
   }
   for (auto* root = future_roots_; root != nullptr; root = root->next_) {
     root->Trace(*this);
@@ -792,9 +813,7 @@ void Heap::MarkRoots() noexcept {
 
 void Heap::MarkRoot(const RootRange& root) noexcept {
   if (root.kind_ == RootRange::Kind::Values) {
-    for (const Value value : std::span(static_cast<const Value*>(root.data_), root.count_)) {
-      MarkValue(value);
-    }
+    MarkRootValues(std::span(static_cast<const Value*>(root.data_), root.count_));
   } else if (root.kind_ == RootRange::Kind::StridedValues) {
     const std::span bytes(static_cast<const std::byte*>(root.data_), root.count_ * root.stride_);
     for (std::size_t index = 0; index < root.count_; ++index) {
@@ -819,18 +838,17 @@ void Heap::MarkNativeTypeRoots(std::span<const TypeConstraint> types) noexcept {
   }
 }
 
-void Heap::MarkWhiteObject(HeapObject& object) noexcept {
+void Heap::ColorWhiteObject(HeapObject& object) noexcept {
   --unmarked_objects_;
   barrier_state_.color.Apply(object);
   if (barrier_state_.strategy == GcStrategy::kGenerational) {
     PromoteObject(object);
   }
-  TraceMarkedObject(object);
 }
 
-bool Heap::IsInlineScalarInstance(const ClassLayout& layout) noexcept {
-  return layout.storage_ == ClassStorage::Inline && layout.reference_fields_.empty() &&
-         !layout.callable_;
+void Heap::MarkWhiteObject(HeapObject& object) noexcept {
+  ColorWhiteObject(object);
+  TraceMarkedObject(object);
 }
 
 void Heap::TraceMarkedObject(HeapObject& object) noexcept {
@@ -926,9 +944,7 @@ void Heap::WriteRootBarrier(std::span<const Value> values) noexcept {
   if (!IsCollecting()) {
     return;
   }
-  for (const auto value : values) {
-    MarkValue(value);
-  }
+  MarkRootValues(values);
   ResumeMarkingIfSweeping();
 }
 

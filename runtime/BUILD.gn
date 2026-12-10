@@ -194,6 +194,7 @@ source_set("runtime") {
     "native/native_api.cc",
     "native/native_api.h",
     "native/native_api_cpp.h",
+    "native/native_array_internal.h",
     "native/native_ascii_string.h",
     "native/native_async.cc",
     "native/native_async.h",

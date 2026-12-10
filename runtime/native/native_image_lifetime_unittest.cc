@@ -20,6 +20,7 @@
 #include "runtime/isolate/isolate.h"
 #include "runtime/isolate/layout_transaction.h"
 #include "runtime/native/native_abi.h"
+#include "runtime/native/native_array_internal.h"
 #include "runtime/native/native_async.h"
 #include "runtime/native/native_image.h"
 #include "runtime/native/native_image_test_support.h"
@@ -35,16 +36,6 @@ namespace {
 
 using test::Table;
 using test::Text;
-
-NativeFieldCache* AllocateFieldCaches(Heap& heap, std::size_t count) {
-  // 此处构造人工退休负载，计数独立于映像字段依赖；元素与生产者共用 NativeFieldCache。
-  auto* caches =
-      static_cast<NativeFieldCache*>(heap.AllocateNative(count * sizeof(NativeFieldCache)));
-  if (caches != nullptr) {
-    std::uninitialized_value_construct_n(caches, count);
-  }
-  return caches;
-}
 
 template <class Image>
 void ExpectIncrementalImageRetirement(Heap& heap, const std::weak_ptr<Image>& lifetime) {
@@ -78,7 +69,7 @@ TEST(NativeImageLifetimeTest, RetiredProgramRetainsImageUntilAllCacheBatchesFini
   std::vector<MemberTable::Member> members(kCaches);
   for (std::size_t index = 0; index < kCaches; ++index) {
     constexpr std::size_t kFields = 8;
-    auto* caches = AllocateFieldCaches(heap, kFields);
+    auto* caches = internal::AllocateNativeArray<NativeFieldCache>(heap, kFields);
     ASSERT_NE(caches, nullptr);
     state->field_caches[index] = std::span(caches, kFields);
     state->call_signatures[index] = state->call_signature_pool.Create();
@@ -100,7 +91,7 @@ TEST(NativeImageLifetimeTest, FailedProgramConstructionReleasesPartiallyPrepared
   const auto baseline = heap.allocated_bytes();
   auto state = std::make_unique<NativeProgramState>(NativeHostTarget::Generic);
   state->isolate = &isolate;
-  auto* caches = AllocateFieldCaches(heap, kFields);
+  auto* caches = internal::AllocateNativeArray<NativeFieldCache>(heap, kFields);
   ASSERT_NE(caches, nullptr);
   state->field_caches.emplace_back(caches, kFields);
   heap.SetAllocationCountLimit(heap.allocation_statistics().count);
@@ -118,7 +109,7 @@ TEST(NativeImageLifetimeTest, RetiredCacheBatchesPreserveNeighborBuffersAndTheir
   constexpr std::array<std::size_t, 5> kFieldCounts{1, 2, 8, 32, 256};
   Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
   auto& heap = isolate.heap();
-  auto* retained = AllocateFieldCaches(heap, kRetainedFields);
+  auto* retained = internal::AllocateNativeArray<NativeFieldCache>(heap, kRetainedFields);
   ASSERT_NE(retained, nullptr);
   const auto retained_fields = std::span(retained, kRetainedFields);
   retained_fields.front().layout_id = kFirstLayout;
@@ -135,7 +126,7 @@ TEST(NativeImageLifetimeTest, RetiredCacheBatchesPreserveNeighborBuffersAndTheir
         continue;
       }
       const auto count = kFieldCounts[index % kFieldCounts.size()];
-      auto* cache = AllocateFieldCaches(heap, count);
+      auto* cache = internal::AllocateNativeArray<NativeFieldCache>(heap, count);
       ASSERT_NE(cache, nullptr);
       state->field_caches[index] = std::span(cache, count);
     }

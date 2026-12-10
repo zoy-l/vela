@@ -31,6 +31,8 @@ constexpr std::size_t kYoungObjects = 4096;
 constexpr std::int64_t kRetainedGraph = 8192;
 constexpr std::int64_t kSmallSurvivorSet = 64;
 constexpr std::int64_t kSmallStepBudget = 16;
+// 保留历史调用方传入的 64 单元预算，覆盖 Heap::Step 限制过大请求的路径。
+constexpr std::int64_t kLargeStepBudget = 64;
 
 struct CleanupPayload final {
   std::size_t* destroyed;
@@ -54,12 +56,14 @@ void FastHostCleanup(void* pointer) noexcept {
 }
 
 const runtime::ClassLayout* CreateHostObjectLayout(runtime::Isolate& isolate) {
-  return isolate.CreateClassLayout(
-      0, {}, {.callable = {},
-              .interfaces = {},
-              .storage = runtime::ClassStorage::Host,
-              .field_declarations = {},
-              .value_slots = {}});
+  return isolate.CreateClassLayout(0, {},
+                                   {
+                                       .callable = {},
+                                       .interfaces = {},
+                                       .storage = runtime::ClassStorage::Host,
+                                       .field_declarations = {},
+                                       .value_slots = {},
+                                   });
 }
 
 std::vector<std::uint32_t> ReferenceFieldIndices(std::size_t count) {
@@ -532,6 +536,7 @@ BENCHMARK(CollectionCycle)
     ->Args({0, kSmallSurvivorSet, kSmallStepBudget})
     ->Args({kRetainedGraph, kSmallSurvivorSet, kSmallStepBudget})
     ->Args({kRetainedGraph, static_cast<std::int64_t>(kYoungObjects), kSmallStepBudget})
+    ->Args({kRetainedGraph, kSmallSurvivorSet, kLargeStepBudget})
     ->UseManualTime();
 
 void RootScanPause(benchmark::State& state) {
@@ -556,8 +561,7 @@ void RootScanPause(benchmark::State& state) {
       return;
     }
   }
-  state.counters["references"] = static_cast<double>(count);
-  state.counters["heap_live_bytes"] = static_cast<double>(heap.allocated_bytes());
+  GcPauseProfile::ReportScannedReferences(state, heap, count);
   profile.Report(state, "borrowed-root-scan");
 }
 
@@ -605,8 +609,7 @@ void WideArrayPause(benchmark::State& state) {
       return;
     }
   }
-  state.counters["references"] = static_cast<double>(count);
-  state.counters["heap_live_bytes"] = static_cast<double>(heap.allocated_bytes());
+  GcPauseProfile::ReportScannedReferences(state, heap, count);
   profile.Report(state, "wide-array-" + std::to_string(state.range(0)));
 }
 

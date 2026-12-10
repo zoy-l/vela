@@ -178,12 +178,12 @@ void FunctionEmitter::EmitPrivateAscii(const ir::Instruction& instruction) {
     PrepareObservableCall();
     const auto position = runtime::EncodeNativeTracePosition(
         {.function = static_cast<std::uint32_t>(instruction.immediate), .instruction = 0});
-    Fail(EmitLeafFailure({
-        .status = status,
-        .position = builder_.getInt64(position),
-        .roots = llvm::ConstantPointerNull::get(pointer),
-        .count = 0,
-    }));
+    Fail(EmitLeafFailure(builder_, {
+                                       .status = status,
+                                       .position = builder_.getInt64(position),
+                                       .roots = llvm::ConstantPointerNull::get(pointer),
+                                       .count = 0,
+                                   }));
     builder_.SetInsertPoint(returned);
     Unpack(instruction.dst);
     return;

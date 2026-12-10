@@ -51,18 +51,14 @@ TEST(HeapBlockMemoryTest, DirectReleaseReturnsEveryContiguousReservation) {
 TEST(HeapBlockMemoryTest, IncrementalReleaseReturnsTailReservationsAndPreservesTheLivePrefix) {
   constexpr auto kRegion = kHeapLargeBlockReservationBytes;
   constexpr auto kPage = kHeapBlockCommitGranularity;
-  constexpr auto kSlice = kHeapLargeBlockReleaseBytes;
   const std::array sizes{
       kPage,
       kPage + 1U,
-      kSlice - 1U,
-      kSlice,
-      kSlice + 1U,
-      2U * kSlice,
-      (3U * kSlice) + kPage + 1U,
       kRegion - 1U,
       kRegion,
       kRegion + 1U,
+      2U * kRegion,
+      (3U * kRegion) + kPage + 1U,
       (2U * kRegion) + kPage,
       (3U * kRegion) + kPage,
   };
@@ -79,15 +75,16 @@ TEST(HeapBlockMemoryTest, IncrementalReleaseReturnsTailReservationsAndPreservesT
       const auto previous = remaining;
       remaining = ReleaseHeapLargeBlockStep(memory, previous);
       ASSERT_LT(remaining, previous);
-      EXPECT_LE(previous - remaining, kSlice);
+      EXPECT_LE(previous - remaining, kRegion);
+      EXPECT_EQ(remaining % kRegion, 0U);
       EXPECT_EQ(remaining % kPage, 0U);
-      if (previous <= kSlice) {
+      if (previous <= kRegion) {
         EXPECT_EQ(remaining, 0U);
       }
       MEMORY_BASIC_INFORMATION released{};
       ASSERT_NE(VirtualQuery(storage.subspan(previous - 1U).data(), &released, sizeof(released)),
                 0U);
-      EXPECT_EQ(released.State, remaining % kRegion == 0 ? MEM_FREE : MEM_RESERVE);
+      EXPECT_EQ(released.State, MEM_FREE);
       if (remaining != 0) {
         EXPECT_EQ(storage.front(), test::kFirstSentinelByte);
         EXPECT_EQ(storage[kPage - 1U], kPageSentinel);

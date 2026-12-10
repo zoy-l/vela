@@ -362,9 +362,10 @@ Marking uses resumable scans for arrays, Map/Set entries, ValueSlots and instanc
 Each work unit reads at most 2 KiB of element storage or 128 Value/reference-field slots. Inline
 struct elements also resume between reference fields. Inline and reloadable instances whose
 complete reference set fits that budget are scanned directly in batches of at most 64 objects.
-Consecutive instances with the same layout reuse that batch's field description and callable
-classification; the layout's program owner is marked once before tracing that layout's fields.
-This borrow ends with the work unit, and the next unit reacquires the current layout.
+Consecutive instances with the same layout reuse the field description and callable classification.
+The batch marks the layout's program owner and can visit a newly marked child of the same layout
+directly. It queues any pending child before yielding at the object or reference limit. The next
+work unit reacquires the current layout.
 Inline struct reference slots use the physical layout's object, string or tagged-value
 representation directly within that budget.
 Typed array and collection scans avoid repeated marking of equal consecutive pointers within
@@ -410,7 +411,9 @@ incremental. Destruction advances a cursor before releasing the current buffer. 
 stack resumes through fixed-address pages and
 published segment prefixes under the same root barrier. Native materialization uses this contract for its temporary
 object graph. Borrowed `RootRange` and native stack slots permit direct writes, so they retain
-their synchronous start/remark scans. `FinishCollection` remains a synchronous lifecycle operation.
+their synchronous start/remark scans. Contiguous root values share the same leaf marking and
+promotion rules during scanning and publication. Tagged string references use this leaf rule
+when tracing object fields as well. `FinishCollection` remains a synchronous lifecycle operation.
 Explicit `Collect` first completes any active cycle and then starts a fresh full collection using
 the current root set.
 
@@ -430,15 +433,14 @@ Its arrays use the Isolate layout-buffer pool and retire in bounded slices. One 
 is released per work unit. Layout-buffer allocation and metadata-pass completion follow the
 allocator contract below.
 Windows large Heap allocations reserve one contiguous address range, split it into independent
-reservations of at most 4 MiB with `VirtualAlloc2` placeholders, and replace each reservation with
+reservations of at most 512 KiB with `VirtualAlloc2` placeholders, and replace each reservation with
 private committed pages. Object addresses remain stable across the range. This requires the
 Windows 10 placeholder APIs. The runtime's Windows object records its `onecore.lib` dependency for
 standalone static linking, and the embedding link contract exports that library.
 Requested bytes stay in the allocation budget, while committed bytes include page rounding.
 Direct virtual-memory ownership avoids retaining a second layer of CRT heap segments for buffers.
-Retirement returns at most 512 KiB of committed pages per unit. It decommits a reservation's tail
-until the remaining committed prefix fits one slice, then releases that reservation directly.
-The final release visits at most one 4 MiB reservation. The retirement header stays in the first
+Retirement releases one complete reservation of at most 512 KiB per unit. It needs no separate
+decommit pass over the same pages. The retirement header stays in the first
 reservation until it is released. Direct release uses the original allocation size and returns
 every reservation. An interrupted allocation also returns all prepared private regions and
 remaining placeholders. Empty small-buffer pool pages release their complete reservation in one
@@ -971,8 +973,13 @@ caller's no-request result; a boundary that processes requests enters the comple
 including persistent debugger observation. Cache construction requires the function version's
 canonical receiver layout, and the entry checks that all fields are ready before performing any
 effects. This bounded fragment reuses the caller's safety boundary;
-ordinary entries keep their full safepoints. Arithmetic failures materialize the original frame at the
-failing instruction without replaying completed writes. Unready fields and noncanonical layouts enter
+ordinary entries keep their full safepoints. Successful scalar-field fragments register neither
+roots nor recovery snapshots. Direct callers save their observation state on the complete-call,
+guard-recovery and failure paths. Reflection callers retain their existing observation boundary.
+Both callers reserve physical stack space before entering the fragment, which still checks logical
+depth. Insufficient physical space enters the complete body before effects. Arithmetic failures return
+their source position in the result slot; the caller materializes the original frame without replaying
+completed writes. Unready fields and noncanonical layouts enter
 the ordinary binding and execution path before any bounded-body effects occur.
 
 String constants are borrowed from the current execution instance's immutable constant pool.

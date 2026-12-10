@@ -24,7 +24,7 @@ void NativeMetadataMarks::Deleter::operator()(Bitmap* bitmap) const noexcept {
 }
 
 NativeMetadataMarks::Bitmap* NativeMetadataMarks::ResolvePage(std::uintptr_t page,
-                                                             PageAccess access) {
+                                                              PageAccess access) {
   if (access == PageAccess::Existing) {
     return ResolvePage(page);
   }
@@ -41,8 +41,7 @@ NativeMetadataMarks::Bitmap* NativeMetadataMarks::ResolvePage(std::uintptr_t pag
   return cached_;
 }
 
-NativeMetadataMarks::Bitmap* NativeMetadataMarks::ResolvePage(
-    std::uintptr_t page) const noexcept {
+NativeMetadataMarks::Bitmap* NativeMetadataMarks::ResolvePage(std::uintptr_t page) const noexcept {
   if (cached_ != nullptr && cached_page_ == page) {
     return cached_;
   }

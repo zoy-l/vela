@@ -75,9 +75,8 @@ bool IsScalarCollectionKey(const SourceType& type) {
 std::string_view ObjectMembershipSymbol(const ir::Program& program, const SourceType& type) {
   const auto name = frontend::NonNullableTypeName(type);
   const auto found = std::ranges::find(program.classes, name, &ir::Class::name);
-  return found->kind == ir::Class::Kind::Instance
-             ? runtime::kNativeIdentityCollectionHasSymbol
-             : runtime::kNativeObjectCollectionHasSymbol;
+  return found->kind == ir::Class::Kind::Instance ? runtime::kNativeIdentityCollectionHasSymbol
+                                                  : runtime::kNativeObjectCollectionHasSymbol;
 }
 
 }  // namespace
@@ -399,11 +398,6 @@ void FunctionEmitter::EmitTypedCollectionBuiltin(const ir::Instruction& instruct
     return;
   }
   EmitMapValueRead(instruction, map, key, symbol);
-}
-
-void FunctionEmitter::StoreBoolean(ir::RegisterId target, llvm::Value* byte) {
-  Store(target, builder_.CreateICmpNE(byte, builder_.getInt8(0)),
-        {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
 }
 
 void FunctionEmitter::EmitMapValueRead(const ir::Instruction& instruction,

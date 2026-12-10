@@ -331,6 +331,49 @@ export func throughLoop(count: int): int {
   }
 }
 
+TEST_P(RecursiveCallTest, ScalarFieldMethodsCheckDepthBeforeMutatingTheReceiver) {
+  ASSERT_NO_FATAL_FAILURE(Load(R"(
+class Counter {
+  value: int = 0;
+  increment(): int { this.value++; return this.value; }
+}
+const counter = Counter();
+export func setup(): int { counter.value = 0; return 42; }
+export func state(): int { return counter.value; }
+export func run(): int {
+  let result = 0;
+  for (let index = 0; index < 2; index++) { result = counter.increment(); }
+  return result;
+}
+)"));
+  auto instance = BorrowInstance();
+  const auto setup = instance.FindFunction("setup");
+  const auto state = instance.FindFunction("state");
+  const auto run = instance.FindFunction("run");
+  ASSERT_TRUE(setup);
+  ASSERT_TRUE(state);
+  ASSERT_TRUE(run);
+  for (const std::size_t remaining : {1U, 2U}) {
+    ASSERT_TRUE(runtime::ExecuteNativeFunction(instance, *setup).Succeeded());
+    runtime::NativeExecution execution(instance);
+    std::vector<runtime::NativeTraceFrame> outer(kMaxCallFrames - remaining);
+    MaterializeOuterFrames(execution, *run, outer);
+    const auto result = runtime::InvokeNativeFunction(execution, *run);
+    if (remaining == 1) {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), ExecutionStatus::StackOverflow);
+    } else {
+      ASSERT_TRUE(result);
+      EXPECT_EQ(result->AsInteger(), 2);
+    }
+    EXPECT_EQ(execution.current_frame(), &outer.back());
+    ExitAllFrames(execution);
+    const auto current = runtime::InvokeNativeFunction(execution, *state);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->AsInteger(), remaining == 1 ? 0 : 2);
+  }
+}
+
 TEST_P(RecursiveCallTest, IntegerSortOrdersRetainComparatorDepthForNontrivialInputs) {
   ASSERT_NO_FATAL_FAILURE(Load(R"(
 export func sorted(count: int): int {

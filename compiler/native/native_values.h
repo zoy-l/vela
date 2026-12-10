@@ -136,6 +136,14 @@ llvm::ConstantInt* Status(Builder& builder, ExecutionStatus status);
 void ReturnOnFailure(Builder& builder, llvm::Function& function, llvm::Value* status);
 // 装箱入口和异步恢复边界验证 execution，并清理最外层调用遗留的异常。
 void EmitExecutionBoundary(Builder& builder);
+struct LeafFailure final {
+  llvm::Value* status;
+  llvm::Value* position;
+  llvm::Value* roots;
+  std::size_t count;
+};
+// 有界片段失败后，调用者先保存活动根，再按精确源位置物化异常帧。
+llvm::Value* EmitLeafFailure(Builder& builder, LeafFailure failure);
 std::uint8_t NativeKind(Kind kind);
 llvm::Value* Convert(Builder& builder,
                      llvm::Value* value,

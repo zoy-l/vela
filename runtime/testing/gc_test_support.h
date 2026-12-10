@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstddef>
-
 #include "runtime/heap/gc_work_budget.h"
 #include "runtime/heap/heap.h"
 

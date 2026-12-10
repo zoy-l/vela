@@ -46,7 +46,7 @@ TEST(HeapAllocationTest, LargeBlockRetirementFinishesWithoutMovingLiveStorage) {
   // 即使请求无限预算，一次调用也只归还一片，保留活块与退休链首页。
   const auto released_bytes = committed_before_step - heap.committed_bytes();
   EXPECT_GT(released_bytes, 0U);
-  EXPECT_LE(released_bytes, internal::kHeapLargeBlockReleaseBytes);
+  EXPECT_LE(released_bytes, internal::kHeapLargeBlockReservationBytes);
   EXPECT_TRUE(heap.IsCollecting());
 #endif
   heap.FinishCollection();
@@ -101,13 +101,6 @@ TEST(HeapAllocationTest, ReservationCommitsNewPrefixesWithoutChangingPreviousSto
   bytes.back() = kLast;
   EXPECT_EQ(bytes.front(), kFirst);
   EXPECT_EQ(bytes[kInitial - 1U], kFirst);
-  EXPECT_EQ(bytes.back(), kLast);
-  internal::DecommitHeapBlockPage(bytes.subspan(kInitial).data(), kReservation - kInitial);
-  EXPECT_EQ(bytes.front(), kFirst);
-  EXPECT_EQ(bytes[kInitial - 1U], kFirst);
-  ASSERT_EQ(internal::CommitHeapBlockPage(bytes.subspan(kInitial).data(), kReservation - kInitial),
-            internal::HeapPageCommit::Committed);
-  bytes.back() = kLast;
   EXPECT_EQ(bytes.back(), kLast);
   internal::ReleaseHeapBlockPage(memory);
 }
@@ -173,16 +166,21 @@ TEST(HeapAllocationTest, HostDrivenCollectionDoesNotAdvanceDuringAllocation) {
   EXPECT_EQ(heap.object_count(), 0U);
 }
 
-class AllocationHeadroomTest : public testing::TestWithParam<std::array<std::size_t, 2>> {};
+constexpr std::size_t kHeadroomMinimum = 1024;
+struct HeadroomCase final {
+  std::size_t live_bytes;
+  std::size_t headroom_bytes;
+};
 
-TEST_P(AllocationHeadroomTest, CollectionRetainsTheConfiguredMinimumAllocationHeadroom) {
-  constexpr std::size_t kMinimumThreshold = 1024U;
-  const auto [live_multiple, burst_multiple] = GetParam();
-  Heap heap(kMinimumThreshold, GcScheduling::kHostDriven);
-  const HostMemory live(heap, live_multiple * kMinimumThreshold);
+class AllocationHeadroomTest : public testing::TestWithParam<HeadroomCase> {};
+
+TEST_P(AllocationHeadroomTest, CollectionStartsOnlyAfterAvailableHeadroomIsExceeded) {
+  const auto [live_bytes, headroom_bytes] = GetParam();
+  Heap heap(kHeadroomMinimum, GcScheduling::kHostDriven);
+  const HostMemory live(heap, live_bytes);
   ASSERT_TRUE(live.IsReserved());
   heap.FinishCollection();
-  const HostMemory burst(heap, burst_multiple * kMinimumThreshold);
+  const HostMemory burst(heap, headroom_bytes);
   ASSERT_TRUE(burst.IsReserved());
   EXPECT_EQ(heap.phase(), GcPhase::Idle);
   const HostMemory excess(heap, 1U);
@@ -190,10 +188,11 @@ TEST_P(AllocationHeadroomTest, CollectionRetainsTheConfiguredMinimumAllocationHe
   EXPECT_EQ(heap.phase(), GcPhase::Mark);
 }
 
-INSTANTIATE_TEST_SUITE_P(WorkingSetSizes,
-                         AllocationHeadroomTest,
-                         testing::Values(std::array<std::size_t, 2>{2U, 1U},
-                                         std::array<std::size_t, 2>{64U, 12U}));
+INSTANTIATE_TEST_SUITE_P(
+    WorkingSetSizes,
+    AllocationHeadroomTest,
+    testing::Values(HeadroomCase{.live_bytes = 2048, .headroom_bytes = kHeadroomMinimum},
+                    HeadroomCase{.live_bytes = 65536, .headroom_bytes = 13107}));
 
 TEST(HeapAllocationTest, HostDrivenStepPreservesObjectsPublishedDuringSweep) {
   constexpr std::size_t kRetainedObjects = 64U;

@@ -42,8 +42,15 @@ TEST(NativeMetadataMarksTest, PreservesPointerIdentitiesAndOrderedBoundsAcrossAd
   NativeMetadataMarks marks(buffers);
   std::set<const void*, std::less<>> expected;
   std::vector<std::size_t> offsets{
-      0,               1,                  kWordBits - 1, kWordBits, kWordBits + 1,
-      kSpanPointers - 1, kSpanPointers, 2 * kSpanPointers, addresses.size() - 1,
+      0,
+      1,
+      kWordBits - 1,
+      kWordBits,
+      kWordBits + 1,
+      kSpanPointers - 1,
+      kSpanPointers,
+      2 * kSpanPointers,
+      addresses.size() - 1,
   };
   for (std::size_t index = 0; index < kBitmapBits; ++index) {
     offsets.push_back((index * kSamplePrime) % addresses.size());
@@ -109,12 +116,13 @@ TEST(NativeMetadataMarksTest, BoundedClearingRemovesOnlyTheTailAndInvalidatesRet
   }
   EXPECT_TRUE(marks.IsEmpty());
   EXPECT_EQ(marks.begin(), marks.end());
-  for (const auto offset : {0U,
-                            1U,
-                            static_cast<unsigned>(kSpanPointers - 1),
-                            static_cast<unsigned>(kSpanPointers),
-                            static_cast<unsigned>((3 * kSpanPointers) - 1),
-                           }) {
+  for (const auto offset : {
+           0U,
+           1U,
+           static_cast<unsigned>(kSpanPointers - 1),
+           static_cast<unsigned>(kSpanPointers),
+           static_cast<unsigned>((3 * kSpanPointers) - 1),
+       }) {
     EXPECT_EQ(marks.Insert(&addresses[offset]), NativeMetadataMarks::Insertion::Inserted);
   }
   auto budget = std::numeric_limits<std::size_t>::max();
@@ -181,8 +189,8 @@ TEST(NativeMetadataMarksTest, IndividualRemovalAndAddressReusePreserveTheOtherMe
 
 TEST(NativeMetadataMarksTest, CoverageRespectsTheBudgetAndResumesAfterItsRangeIsRemoved) {
   const std::array<std::uintptr_t, 3 * kBitmapBits> storage{};
-  const auto addresses = std::span(storage).subspan(FirstBitmapBoundary(storage.data()),
-                                                    2 * kBitmapBits);
+  const auto addresses =
+      std::span(storage).subspan(FirstBitmapBoundary(storage.data()), 2 * kBitmapBits);
   LayoutBufferPool buffers;
   NativeMetadataMarks collectible(buffers);
   NativeMetadataMarks reached(buffers);

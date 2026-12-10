@@ -243,6 +243,41 @@ TEST_P(BatchedInstanceTraceTest, YieldsBeforeTheWholeChainAndPreservesWritesToSc
   EXPECT_EQ(heap.object_count(), 0U);
 }
 
+TEST_P(BatchedInstanceTraceTest, ResumesACycleWithSharedBranchesAcrossSteps) {
+  constexpr std::size_t kNodes = 192;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven, GetParam());
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateClassLayout(2, std::array<std::uint32_t, 2>{0, 1});
+  std::array<HeapObject*, kNodes> nodes{};
+  for (auto& node : nodes) {
+    node = heap.AllocateInstance(*layout);
+    ASSERT_NE(node, nullptr);
+  }
+  auto* branch = heap.AllocateInstance(*layout);
+  auto* text = heap.AllocateString("shared branch");
+  ASSERT_NE(branch, nullptr);
+  ASSERT_NE(text, nullptr);
+  ASSERT_TRUE(heap.SetField(*branch, 0, Value::String(text)));
+  for (std::size_t index = 0; index < nodes.size(); ++index) {
+    auto& node = *nodes[index];
+    auto* next = nodes[(index + 1) % nodes.size()];
+    ASSERT_TRUE(heap.SetField(node, 0, Value::Object(next)));
+    ASSERT_TRUE(heap.SetField(node, 1, Value::Object(branch)));
+  }
+  auto head = Value::Object(nodes.front());
+  const RootRange root(heap, &head, 1);
+  heap.StartCollection(GcCollection::kScheduled);
+  heap.Step(1);
+  EXPECT_FALSE(heap.IsMarkedForCurrentCollection(*nodes.back()));
+  heap.FinishCollection();
+  ASSERT_EQ(heap.object_count(), kNodes + 2);
+  EXPECT_EQ(Heap::LoadField(*nodes.back(), 0).AsObject(), nodes.front());
+  EXPECT_EQ(Heap::LoadField(*branch, 0).AsString()->value(), "shared branch");
+  head = Value::Null();
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 0U);
+}
+
 INSTANTIATE_TEST_SUITE_P(IncrementalAndGenerational,
                          BatchedInstanceTraceTest,
                          testing::Values(GcStrategy::kIncremental, GcStrategy::kGenerational));

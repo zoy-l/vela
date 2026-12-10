@@ -13,7 +13,8 @@ namespace vela::runtime {
 
 // 描述符由 Isolate 或一个原生程序独占，两者可交换所有权。槽位在析构前地址固定。
 // Owner 的页句柄覆盖转移后的对象寿命，末项析构立即释放页；LayoutBufferPool 按尺寸
-// 回收裸缓冲并延迟退休。两者只共享侵入式链操作，不合并各自的所有权和释放策略。
+// 回收裸缓冲并延迟退休。Heap 页还连着托管对象遍历和 Heap 字节核算，因此三种页各自
+// 保留所有权与释放策略，只共享侵入式链操作。
 template <class T>
 class LayoutPool final {
  private:

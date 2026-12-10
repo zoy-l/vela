@@ -160,9 +160,11 @@ llvm::Value* FunctionEmitter::EmitScalarFieldCall(CallableTarget selected,
   auto* inspect = llvm::BasicBlock::Create(context, "call.field.inspect", body_);
   auto* observable = llvm::BasicBlock::Create(context, "call.field.observable", body_);
   auto* merge = llvm::BasicBlock::Create(context, "call.field.done", body_);
-  // 调用边界已保存根和恢复位置；请求观察仍进入完整被调帧，成功片段可按预算分块。
+  // 成功片段不分配或观察；只有完整调用、守卫恢复及失败物化才保存根和恢复位置。
   auto* poll = builder_.CreateCondBr(
-      builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0)), inspect, observable);
+      builder_.CreateAnd(builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0)),
+                         HasStackCapacity(kMaximumNativeStackBytes)),
+      inspect, observable);
   if (roots_.bounded_polls) {
     poll->setMetadata(kNativeBoundedPollMetadata, llvm::MDNode::get(context, {}));
   }
@@ -182,9 +184,25 @@ llvm::Value* FunctionEmitter::EmitScalarFieldCall(CallableTarget selected,
   MarkInvariant(*expected);
   GuardReadyFields({.object = arguments[1], .expected = expected});
   auto* computed = builder_.CreateCall(target.scalar_field_body, arguments);
+  auto* failed = llvm::BasicBlock::Create(context, "call.field.failed", body_);
+  auto* returned = llvm::BasicBlock::Create(context, "call.field.returned", body_);
+  builder_.CreateCondBr(
+      builder_.CreateICmpEQ(computed, Status(builder_, ExecutionStatus::Returned)), returned,
+      failed, llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.SetInsertPoint(failed);
+  PrepareObservableCall();
+  auto* position = builder_.CreateLoad(builder_.getInt64Ty(), arguments.back());
+  Fail(EmitLeafFailure(builder_, {
+                                     .status = computed,
+                                     .position = position,
+                                     .roots = llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                                     .count = 0,
+                                 }));
+  builder_.SetInsertPoint(returned);
   builder_.CreateBr(merge);
   auto* fast_return = builder_.GetInsertBlock();
   builder_.SetInsertPoint(observable);
+  PrepareObservableCall();
   // 观察路径保留完整被调帧，且不把完整状态机再次内联进无请求片段。
   auto* called = builder_.CreateCall(target.body, arguments);
   called->addFnAttr(llvm::Attribute::NoInline);
@@ -404,12 +422,13 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
       materialized = builder_.CreateCall(
           helper, {body_->getArg(0), computed, position, builder_.getInt64(*forwarding)});
     } else {
-      materialized = EmitLeafFailure({
-          .status = computed,
-          .position = position,
-          .roots = llvm::ConstantPointerNull::get(builder_.getPtrTy()),
-          .count = 0,
-      });
+      materialized = EmitLeafFailure(
+          builder_, {
+                        .status = computed,
+                        .position = position,
+                        .roots = llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                        .count = 0,
+                    });
     }
     Fail(materialized);
   }

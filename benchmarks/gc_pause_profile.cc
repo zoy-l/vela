@@ -132,6 +132,13 @@ double GcPauseProfile::ReadControl(runtime::Heap& heap, std::span<const runtime:
   return Measure(heap, Action::Control, runtime::GcCollection::kFull, 0, values);
 }
 
+void GcPauseProfile::ReportScannedReferences(benchmark::State& state,
+                                             const runtime::Heap& heap,
+                                             std::size_t references) {
+  state.counters["references"] = static_cast<double>(references);
+  state.counters["heap_live_bytes"] = static_cast<double>(heap.allocated_bytes());
+}
+
 double GcPauseProfile::Measure(runtime::Heap& heap,
                                Action action,
                                runtime::GcCollection collection,

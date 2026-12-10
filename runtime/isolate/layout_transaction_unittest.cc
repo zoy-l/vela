@@ -609,9 +609,10 @@ TEST(NativeMetadataTracerTest, CoverageYieldsAcrossDistinctEntriesAndRestartsAft
 
 TEST(NativeMetadataTracerTest, CoverageBudgetsCollectibleEntriesAndFindsAnUnmarkedGap) {
   const std::array<ArrayLayout, 7> layouts{};
+  constexpr auto kUnmarkedIndex = 5U;
   NativeMetadataTracerFixture fixture;
   auto& collectible = fixture.collectible;
-  for (const auto index : {1U, 3U, 5U}) {
+  for (const auto index : {1U, 3U, kUnmarkedIndex}) {
     collectible.arrays.Insert(&layouts[index]);
   }
   auto& tracer = fixture.tracer;
@@ -625,7 +626,7 @@ TEST(NativeMetadataTracerTest, CoverageBudgetsCollectibleEntriesAndFindsAnUnmark
   // 已访问的可回收项提升为永久项，不会使下一片的逻辑地址游标失效。
   collectible.arrays.Erase(&layouts[1]);
   EXPECT_EQ(tracer.CheckCollectibleStep(1), Coverage::Incomplete);
-  tracer.Mark(&layouts[5]);
+  tracer.Mark(&layouts[kUnmarkedIndex]);
   tracer.Finish();
   EXPECT_EQ(tracer.CheckCollectibleStep(8), Coverage::Complete);
 }

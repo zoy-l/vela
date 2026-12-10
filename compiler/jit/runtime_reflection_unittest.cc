@@ -686,6 +686,49 @@ export func answer(): int {
   ExpectAnswer();
 }
 
+TEST_P(RuntimeReflectionTest, CachedScalarBoolAndVoidFailuresKeepCompletedWrites) {
+  Load(R"(
+[Reflect]
+class Box {
+  calls: int = 0;
+  value: int = 0;
+  positive(divisor: int): bool { this.calls++; return 42 / divisor > 0; }
+  update(divisor: int): void { this.calls++; this.value = 42 / divisor; }
+}
+export func answer(): int {
+  const info = Reflect.typeInfo<Box>();
+  const positive = info.findMethod('positive');
+  const update = info.findMethod('update');
+  if (positive == null || update == null) { return -1; }
+  const positiveMethod: MethodInfo<Box> = positive;
+  const updateMethod: MethodInfo<Box> = update;
+  const receiver = Box();
+  const argument = CallArgument(value: 1);
+  const arguments = CallArguments(items: [argument]);
+  let failures = 0;
+  for (let index = 0; index < 4; index++) {
+    argument.value = index == 3 ? 0 : 1;
+    try {
+      if (positiveMethod.invoke(receiver, arguments) != true || index == 3) { return -2; }
+    } catch (error: Error) {
+      if (index != 3 || error.code != 'DivisionByZero') { return -3; }
+      failures++;
+    }
+    try {
+      updateMethod.invoke(receiver, arguments);
+      if (index == 3) { return -4; }
+    } catch (error: Error) {
+      if (index != 3 || error.code != 'DivisionByZero') { return -5; }
+      failures++;
+    }
+  }
+  return receiver.calls == 8 && receiver.value == 42 && failures == 2 ? 42 : -6;
+}
+)");
+  ASSERT_FALSE(HasFatalFailure());
+  ExpectAnswer();
+}
+
 TEST_P(RuntimeReflectionTest, CachedFieldsPreserveNullableDynamicAndBoundAccess) {
   Load(R"(
 [Reflect]

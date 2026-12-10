@@ -8,7 +8,11 @@
 
 #include <gtest/gtest.h>
 
+#include <llvm/IR/Function.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Casting.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Target/TargetMachine.h>
@@ -104,8 +108,54 @@ TEST(NativeCodeGeneratorTest, BaselineFunctionRejectsPrivateJSONInstructions) {
   const auto plan = PlanBaselineCompilation(program, NativeDebugging::Safepoints,
                                             EscapeOptimization::Enabled, NativeOptimization::None);
   ASSERT_FALSE(plan);
-  EXPECT_NE(frontend::DiagnosticsText(plan.error()).find("Private JSON"),
-            std::string::npos);
+  EXPECT_NE(frontend::DiagnosticsText(plan.error()).find("Private JSON"), std::string::npos);
+}
+
+TEST(NativeCodeGeneratorTest, ScalarFieldFragmentsDoNotCallRuntimeOrClearRecoverySnapshots) {
+  const auto prepared =
+      ir::test::PrepareWithOptions(R"(
+struct Pair { x: double; y: double; }
+class Base { position: Pair; }
+class Body extends Base {
+  velocity: Pair;
+  step(dt: double): void {
+    this.position.x += this.velocity.x * dt;
+    this.position.y += this.velocity.y * dt;
+  }
+}
+export func run(bodies: Body[]): void {
+  for (let index = 0; index < bodies.length; index++) { bodies[index].step(0.5); }
+}
+)",
+                                   {.native_mode = NativeProgramMode::Reloadable});
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto& program = prepared.program;
+  const auto calls = PlanNativeCalls(program, NativeCodeTier::Optimized);
+  const auto fields = FindFieldTargets(program);
+  const auto generated =
+      Generate(program, calls, fields, "scalar_fields", NativeDebugging::Safepoints,
+               NativeCodeTier::Optimized, EscapeOptimization::Enabled, NativeCodePlacement::Dynamic,
+               NativeOptimization::None);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  std::size_t fragments = 0;
+  for (const auto& function : *generated->module) {
+    if (!function.getName().ends_with("_scalar_field_body")) {
+      continue;
+    }
+    ++fragments;
+    ASSERT_FALSE(function.isDeclaration());
+    for (const auto& instruction : llvm::instructions(function)) {
+      const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (call == nullptr) {
+        continue;
+      }
+      const auto* callee = call->getCalledFunction();
+      ASSERT_NE(callee, nullptr);
+      EXPECT_TRUE(callee->isIntrinsic()) << callee->getName().str();
+      EXPECT_FALSE(callee->getName().starts_with("llvm.memset"));
+    }
+  }
+  EXPECT_EQ(fragments, 1U);
 }
 
 TEST(NativeImageCodecTest, RoundTripsEmptyAndLengthDelimitedTextWithEmbeddedNullBytes) {

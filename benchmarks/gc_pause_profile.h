@@ -41,6 +41,9 @@ class GcPauseProfile final {
   double MeasureFirstStep(runtime::Heap& heap, std::size_t budget);
   double PublishRoots(runtime::Heap& heap, std::span<const runtime::Value> values);
   double ReadControl(runtime::Heap& heap, std::span<const runtime::Value> values);
+  static void ReportScannedReferences(benchmark::State& state,
+                                      const runtime::Heap& heap,
+                                      std::size_t references);
   void Report(benchmark::State& state, std::string_view prefix) const;
 
  private:

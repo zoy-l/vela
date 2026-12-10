@@ -706,28 +706,27 @@ llvm::Value* FunctionEmitter::GuardReadyFields(ReceiverLayout receiver) {
 }
 
 void FunctionEmitter::EmitOptimizedField(const ir::Instruction& instruction, llvm::Value* object) {
+  if (kind_ == NativeEntryKind::ScalarField) {
+    const auto& signature = source_.signature;
+    if (!signature || !signature->receiver) {
+      std::unreachable();
+    }
+    const auto owner = program_.layouts.types[*signature->receiver].index;
+    const auto& receiver = program_.classes[owner];
+    // 入口验证的是接收者的完整布局；继承字段也按该布局计算标签区偏移。
+    auto* storage = LoadInstanceStorage(builder_, object);
+    const auto address =
+        DirectFieldAddress(storage, ir::PhysicalFieldOffset(receiver, instruction.index),
+                           program_.layouts.classes[owner].field_count);
+    EmitFieldAccess(instruction, object, address, field_targets_.Describe(source_, instruction));
+    return;
+  }
   const auto declaration = instruction.field_declaration;
   if (!declaration) {
     std::unreachable();
   }
   const auto& direct = field_layouts_.at(*declaration);
-  bool guarded_receiver = false;
-  if (kind_ == NativeEntryKind::ScalarField) {
-    if (!source_.signature) {
-      std::unreachable();
-    }
-    const auto& signature = *source_.signature;
-    if (!signature.receiver) {
-      std::unreachable();
-    }
-    const auto receiver = *signature.receiver;
-    guarded_receiver = field_targets_.declarations.at(*declaration).owner ==
-                       program_.layouts.types[receiver].index;
-  }
-  // 标量字段体的直接调用和反射入口已经验证规范接收者布局及全部字段就绪。
-  auto* storage = guarded_receiver
-                      ? LoadInstanceStorage(builder_, object)
-                      : GuardReadyFields({.object = object, .expected = direct.layout});
+  auto* storage = GuardReadyFields({.object = object, .expected = direct.layout});
   const auto address = DirectFieldAddress(storage, direct.slot, direct.count);
   EmitFieldAccess(instruction, object, address, field_targets_.Describe(source_, instruction));
 }

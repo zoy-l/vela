@@ -23,6 +23,7 @@
 #include "runtime/heap/array_storage.h"
 #include "runtime/heap/element_storage.h"
 #include "runtime/heap/field_storage.h"
+#include "runtime/heap/gc_work_budget.h"
 #include "runtime/heap/instance_storage.h"
 #include "runtime/strings/string.h"
 #include "runtime/value/object.h"

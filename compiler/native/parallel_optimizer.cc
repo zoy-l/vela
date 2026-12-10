@@ -101,6 +101,15 @@ void FindOptimizationInputs(
       if (global != nullptr && global->isConstant() && global->hasDefinitiveInitializer()) {
         constants.insert(global);
       }
+    } else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      // 局部位置描述符携带访问器地址；内联调用者后可解除间接调用，分区必须带上定义。
+      // 映像表中的地址由链接器解析，不沿全局地址表导入无关函数。
+      const auto* callee =
+          llvm::dyn_cast<llvm::Function>(store->getValueOperand()->stripPointerCastsAndAliases());
+      if (callee != nullptr && !callee->isDeclaration() &&
+          llvm::isa<llvm::AllocaInst>(llvm::getUnderlyingObject(store->getPointerOperand()))) {
+        callees.insert(callee);
+      }
     }
   }
 }

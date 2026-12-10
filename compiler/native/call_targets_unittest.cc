@@ -1,5 +1,6 @@
 #include "compiler/native/call_targets.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -13,10 +14,12 @@
 #include "base/declaration.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
+#include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/native_roots.h"
+#include "compiler/test_support/preparation_test_support.h"
 
 namespace vela::compiler::native {
 namespace {
@@ -89,12 +92,13 @@ TEST(NativeCallPlanTest, ReactiveFieldReadsCanInlineWithoutBecomingNoncollecting
     function.instructions = {
         {.opcode = Opcode::LoadInt, .dst = 1, .immediate = 1, .location = {}},
         {.opcode = Opcode::LoadInt, .dst = 2, .location = {}},
-        {.opcode = Opcode::BuiltinCall,
-         .dst = 3,
-         .lhs = 0,
-         .immediate = 3,
-         .index = static_cast<std::uint32_t>(builtin),
-         .location = {},
+        {
+            .opcode = Opcode::BuiltinCall,
+            .dst = 3,
+            .lhs = 0,
+            .immediate = 3,
+            .index = static_cast<std::uint32_t>(builtin),
+            .location = {},
         },
         {.opcode = Opcode::Return, .dst = 3, .location = {}},
     };
@@ -173,6 +177,41 @@ TEST(NativeCallPlanTest, RepeatedStructMethodsRetainFullBodyDependencies) {
     EXPECT_EQ(plan.IsEntrySlotRequired({.caller = 0, .callee = 1}), !inlined);
     EXPECT_EQ(plan.dependencies[0].size(), inlined ? 1U : 0U);
   }
+}
+
+TEST(NativeCallPlanTest, NestedScalarStructFieldsRetainReloadableVirtualBodyDependencies) {
+  const auto prepared =
+      ir::test::PrepareWithOptions(R"(
+struct Pair { x: double; y: double; }
+class Body {
+  position: Pair;
+  velocity: Pair;
+  step(dt: double): void {
+    this.position.x += this.velocity.x * dt;
+    this.position.y += this.velocity.y * dt;
+  }
+}
+export func run(bodies: Body[]): void {
+  for (let index = 0; index < bodies.length; index++) { bodies[index].step(0.5); }
+}
+)",
+                                   {.native_mode = NativeProgramMode::Reloadable});
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto& program = prepared.program;
+  const auto& functions = program.functions;
+  const auto method = std::ranges::find(functions, "Body.step", &ir::Function::name);
+  ASSERT_NE(method, functions.end());
+  EXPECT_TRUE(CanUseScalarFieldBody(*method, program.native_mode, NativeDebugging::Safepoints));
+  const auto caller = std::ranges::find(functions, "run", &ir::Function::name);
+  ASSERT_NE(caller, functions.end());
+  const auto plan = PlanNativeCalls(program, NativeCodeTier::Optimized);
+  const auto index = static_cast<std::size_t>(caller - functions.begin());
+  const auto callee = static_cast<std::size_t>(method - functions.begin());
+  EXPECT_FALSE(plan.IsEntrySlotRequired({.caller = index, .callee = callee}));
+  EXPECT_NE(std::ranges::find(plan.dependencies[index], callee), plan.dependencies[index].end());
+  EXPECT_TRUE(std::ranges::any_of(plan.direct_calls[index], [callee](const auto& target) {
+    return target && target->function == callee;
+  }));
 }
 
 TEST(NativeCallPlanTest, ConstructorAndRepeatedEdgesMatchLeafEligibilityAndDebugging) {

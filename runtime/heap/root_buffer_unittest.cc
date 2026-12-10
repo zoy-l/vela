@@ -29,6 +29,32 @@ constexpr std::size_t kStepBudget = 16;
 
 class RootBufferStrategyTest : public testing::TestWithParam<GcStrategy> {};
 
+TEST_P(RootBufferStrategyTest, BorrowedRootsRemarkNewStringsAndObjectEdges) {
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven, GetParam());
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateClassLayout(1, std::array<std::uint32_t, 1>{0});
+  auto* first = heap.AllocateString("initial roots");
+  auto* appended = heap.AllocateString("published before remark");
+  auto* child = heap.AllocateString("reachable through the new root");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(appended, nullptr);
+  ASSERT_NE(child, nullptr);
+  auto* parent = heap.AllocateInstance(*layout, std::array{Value::String(child)});
+  ASSERT_NE(parent, nullptr);
+  std::array values{Value::String(first), Value::String(first), Value::Object(nullptr)};
+  const RootRange roots(heap, values.data(), values.size());
+  heap.StartCollection(GcCollection::kScheduled);
+  values[1] = Value::String(appended);
+  values[2] = Value::Object(parent);
+  heap.FinishCollection();
+  ASSERT_EQ(heap.object_count(), 4U);
+  EXPECT_EQ(values[1].AsString()->value(), "published before remark");
+  EXPECT_EQ(Heap::LoadField(*parent, 0).AsString(), child);
+  values.fill(Value::Null());
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 0U);
+}
+
 TEST_P(RootBufferStrategyTest, MixedRootKindsCountSharedStringsOnceAcrossFullAndMinorCollections) {
   const auto strategy = GetParam();
   Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven, strategy);

@@ -15,8 +15,6 @@
 
 namespace vela::runtime::internal {
 
-static_assert(kHeapLargeBlockReservationBytes % kHeapLargeBlockReleaseBytes == 0);
-
 namespace {
 
 std::size_t LastReservationOffset(std::size_t bytes) noexcept {
@@ -36,10 +34,6 @@ HeapPageCommit CommitHeapBlockPage(void* memory, std::size_t bytes) noexcept {
              : HeapPageCommit::OutOfMemory;
 }
 
-void DecommitHeapBlockPage(void* memory, std::size_t bytes) noexcept {
-  VirtualFree(memory, bytes, MEM_DECOMMIT);
-}
-
 void ReleaseHeapBlockPage(void* memory) noexcept {
   VirtualFree(memory, 0, MEM_RELEASE);
 }
@@ -53,8 +47,9 @@ void* AllocateHeapLargeBlock(std::size_t bytes) noexcept {
     return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
   }
   const auto committed = HeapLargeBlockCommittedBytes(bytes);
-  auto* memory = static_cast<std::byte*>(VirtualAlloc2(
-      nullptr, nullptr, committed, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+  auto* memory = static_cast<std::byte*>(VirtualAlloc2(nullptr, nullptr, committed,
+                                                       MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                                       PAGE_NOACCESS, nullptr, 0));
   if (memory == nullptr) {
     return nullptr;
   }
@@ -93,20 +88,12 @@ void ReleaseHeapLargeBlock(void* memory, std::size_t bytes) noexcept {
 }
 
 std::size_t ReleaseHeapLargeBlockStep(void* memory, std::size_t committed_bytes) noexcept {
-  // 保留首个提交页中的退休链节点，先从尾部分批归还物理页。
-  // 每片至多 512 KiB，减少页表系统调用；Heap 在一次大块归还后立即让出。
+  // 保留首个提交页中的退休链节点；每个独立保留区都在一片预算内完整释放。
+  // 释放上限与保留区一致，避免先取消提交、再处理更大的历史地址范围。
   const auto offset = LastReservationOffset(committed_bytes);
-  const auto region_bytes = committed_bytes - offset;
   const auto bytes = std::span(static_cast<std::byte*>(memory), committed_bytes);
-  if (region_bytes <= kHeapLargeBlockReleaseBytes) {
-    // 最后一片直接释放保留区，避免先取消提交、再以第二次系统调用释放相同的页。
-    VirtualFree(bytes.subspan(offset).data(), 0, MEM_RELEASE);
-    return offset;
-  }
-  const auto count = kHeapLargeBlockReleaseBytes;
-  const auto remaining = committed_bytes - count;
-  DecommitHeapBlockPage(bytes.subspan(remaining, count).data(), count);
-  return remaining;
+  VirtualFree(bytes.subspan(offset).data(), 0, MEM_RELEASE);
+  return offset;
 }
 
 }  // namespace vela::runtime::internal

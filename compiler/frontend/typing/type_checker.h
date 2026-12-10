@@ -18,8 +18,6 @@
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/container/node_hash_map.h>
-#include <absl/functional/function_ref.h>
-
 #include "base/array_algorithm.h"
 #include "base/builtin.h"
 #include "base/declaration.h"
@@ -418,6 +416,16 @@ class TypeChecker final : private InferenceTypeRelations {
   OmittedLambdaContext VisitOmittedLambdaBranches(const Expression& expression,
                                                   const TypeName& pattern,
                                                   TypeInference* inference);
+  OmittedLambdaContext VisitOmittedLambdaArray(const Expression& expression,
+                                               const TypeName& pattern,
+                                               TypeInference* inference);
+  OmittedLambdaContext VisitOmittedLambdaMap(const Expression& expression,
+                                             const TypeName& pattern,
+                                             TypeInference* inference);
+  void VisitOmittedLambdaChild(const Expression* child,
+                               const TypeName& pattern,
+                               TypeInference* inference,
+                               OmittedLambdaContext& outcome);
   void ConstrainOmittedLambdaReturn(const Expression& expression,
                                     const TypeName& returned,
                                     TypeInference& inference);
