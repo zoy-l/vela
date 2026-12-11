@@ -3,18 +3,19 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include <print>
 #include <ratio>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <cstdio>
+#include <print>
+#else
 #include <cstdlib>
 #endif
 

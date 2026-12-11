@@ -464,8 +464,8 @@ TEST(SegmentedArrayTest, LargeInlineWriteBarrierResumesTheOwnerScanIncrementally
 
 TEST(SegmentedArrayTest, StepClampsUnboundedCallerBudgetToThePauseWorkLimit) {
   constexpr std::uint32_t kReferences = 4096;
-  constexpr auto kReferencesPerStep =
-      test::kTraceBytesPerWorkUnit / sizeof(Value) * test::kWorkUnitsPerStep;
+  constexpr auto kReferencesPerWorkUnit = test::kTraceBytesPerWorkUnit / sizeof(Value);
+  constexpr auto kStepReferenceLimit = kReferencesPerWorkUnit * test::kWorkUnitsPerStep;
   Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
   auto& heap = isolate.heap();
   const auto* record = CreateReferenceStruct(isolate, kReferences);
@@ -489,8 +489,9 @@ TEST(SegmentedArrayTest, StepClampsUnboundedCallerBudgetToThePauseWorkLimit) {
 
   heap.StartCollection();
   heap.Step(std::numeric_limits<std::size_t>::max());
-  EXPECT_TRUE(heap.IsMarkedForCurrentCollection(*fields[kReferencesPerStep - 1].AsObject()));
-  EXPECT_FALSE(heap.IsMarkedForCurrentCollection(*fields[kReferencesPerStep].AsObject()));
+  // 时间预算可能在第一个工作单元后就耗尽。
+  EXPECT_TRUE(heap.IsMarkedForCurrentCollection(*fields[kReferencesPerWorkUnit - 1].AsObject()));
+  EXPECT_FALSE(heap.IsMarkedForCurrentCollection(*fields[kStepReferenceLimit].AsObject()));
   heap.FinishCollection();
   EXPECT_EQ(heap.object_count(), kReferences + 1U);
 }

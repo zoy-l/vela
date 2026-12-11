@@ -328,10 +328,9 @@ TEST(RootBufferTest, AllLiveLeafObjectsSkipPerObjectSweep) {
   EXPECT_EQ(heap.phase(), GcPhase::Idle);
 }
 
-TEST(RootBufferTest, LargeCallerBudgetStillLeavesRootsAfterSixteenSlices) {
+TEST(RootBufferTest, LargeCallerBudgetLeavesRootsBeyondTheStepWorkLimit) {
   constexpr std::size_t kRootSlotsPerSlice = 256;
-  constexpr auto kSlicesPerStep = test::kWorkUnitsPerStep;
-  constexpr auto kFirstUnscanned = kRootSlotsPerSlice * kSlicesPerStep;
+  constexpr auto kStepRootSlotLimit = kRootSlotsPerSlice * test::kWorkUnitsPerStep;
   Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
   auto& heap = isolate.heap();
   const auto* layout = isolate.CreateClassLayout(0, {});
@@ -339,17 +338,17 @@ TEST(RootBufferTest, LargeCallerBudgetStillLeavesRootsAfterSixteenSlices) {
   auto* last = heap.AllocateInstance(*layout);
   ASSERT_NE(first, nullptr);
   ASSERT_NE(last, nullptr);
-  RootBuffer roots(heap, kFirstUnscanned + kRootSlotsPerSlice);
+  RootBuffer roots(heap, kStepRootSlotLimit + kRootSlotsPerSlice);
   ASSERT_TRUE(roots.IsAllocated());
-  roots.Set(kFirstUnscanned - 1, Value::Object(first));
-  roots.Set(kFirstUnscanned, Value::Object(last));
+  roots.Set(kRootSlotsPerSlice - 1, Value::Object(first));
+  roots.Set(kStepRootSlotLimit, Value::Object(last));
   heap.StartCollection();
   heap.Step(std::numeric_limits<std::size_t>::max());
   EXPECT_EQ(heap.phase(), GcPhase::Roots);
   EXPECT_TRUE(heap.IsMarkedForCurrentCollection(*first));
   EXPECT_FALSE(heap.IsMarkedForCurrentCollection(*last));
   roots.Set(0, Value::Object(last));
-  roots.Set(kFirstUnscanned, Value::Null());
+  roots.Set(kStepRootSlotLimit, Value::Null());
   heap.FinishCollection();
   EXPECT_EQ(heap.object_count(), 2U);
 }

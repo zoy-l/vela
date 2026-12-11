@@ -54,6 +54,7 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind("memmove", &std::memmove);
 #ifdef __APPLE__
   bind("bzero", +[](void* destination, std::size_t size) { std::memset(destination, 0, size); });
+  bind("memset_pattern16", &::memset_pattern16);
 #endif
   using UnaryMath = double (*)(double);
   using BinaryMath = double (*)(double, double);
