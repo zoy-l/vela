@@ -24,15 +24,14 @@ NATIVE_PACKAGE_AVAILABLE = (sys.platform in {"win32", "darwin"}
 
 def compilation_diagnostics(output: str) -> str:
     """Keep diagnostics and program errors after the CLI's plain compilation prefix."""
-    return re.sub(r"\Aloading\r?\n(?:(?:\[\d+/\d+ · \d+%\] [^\r\n]+\r?\n)+loading\r?\n)?"
-                  r"(?:\[jit\] [^\r\n]+ \d+/\d+(?: \(\d+\.\d+s\))?\r?\n)*",
+    return re.sub(r"\A(?:\[\d+/\d+\] JIT /[^\r\n]+ \(\d+\.\d+s\)\r?\n)*"
+                  r"(?:\[\d+/\d+\] JIT compiled \(\d+\.\d+s\)\r?\n)?",
                   "", output, count=1)
 
 
 def build_diagnostics(output: str) -> str:
     """Keep diagnostics interleaved with plain AOT compilation progress."""
-    return re.sub(r"^\[aot\] (?:source \d+/\d+ [^\r\n]+|"
-                  r"[A-Za-z]+(?: [A-Za-z]+)* \d+/\d+(?: \(\d+\.\d+s\))?)\r?\n",
+    return re.sub(r"^\[\d+/\d+\] AOT (?:/[^\r\n]+|compiled) \(\d+\.\d+s\)\r?\n",
                   "", output, flags=re.MULTILINE)
 
 

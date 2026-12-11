@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +65,7 @@ class CompilerProcess final {
     std::string path;
     std::size_t completed;
     std::size_t total;
+    std::chrono::nanoseconds elapsed;
   };
   static std::expected<std::shared_ptr<CompilerProcess>, std::string> FinishStart(
       CompilerStreams streams,

@@ -1,11 +1,8 @@
 #include "compiler/aot/build_command.h"
 
-#include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <filesystem>
-#include <format>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -26,12 +23,12 @@
 #include "compiler/aot/artifact_publication.h"
 #include "compiler/aot/native_compiler.h"
 #include "compiler/aot/target_support.h"
+#include "compiler/cli/compilation_progress.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_loader.h"
 #include "compiler/frontend/modules/source_progress.h"
 #include "compiler/ir/lowerer.h"
 #include "compiler/ir/preparation.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/project/project_config.h"
 
 namespace vela::compiler::aot {
@@ -50,19 +47,6 @@ struct BuildArguments final {
   std::optional<std::filesystem::path> configuration;
   std::filesystem::path support_path = DefaultTargetSupportPath();
 };
-
-void WriteBuildProgress(std::ostream& output,
-                        std::string_view phase,
-                        std::uint32_t completed = 0,
-                        std::uint32_t total = 1,
-                        std::chrono::nanoseconds elapsed = {}) {
-  output << std::format("[aot] {} {}/{}", phase, completed, total);
-  if (completed != 0) {
-    output << std::format(" ({:.3f}s)", std::chrono::duration<double>(elapsed).count());
-  }
-  output << '\n';
-  output.flush();
-}
 
 std::expected<BuildArguments, std::string> ParseArguments(std::span<char*> arguments) {
   BuildArguments result;
@@ -122,38 +106,26 @@ std::expected<void, std::string> PublishBuild(const BuildArguments& arguments,
 }
 
 int ExecuteBuild(BuildArguments arguments, std::ostream& errors) {
-  using Clock = std::chrono::steady_clock;
-  const auto started = Clock::now();
   const auto kind = arguments.kind;
   std::optional<TargetSupport> support;
   const TargetSupport* target_support = nullptr;
   if (kind != NativeOutputKind::Object) {
-    WriteBuildProgress(errors, "target support");
-    const auto supporting = Clock::now();
     auto loaded = LoadTargetSupport(arguments.support_path, kind);
     if (!loaded) {
       errors << "vela: " << loaded.error() << '\n';
       return kIoErrorExitCode;
     }
     target_support = &support.emplace(std::move(*loaded));
-    WriteBuildProgress(errors, "target support", 1, 1, Clock::now() - supporting);
   }
   const auto configuration =
       ReadSourceConfiguration(Utf8Path(arguments.source), errors, arguments.configuration);
   if (!configuration) {
     return configuration.error().exit_code;
   }
-  WriteBuildProgress(errors, "frontend");
-  const auto checking = Clock::now();
-  auto parsed =
-      frontend::LoadProgram(arguments.source, {}, frontend::SourceLoadMode::Compilation, {},
-                            configuration->imports, [&](const frontend::SourceProgress& progress) {
-                              if (progress.kind == frontend::SourceProgressKind::File) {
-                                errors << "[aot] source " << progress.completed << '/'
-                                       << progress.total << ' ' << progress.path << '\n';
-                                errors.flush();
-                              }
-                            });
+  tooling::CompilationProgressDisplay progress(errors, tooling::CompilationKind::Aot);
+  auto parsed = frontend::LoadProgram(
+      arguments.source, {}, frontend::SourceLoadMode::Compilation, {}, configuration->imports,
+      [&](const frontend::SourceProgress& event) { progress.Report(event); });
   BinaryWriter identity;
   for (const auto& file : parsed.program.sources) {
     identity.Write(file.path);
@@ -163,44 +135,36 @@ int ExecuteBuild(BuildArguments arguments, std::ostream& errors) {
   options.module_name += '_' + ContentFingerprint(identity.bytes()).Hex();
   auto prepared = ir::PrepareParsed(std::move(parsed), configuration->diagnostics,
                                     {.array_reductions = ir::ArrayReductionOptimization::Enabled});
-  frontend::WriteDiagnostics(errors, prepared.diagnostics);
+  const auto finish = [&](tooling::CompilationProgressStatus status) {
+    progress.Finish(status);
+    frontend::WriteDiagnostics(errors, prepared.diagnostics);
+  };
   if (!prepared.Succeeded()) {
+    finish(tooling::CompilationProgressStatus::Failed);
     return kSourceErrorExitCode;
   }
-  WriteBuildProgress(errors, "frontend", 1, 1, Clock::now() - checking);
-  options.progress = [&](const native::NativeCompileProgress& progress) {
-    WriteBuildProgress(errors, native::NativeCompilePhaseName(progress.phase), progress.completed,
-                       progress.total, progress.elapsed);
-  };
   auto artifact = Compile(std::move(prepared.program), options);
   if (!artifact) {
+    finish(tooling::CompilationProgressStatus::Failed);
     frontend::WriteDiagnostics(errors, artifact.error());
     return kSourceErrorExitCode;
-  }
-  const auto linking = Clock::now();
-  if (kind != NativeOutputKind::Object) {
-    WriteBuildProgress(errors, "link");
   }
   auto binary =
       kind == NativeOutputKind::Object
           ? std::expected<std::vector<std::byte>, std::string>(std::move(artifact->object))
           : LinkNativeArtifact(*target_support, artifact->object, kind);
   if (!binary) {
+    finish(tooling::CompilationProgressStatus::Failed);
     errors << "vela: " << binary.error() << '\n';
     return kIoErrorExitCode;
   }
-  if (kind != NativeOutputKind::Object) {
-    WriteBuildProgress(errors, "link", 1, 1, Clock::now() - linking);
-  }
-  WriteBuildProgress(errors, "publish");
-  const auto publishing = Clock::now();
   const auto written = PublishBuild(arguments, *artifact, *binary, target_support);
   if (!written) {
+    finish(tooling::CompilationProgressStatus::Failed);
     WriteError(errors, arguments.output, SourceLocation(), written.error());
     return kIoErrorExitCode;
   }
-  WriteBuildProgress(errors, "publish", 1, 1, Clock::now() - publishing);
-  WriteBuildProgress(errors, "build complete", 1, 1, Clock::now() - started);
+  finish(tooling::CompilationProgressStatus::Succeeded);
   return 0;
 }
 

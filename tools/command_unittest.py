@@ -59,30 +59,29 @@ class CommandTest(CommandTestCase):
         self.write_entry("import 'src/player'; func main(): int { return score(); }")
         result = self.cached_run()
         self.assertEqual(result.stdout, "42\n")
-        self.assertTrue(result.stderr.startswith("loading\n[1/2 · 50%] main.vela\n"
-                                                "[2/2 · 100%] src/player.vela\nloading\n"))
-        self.assertIn("[jit] generate LLVM IR 0/1\n", result.stderr)
-        self.assertRegex(result.stderr, r"\[jit\] link 1/1 \(\d+\.\d+s\)\n")
+        self.assertRegex(result.stderr, r"\A\[1/3\] JIT /main\.vela \(\d+\.\d+s\)\n"
+                         r"\[2/3\] JIT /src/player\.vela \(\d+\.\d+s\)\n"
+                         r"\[3/3\] JIT compiled \(\d+\.\d+s\)\n\Z")
         self.assertEqual(compilation_diagnostics(result.stderr), "")
 
     def test_compilation_progress_finishes_before_source_diagnostics(self) -> None:
         self.write_entry("func main(): int { return 'wrong'; }")
         result = self.invoke("run", self.entry, code=65)
-        self.assertTrue(result.stderr.startswith("loading\n[1/1 · 100%] main.vela\nloading\n"))
+        self.assertRegex(result.stderr, r"\A\[1/2\] JIT /main\.vela \(\d+\.\d+s\)\n")
         self.assertIn("error:", compilation_diagnostics(result.stderr))
         self.assertNotIn("\r", result.stderr)
         self.assertNotIn("\x1b", result.stderr)
+        self.assertNotIn("JIT compiled", result.stderr)
         self.write_entry("func broken(")
         rejected = self.invoke("run", self.entry, code=65)
-        self.assertTrue(rejected.stderr.startswith("loading\n"))
-        self.assertNotIn("100%", rejected.stderr)
+        self.assertNotIn("JIT compiled", rejected.stderr)
         self.assertIn("error:", compilation_diagnostics(rejected.stderr))
 
     def test_progress_prefix_does_not_consume_program_loading_messages(self) -> None:
-        prefix = "loading\n[1/1 · 100%] main.vela\nloading\n"
+        prefix = "[1/2] JIT /main.vela (0.001s)\n[2/2] JIT compiled (0.002s)\n"
         self.assertEqual(compilation_diagnostics(prefix + "loading\nprogram error\n"),
                          "loading\nprogram error\n")
-        self.assertEqual(compilation_diagnostics("loading\nsource error\n"), "source error\n")
+        self.assertEqual(compilation_diagnostics("source error\n"), "source error\n")
         self.assertEqual(compilation_diagnostics("native error\n"), "native error\n")
         self.assertEqual(compilation_diagnostics(prefix.replace("\n", "\r\n") + "program error\r\n"),
                          "program error\r\n")
@@ -90,8 +89,8 @@ class CommandTest(CommandTestCase):
     def test_build_diagnostics_preserves_interleaved_messages(self) -> None:
         diagnostic = "main.vela:1:1: warning: unused import\r\n"
         error = "vela: could not publish the image\r\n"
-        output = ("[aot] frontend 0/1\r\n[aot] source 1/1 folder with spaces/main.vela\r\n"
-                  + diagnostic + "[aot] frontend 1/1 (0.001s)\r\n" + error)
+        output = ("[1/2] AOT /folder with spaces/main.vela (0.001s)\r\n"
+                  + diagnostic + "[2/2] AOT compiled (0.002s)\r\n" + error)
         self.assertEqual(build_diagnostics(output), diagnostic + error)
 
     def test_jit_cache_prepares_imported_code_without_executing_it(self) -> None:
@@ -124,18 +123,15 @@ class CommandTest(CommandTestCase):
         self.assertIn("different generation",
                       self.invoke("build", "--verify-manifest=" + manifest, code=65).stderr)
 
-    def test_parallel_aot_build_reports_phases_and_partition_completion(self) -> None:
+    def test_parallel_aot_build_reports_files_and_overall_completion(self) -> None:
         self.write_entry("let value = 40; func read(): int { return value; } "
                          "export func main(): int { return read() + 2; }")
         output = self.directory / "parallel.o"
         result = self.invoke("build", self.entry, "--emit=obj", "--export=main", "--jobs=4",
                              "-o", output)
         self.assertEqual(result.stdout, "")
-        phases = ["frontend 1/1", "prepare 1/1", "generate LLVM IR 1/1",
-                  "create partitions 4/4", "optimize partitions 4/4", "merge partitions 1/1",
-                  "optimize 1/1", "emit object 1/1", "publish 1/1", "build complete 1/1"]
-        positions = [result.stderr.index("[aot] " + phase) for phase in phases]
-        self.assertEqual(positions, sorted(positions))
+        self.assertRegex(result.stderr, r"\A\[1/2\] AOT /main\.vela \(\d+\.\d+s\)\n"
+                         r"\[2/2\] AOT compiled \(\d+\.\d+s\)\n\Z")
         self.invoke("build", "--verify-manifest=" + str(output) + ".aot.json")
 
     def test_aot_build_rejects_invalid_worker_counts(self) -> None:

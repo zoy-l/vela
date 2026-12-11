@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <string_view>
 
 namespace vela::compiler::native {
 
@@ -18,8 +17,6 @@ enum class NativeCompilePhase : std::uint8_t {
   Functions,
   Linking,
 };
-
-std::string_view NativeCompilePhaseName(NativeCompilePhase phase);
 
 struct NativeCompileProgress final {
   NativeCompilePhase phase = NativeCompilePhase::Preparation;

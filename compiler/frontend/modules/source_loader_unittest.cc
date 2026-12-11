@@ -1,6 +1,7 @@
 #include "compiler/frontend/modules/source_loader.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -41,6 +42,7 @@ TEST(SourceProgressTest, CountsEachUserFileOnceAfterDiscoveringTheWholeGraph) {
     paths.emplace_back(event.path);
     EXPECT_EQ(event.completed, paths.size());
     EXPECT_EQ(event.total, inputs.size());
+    EXPECT_GT(event.elapsed, std::chrono::nanoseconds::zero());
   });
   EXPECT_FALSE(HasErrors(parsed.diagnostics)) << DiagnosticsText(parsed.diagnostics);
   EXPECT_EQ(paths,
@@ -60,6 +62,7 @@ TEST_F(SourceCaptureTest, CachedDiskLoadingReportsTheSameRealFileCount) {
                                       if (event.kind == SourceProgressKind::File) {
                                         EXPECT_EQ(event.completed, ++completed);
                                         EXPECT_EQ(event.total, 2U);
+                                        EXPECT_GT(event.elapsed, std::chrono::nanoseconds::zero());
                                       }
                                     });
     EXPECT_FALSE(HasErrors(parsed.diagnostics)) << DiagnosticsText(parsed.diagnostics);

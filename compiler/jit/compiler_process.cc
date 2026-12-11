@@ -56,12 +56,12 @@ std::expected<void, std::string> CompilerProcess::QueueProgress(std::span<const 
   BinaryReader reader(bytes);
   const auto stage = reader.Read<std::uint8_t>();
   auto path = reader.Text();
-  const auto counts = reader.Record<std::uint64_t, std::uint64_t>();
+  const auto counts = reader.Record<std::uint64_t, std::uint64_t, std::uint64_t>();
   if (!stage || *stage > static_cast<std::uint8_t>(frontend::SourceProgressKind::Loading) ||
       !path || !counts || reader.remaining() != 0) {
     return std::unexpected("invalid compiler source progress");
   }
-  const auto [completed, total] = *counts;
+  const auto [completed, total, elapsed] = *counts;
   const auto kind = static_cast<frontend::SourceProgressKind>(*stage);
   if (completed > total ||
       (kind == frontend::SourceProgressKind::File && (completed == 0 || path->empty()))) {
@@ -74,6 +74,7 @@ std::expected<void, std::string> CompilerProcess::QueueProgress(std::span<const 
         .path = std::move(*path),
         .completed = static_cast<std::size_t>(completed),
         .total = static_cast<std::size_t>(total),
+        .elapsed = std::chrono::nanoseconds(elapsed),
     });
   }
   response_ready_.notify_one();
@@ -209,6 +210,7 @@ std::expected<std::vector<std::byte>, std::string> CompilerProcess::Exchange(
             .path = source->path,
             .completed = source->completed,
             .total = source->total,
+            .elapsed = source->elapsed,
         });
       } else if (const auto* compilation = std::get_if<native::NativeCompileProgress>(&event);
                  compilation != nullptr && native_progress) {

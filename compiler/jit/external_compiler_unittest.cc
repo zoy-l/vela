@@ -567,6 +567,7 @@ TEST_F(ExternalCompilerTest, SourceProgressRunsOnTheCallerAndDrainsBeforeTheResp
           EXPECT_EQ(loading, 0U);
           EXPECT_EQ(event.completed, ++completed);
           EXPECT_FALSE(event.path.empty());
+          EXPECT_GT(event.elapsed, std::chrono::nanoseconds::zero());
         } else {
           ++loading;
           EXPECT_EQ(completed, kLibraries + 1);

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -9,13 +10,13 @@
 
 #include <gtest/gtest.h>
 
+#include "base/path.h"
 #include "compiler/development/development_session.h"
 #include "compiler/development/source_session.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/frontend/modules/source_progress.h"
 #include "compiler/jit/compiler.h"
 #include "compiler/jit/source_compiler.h"
-#include "compiler/native/compile_progress.h"
 
 namespace vela::tooling {
 namespace {
@@ -52,11 +53,12 @@ TEST(CompilationProgressTest, DevelopmentPreparationAcceptsAnEmptyObserver) {
   ASSERT_TRUE(candidate) << frontend::DiagnosticsText(candidate.error().diagnostics);
 }
 
-TEST(CompilationProgressTest, PlainOutputContainsOnlyFileCountersAndLoading) {
+TEST(CompilationProgressTest, PlainOutputKeepsFileProgressWithoutInternalStages) {
   constexpr std::size_t kCompletedFiles = 12;
   constexpr std::size_t kTotalFiles = 40;
   std::ostringstream output;
-  CompilationProgressDisplay display(output, CompilationProgressOutput::Plain);
+  CompilationProgressDisplay display(output, CompilationKind::Jit,
+                                     CompilationProgressOutput::Plain);
   display.Report({
       .kind = frontend::SourceProgressKind::File,
       .path = "src/player.vela",
@@ -65,21 +67,22 @@ TEST(CompilationProgressTest, PlainOutputContainsOnlyFileCountersAndLoading) {
   });
   display.Report({.kind = frontend::SourceProgressKind::Loading, .path = {}});
   display.Report({.kind = frontend::SourceProgressKind::Loading, .path = {}});
-  display.Finish();
-  display.Finish();
+  display.Finish(CompilationProgressStatus::Failed);
+  display.Finish(CompilationProgressStatus::Failed);
   display.Report({
       .kind = frontend::SourceProgressKind::File,
       .path = "ignored.vela",
       .completed = kTotalFiles,
       .total = kTotalFiles,
   });
-  EXPECT_EQ(output.str(), "loading\n[12/40 · 30%] src/player.vela\nloading\n");
+  EXPECT_EQ(output.str(), "[12/41] JIT /src/player.vela (0.000s)\n");
 }
 
 TEST(CompilationProgressTest, InteractiveOutputClearsTheStatusBeforeDiagnostics) {
   std::ostringstream output;
   {
-    CompilationProgressDisplay display(output, CompilationProgressOutput::Interactive);
+    CompilationProgressDisplay display(output, CompilationKind::Aot,
+                                       CompilationProgressOutput::Interactive);
     display.Report({
         .kind = frontend::SourceProgressKind::File,
         .path = "src/a_long_player_file.vela",
@@ -87,12 +90,11 @@ TEST(CompilationProgressTest, InteractiveOutputClearsTheStatusBeforeDiagnostics)
         .total = 1,
     });
     display.Report({.kind = frontend::SourceProgressKind::Loading, .path = {}});
-    display.Finish();
+    display.Finish(CompilationProgressStatus::Failed);
   }
   const auto status = output.str();
-  EXPECT_NE(status.find("[1/1 · 100%] src/a_long_player_file.vela"), std::string::npos);
-  EXPECT_NE(status.find("loading |"), std::string::npos);
-  EXPECT_EQ(status.find('\n'), std::string::npos);
+  EXPECT_NE(status.find("[1/2] AOT /src/a_long_player_file.vela (0.000s)\n"), std::string::npos);
+  EXPECT_NE(status.find("AOT compiling |"), std::string::npos);
   ASSERT_FALSE(status.empty());
   EXPECT_EQ(status.back(), '\r');
   output << "diagnostic\n";
@@ -101,32 +103,41 @@ TEST(CompilationProgressTest, InteractiveOutputClearsTheStatusBeforeDiagnostics)
 
 TEST(CompilationProgressTest, FileNamesCannotInjectAdditionalStatusLines) {
   std::ostringstream output;
-  CompilationProgressDisplay display(output, CompilationProgressOutput::Plain);
+  CompilationProgressDisplay display(output, CompilationKind::Jit,
+                                     CompilationProgressOutput::Plain);
   display.Report({
       .kind = frontend::SourceProgressKind::File,
       .path = "src/player\n\x1b.vela",
       .completed = 1,
       .total = 1,
   });
-  display.Finish();
-  EXPECT_EQ(output.str(), "loading\n[1/1 · 100%] src/player??.vela\n");
+  display.Finish(CompilationProgressStatus::Failed);
+  EXPECT_EQ(output.str(), "[1/2] JIT /src/player??.vela (0.000s)\n");
 }
 
-TEST(CompilationProgressTest, NativeEventsWriteStageTimingsAfterSourceProgressFinishes) {
+TEST(CompilationProgressTest, SuccessfulCompilationPrintsOneCompletionAfterAllFiles) {
   std::ostringstream output;
-  CompilationProgressDisplay display(output, CompilationProgressOutput::Plain);
-  display.Finish();
-  display.Report({.phase = compiler::native::NativeCompilePhase::Optimization});
+  CompilationProgressDisplay display(output, CompilationKind::Aot,
+                                     CompilationProgressOutput::Plain);
+  const auto source =
+      PathText(std::filesystem::current_path().parent_path() / "packages with spaces/main.vela");
   constexpr std::chrono::milliseconds kElapsed{125};
   display.Report({
-      .phase = compiler::native::NativeCompilePhase::Partitions,
-      .completed = 2,
-      .total = 4,
+      .kind = frontend::SourceProgressKind::File,
+      .path = source,
+      .completed = 1,
+      .total = 1,
       .elapsed = kElapsed,
   });
-  EXPECT_EQ(output.str(),
-            "loading\n[jit] optimize 0/1\n"
-            "[jit] optimize partitions 2/4 (0.125s)\n");
+  EXPECT_EQ(output.str(), "[1/2] AOT /packages with spaces/main.vela (0.125s)\n");
+  display.Finish(CompilationProgressStatus::Succeeded);
+  const auto completed = output.str();
+  EXPECT_TRUE(
+      completed.starts_with("[1/2] AOT /packages with spaces/main.vela (0.125s)\n"
+                            "[2/2] AOT compiled ("));
+  EXPECT_TRUE(completed.ends_with("s)\n"));
+  display.Finish(CompilationProgressStatus::Succeeded);
+  EXPECT_EQ(output.str(), completed);
 }
 
 }  // namespace

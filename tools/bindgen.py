@@ -268,7 +268,11 @@ def main(arguments: list[str] | None = None) -> int:
             resource = parsed.resource_dir or resource_directory()
         path = generate(parsed.config, generator, resource, check=parsed.check,
                         formatter=formatter, style=style)
-        print(f"Binding generation {'verified' if parsed.check else 'published'}: {path}")
+        working = Path.cwd()
+        relative = (path.name if path.drive != working.drive
+                    else path.relative_to(os.path.commonpath([working, path])))
+        display = (Path("/") / relative).as_posix()
+        print(f"Binding generation {'verified' if parsed.check else 'published'}: {display}")
     return 0
 
 

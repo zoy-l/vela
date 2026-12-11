@@ -309,10 +309,7 @@ source_set("compilation_progress") {
     "cli/compilation_progress.cc",
     "cli/compilation_progress.h",
   ]
-  public_deps = [
-    ":frontend",
-    ":native_contracts",
-  ]
+  public_deps = [ ":frontend" ]
   deps = [
     ":standard_streams",
     "//base",
@@ -558,7 +555,6 @@ source_set("jit") {
 source_set("native_contracts") {
   sources = [
     "native/compile_options.h",
-    "native/compile_progress.cc",
     "native/compile_progress.h",
     "native/development_builtin.h",
     "native/escape_analysis.h",
@@ -850,6 +846,7 @@ source_set("aot_driver") {
   ]
   deps = [
     ":aot",
+    ":compilation_progress",
     ":project_configuration",
     "//base:json",
     "//runtime",

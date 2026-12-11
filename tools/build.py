@@ -60,7 +60,7 @@ def build(variant: str, target: str, *additional_targets: str, cc_wrapper: str =
     output = configure(variant, cc_wrapper=cc_wrapper)
     ninja_targets = [":" + name for name in (target, *additional_targets)]
     subprocess.run(
-        [str(build_tool("ninja")), "-C", str(output), *ninja_targets],
+        [str(build_tool("ninja")), "-C", str(output.relative_to(ROOT)), *ninja_targets],
         cwd=ROOT,
         check=True,
     )

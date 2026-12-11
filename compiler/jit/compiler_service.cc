@@ -55,6 +55,7 @@ class ServiceOutput final {
     message.Write(progress.path);
     message.Write(static_cast<std::uint64_t>(progress.completed));
     message.Write(static_cast<std::uint64_t>(progress.total));
+    message.Write(static_cast<std::uint64_t>(progress.elapsed.count()));
     message.Write(static_cast<std::uint8_t>(CompilerMessage::SourceProgress));
     if (const auto sent = Send(message.bytes()); !sent) {
       std::println(stderr, "Vela compiler progress: {}", sent.error());

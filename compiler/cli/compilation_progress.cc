@@ -1,5 +1,6 @@
 #include "compiler/cli/compilation_progress.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -14,7 +15,6 @@
 #include "base/path.h"
 #include "compiler/cli/standard_streams.h"
 #include "compiler/frontend/modules/source_progress.h"
-#include "compiler/native/compile_progress.h"
 
 namespace vela::tooling {
 namespace {
@@ -24,38 +24,38 @@ constexpr std::string_view kAnimationFrames = "|/-\\";
 
 }  // namespace
 
-CompilationProgressDisplay::CompilationProgressDisplay(std::ostream& output)
+CompilationProgressDisplay::CompilationProgressDisplay(std::ostream& output, CompilationKind kind)
     : CompilationProgressDisplay(output,
+                                 kind,
                                  &output == &std::cerr && IsInteractiveStandardError()
                                      ? CompilationProgressOutput::Interactive
                                      : CompilationProgressOutput::Plain) {}
 
 CompilationProgressDisplay::CompilationProgressDisplay(std::ostream& output,
+                                                       CompilationKind kind,
                                                        CompilationProgressOutput mode)
-    : output_(output), mode_(mode) {
+    : output_(output), mode_(mode), label_(kind == CompilationKind::Aot ? "AOT" : "JIT") {
   std::error_code error;
   directory_ = std::filesystem::current_path(error);
-  Write(mode_ == CompilationProgressOutput::Interactive ? "loading |" : "loading");
   if (mode_ == CompilationProgressOutput::Interactive) {
+    WriteStatus();
     animation_ = std::jthread([this] { Animate(); });
   }
 }
 
 CompilationProgressDisplay::~CompilationProgressDisplay() {
-  Finish();
+  Finish(CompilationProgressStatus::Failed);
 }
 
-void CompilationProgressDisplay::Write(std::string_view text) {
-  if (mode_ == CompilationProgressOutput::Plain) {
-    output_ << text << '\n';
-  } else {
-    const auto width = text.size();
-    output_ << '\r' << text;
-    if (width_ > width) {
-      output_ << std::string(width_ - width, ' ') << '\r' << text;
-    }
-    width_ = width;
+void CompilationProgressDisplay::WriteStatus() {
+  const auto text = std::format("[{}/{}] {} compiling {}", completed_ + 1, total_, label_,
+                                kAnimationFrames[frame_]);
+  const auto width = text.size();
+  output_ << '\r' << text;
+  if (width_ > width) {
+    output_ << std::string(width_ - width, ' ') << '\r' << text;
   }
+  width_ = width;
   output_.flush();
 }
 
@@ -72,60 +72,48 @@ void CompilationProgressDisplay::Report(const frontend::SourceProgress& progress
   if (!active_) {
     return;
   }
-  if (progress.kind == frontend::SourceProgressKind::Loading) {
-    if (!loading_) {
-      loading_ = true;
-      frame_ = 0;
-      Write(mode_ == CompilationProgressOutput::Interactive ? "loading |" : "loading");
-      changed_.notify_one();
-    }
+  completed_ = progress.completed;
+  total_ = progress.total + 1;
+  if (progress.kind != frontend::SourceProgressKind::File) {
     return;
   }
-  loading_ = false;
-  auto path = PathText(Utf8Path(progress.path).lexically_proximate(directory_));
+  Clear();
+  const auto source = (directory_ / Utf8Path(progress.path)).lexically_normal();
+  std::filesystem::path relative;
+  if (source.root_name() != directory_.root_name()) {
+    relative = source.filename();
+  } else {
+    const auto common = std::ranges::mismatch(directory_, source);
+    for (auto part = common.in2; part != source.end(); ++part) {
+      relative /= *part;
+    }
+  }
+  auto path = PathText(Utf8Path("/") / relative);
   for (auto& character : path) {
     if (static_cast<unsigned char>(character) < ' ' || character == '\x7f') {
       character = '?';
     }
   }
-  const auto completed = progress.completed;
-  const auto total = progress.total;
-  const auto percent = completed * 100 / total;
-  Write("[" + std::to_string(completed) + "/" + std::to_string(total) + " · " +
-        std::to_string(percent) + "%] " + path);
-  changed_.notify_one();
+  output_ << std::format("[{}/{}] {} {} ({:.3f}s)\n", completed_, total_, label_, path,
+                         std::chrono::duration<double>(progress.elapsed).count());
+  output_.flush();
+  if (mode_ == CompilationProgressOutput::Interactive) {
+    WriteStatus();
+  }
 }
 
 void CompilationProgressDisplay::Animate() {
   std::unique_lock lock(mutex_);
   while (active_) {
-    if (!loading_) {
-      changed_.wait(lock, [this] { return !active_ || loading_; });
-      continue;
-    }
-    if (changed_.wait_for(lock, kAnimationInterval, [this] { return !active_ || !loading_; })) {
+    if (changed_.wait_for(lock, kAnimationInterval, [this] { return !active_; })) {
       continue;
     }
     frame_ = (frame_ + 1) % kAnimationFrames.size();
-    Write(std::string("loading ") + kAnimationFrames[frame_]);
+    WriteStatus();
   }
 }
 
-void CompilationProgressDisplay::Report(const compiler::native::NativeCompileProgress& progress) {
-  const std::scoped_lock lock(mutex_);
-  loading_ = false;
-  Clear();
-  output_ << std::format("[jit] {} {}/{}", compiler::native::NativeCompilePhaseName(progress.phase),
-                         progress.completed, progress.total);
-  if (progress.completed != 0) {
-    output_ << std::format(" ({:.3f}s)", std::chrono::duration<double>(progress.elapsed).count());
-  }
-  output_ << '\n';
-  output_.flush();
-  changed_.notify_one();
-}
-
-void CompilationProgressDisplay::Finish() {
+void CompilationProgressDisplay::Finish(CompilationProgressStatus status) {
   {
     const std::scoped_lock lock(mutex_);
     if (!active_) {
@@ -133,6 +121,12 @@ void CompilationProgressDisplay::Finish() {
     }
     active_ = false;
     Clear();
+    if (status == CompilationProgressStatus::Succeeded) {
+      const auto elapsed = std::chrono::steady_clock::now() - started_;
+      output_ << std::format("[{}/{}] {} compiled ({:.3f}s)\n", total_, total_, label_,
+                             std::chrono::duration<double>(elapsed).count());
+      output_.flush();
+    }
   }
   changed_.notify_one();
   if (animation_.joinable()) {
