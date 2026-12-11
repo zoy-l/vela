@@ -18,7 +18,6 @@
 #include "compiler/jit/code_cache_status.h"
 #include "compiler/jit/compiler.h"
 #include "compiler/native/code_generator.h"
-#include "compiler/native/compile_progress.h"
 
 namespace vela::compiler::jit {
 
@@ -77,20 +76,10 @@ std::expected<CompiledObject, std::string> PrepareObject(native::NativeModule& g
   }
   const auto finalize = [&] -> std::expected<void, std::string> {
     const auto started = Clock::now();
-    if (options.progress) {
-      options.progress({.phase = native::NativeCompilePhase::Optimization});
-    }
-    const auto finalized = native::Finalize(generated, options.jobs, options.progress);
+    const auto finalized = native::Finalize(generated, options.jobs);
     timings.optimization = Clock::now() - started;
     if (!finalized) {
       return std::unexpected(finalized.error());
-    }
-    if (options.progress) {
-      options.progress({
-          .phase = native::NativeCompilePhase::Optimization,
-          .completed = 1,
-          .elapsed = timings.optimization,
-      });
     }
     if (options.preserve_ir) {
       llvm::raw_string_ostream output(result.llvm_ir);
@@ -105,18 +94,8 @@ std::expected<CompiledObject, std::string> PrepareObject(native::NativeModule& g
           return std::unexpected(finalized.error());
         }
         const auto started = Clock::now();
-        if (options.progress) {
-          options.progress({.phase = native::NativeCompilePhase::Emission});
-        }
         auto object = native::EmitObject(generated);
         timings.compilation = Clock::now() - started;
-        if (object && options.progress) {
-          options.progress({
-              .phase = native::NativeCompilePhase::Emission,
-              .completed = 1,
-              .elapsed = timings.compilation,
-          });
-        }
         return object;
       },
       &timings);

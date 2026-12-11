@@ -8,6 +8,7 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/Support/Casting.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -32,6 +33,7 @@
 #include "compiler/native/integer_loop_optimizer.h"
 #include "compiler/native/invariant_call_optimizer.h"
 #include "compiler/native/memory_regions.h"
+#include "compiler/native/native_roots.h"
 #include "compiler/native/native_values.h"
 #include "compiler/native/struct_values.h"
 #include "runtime/native/native_abi.h"
@@ -119,6 +121,17 @@ llvm::Value* FunctionEmitter::StructCallReceiver(const ir::Instruction& instruct
 
 FunctionEmitter::CallSelection FunctionEmitter::SelectCallEntry(CallableTarget target,
                                                                 std::size_t instruction) const {
+  const auto callee = target.function;
+  const auto& function = program_.functions[callee];
+  const auto baseline_inline =
+      tier_ == NativeCodeTier::Baseline && generated_[function_index_].recovery == nullptr;
+  if (tier_ == NativeCodeTier::Baseline && IsNamedBaselineCall(function, program_.native_mode) &&
+      (!baseline_inline ||
+       !CanInlineBaselineCall(function, program_.native_mode, NativeDebugging::Safepoints) ||
+       !std::ranges::contains(calls_.dependencies[function_index_], callee))) {
+    // 优化帧的恢复存储按声明调用规划；独立基线帧才使用新增的有界调用暂存区。
+    return {CallEntry::Body, nullptr};
+  }
   const BorrowedCall* borrowed = nullptr;
   if (!escape_.borrowed_calls.empty()) {
     const auto& call = escape_.borrowed_calls[instruction];
@@ -135,23 +148,25 @@ FunctionEmitter::CallSelection FunctionEmitter::SelectCallEntry(CallableTarget t
                                                                  : CallEntry::Borrowed,
             borrowed};
   }
-  const auto callee = target.function;
   if (tier_ == NativeCodeTier::Optimized &&
       calls_.IsEntrySlotRequired({.caller = function_index_, .callee = callee})) {
     return {CallEntry::Slot, nullptr};
   }
-  // 优化编译将 leaf 同时挂到基线声明；恢复体仍须按基线 tier 选择完整入口。
+  // 命名基线调用只消费计划内的函数体依赖；发布守卫在进入内联片段前重新验证版本。
   if (generated_[callee].leaf != nullptr &&
-      (program_.native_mode == NativeProgramMode::Closed || tier_ == NativeCodeTier::Optimized)) {
+      (program_.native_mode == NativeProgramMode::Closed || tier_ == NativeCodeTier::Optimized ||
+       (baseline_inline &&
+        CanInlineBaselineCall(function, program_.native_mode, NativeDebugging::Safepoints)))) {
     return {CallEntry::Leaf, nullptr};
   }
-  if (HasRecovery() && generated_[callee].scalar_field_body != nullptr) {
+  if ((HasRecovery() || baseline_inline) && generated_[callee].scalar_field_body != nullptr) {
     return {CallEntry::ScalarField, nullptr};
   }
   return {CallEntry::Body, nullptr};
 }
 
-llvm::Value* FunctionEmitter::EmitScalarFieldCall(CallableTarget selected,
+llvm::Value* FunctionEmitter::EmitScalarFieldCall(const ir::Instruction& instruction,
+                                                  CallableTarget selected,
                                                   std::span<llvm::Value* const> arguments) {
   using runtime::NativeMemoryLayout;
   auto& context = module_.getContext();
@@ -182,7 +197,8 @@ llvm::Value* FunctionEmitter::EmitScalarFieldCall(CallableTarget selected,
   auto* expected = builder_.CreateLoad(
       builder_.getPtrTy(), builder_.CreateConstGEP1_64(builder_.getPtrTy(), table, owner));
   MarkInvariant(*expected);
-  GuardReadyFields({.object = arguments[1], .expected = expected});
+  GuardReadyFields({.object = arguments[1], .expected = expected},
+                   tier_ == NativeCodeTier::Baseline ? observable : nullptr);
   auto* computed = builder_.CreateCall(target.scalar_field_body, arguments);
   auto* failed = llvm::BasicBlock::Create(context, "call.field.failed", body_);
   auto* returned = llvm::BasicBlock::Create(context, "call.field.returned", body_);
@@ -192,21 +208,36 @@ llvm::Value* FunctionEmitter::EmitScalarFieldCall(CallableTarget selected,
   builder_.SetInsertPoint(failed);
   PrepareObservableCall();
   auto* position = builder_.CreateLoad(builder_.getInt64Ty(), arguments.back());
-  Fail(EmitLeafFailure(builder_, {
-                                     .status = computed,
-                                     .position = position,
-                                     .roots = llvm::ConstantPointerNull::get(builder_.getPtrTy()),
-                                     .count = 0,
-                                 }));
+  auto* failure =
+      EmitLeafFailure(builder_, {
+                                    .status = computed,
+                                    .position = position,
+                                    .roots = llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                                    .count = 0,
+                                });
+  MarkGuardFailure(*llvm::cast<llvm::Instruction>(failure));
+  Fail(failure);
   builder_.SetInsertPoint(returned);
   builder_.CreateBr(merge);
   auto* fast_return = builder_.GetInsertBlock();
   builder_.SetInsertPoint(observable);
   PrepareObservableCall();
   // 观察路径保留完整被调帧，且不把完整状态机再次内联进无请求片段。
-  auto* called = builder_.CreateCall(target.body, arguments);
-  called->addFnAttr(llvm::Attribute::NoInline);
-  MarkGuardFailure(*called);
+  llvm::Value* called = nullptr;
+  if (tier_ == NativeCodeTier::Baseline) {
+    MarkGuardFailure(*EmitNamedBaselineCall(instruction, selected));
+    if (callee.return_type.kind != Kind::Void && callee.return_type.kind != Kind::Never) {
+      builder_.CreateStore(ConvertValue(Load(instruction.dst), source_.value_types[instruction.dst],
+                                        callee.return_type),
+                           arguments.back());
+    }
+    called = Status(builder_, ExecutionStatus::Returned);
+  } else {
+    auto* call = builder_.CreateCall(target.body, arguments);
+    call->addFnAttr(llvm::Attribute::NoInline);
+    MarkGuardFailure(*call);
+    called = call;
+  }
   builder_.CreateBr(merge);
   auto* observed_return = builder_.GetInsertBlock();
   builder_.SetInsertPoint(merge);
@@ -436,17 +467,21 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
   builder_.CreateBr(merge);
   builder_.SetInsertPoint(observable);
   PrepareObservableCall();
-  if (array_receiver != nullptr) {
-    arguments[1] = StructReceiverPlace(*array_receiver);
+  if (tier_ == NativeCodeTier::Baseline && IsNamedBaselineCall(callee, program_.native_mode)) {
+    MarkGuardFailure(*EmitNamedBaselineCall(instruction, selected));
+  } else {
+    if (array_receiver != nullptr) {
+      arguments[1] = StructReceiverPlace(*array_receiver);
+    }
+    auto* called = builder_.CreateCall(target.body, arguments);
+    if (borrowed || callee.struct_receiver || target.leaf_forwarding_position) {
+      // 保持观察路径独立，避免把栈登记、借用状态或接收位置物化内联到可分块的循环。
+      called->addFnAttr(llvm::Attribute::NoInline);
+      MarkGuardFailure(*called);
+    }
+    CheckStatus(called);
+    StoreCallResult(instruction.dst, callee.return_type, result);
   }
-  auto* called = builder_.CreateCall(target.body, arguments);
-  if (borrowed || callee.struct_receiver || target.leaf_forwarding_position) {
-    // 保持观察路径独立，避免把栈登记、借用状态或接收位置物化内联到可分块的循环。
-    called->addFnAttr(llvm::Attribute::NoInline);
-    MarkGuardFailure(*called);
-  }
-  CheckStatus(called);
-  StoreCallResult(instruction.dst, callee.return_type, result);
   PollAfterRuntimeCall();
   builder_.CreateBr(merge);
   builder_.SetInsertPoint(merge);
@@ -559,8 +594,8 @@ void FunctionEmitter::EmitForwardedComputedRead(const ir::Instruction& instructi
   builder_.SetInsertPoint(done);
 }
 
-void FunctionEmitter::EmitNamedBaselineCall(const ir::Instruction& instruction,
-                                            CallableTarget selected) {
+llvm::CallInst* FunctionEmitter::EmitNamedBaselineCall(const ir::Instruction& instruction,
+                                                       CallableTarget selected) {
   const auto& callee = program_.functions.at(selected.function);
   llvm::Value* receiver_place = nullptr;
   for (std::size_t index = 0; index < callee.parameter_count; ++index) {
@@ -593,18 +628,44 @@ void FunctionEmitter::EmitNamedBaselineCall(const ir::Instruction& instruction,
         builder_.getInt8(static_cast<std::uint8_t>(runtime::NativeValueKind::StructPlace)), 1);
     builder_.CreateStore(receiver, arguments);
   }
-  auto helper = module_.getOrInsertFunction(
-      runtime::kNativeCallDeclarationSymbol, builder_.getInt8Ty(), builder_.getPtrTy(),
-      builder_.getInt64Ty(), builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getPtrTy());
-  CompleteCall(builder_.CreateCall(helper,
-                                   {
-                                       body_->getArg(0),
-                                       builder_.getInt64(callee.identity.declaration.value),
-                                       arguments,
-                                       builder_.getInt64(callee.parameter_count),
-                                       result_,
-                                   }),
-               instruction.dst);
+  const auto virtual_call = instruction.opcode == Opcode::CallVirtual;
+  const auto declaration = virtual_call ? program_.selector_declarations.at(instruction.index)
+                                        : callee.identity.declaration;
+  const auto symbol =
+      virtual_call ? runtime::kNativeCallVirtualV3Symbol : runtime::kNativeCallDeclarationSymbol;
+  auto helper = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+                                            builder_.getInt64Ty(), builder_.getPtrTy(),
+                                            builder_.getInt64Ty(), builder_.getPtrTy());
+  auto* call = builder_.CreateCall(helper, {
+                                               body_->getArg(0),
+                                               builder_.getInt64(declaration.value),
+                                               arguments,
+                                               builder_.getInt64(callee.parameter_count),
+                                               result_,
+                                           });
+  CompleteCall(call, instruction.dst);
+  return call;
+}
+
+llvm::BasicBlock* FunctionEmitter::GuardBaselineCall(const ir::Instruction& instruction,
+                                                     CallableTarget selected) {
+  auto& context = module_.getContext();
+  auto* current = llvm::BasicBlock::Create(context, "call.current", body_);
+  auto* latest = llvm::BasicBlock::Create(context, "call.latest", body_);
+  auto* done = llvm::BasicBlock::Create(context, "call.version.done", body_);
+  auto* published = LoadMemory(
+      builder_.getInt8Ty(),
+      ByteAddress(ProgramData(), runtime::NativeMemoryLayout::kProgramCurrentPublication),
+      MemoryRegion::Execution);
+  builder_.CreateCondBr(builder_.CreateICmpNE(published, builder_.getInt8(0)), current, latest,
+                        llvm::MDBuilder(context).createLikelyBranchWeights());
+  builder_.SetInsertPoint(latest);
+  PrepareObservableCall();
+  MarkGuardFailure(*EmitNamedBaselineCall(instruction, selected));
+  PollAfterRuntimeCall();
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(current);
+  return done;
 }
 
 llvm::CallInst* FunctionEmitter::CreateDirectCall(const ir::Instruction& instruction,
@@ -744,9 +805,13 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   // 即使被调用方使用延迟叶入口，调用者也必须占用深度预算并保留失败时的调用链。
   PrepareTraceFrame();
   auto* intrinsic_done = EmitIntrinsicCall(instruction, selected.function);
+  llvm::BasicBlock* baseline_done = nullptr;
   if (tier_ == NativeCodeTier::Baseline && IsNamedBaselineCall(callee, program_.native_mode)) {
-    EmitNamedBaselineCall(instruction, selected);
-    return;
+    if (!IsLeafCall(selected, instruction_index_)) {
+      EmitNamedBaselineCall(instruction, selected);
+      return;
+    }
+    baseline_done = GuardBaselineCall(instruction, selected);
   }
   const auto selection = SelectCallEntry(selected, instruction_index_);
   const auto call_entry = selection.entry;
@@ -779,7 +844,7 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
   } else if (leaf_call) {
     EmitLeafCall(instruction, selected, arguments, array_receiver);
   } else if (call_entry == CallEntry::ScalarField) {
-    status = EmitScalarFieldCall(selected, arguments);
+    status = EmitScalarFieldCall(instruction, selected, arguments);
   } else {
     status = EmitBodyCall(instruction, selected, selection, arguments);
   }
@@ -793,6 +858,10 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
     StoreCallResult(instruction.dst, callee.return_type, result);
   }
   CacheInitializedGlobals(selected.function);
+  if (baseline_done != nullptr) {
+    builder_.CreateBr(baseline_done);
+    builder_.SetInsertPoint(baseline_done);
+  }
   if (import_done != nullptr) {
     builder_.CreateBr(import_done);
     builder_.SetInsertPoint(import_done);

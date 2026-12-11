@@ -29,7 +29,6 @@ enum class CompilerMessage : std::uint8_t {
   Response,
   FilesChanged,
   SourceProgress,
-  NativeProgress,
 };
 
 enum class CompilerCommand : std::uint8_t {

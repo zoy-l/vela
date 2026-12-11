@@ -556,8 +556,12 @@ std::expected<NativePublicationTimings, NativePublicationError> NativeDispatch::
   }
   auto committed = std::move(candidate);
   committed.snapshot_->preparation.Release();
+  if (current_ != nullptr) {
+    Heap::NativeProgram(*current_->state.AsObject()).is_current_publication = false;
+  }
   ++global_epoch_;
   current_ = std::move(committed.snapshot_);
+  Heap::NativeProgram(*current_->state.AsObject()).is_current_publication = true;
   timings.commit = Clock::now() - committing;
   return timings;
 }
@@ -755,6 +759,9 @@ extern "C" std::uint8_t vela_native_v10_store_global(NativeExecution* execution,
 
 void NativeDispatch::Close() noexcept {
   closed_ = true;
+  if (current_ != nullptr) {
+    Heap::NativeProgram(*current_->state.AsObject()).is_current_publication = false;
+  }
   ++global_epoch_;
   current_.reset();
 }

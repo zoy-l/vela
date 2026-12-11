@@ -33,11 +33,7 @@ bool IsJsonWrapperCall(const ir::Program& program,
   if (instruction.opcode != Opcode::Call) {
     return false;
   }
-  const auto& target = program.functions[instruction.index];
-  const auto& code = target.instructions;
-  return target.parameter_count == 1 && code.size() == 2 &&
-         ir::IsBuiltinCall(code.front(), builtin) && code.front().lhs == 0 &&
-         code.back().opcode == Opcode::Return && code.back().dst == code.front().dst;
+  return ir::IsBuiltinForwardingWrapper(program.functions[instruction.index], builtin);
 }
 
 namespace {

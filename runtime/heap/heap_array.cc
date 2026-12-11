@@ -411,10 +411,8 @@ std::expected<void, ArrayAccessError> Heap::PushRegExpMatch(HeapObject& array,
          layout.record_fields == 0 && layout.value_layout == nullptr);
   auto& buffer = internal::ArrayBuffer(array);
   const auto value = Value::Object(&match);
-  if (array.length == buffer.capacity) {
-    if (const auto grown = GrowArray(array, value); !grown) {
-      return grown;
-    }
+  if (const auto grown = GrowArray(array, value); !grown) {
+    return grown;
   }
   auto elements = ElementSlots<HeapObject*>(
       std::span(buffer.data, static_cast<std::size_t>(buffer.capacity) * sizeof(HeapObject*)));

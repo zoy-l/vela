@@ -80,7 +80,11 @@ def profile_names(case: str, profile: str, samples: int) -> str:
         'manual_time' if profile == 'latency' else 'real_time')
 
 
-def summarize(throughput: dict, selected: list[str], profiles: dict, repetitions: int) -> dict:
+def summarize(throughput: dict,
+              selected: list[str],
+              profiles: dict,
+              repetitions: int,
+              unpaired_controls: dict[str, str]) -> dict:
     rows = iteration_rows(throughput, selected, repetitions)
     cases = {}
     pairs = {}
@@ -93,7 +97,8 @@ def summarize(throughput: dict, selected: list[str], profiles: dict, repetitions
         if len(results) != 1:
             raise ValueError(f'{name}: unstable checksum')
         times = [entry['real_time'] * MICROSECONDS[entry['time_unit']] * 1000 for entry in entries]
-        record = dict(suite='production_compare', unit='ns per complete workload',
+        record = dict(suite='production_control' if workload in unpaired_controls else 'production_compare',
+                      unit='ns per complete workload',
                       median_ns=median(times), min_ns=min(times), max_ns=max(times),
                       wall_cv=stdev(times) / mean(times) if len(times) > 1 else 0,
                       expected_result=results.pop(), samples=repetitions)
@@ -141,23 +146,37 @@ def summarize(throughput: dict, selected: list[str], profiles: dict, repetitions
                     for entry in profiled)
         cases[name] = record
         pairs.setdefault(workload, {})[backend] = name
+    control_records = []
     for workload, pair in pairs.items():
         if set(pair) != {'cpp', 'aot'}:
             raise ValueError(f'{workload}: select both C++ and AOT backends')
         cpp, aot = cases[pair['cpp']], cases[pair['aot']]
         if cpp['expected_result'] != aot['expected_result']:
             raise ValueError(f'{workload}: paired checksums differ')
+        if workload in unpaired_controls:
+            control_records.append(dict(workload=workload, unit='ns per complete workload',
+                backends={backend: dict(case=pair[backend], median_ns=cases[pair[backend]]['median_ns'],
+                                        wall_cv=cases[pair[backend]]['wall_cv'])
+                          for backend in ('cpp', 'aot')},
+                reason=unpaired_controls[workload]))
+            continue
         pair['ratios_to_cpp'] = dict(aot=aot['median_ns'] / cpp['median_ns'])
     paired_records = []
     for workload, pair in sorted(pairs.items()):
+        if workload in unpaired_controls:
+            continue
         paired_records.append(dict(workload=workload, cpp_reference='cpp', unit='ns per complete workload',
             backends={backend: dict(case=pair[backend], median_ns=cases[pair[backend]]['median_ns'],
                                     wall_cv=cases[pair[backend]]['wall_cv']) for backend in ('cpp', 'aot')},
             ratios_to_cpp=pair['ratios_to_cpp']))
     ratios = [pair['ratios_to_cpp']['aot'] for pair in paired_records]
-    return dict(cases=cases, workload_pairs=paired_records, native_call_pairs=[], native_class_cpp_pairs=[],
-                ratio_summary=dict(complete_workloads=dict(aot=dict(comparisons=len(ratios),
-                    median=median(ratios), geometric_mean=geometric_mean(ratios), min=min(ratios), max=max(ratios))),
+    complete_workloads = {}
+    if ratios:
+        complete_workloads = dict(aot=dict(comparisons=len(ratios), median=median(ratios),
+            geometric_mean=geometric_mean(ratios), min=min(ratios), max=max(ratios)))
+    return dict(cases=cases, workload_pairs=paired_records, unpaired_controls=control_records,
+                native_call_pairs=[], native_class_cpp_pairs=[],
+                ratio_summary=dict(complete_workloads=complete_workloads,
                     native_free_calls={}, native_class_calls={}),
                 all_expected_cases_passed=True,
                 validation=dict(all_expected_cases_and_repetitions_passed=True, all_paired_checksums=True,
@@ -188,10 +207,20 @@ def render(summary: dict) -> str:
             continue
         lines.append(f"| {workload} | {cpp['median_ns']:.1f} | {aot['median_ns']:.1f} | "
                      f"{pair['ratios_to_cpp']['aot']:.2f} | {cpp['wall_cv']:.1%} / {aot['wall_cv']:.1%} |")
+    if summary['unpaired_controls']:
+        lines += ['', '## Unpaired controls', '',
+                  'These cases remain measured on both backends, but are excluded from AOT/C++ ratios and geometric means.', '',
+                  '| Workload | C++ ns | AOT ns | AOT/C++ | CV C++ / AOT | Role |',
+                  '| --- | ---: | ---: | --- | --- | --- |']
+        for control in summary['unpaired_controls']:
+            cpp, aot = (summary['cases'][control['backends'][backend]['case']]
+                        for backend in ('cpp', 'aot'))
+            lines.append(f"| {control['workload']} | {cpp['median_ns']:.1f} | {aot['median_ns']:.1f} | — | "
+                         f"{cpp['wall_cv']:.1%} / {aot['wall_cv']:.1%} | {control['reason']} |")
     lines += ['', '| Workload | Backend | p50 ns | p95 ns | p99 ns | Max ns | Peak RSS MiB | RSS growth MiB | Allocations/call | Bytes/call | Peak live growth B | Steady live B | Retained B |',
               '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
     for name, record in sorted(summary['cases'].items()):
-        if record['suite'] != 'production_compare':
+        if record['suite'] not in ('production_compare', 'production_control'):
             continue
         backend, workload = PATTERN.fullmatch(name).groups()
         latency, allocations = record['latency'], record['allocations']
@@ -333,7 +362,9 @@ def run(executable: Path, output: Path, parsed) -> None:
                     merged['benchmarks'].append(entry)
             profiles[case][profile] = dict(samples=samples, report=merged)
         print(f'[{index + 1}/{len(selected)}] {case}', flush=True)
-    summary = summarize(throughput, selected, profiles, repetitions)
+    ratio_exclusions = {case['name']: case['control_reason'] for case in manifest
+                        if not case.get('ratio_comparable', True)}
+    summary = summarize(throughput, selected, profiles, repetitions, ratio_exclusions)
     if set(selected) == registry:
         summary['coverage'] = inventory(output)
         attach_existing(summary, collect_existing(output, raw / 'existing', repetitions,

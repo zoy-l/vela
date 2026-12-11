@@ -1,12 +1,10 @@
 #include "compiler/jit/function_compiler.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -16,36 +14,14 @@
 #include <llvm/Support/ThreadPool.h>
 #include <llvm/Support/Threading.h>
 
-#include "compiler/native/compile_progress.h"
-
 namespace vela::compiler::jit {
 
 std::expected<std::vector<std::unique_ptr<llvm::MemoryBuffer>>, std::string>
-FunctionCompiler::CompileBatch(std::span<const std::size_t> functions,
-                               std::uint32_t jobs,
-                               const native::NativeCompileProgressCallback& progress) {
-  using Clock = std::chrono::steady_clock;
-  const auto started = Clock::now();
+FunctionCompiler::CompileBatch(std::span<const std::size_t> functions, std::uint32_t jobs) {
   const auto count = static_cast<std::uint32_t>(functions.size());
-  if (progress) {
-    progress({.phase = native::NativeCompilePhase::Functions, .total = count});
-  }
   using Object = std::expected<std::unique_ptr<llvm::MemoryBuffer>, std::string>;
   std::vector<Object> compiled(count);
-  std::mutex reporting;
-  std::uint32_t completed = 0;
-  const auto compile = [&](std::size_t index) {
-    compiled[index] = Compile(functions[index]);
-    if (compiled[index] && progress) {
-      const std::scoped_lock lock(reporting);
-      progress({
-          .phase = native::NativeCompilePhase::Functions,
-          .completed = ++completed,
-          .total = count,
-          .elapsed = Clock::now() - started,
-      });
-    }
-  };
+  const auto compile = [&](std::size_t index) { compiled[index] = Compile(functions[index]); };
   if (jobs == 0) {
     jobs = llvm::heavyweight_hardware_concurrency().compute_thread_count();
   }

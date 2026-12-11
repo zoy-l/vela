@@ -33,7 +33,6 @@
 #include "compiler/jit/code_reuse.h"
 #include "compiler/jit/source_compiler.h"
 #include "compiler/jit/test_support.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/test_support/test_sources.h"
 #include "runtime/async/future.h"
 #include "runtime/heap/heap.h"
@@ -109,19 +108,11 @@ TEST(JitCompilerTest, ParallelPartitionsPreserveEntrySymbolsAndCodeReuseAcrossEd
                     "; } export func answer(): int { return value() + base; } "
                     "export func independent(): int { return 42; }");
     ASSERT_TRUE(prepared);
-    std::uint32_t partitions = 0;
     CompileOptions options;
     options.jobs = 4;
     options.preserve_ir = true;
-    options.progress = [&](const native::NativeCompileProgress& event) {
-      if (event.phase == native::NativeCompilePhase::Partitions && event.completed != 0) {
-        EXPECT_EQ(event.completed, ++partitions);
-        EXPECT_EQ(event.total, 4U);
-      }
-    };
     auto code = (*compiler)->Compile(*prepared->snapshot().program, options, &reuse);
     ASSERT_TRUE(code) << DiagnosticsText(code.error());
-    EXPECT_EQ(partitions, 4U);
     EXPECT_FALSE(code->llvm_ir.empty());
     ASSERT_TRUE(source.Commit(*prepared));
     ASSERT_TRUE(test::PublishImage(isolate, code->image,
@@ -208,10 +199,11 @@ export func main(): int {
 }
 
 TEST(JitCompilerTest, ScalarFieldMethodFailuresRetainWritesFramesAndCallerRoots) {
-  auto compiler = Compiler::Create();
-  ASSERT_TRUE(compiler);
-  const auto compiled = CompileText(
-      **compiler, RootedFailureSource({.call = "repeat(0)", .error_code = "DivisionByZero"}) + R"(
+  for (const auto tier : {NativeCodeTier::Baseline, NativeCodeTier::Optimized}) {
+    auto compiler = Compiler::Create();
+    ASSERT_TRUE(compiler);
+    const auto compiled = CompileText(
+        **compiler, RootedFailureSource({.call = "repeat(0)", .error_code = "DivisionByZero"}) + R"(
 class Counter {
   calls: int = 0;
   value: int = 0;
@@ -230,14 +222,16 @@ func repeat(divisor: int): int {
 }
 export func state(): int { return counter.calls * 10 + counter.value + counter.text.length; }
 )",
-      NativeCodeTier::Optimized);
-  ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
-  runtime::Isolate isolate(1);
-  ASSERT_TRUE(test::PublishImage(isolate, compiled->image));
-  ExpectRootedFailure(isolate, ExecutionStatus::DivisionByZero, {"Counter.step", "repeat", "fail"});
-  const auto state = isolate.native_dispatch().FindEntry("main.vela", "state");
-  ASSERT_TRUE(state);
-  ASSERT_TRUE(test::ReturnsInteger(*state, 24));
+        tier);
+    ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
+    runtime::Isolate isolate(1);
+    ASSERT_TRUE(test::PublishImage(isolate, compiled->image));
+    ExpectRootedFailure(isolate, ExecutionStatus::DivisionByZero,
+                        {"Counter.step", "repeat", "fail"});
+    const auto state = isolate.native_dispatch().FindEntry("main.vela", "state");
+    ASSERT_TRUE(state);
+    ASSERT_TRUE(test::ReturnsInteger(*state, 24));
+  }
 }
 
 double HostSquareRoot(double value) noexcept {

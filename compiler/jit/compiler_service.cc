@@ -5,7 +5,6 @@
 #include "compiler/jit/compiler.h"
 #include "compiler/jit/compiler_protocol.h"
 #include "compiler/jit/function_compiler.h"
-#include "compiler/native/compile_progress.h"
 
 #include <chrono>
 #include <cstddef>
@@ -55,20 +54,10 @@ class ServiceOutput final {
     message.Write(progress.path);
     message.Write(static_cast<std::uint64_t>(progress.completed));
     message.Write(static_cast<std::uint64_t>(progress.total));
+    message.Write(static_cast<std::uint64_t>(progress.elapsed.count()));
     message.Write(static_cast<std::uint8_t>(CompilerMessage::SourceProgress));
     if (const auto sent = Send(message.bytes()); !sent) {
       std::println(stderr, "Vela compiler progress: {}", sent.error());
-    }
-  }
-  void NativeProgress(const native::NativeCompileProgress& progress) {
-    BinaryWriter message;
-    message.Write(static_cast<std::uint8_t>(progress.phase));
-    message.Write(progress.completed);
-    message.Write(progress.total);
-    message.Write(static_cast<std::uint64_t>(progress.elapsed.count()));
-    message.Write(static_cast<std::uint8_t>(CompilerMessage::NativeProgress));
-    if (const auto sent = Send(message.bytes()); !sent) {
-      std::println(stderr, "Vela native compiler progress: {}", sent.error());
     }
   }
 
@@ -181,21 +170,11 @@ std::expected<void, std::string> CompileFunctionBatch(BinaryReader& reader,
     }
     functions.push_back(static_cast<std::size_t>(*function));
   }
-  const auto options = reader.Record<std::uint32_t, std::uint8_t>();
-  if (!options || reader.remaining() != 0) {
+  const auto jobs = reader.Read<std::uint32_t>();
+  if (!jobs || reader.remaining() != 0) {
     return std::unexpected("invalid compiler function batch options");
   }
-  const auto [jobs, report_progress] = *options;
-  if (report_progress > 1) {
-    return std::unexpected("invalid compiler function batch progress flag");
-  }
-  native::NativeCompileProgressCallback progress;
-  if (report_progress != 0) {
-    progress = [messages = state.output](const native::NativeCompileProgress& event) {
-      messages->NativeProgress(event);
-    };
-  }
-  auto objects = compiler->CompileBatch(functions, jobs, progress);
+  auto objects = compiler->CompileBatch(functions, *jobs);
   if (!objects) {
     return std::unexpected(std::move(objects.error()));
   }

@@ -1109,6 +1109,11 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   PlanCallableReceiverCaptures();
   PlanRepeatedReactiveLoop();
   BindArguments();
+  if (kind_ == NativeEntryKind::Initial && tier_ == NativeCodeTier::Baseline &&
+      program_.native_mode == NativeProgramMode::Reloadable && leaf_result_ != nullptr) {
+    // 有界调用始终消费调用者深度；在入口登记一次，避免循环首轮的帧写入阻挡守卫外提。
+    PrepareTraceFrame();
+  }
   if (kind_ == NativeEntryKind::Leaf && generated_[function_index_].budgeted_recursion) {
     auto* budget = body_->getArg(LeafEntryLayout(source_.parameter_count).budget);
     auto* exhausted = llvm::BasicBlock::Create(context, "recursion.exhausted", body_);
@@ -1218,18 +1223,21 @@ void PlanConstantOperands(const ir::Function& function,
                           std::span<const ir::Function> functions,
                           FunctionEmissionFacts& facts);
 
-std::vector<std::optional<CallableTarget>> ProjectCallTargets(
-    const ir::Function& function,
-    const ir::Program& program,
-    const NativeCallPlan& calls,
-    std::size_t function_index,
-    std::span<const std::size_t> origins) {
+std::vector<std::optional<CallableTarget>> ProjectCallTargets(const ir::Function& function,
+                                                              const ir::Program& program,
+                                                              const NativeCallPlan& calls,
+                                                              std::size_t function_index,
+                                                              std::span<const std::size_t> origins,
+                                                              NativeCodeTier tier) {
   const auto& canonical = program.functions[function_index];
   const auto& planned = calls.direct_calls[function_index];
   if (&function == &canonical) {
     return planned;
   }
-  auto targets = FindDirectCalls(function, program);
+  auto targets =
+      program.native_mode == NativeProgramMode::Reloadable && tier == NativeCodeTier::Baseline
+          ? std::vector<std::optional<CallableTarget>>{}
+          : FindDirectCalls(function, program);
   if (planned.empty()) {
     return targets;
   }
@@ -1319,10 +1327,11 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       facts.arrays.element_bits = array_access.element_bits;
     }
   }
-  if (program.native_mode == NativeProgramMode::Closed || tier == NativeCodeTier::Optimized) {
-    // 规范 IR 复用调用计划；逃逸改写后的寄存器与指令位置必须重新分析。
+  if (program.native_mode == NativeProgramMode::Closed || tier == NativeCodeTier::Optimized ||
+      generated[function_index].recovery == nullptr) {
+    // 恢复帧保留通用分派；独立基线与优化体按各自调用计划投影规范来源。
     facts.direct_calls =
-        ProjectCallTargets(function, program, calls, function_index, escape.origins);
+        ProjectCallTargets(function, program, calls, function_index, escape.origins, tier);
   }
   const auto& instructions = canonical.instructions;
   facts.field_accesses.resize(instructions.size());
@@ -1479,9 +1488,9 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
   const auto baseline = tier == NativeCodeTier::Baseline;
   const std::array entries{
       EntryBody{
-          .function = baseline ? nullptr : function.scalar_field_body,
+          .function = function.scalar_field_body,
           .kind = NativeEntryKind::ScalarField,
-          .tier = tier,
+          .tier = NativeCodeTier::Optimized,
       },
       EntryBody{
           .function = function.leaf,

@@ -804,11 +804,7 @@ bool IsByteViewCreation(const ir::Instruction& instruction,
   if (instruction.opcode != Opcode::Call) {
     return false;
   }
-  const auto& target = functions[instruction.index];
-  const auto& code = target.instructions;
-  return target.parameter_count == BuiltinArity(Builtin::ByteDataView) && code.size() == 2 &&
-         ir::IsBuiltinCall(code.front(), Builtin::ByteDataView) && code.front().lhs == 0 &&
-         code.back().opcode == Opcode::Return && code.back().dst == code.front().dst;
+  return ir::IsBuiltinForwardingWrapper(functions[instruction.index], Builtin::ByteDataView);
 }
 
 std::optional<FrameLocalStorage> FindFrameLocalBytes(const ir::Function& function,

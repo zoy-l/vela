@@ -72,7 +72,7 @@ def prepare_generated_headers(output: Path, ninja: Path, targets: dict[str, dict
         if name.endswith(".h") and "/gen/" in name
     }
     if headers:
-        subprocess.run([str(ninja), "-C", str(output), *sorted(headers)],
+        subprocess.run([str(ninja), "-C", str(output.relative_to(ROOT)), *sorted(headers)],
                        cwd=ROOT, check=True)
 
 

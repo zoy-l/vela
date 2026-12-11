@@ -36,7 +36,6 @@
 #include "compiler/jit/compiler.h"
 #include "compiler/jit/compiler_protocol.h"
 #include "compiler/jit/source_compiler.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/native/host_header.h"
 #include "compiler/native/native_roots.h"
 #include "compiler/project/project_config.h"
@@ -116,10 +115,11 @@ int RunFile(std::string_view path, ExecutionMode mode) {
   if (!configuration) {
     return configuration.error().exit_code;
   }
-  vela::tooling::CompilationProgressDisplay progress(std::cerr);
+  vela::tooling::CompilationProgressDisplay progress(std::cerr,
+                                                     vela::tooling::CompilationKind::Jit);
   auto compiler = vela::compiler::jit::Compiler::Create();
   if (!compiler) {
-    progress.Finish();
+    progress.Finish(vela::tooling::CompilationProgressStatus::Failed);
     PrintDiagnostics(path, compiler.error());
     return kRuntimeErrorExitCode;
   }
@@ -127,19 +127,17 @@ int RunFile(std::string_view path, ExecutionMode mode) {
   options.diagnostics = configuration->diagnostics;
   options.imports = configuration->imports;
   options.compilation.code_cache = ".cache/vela/native/run";
-  options.compilation.progress =
-      [&progress](const vela::compiler::native::NativeCompileProgress& event) {
-        progress.Report(event);
-      };
   if (mode == ExecutionMode::Debug) {
     options.compilation.debugging = vela::compiler::native::NativeDebugging::Instructions;
   }
   const auto compiled = vela::compiler::jit::CompileFile(
       **compiler, path, options,
       [&progress](const vela::frontend::SourceProgress& event) { progress.Report(event); });
-  progress.Finish();
+  const auto succeeded = compiled.Succeeded();
+  progress.Finish(succeeded ? vela::tooling::CompilationProgressStatus::Succeeded
+                            : vela::tooling::CompilationProgressStatus::Failed);
   PrintDiagnostics(path, compiled.diagnostics);
-  if (!compiled.Succeeded()) {
+  if (!succeeded) {
     return kSourceErrorExitCode;
   }
   vela::runtime::Isolate isolate;

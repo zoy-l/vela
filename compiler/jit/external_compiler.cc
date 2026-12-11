@@ -33,7 +33,6 @@
 #include "compiler/jit/external_sources.h"
 #include "compiler/jit/function_compiler.h"
 #include "compiler/jit/object_buffer.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/native/native_image_data.h"
 #include "runtime/native/native_image.h"
 
@@ -66,16 +65,14 @@ class ExternalFunctions final : public FunctionCompiler {
   }
   std::expected<std::vector<std::unique_ptr<llvm::MemoryBuffer>>, std::string> CompileBatch(
       std::span<const std::size_t> functions,
-      std::uint32_t jobs,
-      const native::NativeCompileProgressCallback& progress) override {
+      std::uint32_t jobs) override {
     auto request = CompilerRequest(CompilerCommand::CompileBatch, id_);
     request.Write(static_cast<std::uint64_t>(functions.size()));
     for (const auto function : functions) {
       request.Write(static_cast<std::uint64_t>(function));
     }
     request.Write(jobs);
-    request.Write(static_cast<std::uint8_t>(static_cast<bool>(progress)));
-    auto bytes = process_->Exchange(request.bytes(), {}, progress);
+    auto bytes = process_->Exchange(request.bytes());
     if (!bytes) {
       return std::unexpected(std::move(bytes.error()));
     }
@@ -152,9 +149,6 @@ class ExternalCompiler final : public Compiler {
           CompilationDiagnostic("External compilation requires reloadable baseline code"));
     }
     const auto started = std::chrono::steady_clock::now();
-    if (options.progress) {
-      options.progress({.phase = native::NativeCompilePhase::Preparation});
-    }
     const auto resource_id = next_program_.fetch_add(1, std::memory_order_relaxed);
     auto request = CompilerRequest(
         token == 0 ? CompilerCommand::Prepare : CompilerCommand::PrepareSourceCode, resource_id);
@@ -188,13 +182,6 @@ class ExternalCompiler final : public Compiler {
     auto functions =
         std::make_shared<ExternalFunctions>(process_, resource_id, std::move(*description));
     const auto generation = std::chrono::steady_clock::now() - started;
-    if (options.progress) {
-      options.progress({
-          .phase = native::NativeCompilePhase::Preparation,
-          .completed = 1,
-          .elapsed = generation,
-      });
-    }
     auto result = LinkFunctions(linker(), resource_counters(), resource_id, *data, options, reuse,
                                 std::move(functions));
     if (result) {

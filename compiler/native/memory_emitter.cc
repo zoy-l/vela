@@ -27,7 +27,6 @@
 #include "base/builtin.h"
 #include "base/callable.h"
 #include "base/declaration.h"
-#include "base/execution_limits.h"
 #include "base/execution_status.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
@@ -40,6 +39,7 @@
 #include "compiler/native/array_analysis.h"
 #include "compiler/native/array_capacity_analysis.h"
 #include "compiler/native/field_access.h"
+#include "compiler/native/integer_loop_optimizer.h"
 #include "compiler/native/loop_hints.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
@@ -618,6 +618,17 @@ void FunctionEmitter::EmitReloadableField(const ir::Instruction& instruction, ll
     EmitOptimizedField(instruction, object);
     return;
   }
+  auto* cached_access_block =
+      llvm::BasicBlock::Create(module_.getContext(), "field.dynamic", body_);
+  auto* direct_done = llvm::BasicBlock::Create(module_.getContext(), "field.direct.done", body_);
+  const auto& direct = field_layouts_.at(field);
+  auto* direct_storage =
+      GuardReadyFields({.object = object, .expected = direct.layout}, cached_access_block);
+  const auto direct_address = DirectFieldAddress(direct_storage, direct.slot, direct.count);
+  EmitFieldAccess(instruction, object, direct_address,
+                  field_targets_.Describe(source_, instruction));
+  builder_.CreateBr(direct_done);
+  builder_.SetInsertPoint(cached_access_block);
   const auto cached_access = field_accesses_.at(origin);
   if (!cached_access) {
     std::unreachable();
@@ -682,14 +693,20 @@ void FunctionEmitter::EmitReloadableField(const ir::Instruction& instruction, ll
   }
   builder_.CreateBr(done);
   builder_.SetInsertPoint(done);
+  // 布局失配留在原逐次解析路径；有界循环只在精确布局守卫成立时复用直接访问。
+  MarkGuardFailure(*cached_access_block->getTerminator());
+  builder_.CreateBr(direct_done);
+  builder_.SetInsertPoint(direct_done);
 }
 
-llvm::Value* FunctionEmitter::GuardReadyFields(ReceiverLayout receiver) {
+llvm::Value* FunctionEmitter::GuardReadyFields(ReceiverLayout receiver,
+                                               llvm::BasicBlock* mismatch) {
   using runtime::NativeMemoryLayout;
   auto* object = receiver.object;
   auto& context = module_.getContext();
   auto* matched = llvm::BasicBlock::Create(context, "field.matched", body_);
-  auto* recover = llvm::BasicBlock::Create(context, "field.recover", body_);
+  auto* recover =
+      mismatch == nullptr ? llvm::BasicBlock::Create(context, "field.recover", body_) : mismatch;
   auto* ready = llvm::BasicBlock::Create(context, "field.ready", body_);
   auto* layout =
       LoadMemory(builder_.getPtrTy(), ByteAddress(object, NativeMemoryLayout::kObjectLayout),
@@ -701,8 +718,10 @@ llvm::Value* FunctionEmitter::GuardReadyFields(ReceiverLayout receiver) {
   auto* unready = LoadInstanceUnready(builder_, storage);
   builder_.CreateCondBr(builder_.CreateICmpEQ(unready, builder_.getInt32(0)), ready, recover,
                         llvm::MDBuilder(context).createLikelyBranchWeights());
-  builder_.SetInsertPoint(recover);
-  RecoverGuardFailure();
+  if (mismatch == nullptr) {
+    builder_.SetInsertPoint(recover);
+    RecoverGuardFailure();
+  }
   builder_.SetInsertPoint(ready);
   return storage;
 }
@@ -1119,23 +1138,15 @@ void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Built
 void FunctionEmitter::EmitReservedArrayCopy(const ReservedArrayCopy& copy,
                                             llvm::BasicBlock* header) {
   using runtime::NativeMemoryLayout;
-  auto& context = module_.getContext();
-  auto* index = Payload(copy.counter);
-  auto* bound = Payload(copy.bound);
-  auto* candidate = llvm::BasicBlock::Create(context, "array.copy.check", body_);
-  auto* transfer = llvm::BasicBlock::Create(context, "array.copy.transfer", body_);
-  auto* no_requests = builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0));
-  auto* more = builder_.CreateICmpSLT(index, bound);
-  builder_.CreateCondBr(builder_.CreateAnd(more, no_requests), candidate, header);
-  builder_.SetInsertPoint(candidate);
+  const auto chunk = BeginArrayLoopChunk(copy.counter, copy.bound, header);
+  auto* index = chunk.first;
+  auto* end = chunk.end;
+  auto* transfer = llvm::BasicBlock::Create(module_.getContext(), "array.copy.transfer", body_);
   auto* source = copy.source_global ? ReadHeapValue(GlobalValueAddress(*copy.source_global),
                                                     source_.value_types[copy.source])
                                     : Payload(copy.source);
   auto* destination = Payload(copy.destination);
   auto* length = LoadArrayStorageField(source, ArrayStorageField::Length);
-  auto* end = builder_.CreateBinaryIntrinsic(
-      llvm::Intrinsic::umin, bound,
-      builder_.CreateAdd(index, builder_.getInt64(kNativeMaximumUnpolledIterations)));
   auto* source_ready =
       builder_.CreateICmpULE(end, builder_.CreateZExt(length, builder_.getInt64Ty()));
   builder_.CreateCondBr(source_ready, transfer, header);
@@ -1163,9 +1174,7 @@ void FunctionEmitter::EmitReservedArrayCopy(const ReservedArrayCopy& copy,
                                                LoadArrayIntegerRange(builder_, source));
   StoreMemory(range, ByteAddress(destination, NativeMemoryLayout::kArrayIntegerRange),
               MemoryRegion::ArrayIntegerRange);
-  Store(copy.counter, end, source_.value_types[copy.counter]);
-  // 提交后的回边仍处理控制请求；失败的范围检查交由原循环逐元素执行。
-  builder_.CreateBr(blocks_.at(copy.backedge));
+  CommitArrayLoopChunk(copy.counter, end, copy.backedge);
 }
 
 }  // namespace vela::compiler::native

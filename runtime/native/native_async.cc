@@ -628,6 +628,21 @@ HeapObject* AllocateManagedAwait(NativeExecution& execution,
 
 }  // namespace
 
+ManagedFutureAwait::Completion ManagedFutureAwait::CommitFoldedStep(Future& future,
+                                                                    FutureScheduler& scheduler,
+                                                                    std::uint32_t checkpoints) {
+  const auto& folded = std::get<FoldedContinuation>(continuation);
+  const auto final = folded.next_step == folded.plan->steps.size;
+  if (final) {
+    std::ignore = future.CompleteInteger(folded.plan->value);
+  } else {
+    scheduler.PostManagedMicrotask(*this);
+  }
+  // 错误观察检查点必须排在结果提交或下一步入队之后。
+  scheduler.PostObservedErrorCheckpoints(checkpoints);
+  return final ? Completion::Completed : Completion::Rescheduled;
+}
+
 ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() {
   auto& future = *Heap::GetFuture(*output);
   if (future.local_isolate_ == nullptr) {
@@ -644,15 +659,9 @@ ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() {
                                    control.requests->Load(std::memory_order_relaxed) != 0)) {
         return Completion::NeedsResume;
       }
-      if (++folded->next_step == steps.size()) {
-        std::ignore = future.CompleteInteger(folded->plan->value);
-        scheduler.PostObservedErrorCheckpoints(step.queued.checkpoints);
-        return Completion::Completed;
-      }
-      if (step.queued.checkpoints != 0 || !scheduler.CanContinueMicrotask()) {
-        scheduler.PostManagedMicrotask(*this);
-        scheduler.PostObservedErrorCheckpoints(step.queued.checkpoints);
-        return Completion::Rescheduled;
+      if (++folded->next_step == steps.size() || step.queued.checkpoints != 0 ||
+          !scheduler.CanContinueMicrotask()) {
+        return CommitFoldedStep(future, scheduler, step.queued.checkpoints);
       }
     }
   }
@@ -693,14 +702,7 @@ ManagedFutureAwait::Completion ManagedFutureAwait::Resume() {
       }
     }
     auto& scheduler = isolate.scheduler();
-    const auto final = folded->next_step == plan.steps.size;
-    if (final) {
-      std::ignore = future.CompleteInteger(plan.value);
-    } else {
-      scheduler.PostManagedMicrotask(*this);
-    }
-    scheduler.PostObservedErrorCheckpoints(step.queued.checkpoints);
-    return final ? Completion::Completed : Completion::Rescheduled;
+    return CommitFoldedStep(future, scheduler, step.queued.checkpoints);
   }
   const auto& awaited = *awaited_source();
   const auto& plan = *awaited.plan;
@@ -1020,10 +1022,7 @@ static std::uint8_t StartFoldedAsync(NativeExecution& execution,
   auto& scheduler = isolate.scheduler();
   const auto* signature = AsyncResultType(execution, plan.function).signature;
   const auto steps = plan.steps.values();
-  if (timer == nullptr && scheduler.IsUnscoped() && plan.initial.microtasks == 1 &&
-      steps.back().queued.microtasks == 0 &&
-      std::ranges::all_of(steps.first(steps.size() - 1),
-                          [](const auto& step) { return step.queued.microtasks == 1; })) {
+  if (timer == nullptr && scheduler.IsUnscoped() && plan.has_linear_microtasks) {
     auto* output = AllocateManagedAwait(execution, scheduler, *signature, {},
                                         ManagedFutureAwait::FoldedContinuation{.plan = &plan});
     if (output == nullptr) {

@@ -55,20 +55,20 @@ accepts `--gc=generational`; omit it for the default incremental strategy.
 
 ## Production AOT versus C++
 
-`--production-compare` checks 268 workload pairs in [production/](production/), collects the
-existing AOT/C++ suites and runs duration-based soaks. It uses the production AOT CLI and ordinary
-Release C++ optimization. Compilation and warm-up are excluded. Complete invocations, result
-consumption, owned result allocation, C++ destruction, Vela automatic GC and asynchronous completion
-are timed. Production defaults and language semantics are unchanged.
+`--production-compare` measures 268 workloads in [production/]: 267 AOT/C++ ratio pairs and one
+unpaired control. It also collects the existing AOT/C++ suites and runs duration-based soaks. It uses
+the production AOT CLI and ordinary Release C++ optimization. Compilation and warm-up are excluded.
+Complete invocations, result consumption, owned result allocation, C++ destruction, Vela automatic
+GC and asynchronous completion are timed. Production defaults and language semantics are unchanged.
 
 | Family | Contract |
 | --- | --- |
-| Original containers (23 pairs) | Fresh filter results with natural growth and order-sensitive checksums; late/missing find/includes; object identity, struct equality and tagged numeric values; narrowed filter; empty/small/large/duplicate/dynamic/nested Map literals; NaN and signed-zero equality. |
+| Original containers (22 pairs, one control) | Fresh filter results with natural growth and order-sensitive checksums; late/missing find/includes; object identity, struct equality and tagged numeric values; narrowed filter; empty/small/large/duplicate/dynamic/nested Map literals; NaN and signed-zero equality. Missing searches stay inside the declared nonnegative integer range but outside the array contents. The empty Map remains visible on both backends as an entry-cost control because C++ folds its construction to a constant; it has no AOT/C++ ratio and is excluded from the geometric mean. |
 | Set and mutable Map (86 pairs) | Build, duplicate insertion, hit/miss, deletion, clearing, iteration, delete/reinsert ordering, Map get/update/keys and Set union/intersection/difference. Integer sets use 64/4,096 keys; other cases use string, object-identity, struct-value and tagged dynamic keys. Set checks NaN, signed zero and distinct integer/double keys. Ordered C++ storage combines reusable contiguous nodes with an Abseil hash index; Set nodes carry no Map payload. |
-| Array builtins (88 pairs) | map, reduce, forEach, some/every/findIndex/find/includes at first/middle/last/missing positions; 0%/100% filter, captured callbacks, double and struct results; default/comparator/descending sort, slice/fill/reverse, batched push/unshift, pop/shift/clear/reserve/splice. Inputs have 64/4,096 elements. Default sort uses lexical text order on both sides; comparator cases use numeric order. |
+| Array builtins (88 pairs) | map, reduce, forEach, some/every/findIndex/find/includes at first/middle/last/missing positions; 0%/100% filter, captured callbacks, double and struct results; default/comparator/descending sort, slice/fill/reverse, batched push/unshift, pop/shift/clear/reserve/splice. Inputs have 64/4,096 elements. The 0% filter uses values 1..N with a `< 1` predicate, forcing a full scan while producing an empty result. Default sort uses lexical text order on both sides; comparator cases use numeric order. |
 | Strings and Unicode (18 pairs) | Concatenation, interpolation, join, builder, full lower/upper casing, code points, graphemes and grapheme slicing. Both consume owned outputs using a corpus with Chinese, combining marks, emoji/ZWJ sequences, expanding case mappings and contextual Greek sigma. C++ uses ordinary strings/vectors, pinned utf8proc segmentation and shared generated Unicode mapping data; it does not call Vela Heap operations. |
 | Typed JSON (26 pairs) | Shared serialized bytes; scalar/object/arrays from 1 to 4,096 records; escaped Unicode text, generic depth 8/32 and schema width 8/32. Both use pinned yyjson syntax parsing. C++ creates owned structs/strings/vectors; Vela uses `JSON.safeParse<T>`. Field presence, unknown fields, types and numeric limits are checked. Errors require matching code/path/expected/actual and byte offset, including UTF-8 before failure. Constructors run only after complete batch validation; early/late failures construct nothing. Valid int64 limits, overflow/underflow and syntax errors are included. |
-| Async (22 pairs) | Eager start, completed await, queued suspension/resumption, continuation chains, fanout, zero-delay and 1 ms timers at 1/100/1,000 tasks; failure propagation/recovery/finally, partial-wait cleanup, idempotent cancellation, canceled timers and timeout replacement. C++ uses standard coroutines, `std::expected` with owned failure payloads, a FIFO ready queue and a deadline/sequence timer heap, independently of Vela Future/scheduler. C++ exceptions are disabled by the project. |
+| Async (22 pairs) | Eager start, completed await, queued suspension/resumption, continuation chains, fanout, zero-delay and 1 ms timers at 1/100/1,000 tasks; failure propagation/recovery/finally, partial-wait cleanup, idempotent cancellation, canceled timers and timeout replacement. `then_chain/64` records every callback input on both sides and checks the callback count and checksum, preventing a pure arithmetic chain from standing in for 64 callback executions. C++ uses standard coroutines, `std::expected` with owned failure payloads, a FIFO ready queue and a deadline/sequence timer heap, independently of Vela Future/scheduler. C++ exceptions are disabled by the project. |
 | Long run (5 pairs) | A 64-slot owned-record ring at two widths, bounded Set/Map turnover, 64 suspended tasks with completion/replacement, and repeated typed JSON decoding. Each invocation validates its result; retained fixtures validate their live graph and release owned state through fixture-specific cleanup. Allocation passes check a stable plateau and final cleanup; Vela permits at most 4 KiB plateau growth for generation-string lengths/allocation granularity. |
 
 Readonly Array and collection lookup inputs are prepared before timing. Mutating Array cases copy
@@ -410,7 +410,9 @@ sequence from seed 42 before timing. Each invocation reads the array; the input
 cannot be replaced by a closed-form sum over loop indices. `calls` reduces the
 same input through an increment function. Both compilers may inline that function
 normally, so this case measures optimized script calls, not forced call latency.
-The host-call case retains the shared, non-inlined C++ host function on both paths.
+The `fields/1000` C++ reference uses a local `Box` and consumes its field result;
+it does not inject a heap allocation or expose the object address as an optimization
+barrier. The host-call case retains the shared, non-inlined C++ host function on both paths.
 
 `temporaryObjects` constructs a temporary `Box`, formats an integer and consumes
 the text length. C++ uses a local value without an object-pointer optimization

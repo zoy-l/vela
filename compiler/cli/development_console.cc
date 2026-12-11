@@ -37,7 +37,6 @@
 #include "compiler/development/source_session.h"
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/jit/compiler.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/native/native_roots.h"
 #include "compiler/project/project_config.h"
 #include "compiler/repl/repl_source.h"
@@ -190,22 +189,9 @@ void DevelopmentConsole::Print(const DevelopmentResult& result) {
   if (result.status == DevelopmentStatus::Accepted) {
     using Milliseconds = std::chrono::duration<double, std::milli>;
     const auto& times = result.timings;
-    errors << "  source " << Milliseconds(times.source).count() << " ms, code "
-           << Milliseconds(times.code).count() << " ms, wait "
+    errors << "  compilation " << Milliseconds(times.source + times.code).count() << " ms, wait "
            << Milliseconds(times.waiting).count() << " ms, pause "
            << Milliseconds(times.pause).count() << " ms\n";
-    const auto& native = times.native;
-    errors << "  lowering " << Milliseconds(native.generation).count() << " ms, optimization "
-           << Milliseconds(native.optimization).count() << " ms, object "
-           << Milliseconds(native.compilation).count() << " ms, linking "
-           << Milliseconds(native.linking).count() << " ms, cache "
-           << Milliseconds(native.cache).count() << " ms\n";
-    const auto& publication = times.publication;
-    errors << "  instantiation " << Milliseconds(publication.instantiation).count()
-           << " ms, validation " << Milliseconds(publication.validation).count()
-           << " ms, state preparation " << Milliseconds(publication.state_preparation).count()
-           << " ms, deoptimization " << Milliseconds(publication.deoptimization).count()
-           << " ms, commit " << Milliseconds(publication.commit).count() << " ms\n";
   }
 }
 
@@ -530,7 +516,7 @@ void DevelopmentConsole::OnProgress(const DevelopmentResult& result) {
 }
 
 int DevelopmentConsole::Run() {
-  auto progress = std::make_shared<CompilationProgressDisplay>(streams_.errors.get());
+  CompilationProgressDisplay progress(streams_.errors.get(), CompilationKind::Jit);
   const compiler::CompiledSourceSnapshot empty;
   const auto watched = files_.StartWatching([this] {
     {
@@ -540,13 +526,13 @@ int DevelopmentConsole::Run() {
     changed_.notify_all();
   });
   if (!watched) {
-    progress->Finish();
+    progress.Finish(CompilationProgressStatus::Failed);
     Diagnostics(watched.error());
     return kSourceErrorExitCode;
   }
   auto update = files_.Capture(empty);
   if (!update) {
-    progress->Finish();
+    progress.Finish(CompilationProgressStatus::Failed);
     Diagnostics(update.error());
     return kSourceErrorExitCode;
   }
@@ -555,13 +541,10 @@ int DevelopmentConsole::Run() {
   options.imports = configuration_.imports;
   options.compilation = compilation_;
   options.compilation.debugging = compiler::native::NativeDebugging::SourceLines;
-  options.compilation.progress = [progress](const compiler::native::NativeCompileProgress& event) {
-    progress->Report(event);
-  };
   options.progress = [this](const DevelopmentResult& result) { OnProgress(result); };
   auto created = DevelopmentSession::Create(files_.entry(), {}, std::move(options));
   if (!created) {
-    progress->Finish();
+    progress.Finish(CompilationProgressStatus::Failed);
     Diagnostics(created.error());
     return kSourceErrorExitCode;
   }
@@ -571,7 +554,7 @@ int DevelopmentConsole::Run() {
   repl_ = std::make_unique<compiler::DevelopmentRepl>(
       *session_, PathText(Utf8Path(files_.entry()).parent_path() / "__vela_dev_repl__.vela"));
   session_->isolate().SetOutput(streams_.output.get());
-  const auto loaded = LoadReplSession(*session_, std::move(*update), progress.get());
+  const auto loaded = LoadReplSession(*session_, std::move(*update), &progress);
   if (!loaded) {
     Print(loaded.error());
     return kSourceErrorExitCode;

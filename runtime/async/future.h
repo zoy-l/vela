@@ -132,6 +132,11 @@ struct ManagedFutureAwait final {
   }
   [[nodiscard]] Completion CompleteConstant();
   [[nodiscard]] Completion Resume();
+
+ private:
+  Completion CommitFoldedStep(Future& future,
+                              FutureScheduler& scheduler,
+                              std::uint32_t checkpoints);
 };
 
 // Future 的状态只允许由所属 Isolate 线程推进；Complete 可由宿主线程安全投递。

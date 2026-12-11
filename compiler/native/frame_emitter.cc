@@ -683,7 +683,6 @@ void FunctionEmitter::CacheFields() {
                                     builder_.getPtrTy(), builder_.getInt32Ty());
     field_caches_ = builder_.CreateCall(
         caches, {body_->getArg(0), builder_.getInt32(static_cast<std::uint32_t>(function_index_))});
-    return;
   }
   absl::flat_hash_map<ir::ClassId, llvm::Value*> classes;
   auto* program = ProgramData();

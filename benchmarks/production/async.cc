@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 #include <benchmark/benchmark.h>
@@ -36,8 +37,14 @@ static Task<Counted> Suspended(Scheduler<Counted>* scheduler) {
 }
 
 template <bool Counted>
-static Task<Counted> Then(Scheduler<Counted>* scheduler, Task<Counted>* previous) {
+using ThenValues = std::vector<std::int64_t, Allocator<std::int64_t, Counted>>;
+
+template <bool Counted>
+static Task<Counted> Then(Scheduler<Counted>* scheduler,
+                          Task<Counted>* previous,
+                          ThenValues<Counted>* values) {
   const auto value = co_await previous->AwaitQueued();
+  values->push_back(value);
   const auto next = value + 1;
   // then 的回调计算和返回值转发分别入队。
   co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
@@ -45,12 +52,15 @@ static Task<Counted> Then(Scheduler<Counted>* scheduler, Task<Counted>* previous
 }
 
 template <bool Counted>
-static Task<Counted> ThenChain(Scheduler<Counted>* scheduler, std::size_t count) {
+static Task<Counted> ThenChain(Scheduler<Counted>* scheduler,
+                               std::size_t count,
+                               ThenValues<Counted>* values) {
+  values->clear();
   std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
   tasks.reserve(count + 1);
   tasks.push_back(Ready(scheduler, std::int64_t{0}));
   for (std::size_t index = 0; index < count; ++index) {
-    tasks.push_back(Then(scheduler, &tasks.back()));
+    tasks.push_back(Then(scheduler, &tasks.back(), values));
   }
   co_return co_await tasks.back().AwaitQueued();
 }
@@ -141,7 +151,11 @@ static Task<Counted> Gather([[maybe_unused]] Scheduler<Counted>* scheduler,
 template <bool Counted>
 class AsyncReference final {
  public:
-  explicit AsyncReference(const Case& problem) : problem_(problem) {}
+  explicit AsyncReference(const Case& problem) : problem_(problem) {
+    if (problem_.kind == Kind::AsyncChain) {
+      callback_values_.reserve(static_cast<std::size_t>(problem_.size));
+    }
+  }
 
   std::int64_t Run() {
     auto& scheduler = scheduler_;
@@ -161,7 +175,7 @@ class AsyncReference final {
       case Kind::AsyncSuspend:
         return Single(Suspended(&scheduler));
       case Kind::AsyncChain:
-        return Single(ThenChain(&scheduler, count));
+        return RunThenChain(count);
       case Kind::AsyncFailure:
         return Single(PropagateFailure(&scheduler));
       case Kind::AsyncRecover:
@@ -188,6 +202,18 @@ class AsyncReference final {
   }
 
  private:
+  std::int64_t RunThenChain(std::size_t count) {
+    const auto result = Single(ThenChain(&scheduler_, count, &callback_values_));
+    const auto callbacks = callback_values_.size();
+    const auto total =
+        std::accumulate(callback_values_.begin(), callback_values_.end(), std::int64_t{0});
+    callback_values_.clear();
+    const auto count_value = static_cast<std::int64_t>(count);
+    const auto expected_total = count_value * (count_value - 1) / 2;
+    return result == problem_.expected && callbacks == count && total == expected_total ? result
+                                                                                        : -1;
+  }
+
   std::int64_t RunConcurrent(std::size_t count) {
     Event<Counted> event;
     std::vector<Task<Counted>, Allocator<Task<Counted>, Counted>> tasks;
@@ -217,6 +243,7 @@ class AsyncReference final {
   Case problem_;
   DeadlineProbe probe_;
   Scheduler<Counted> scheduler_;
+  ThenValues<Counted> callback_values_;
 };
 
 void RunAsync(benchmark::State& state, const Case& problem, const Options& options) {

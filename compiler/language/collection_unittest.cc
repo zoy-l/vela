@@ -154,6 +154,8 @@ func main(): int {
   if (!emptyContains(empty, Empty()) || emptyContains(empty, null)) { return 0; }
   empty.add(null);
   if (!emptyContains(empty, null) || empty.size != 2) { return 0; }
+  const nonNullableEmpty = Set<Empty>(); nonNullableEmpty.add(Empty());
+  if (!nonNullableEmpty.has(Empty()) || nonNullableEmpty.size != 1) { return 0; }
   set.delete(key); map.delete(key);
   if (set.has(same) || map.get(same) != null) { return 0; }
   set.add(same); map.set(same, key);

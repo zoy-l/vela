@@ -35,18 +35,68 @@ def fixture():
     return selected, throughput, profiles
 
 
+def add_empty_map_control(selected, throughput, profiles):
+    names = []
+    for backend, elapsed in (('cpp', 5), ('aot', 1000)):
+        source = f'production/{backend}/containers/filter/64/real_time'
+        name = f'production/{backend}/containers/map/empty/real_time'
+        names.append(name)
+        selected.append(name)
+        throughput['benchmarks'].append(dict(name=name, real_time=elapsed, time_unit='ns',
+                                             result=0, expected_result=0))
+        profiles[name] = copy.deepcopy(profiles[source])
+        for profile, bundle in profiles[name].items():
+            row = bundle['report']['benchmarks'][0]
+            row.update(name=profile_names(name, profile, bundle['samples']),
+                       result=0, expected_result=0)
+    return names
+
+
 class ProductionReportTest(unittest.TestCase):
     def test_checked_profiles_are_separate_from_throughput(self):
         selected, throughput, profiles = fixture()
-        result = summarize(throughput, selected, profiles, 1)
+        result = summarize(throughput, selected, profiles, 1, {})
         self.assertEqual(result['cases'][selected[0]]['median_ns'], 100)
         self.assertEqual(result['cases'][selected[0]]['latency']['p99_ns'], 300)
         self.assertIn('AOT/C++', render(result))
         self.assertIn(' | — | ', render(result))
 
+    def test_unpaired_map_control_is_reported_but_excluded_from_ratios(self):
+        selected, throughput, profiles = fixture()
+        add_empty_map_control(selected, throughput, profiles)
+        reason = 'C++ folds empty-map construction to a constant'
+        summary = summarize(throughput, selected, profiles, 1,
+                            {'containers/map/empty': reason})
+
+        self.assertEqual(len(summary['workload_pairs']), 1)
+        self.assertEqual(summary['ratio_summary']['complete_workloads']['aot']['comparisons'], 1)
+        self.assertEqual(summary['ratio_summary']['complete_workloads']['aot']['geometric_mean'], 1)
+        self.assertEqual(summary['cases']['production/cpp/containers/map/empty/real_time']['suite'],
+                         'production_control')
+        self.assertEqual(summary['unpaired_controls'][0]['reason'], reason)
+        report = render(summary)
+        self.assertIn('containers/map/empty', report)
+        self.assertIn('5.0 | 1000.0 | — |', report)
+        self.assertIn('constant', report)
+
+    def test_unpaired_control_only_report_has_no_empty_ratio_statistics(self):
+        selected, throughput, profiles = fixture()
+        map_names = add_empty_map_control(selected, throughput, profiles)
+        throughput['benchmarks'] = [row for row in throughput['benchmarks'] if row['name'] in map_names]
+        profiles = {name: profiles[name] for name in map_names}
+        reason = 'C++ folds empty-map construction to a constant'
+        summary = summarize(throughput, map_names, profiles, 1,
+                            {'containers/map/empty': reason})
+
+        self.assertEqual(summary['workload_pairs'], [])
+        self.assertEqual(summary['ratio_summary']['complete_workloads'], {})
+        report = render(summary)
+        self.assertIn('containers/map/empty', report)
+        self.assertIn('5.0 | 1000.0 | — |', report)
+
     def test_published_json_includes_the_same_comparison_metadata_as_retention(self):
         selected, throughput, profiles = fixture()
-        summary = summarize(throughput, selected, profiles, 1)
+        summary = summarize(throughput, selected, profiles, 1, {})
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             retained = directory / 'rolling.json'
@@ -63,16 +113,16 @@ class ProductionReportTest(unittest.TestCase):
         invalid = copy.deepcopy(throughput)
         invalid['benchmarks'].pop()
         with self.assertRaises(ValueError):
-            summarize(invalid, selected, profiles, 1)
+            summarize(invalid, selected, profiles, 1, {})
         for field, value in [('latency_samples', 3), ('p95_ns', 999), ('result', 0)]:
             broken = copy.deepcopy(profiles)
             broken[selected[0]]['latency']['report']['benchmarks'][0][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
-                summarize(throughput, selected, broken, 1)
+                summarize(throughput, selected, broken, 1, {})
         broken = copy.deepcopy(profiles)
         broken[selected[0]]['allocations']['report']['benchmarks'][0]['retained_bytes'] = 1
         with self.assertRaises(ValueError):
-            summarize(throughput, selected, broken, 1)
+            summarize(throughput, selected, broken, 1, {})
 
     def test_atomic_retention_preserves_only_two_entries_and_failure_preserves_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -114,7 +164,7 @@ class ProductionReportTest(unittest.TestCase):
 
     def test_existing_metrics_keep_distinct_ratio_groups_and_optional_profiles(self):
         selected, throughput, profiles = fixture()
-        summary = summarize(throughput, selected, profiles, 1)
+        summary = summarize(throughput, selected, profiles, 1, {})
         pair = dict(workload='native/example', unit='ns per call', scope='native ABI direct-reference',
                     backends={'cpp': dict(case='cpp', median_ns=10, wall_cv=0),
                               'aot': dict(case='aot', median_ns=20, wall_cv=0)}, ratios_to_cpp=dict(aot=2))
@@ -130,7 +180,7 @@ class ProductionReportTest(unittest.TestCase):
 
     def test_reactive_controls_are_visible_without_changing_cpp_ratio_summaries(self):
         selected, throughput, profiles = fixture()
-        summary = summarize(throughput, selected, profiles, 1)
+        summary = summarize(throughput, selected, profiles, 1, {})
         original_ratios = copy.deepcopy(summary['ratio_summary'])
         name = 'reactivity/jit/signal_batch/real_time'
         record = dict(suite='reactivity', unit='ns per benchmark iteration', median_ns=100,

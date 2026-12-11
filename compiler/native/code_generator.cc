@@ -19,6 +19,7 @@
 #include <absl/container/flat_hash_map.h>
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -52,8 +53,8 @@
 #include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Scalar/SimpleLoopUnswitch.h>
 
-#include "base/callable.h"
 #include "base/builtin.h"
+#include "base/callable.h"
 #include "base/execution_status.h"
 #include "base/native_program_mode.h"
 #include "base/opcode.h"
@@ -69,7 +70,6 @@
 #include "compiler/native/call_loop_optimizer.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/closure_update_specializer.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/field_access.h"
 #include "compiler/native/field_loop_optimizer.h"
@@ -612,6 +612,11 @@ InliningPlan PlanInlining(const ir::Program& program,
                            debugging == NativeDebugging::Safepoints &&
                            CanInlineEagerAsyncBody(function);
   auto leaf = LeafKind::None;
+  if (mode == NativeProgramMode::Reloadable && tier == NativeCodeTier::Baseline &&
+      CanInlineBaselineCall(function, mode, debugging) &&
+      !CanUseScalarFieldBody(function, mode, debugging)) {
+    leaf = LeafKind::Bounded;
+  }
   if (mode == NativeProgramMode::Closed || tier == NativeCodeTier::Optimized) {
     leaf = PlanNonrecursiveLeaf(function, debugging);
     if (leaf == LeafKind::None && mode == NativeProgramMode::Closed &&
@@ -1077,11 +1082,14 @@ std::expected<FunctionDeclarations, frontend::Diagnostics> DeclareFunctions(
     }
     AddCallbackLeafEntries(module, prefix, function, inlining.leaf, baseline, current);
     ApplyInliningAttributes(baseline, current, inlining, program.native_mode);
-    if (program.native_mode == NativeProgramMode::Reloadable && tier == NativeCodeTier::Optimized &&
+    if (program.native_mode == NativeProgramMode::Reloadable &&
         CanUseScalarFieldBody(function, program.native_mode, debugging)) {
       current.scalar_field_body = llvm::Function::Create(
           *body_type, llvm::GlobalValue::InternalLinkage, prefix + "_scalar_field_body", module);
       current.scalar_field_body->addFnAttr(llvm::Attribute::AlwaysInline);
+      if (tier == NativeCodeTier::Baseline) {
+        baseline.scalar_field_body = current.scalar_field_body;
+      }
     }
     if (const auto& borrow = borrows[index]) {
       DeclareBorrowedEntries(module, function, symbol(FunctionRole::Borrowed), *borrow, debugging,
@@ -1254,10 +1262,14 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
     emitted = std::move(optimized_metrics);
   }
   const auto function_index = static_cast<std::uint32_t>(index);
-  EmitWrapper(module, program, function_index, target, placement, NativeEntryContract::External);
-  EmitWrapper(module, program, function_index, target, placement, NativeEntryContract::Reflection);
+  auto wrapper = target;
+  if (tier == NativeCodeTier::Baseline) {
+    wrapper.scalar_field_body = nullptr;
+  }
+  EmitWrapper(module, program, function_index, wrapper, placement, NativeEntryContract::External);
+  EmitWrapper(module, program, function_index, wrapper, placement, NativeEntryContract::Reflection);
   if (target.nullary_entry != nullptr) {
-    EmitWrapper(module, program, function_index, target, placement, NativeEntryContract::Nullary);
+    EmitWrapper(module, program, function_index, wrapper, placement, NativeEntryContract::Nullary);
   }
   return emitted;
 }
@@ -1681,6 +1693,26 @@ std::expected<NativeModule, frontend::Diagnostics> GenerateBaselineFunction(
   auto dependencies = plan.calls.dependencies[function];
   const GlobalAccessFacts globals;
   // 按函数编译只接收 Reloadable baseline；Closed 私有 JSON 指令由 Generate 建表发射。
+  for (const auto callee : dependencies) {
+    const auto& source = program.functions[callee];
+    if (callee == function || !CanInlineBaselineCall(source, program.native_mode, debugging)) {
+      continue;
+    }
+    // 被内联的版本私有定义留在调用者对象内，不能覆盖独立函数的延迟链接符号。
+    VisitGeneratedEntries(
+        declarations->baseline[callee], GeneratedEntryUse::Baseline, [&](llvm::Function& entry) {
+          entry.setName(entry.getName() + "_in_caller_" + std::to_string(function));
+        });
+    std::vector<std::size_t> callee_dependencies;
+    const auto inlined = EmitDeclaredFunction(
+        module, program, plan.calls, plan.fields, plan.arrays.generic[callee], plan.arrays.closed,
+        globals, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*output.context)), {},
+        callee, *declarations, callee_dependencies, debugging, NativeCodeTier::Baseline, escape,
+        NativeCodePlacement::Dynamic, plan.borrows);
+    if (!inlined) {
+      return std::unexpected(MakeDiagnostics(program, inlined.error(), &source));
+    }
+  }
   const auto emitted = EmitDeclaredFunction(
       module, program, plan.calls, plan.fields, plan.arrays.generic[function], plan.arrays.closed,
       globals, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*output.context)), {},
@@ -1688,6 +1720,12 @@ std::expected<NativeModule, frontend::Diagnostics> GenerateBaselineFunction(
       NativeCodePlacement::Dynamic, plan.borrows);
   if (!emitted) {
     return std::unexpected(MakeDiagnostics(program, emitted.error(), &program.functions[function]));
+  }
+  // 仅为内联候选声明的私有入口不会跨对象解析；未发射且无人引用的声明直接清除。
+  for (auto& entry : llvm::make_early_inc_range(module)) {
+    if (entry.isDeclaration() && entry.hasLocalLinkage() && entry.use_empty()) {
+      entry.eraseFromParent();
+    }
   }
   SetModuleTargetAttributes(output);
   return output;
@@ -1820,7 +1858,8 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
       SelectArrayAnalysisMode(program.native_mode, placement, debugging, optimization);
   // 在逃逸改写前分析一次规范程序，同一调用域的所有入口共享不可变事实。
   const auto global_access = AnalyzeGlobalAccess(program);
-  const auto array_access = AnalyzeArrayAccess(program, array_mode, global_access.initialized_accesses);
+  const auto array_access =
+      AnalyzeArrayAccess(program, array_mode, global_access.initialized_accesses);
   const auto& closed_access = array_access.closed;
   auto description = DescribeNativeImage(program);
   HostEntryPlan host_plan{.needed = {}, .globals = {}};
@@ -1908,33 +1947,27 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
 
 namespace {
 
-std::expected<void, std::string> OptimizeReleasePartitions(
-    NativeModule& generated,
-    std::uint32_t jobs,
-    const NativeCompileProgressCallback& progress) {
+std::expected<void, std::string> OptimizeReleasePartitions(NativeModule& generated,
+                                                           std::uint32_t jobs) {
   generated.machine->setOptLevel(llvm::CodeGenOptLevel::Aggressive);
   const CpuProfile cpu{
       .name = generated.machine->getTargetCPU().str(),
       .features = generated.machine->getTargetFeatureString().str(),
   };
   return OptimizeModulePartitions(
-      generated.module, jobs,
-      [&](llvm::Module& partition) -> std::expected<void, std::string> {
+      generated.module, jobs, [&](llvm::Module& partition) -> std::expected<void, std::string> {
         auto target = CreateTarget(generated.placement, generated.optimization, cpu);
         if (!target) {
           return std::unexpected(std::move(target.error()));
         }
         Optimize(partition, **target, generated.mode, generated.placement);
         return {};
-      },
-      progress);
+      });
 }
 
 }  // namespace
 
-std::expected<void, std::string> Finalize(NativeModule& generated,
-                                          std::uint32_t jobs,
-                                          const NativeCompileProgressCallback& progress) {
+std::expected<void, std::string> Finalize(NativeModule& generated, std::uint32_t jobs) {
   auto& module = *generated.module;
   std::string verification;
   llvm::raw_string_ostream verifier(verification);
@@ -1965,7 +1998,7 @@ std::expected<void, std::string> Finalize(NativeModule& generated,
       RemoveDeadGlobals(module);
     }
     if (jobs != 1) {
-      const auto optimized = OptimizeReleasePartitions(generated, jobs, progress);
+      const auto optimized = OptimizeReleasePartitions(generated, jobs);
       if (!optimized) {
         return optimized;
       }

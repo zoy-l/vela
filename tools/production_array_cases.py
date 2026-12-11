@@ -39,8 +39,13 @@ def array_cases():
                 expected_value = ('true' if target < size else 'false') if name in ('some', 'includes') else ('false' if target < size else 'true') if name == 'every' else str(target if target < size else -1) if name == 'findIndex' else str(target) if target < size else 'null'
                 add(f'{name}/{position}', operation, f'return {expression} == {expected_value} ? 42 : 0;', expected=42, argument=target)
         for percent in (0, 100):
-            limit = size * percent // 100
-            add(f'filter/{percent}_percent', 'Filter', f'const result = extendedArray.filter(value => value < {limit}); ', source[:limit], argument=limit)
+            limit = 1 if percent == 0 else size
+            input_values = list(range(1, size + 1)) if percent == 0 else source
+            prepare = (f'extendedArray = []; for (let i = 0; i < {size}; i++) '
+                       '{ extendedArray.push(i + 1); }') if percent == 0 else setup
+            add(f'filter/{percent}_percent', 'Filter',
+                f'const result = extendedArray.filter(value => value < {limit}); ',
+                [value for value in input_values if value < limit], argument=limit, prepare=prepare)
         add('filter/captured', 'FilterCaptured', 'let visits = 0; const result = extendedArray.filter(value => { '
             f'visits++; return value % 2 == 0; }}); if (visits != {size}) {{ return 0; }} ', source[::2])
         for name, operation in [('sort/default', 'SortDefault'), ('sort/comparator', 'SortComparator'), ('sort/descending', 'SortDescending')]:

@@ -22,9 +22,16 @@ def make_case(name: str, size: int, expected: int, *, setup: str = '', **details
 
 def container_cases() -> list[dict]:
     cases = []
-    def add(name: str, kind: str, size: int, expected: int, setup: str, body: str) -> None:
-        cases.append(make_case('containers/' + name, size, expected,
-                               kind=kind, setup=setup, body=body))
+    def add(name: str, kind: str, size: int, expected: int, setup: str, body: str,
+            *, argument: int = 0, ratio_comparable: bool = True,
+            control_reason: str = '') -> None:
+        case = make_case('containers/' + name, size, expected,
+                         kind=kind, setup=setup, body=body, argument=argument)
+        if not ratio_comparable:
+            if not control_reason:
+                raise ValueError(f'{name}: unpaired controls require a reason')
+            case.update(ratio_comparable=False, control_reason=control_reason)
+        cases.append(case)
 
     setup = ('integers = []; seedValue = seed; integers.reserve(size); '
              'for (let i = 0; i < size; i++) { integers.push(seed + i); }')
@@ -42,10 +49,11 @@ def container_cases() -> list[dict]:
             add(f'{operation}/late/{count}', operation.title(), count, SEED, setup,
                 'for (let offset = 1; offset <= 16; offset++) { '
                 'const target = seedValue + integers.length - offset; ' + found + '} return 42;')
-            missing = ('integers.find(value => value == -1) == null' if operation == 'find'
-                       else '!integers.includes(-1)')
+            missing_value = SEED + count
+            missing = (f'integers.find(value => value == {missing_value}) == null' if operation == 'find'
+                       else f'!integers.includes({missing_value})')
             add(f'{operation}/missing/{count}', operation.title() + 'Missing', count, SEED, setup,
-                f'return {missing} ? 42 : 0;')
+                f'return {missing} ? 42 : 0;', argument=missing_value)
     add('filter/narrow', 'NarrowFilter', 4, 87, '',
         "const mixed: dynamic[] = [1, 'text', 42, null]; "
         'const result: int[] = mixed.filter(value => { '
@@ -92,7 +100,10 @@ def container_cases() -> list[dict]:
         add('map/' + name, kind, count, expected, '',
             f'const map: Map<{arguments}> = [' + (', '.join(entries) if entries else ':') + ']; '
             'let total = map.size; let rank = 0; '
-            f'for (const value in map.values()) {{ rank++; total += rank * ({projected}); }} return total;')
+            f'for (const value in map.values()) {{ rank++; total += rank * ({projected}); }} return total;',
+            ratio_comparable=name != 'empty',
+            control_reason=('C++ folds empty-map construction to a constant; this case measures '
+                            'benchmark entry cost only') if name == 'empty' else '')
     add('map/NaN_zero', 'MapNaN', 5, 28, '',
         'const nan = Math.pow(-1.0, 0.5); '
         'const map: Map<double, int> = [nan: 1, 0.0: 2, -0.0: 3, nan: 4, 1.0: 5]; '

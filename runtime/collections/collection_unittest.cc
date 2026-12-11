@@ -943,6 +943,53 @@ TEST_P(SetCombinationTest, KeepsReferenceKeysAliveAcrossGrowthAndReturnsIndepend
       Value::String(heap.AllocateString(operation == SetOperation::Intersection ? "32" : "0"));
   EXPECT_EQ(Heap::HasCollectionKey(**combined, values.at(2)), true);
 }
+TEST_P(SetCombinationTest, CombinesDirectAndHashedIntegerKeysAcrossIndexTransitions) {
+  constexpr std::int64_t kOutOfRangeKey = 4096;
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  const auto* layout =
+      isolate.CreateCollectionLayout({.keys = {.element = {.kind = ValueKind::Integer}}});
+  std::array<Value, 3> values;
+  const RootRange roots(heap, values.data(), values.size());
+  values[0] = Value::Object(heap.AllocateCollection(*layout));
+  values[1] = Value::Object(heap.AllocateCollection(*layout));
+  for (const auto key : {0, 1, 2}) {
+    ASSERT_TRUE(heap.InsertSetKey(*values[0].AsObject(), static_cast<std::int64_t>(key)));
+  }
+  for (const auto key : {std::int64_t{1}, kOutOfRangeKey, std::int64_t{-1}}) {
+    ASSERT_TRUE(heap.InsertSetKey(*values[1].AsObject(), key));
+  }
+  for (std::size_t first = 0; first < 2; ++first) {
+    const auto result =
+        heap.CombineSets(*values[first].AsObject(), *values[1 - first].AsObject(), GetParam());
+    ASSERT_TRUE(result);
+    values[2] = Value::Object(*result);
+    std::vector<std::int64_t> expected;
+    if (GetParam() == SetOperation::Union) {
+      expected = first == 0 ? std::vector<std::int64_t>{0, 1, 2, kOutOfRangeKey, -1}
+                            : std::vector<std::int64_t>{1, kOutOfRangeKey, -1, 0, 2};
+    } else if (GetParam() == SetOperation::Intersection) {
+      expected = {1};
+    } else {
+      expected = first == 0 ? std::vector<std::int64_t>{0, 2}
+                            : std::vector<std::int64_t>{kOutOfRangeKey, -1};
+    }
+    EXPECT_EQ(Heap::CollectionLength(**result), expected.size());
+    auto iterator = Heap::IterateCollection(**result);
+    ASSERT_TRUE(iterator);
+    for (const auto key : expected) {
+      EXPECT_TRUE(Heap::HasTypedCollectionKey(**result, key));
+      const auto entry = iterator->Next();
+      ASSERT_TRUE(entry);
+      ASSERT_TRUE(entry->has_value());
+      EXPECT_EQ(entry->value().key.AsInteger(), key);
+    }
+    const auto end = iterator->Next();
+    ASSERT_TRUE(end);
+    EXPECT_FALSE(*end);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(OrderedReferenceKeys,
                          SetCombinationTest,
                          testing::Values(SetOperation::Union,

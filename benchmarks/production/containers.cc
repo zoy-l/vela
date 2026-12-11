@@ -102,7 +102,7 @@ template <Kind Kernel, bool Counted>
 class ContainerReference final {
  public:
   explicit ContainerReference(const Case& problem)
-      : count_(static_cast<std::size_t>(problem.size)) {
+      : count_(static_cast<std::size_t>(problem.size)), search_key_(problem.argument) {
     if constexpr (Kernel == Kind::IncludesObjects) {
       objects_.resize(count_, Pair{.first = 1, .second = 0});
       pointers_.reserve(count_);
@@ -176,7 +176,7 @@ class ContainerReference final {
 
   std::int64_t SearchIntegers() {
     if constexpr (Kernel == Kind::FindMissing || Kernel == Kind::IncludesMissing) {
-      return std::ranges::find(integers_, -1) == integers_.end() ? kSeed : 0;
+      return std::ranges::find(integers_, search_key_) == integers_.end() ? kSeed : 0;
     } else {
       constexpr std::size_t kQueries = 16;
       for (std::size_t offset = 1; offset <= kQueries; ++offset) {
@@ -273,6 +273,7 @@ class ContainerReference final {
   using Tagged = std::variant<std::int64_t, double>;
   using Mixed = std::variant<std::monostate, std::int64_t, std::string_view>;
   std::size_t count_;
+  std::int64_t search_key_;
   Integers integers_;
   std::vector<Pair, Allocator<Pair, Counted>> objects_;
   std::vector<const Pair*, Allocator<const Pair*, Counted>> pointers_;

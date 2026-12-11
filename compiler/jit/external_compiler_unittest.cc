@@ -35,7 +35,6 @@
 #include "compiler/jit/compiler_protocol.h"
 #include "compiler/jit/test_support.h"
 #include "compiler/native/compile_options.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/test_support/development_test_support.h"
 #include "runtime/async/future.h"
 #include "runtime/isolate/isolate.h"
@@ -57,7 +56,7 @@ class ExternalCompilerTest : public vela::test::DirectoryTest {
   }
 };
 
-TEST_F(ExternalCompilerTest, EagerBatchesReportEveryFunctionAndReuseAnUnchangedImage) {
+TEST_F(ExternalCompilerTest, EagerBatchesCompileEveryFunctionAndReuseAnUnchangedImage) {
   SourceSession source("main.vela");
   constexpr std::size_t kFunctions = 32;
   constexpr std::size_t kFirstValue = 5;
@@ -74,23 +73,14 @@ TEST_F(ExternalCompilerTest, EagerBatchesReportEveryFunctionAndReuseAnUnchangedI
   auto compiler = Compiler::CreateExternal({.executable = Executable(), .cache = directory()});
   ASSERT_TRUE(compiler) << frontend::DiagnosticsText(compiler.error());
   CodeReuseCache reuse;
-  std::uint32_t completed = 0;
   CompileOptions options;
   options.jobs = 4;
-  options.progress = [&](const native::NativeCompileProgress& event) {
-    if (event.phase == native::NativeCompilePhase::Functions && event.completed != 0) {
-      EXPECT_EQ(event.completed, ++completed);
-      EXPECT_EQ(event.total, kFunctions + 1);
-    }
-  };
   auto first = (*compiler)->Compile(*prepared->snapshot().program, options, &reuse);
   ASSERT_TRUE(first) << frontend::DiagnosticsText(first.error());
-  EXPECT_EQ(completed, kFunctions + 1);
   EXPECT_EQ(first->compiled_functions, kFunctions + 1);
   auto second = (*compiler)->Compile(*prepared->snapshot().program, options, &reuse);
   ASSERT_TRUE(second) << frontend::DiagnosticsText(second.error());
   EXPECT_EQ(second->compiled_functions, 0U);
-  EXPECT_EQ(completed, kFunctions + 1);
   compiler->reset();
   runtime::Isolate isolate;
   ASSERT_TRUE(test::PublishImage(isolate, second->image));
@@ -567,6 +557,7 @@ TEST_F(ExternalCompilerTest, SourceProgressRunsOnTheCallerAndDrainsBeforeTheResp
           EXPECT_EQ(loading, 0U);
           EXPECT_EQ(event.completed, ++completed);
           EXPECT_FALSE(event.path.empty());
+          EXPECT_GT(event.elapsed, std::chrono::nanoseconds::zero());
         } else {
           ++loading;
           EXPECT_EQ(completed, kLibraries + 1);

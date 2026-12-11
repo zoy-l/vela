@@ -348,6 +348,7 @@ std::vector<FunctionCodeInputs> DescribeCodeInputs(const ir::Program& program,
                }
              });
     Numbers(writer, calls.slot_calls.at(function_index));
+    Numbers(writer, calls.dependencies.at(function_index));
     input.dependencies = calls.dependencies.at(function_index);
     input.fingerprint = ContentFingerprint(writer.bytes());
     inputs.push_back(std::move(input));

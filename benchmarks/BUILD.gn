@@ -10,6 +10,8 @@ if (target_os == "win") {
 template("production_inputs") {
   action(target_name) {
     testonly = true
+    mnemonic = "AOT"
+    pool = "//:console"
     script = "//tools/production_benchmarks.py"
     inputs = [
       "//compiler/test_support/async_failure.vela",
@@ -148,6 +150,8 @@ native_class_object = "$target_gen_dir/native_class/workload.$production_object_
 
 action("native_class_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/native_class_benchmarks.py"
   inputs = [ "//tools/aot_benchmarks.py" ]
   outputs = [
@@ -245,6 +249,8 @@ foreach(program, reflection_programs) {
 
 action("reflection_native_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/reflection_benchmarks.py"
   inputs = reflection_inputs
   outputs = reflection_outputs
@@ -445,6 +451,8 @@ native_call_object =
 
 action("aot_native_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/aot_benchmarks.py"
   inputs = [
     "aot_workloads.vela",
@@ -474,6 +482,8 @@ action("aot_native_inputs") {
 
 action("native_call_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/native_call_benchmarks.py"
   inputs = [ "//tools/aot_benchmarks.py" ]
   outputs = [
@@ -500,6 +510,8 @@ map_literal_object = "$map_literal_directory/workload.$production_object_extensi
 
 action("map_literal_native_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/map_literal_benchmarks.py"
   inputs = [ "//tools/aot_benchmarks.py" ]
   outputs = [
@@ -588,6 +600,8 @@ host_interop_object = "$host_interop_directory/workload.$production_object_exten
 
 action("host_interop_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/host_interop_benchmarks.py"
   inputs = [
     "//tools/aot_benchmarks.py",
@@ -624,6 +638,8 @@ representative_names =
                 [ "representative_workloads.json" ])
 action("representative_native_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/representative_benchmarks.py"
   inputs = [
     "//tools/aot_benchmarks.py",
@@ -719,6 +735,8 @@ executable("vela_aot_benchmarks") {
 
 action("algorithms_native_inputs") {
   testonly = true
+  mnemonic = "AOT"
+  pool = "//:console"
   script = "//tools/aot_benchmarks.py"
   inputs = [
     "algorithms/cases.json",

@@ -319,7 +319,8 @@ class FunctionEmitter final {
                             CallableTarget selected,
                             const CallSelection& selection,
                             std::span<llvm::Value* const> arguments);
-  llvm::Value* EmitScalarFieldCall(CallableTarget selected,
+  llvm::Value* EmitScalarFieldCall(const ir::Instruction& instruction,
+                                   CallableTarget selected,
                                    std::span<llvm::Value* const> arguments);
   void PrepareObservableCall();
   void PrepareCallCheckpoint();
@@ -429,11 +430,19 @@ class FunctionEmitter final {
   };
   llvm::Value* EmitNonnegativeArraySum(llvm::Value* array, const ArraySumRange& range);
   void EmitIntegerArraySum(const IntegerArraySum& sum, llvm::BasicBlock* header);
+  struct ArrayLoopChunk final {
+    llvm::Value* first;
+    llvm::Value* end;
+  };
+  ArrayLoopChunk BeginArrayLoopChunk(ir::RegisterId counter,
+                                     ir::RegisterId limit,
+                                     llvm::BasicBlock* header);
+  void CommitArrayLoopChunk(ir::RegisterId counter, llvm::Value* end, std::size_t backedge);
   struct ReceiverLayout final {
     llvm::Value* object;
     llvm::Value* expected;
   };
-  llvm::Value* GuardReadyFields(ReceiverLayout receiver);
+  llvm::Value* GuardReadyFields(ReceiverLayout receiver, llvm::BasicBlock* mismatch = nullptr);
   llvm::Value* ByteAddress(llvm::Value* object, std::uint64_t offset);
   struct StoredValueAddress final {
     llvm::Value* payload;
@@ -608,7 +617,9 @@ class FunctionEmitter final {
   void EmitCall(const ir::Instruction& instruction, CallableTarget selected);
   bool CanInlineForwardedComputedRead(const ir::Instruction& instruction) const;
   void EmitForwardedComputedRead(const ir::Instruction& instruction);
-  void EmitNamedBaselineCall(const ir::Instruction& instruction, CallableTarget selected);
+  llvm::CallInst* EmitNamedBaselineCall(const ir::Instruction& instruction,
+                                        CallableTarget selected);
+  llvm::BasicBlock* GuardBaselineCall(const ir::Instruction& instruction, CallableTarget selected);
   void EmitLeafCall(const ir::Instruction& instruction,
                     CallableTarget selected,
                     std::span<llvm::Value*> arguments,

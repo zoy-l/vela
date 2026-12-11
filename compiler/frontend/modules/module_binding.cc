@@ -5,6 +5,7 @@
 #include "compiler/frontend/modules/source_progress.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -150,7 +151,9 @@ void ModuleBinding::Declare(const Declaration& declaration,
 
 void ModuleBinding::CollectDeclarations() {
   for (std::size_t index = 0; index < modules_.size(); ++index) {
-    const auto& program = modules_.at(index).program;
+    const auto started = std::chrono::steady_clock::now();
+    auto& module = modules_.at(index);
+    const auto& program = module.program;
     for (const auto& declaration : program.functions) {
       Declare(declaration, DeclarationKind::Function, index);
     }
@@ -169,6 +172,7 @@ void ModuleBinding::CollectDeclarations() {
     for (const auto& declaration : program.globals) {
       Declare(declaration, DeclarationKind::Global, index);
     }
+    module.elapsed += std::chrono::steady_clock::now() - started;
   }
 }
 
@@ -201,13 +205,15 @@ void ModuleBinding::AddImport(const Program::Import& imported,
 
 void ModuleBinding::BindImports() {
   for (std::size_t index = 0; index < modules_.size(); ++index) {
-    const auto& module = modules_.at(index);
+    const auto started = std::chrono::steady_clock::now();
+    auto& module = modules_.at(index);
     auto& scope = scopes_.at(index);
-    scope.used_imports.resize(module.program.imports.size());
-    for (std::size_t imported = 0; imported < module.program.imports.size(); ++imported) {
-      AddImport(module.program.imports.at(imported), module.dependencies.at(imported), imported,
-                scope);
+    const auto& imports = module.program.imports;
+    scope.used_imports.resize(imports.size());
+    for (std::size_t imported = 0; imported < imports.size(); ++imported) {
+      AddImport(imports.at(imported), module.dependencies.at(imported), imported, scope);
     }
+    module.elapsed += std::chrono::steady_clock::now() - started;
   }
 }
 
@@ -564,6 +570,7 @@ ParseResult ModuleBinding::Run() {
       sources_, [](const SourceFile& source) { return IsFileModule(source.path); }));
   std::size_t completed = 0;
   for (auto& module : modules_) {
+    const auto started = std::chrono::steady_clock::now();
     combined.import_sources.push_back(std::move(module.dependencies));
     // 声明与导入表已经建立；函数体中的未知名字不能阻止后续依赖绑定其声明身份。
     if (can_bind) {
@@ -584,6 +591,7 @@ ParseResult ModuleBinding::Run() {
           .path = path,
           .completed = ++completed,
           .total = total,
+          .elapsed = module.elapsed + (std::chrono::steady_clock::now() - started),
       });
     }
     ++current_;

@@ -62,6 +62,8 @@ struct NativeProgramState final {
 
   Isolate* isolate = nullptr;
   NativeDispatch* dispatch = nullptr;
+  // 只在当前发布快照上允许基线内联命名调用；旧帧和捕获版本继续按声明分派。
+  bool is_current_publication = false;
   const NativeImage* image = nullptr;
   ProgramLayouts layouts;
   MemberTable members;

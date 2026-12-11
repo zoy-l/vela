@@ -63,6 +63,7 @@ struct NativeFoldedAsyncPlan final {
   std::uint32_t function = 0;
   NativeFoldedQueueEffect initial;
   std::uint32_t maximum_depth = 0;
+  bool has_linear_microtasks = false;
 };
 
 enum class NativeFoldedTimerPurpose : std::uint8_t { Wait, Timeout };

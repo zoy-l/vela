@@ -16,7 +16,6 @@
 #include "compiler/native/borrow_analysis.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/compile_options.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/native/escape_analysis.h"
 #include "compiler/native/field_access.h"
 #include "compiler/native/function_symbols.h"
@@ -119,10 +118,8 @@ struct BaselineCompilationPlan final {
 
 // 调用者可在优化前添加 AOT 的公开包装和 main；JIT 直接交付映像入口。
 // 分区优化可替换 module；需要跨 Finalize 使用的入口须先保存符号名。
-[[nodiscard]] std::expected<void, std::string> Finalize(
-    NativeModule& generated,
-    std::uint32_t jobs = 1,
-    const NativeCompileProgressCallback& progress = {});
+[[nodiscard]] std::expected<void, std::string> Finalize(NativeModule& generated,
+                                                        std::uint32_t jobs = 1);
 [[nodiscard]] std::expected<std::unique_ptr<llvm::MemoryBuffer>, std::string> EmitObject(
     NativeModule& generated);
 

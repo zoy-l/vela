@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -125,10 +126,12 @@ TEST_F(JitCodeReuseTest, RecursiveComponentEditsDoNotInvalidateItsOutsideCaller)
   }
 }
 
-class CapturedJitCallerTest : public JitCodeReuseTest, public testing::WithParamInterface<bool> {};
+class CapturedJitCallerTest : public JitCodeReuseTest,
+                              public testing::WithParamInterface<std::tuple<bool, NativeCodeTier>> {
+};
 
 TEST_P(CapturedJitCallerTest, KeepsItsBodyAndResolvesEditedAndDeletedTargets) {
-  const auto repeated = GetParam();
+  const auto [repeated, tier] = GetParam();
   auto& dispatch = isolate.native_dispatch();
   std::optional<runtime::NativeVersionEntry> captured;
   const auto sources = repeated
@@ -146,8 +149,8 @@ TEST_P(CapturedJitCallerTest, KeepsItsBodyAndResolvesEditedAndDeletedTargets) {
   for (std::size_t index = 0; index < sources.size(); ++index) {
     const auto prepared = test::PrepareText(source, sources.at(index));
     ASSERT_TRUE(prepared) << DiagnosticsText(prepared.error().diagnostics);
-    const auto compiled = (*compiler)->Compile(*prepared->snapshot().program,
-                                               {.tier = NativeCodeTier::Optimized}, &reuse);
+    const auto compiled =
+        (*compiler)->Compile(*prepared->snapshot().program, {.tier = tier}, &reuse);
     ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
     ASSERT_TRUE(test::PublishImage(isolate, compiled->image, source.snapshot()->revision));
     ASSERT_TRUE(source.Commit(*prepared));
@@ -173,7 +176,11 @@ TEST_P(CapturedJitCallerTest, KeepsItsBodyAndResolvesEditedAndDeletedTargets) {
   EXPECT_EQ((*compiler)->resource_counts().batches, 1U);
 }
 
-INSTANTIATE_TEST_SUITE_P(CallPatterns, CapturedJitCallerTest, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(CallPatterns,
+                         CapturedJitCallerTest,
+                         testing::Combine(testing::Bool(),
+                                          testing::Values(NativeCodeTier::Baseline,
+                                                          NativeCodeTier::Optimized)));
 
 TEST_F(JitCodeReuseTest, ConstructorBodySpecializationInvalidatesItsCallerAcrossAnEntrySlot) {
   const auto prepared = test::PrepareText(
@@ -219,29 +226,31 @@ TEST_F(JitCodeReuseTest, RepeatedPureCallsInvalidateTheirCallerAndTrackSlotTrans
       "func step(value: int): int { for (let i = 0; i < 1; i++) { value += 3; } return value; } ",
       "func step(value: int): int { return value + 4; } ",
   };
-  runtime::NativeEntry previous = nullptr;
-  for (std::size_t version = 0; version < bodies.size(); ++version) {
-    const auto prepared = test::PrepareText(source, bodies[version] + kRepeatedCaller);
-    ASSERT_TRUE(prepared) << DiagnosticsText(prepared.error().diagnostics);
-    const auto compiled = (*compiler)->Compile(*prepared->snapshot().program,
-                                               {.tier = NativeCodeTier::Optimized}, &reuse);
-    ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
-    const auto functions = compiled->image->functions.values();
-    const auto answer = test::FindImageFunction(functions, "answer");
-    ASSERT_NE(answer, functions.end());
-    if (previous != nullptr) {
-      EXPECT_EQ(compiled->compiled_functions, 2U);
-      EXPECT_NE(answer->entry, previous);
+  for (const auto tier : {NativeCodeTier::Baseline, NativeCodeTier::Optimized}) {
+    runtime::NativeEntry previous = nullptr;
+    for (std::size_t version = 0; version < bodies.size(); ++version) {
+      const auto prepared = test::PrepareText(source, bodies[version] + kRepeatedCaller);
+      ASSERT_TRUE(prepared) << DiagnosticsText(prepared.error().diagnostics);
+      const auto compiled =
+          (*compiler)->Compile(*prepared->snapshot().program, {.tier = tier}, &reuse);
+      ASSERT_TRUE(compiled) << DiagnosticsText(compiled.error());
+      const auto functions = compiled->image->functions.values();
+      const auto answer = test::FindImageFunction(functions, "answer");
+      ASSERT_NE(answer, functions.end());
+      if (previous != nullptr) {
+        EXPECT_EQ(compiled->compiled_functions, 2U);
+        EXPECT_NE(answer->entry, previous);
+      }
+      previous = answer->entry;
+      ASSERT_TRUE(test::PublishImage(isolate, compiled->image, source.snapshot()->revision));
+      ASSERT_TRUE(source.Commit(*prepared));
+      const auto entry = isolate.native_dispatch().FindEntry("main.vela", "answer");
+      ASSERT_TRUE(entry);
+      ASSERT_TRUE(test::ReturnsInteger(*entry, kRepeatedResults[version]));
+      isolate.heap().Collect();
+      EXPECT_EQ((*compiler)->resource_counts().batches, 1U);
+      EXPECT_EQ((*compiler)->resource_counts().images, 1U);
     }
-    previous = answer->entry;
-    ASSERT_TRUE(test::PublishImage(isolate, compiled->image, source.snapshot()->revision));
-    ASSERT_TRUE(source.Commit(*prepared));
-    const auto entry = isolate.native_dispatch().FindEntry("main.vela", "answer");
-    ASSERT_TRUE(entry);
-    ASSERT_TRUE(test::ReturnsInteger(*entry, kRepeatedResults[version]));
-    isolate.heap().Collect();
-    EXPECT_EQ((*compiler)->resource_counts().batches, 1U);
-    EXPECT_EQ((*compiler)->resource_counts().images, 1U);
   }
 }
 

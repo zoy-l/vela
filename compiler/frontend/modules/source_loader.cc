@@ -1,5 +1,6 @@
 #include "compiler/frontend/modules/source_loader.h"
 #include <array>
+#include <chrono>
 #include "base/reflection.h"
 
 #include <cstddef>
@@ -33,6 +34,8 @@
 
 namespace vela::frontend {
 namespace {
+
+using Clock = std::chrono::steady_clock;
 
 enum class SourceOrigin : std::uint8_t { Files, Memory };
 // 单次加载直接转移 AST；跨根或会话缓存保留未绑定模板，每个绑定上下文独立克隆。
@@ -227,7 +230,9 @@ class SourceLoader final {
   std::vector<std::uint32_t> LoadImports(std::size_t index,
                                          std::span<const Program::Import> imports);
   void AddCapturedSource(const std::string& key, std::shared_ptr<const ParsedSource> source);
-  std::optional<std::uint32_t> AddModule(const std::string& key, ParsedSource source);
+  std::optional<std::uint32_t> AddModule(const std::string& key,
+                                         ParsedSource source,
+                                         Clock::time_point started);
   void AddSource(const std::string& key, const ParsedSource& source, std::uint32_t source_id);
   void Error(SourceLocation location,
              const std::string& path,
@@ -291,6 +296,7 @@ std::optional<std::uint32_t> SourceLoader::Load(const std::filesystem::path& fil
                                                 SourceLocation location,
                                                 const std::string& importer,
                                                 Role role) {
+  const auto started = Clock::now();
   if (!IsCapture()) {
     const auto supplied = PathText(file);
     if (supplied.starts_with(kSdkSourcePrefix)) {
@@ -322,7 +328,7 @@ std::optional<std::uint32_t> SourceLoader::Load(const std::filesystem::path& fil
       Error(location, importer, text.error(), kind);
       return std::nullopt;
     }
-    return AddModule(key, ParseSourceSnapshot(std::move(*text), source_id));
+    return AddModule(key, ParseSourceSnapshot(std::move(*text), source_id), started);
   }
 
   const auto* accepted = AcceptedDependency(key, role);
@@ -342,7 +348,7 @@ std::optional<std::uint32_t> SourceLoader::Load(const std::filesystem::path& fil
     return std::nullopt;
   }
   if (!IsCapture()) {
-    return AddModule(key, InstantiateParsedSource(**source, source_id));
+    return AddModule(key, InstantiateParsedSource(**source, source_id), started);
   }
   if (source->get() != accepted) {
     AddCapturedSource(key, std::move(*source));
@@ -370,7 +376,9 @@ void SourceLoader::AddCapturedSource(const std::string& key,
   captured_.push_back(std::move(source));
 }
 
-std::optional<std::uint32_t> SourceLoader::AddModule(const std::string& key, ParsedSource source) {
+std::optional<std::uint32_t> SourceLoader::AddModule(const std::string& key,
+                                                     ParsedSource source,
+                                                     Clock::time_point started) {
   const auto source_id = static_cast<std::uint32_t>(graph_.modules.size());
   AddSource(key, source, source_id);
   if (mode_ == SourceLoadMode::Compilation && !source.diagnostics.empty()) {
@@ -383,6 +391,7 @@ std::optional<std::uint32_t> SourceLoader::AddModule(const std::string& key, Par
       .program = std::move(source.program),
       .dependencies = {},
       .binding_id = binding.first->second,
+      .elapsed = Clock::now() - started,
   });
   return source_id;
 }
@@ -437,6 +446,7 @@ void SourceLoader::FollowImports() {
 std::optional<std::uint32_t> SourceLoader::LoadSdk(std::string_view identity,
                                                    SourceLocation location,
                                                    const std::string& importer) {
+  const auto started = Clock::now();
   const std::string key(identity);
   if (const auto found = ids_.find(key); found != ids_.end()) {
     return found->second;
@@ -457,7 +467,7 @@ std::optional<std::uint32_t> SourceLoader::LoadSdk(std::string_view identity,
     cached = sources.emplace(key, std::make_shared<const ParsedSource>(std::move(parsed))).first;
   }
   const auto source_id = static_cast<std::uint32_t>(graph_.modules.size());
-  return AddModule(key, InstantiateParsedSource(*cached->second, source_id));
+  return AddModule(key, InstantiateParsedSource(*cached->second, source_id), started);
 }
 
 void SourceLoader::LoadRoots(std::span<const std::string> roots) {

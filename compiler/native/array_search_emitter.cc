@@ -8,6 +8,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/Alignment.h>
+#include <cstddef>
 #include <cstdint>
 
 #include "base/builtin.h"
@@ -88,30 +89,46 @@ llvm::Value* FunctionEmitter::EmitNonnegativeArraySum(llvm::Value* array,
   return sum;
 }
 
-void FunctionEmitter::EmitIntegerArraySum(const IntegerArraySum& sum, llvm::BasicBlock* header) {
+FunctionEmitter::ArrayLoopChunk FunctionEmitter::BeginArrayLoopChunk(ir::RegisterId counter,
+                                                                     ir::RegisterId limit,
+                                                                     llvm::BasicBlock* header) {
   auto& context = module_.getContext();
-  auto* index = Payload(sum.counter);
-  auto* bound = Payload(sum.bound);
-  auto* initial = Payload(sum.accumulator);
-  auto* candidate = llvm::BasicBlock::Create(context, "array.sum.check", body_);
-  auto* ready = llvm::BasicBlock::Create(context, "array.sum.ready", body_);
+  auto* index = Payload(counter);
+  auto* bound = Payload(limit);
+  auto* candidate = llvm::BasicBlock::Create(context, "array.chunk.check", body_);
   auto* more = builder_.CreateICmpSLT(index, bound);
   auto* no_requests = builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0));
   builder_.CreateCondBr(builder_.CreateAnd(more, no_requests), candidate, header);
   builder_.SetInsertPoint(candidate);
-  auto* array = Reference(sum.array);
-  auto* length = LoadArrayStorageField(array, ArrayStorageField::Length);
   auto* end = builder_.CreateBinaryIntrinsic(
       llvm::Intrinsic::umin, bound,
       builder_.CreateAdd(index, builder_.getInt64(kNativeMaximumUnpolledIterations)));
+  return {.first = index, .end = end};
+}
+
+void FunctionEmitter::CommitArrayLoopChunk(ir::RegisterId counter,
+                                           llvm::Value* end,
+                                           std::size_t backedge) {
+  Store(counter, end, source_.value_types[counter]);
+  // 提交后的回边仍处理控制请求；失败的范围检查交由原循环逐元素执行。
+  builder_.CreateBr(blocks_.at(backedge));
+}
+
+void FunctionEmitter::EmitIntegerArraySum(const IntegerArraySum& sum, llvm::BasicBlock* header) {
+  auto* initial = Payload(sum.accumulator);
+  const auto chunk = BeginArrayLoopChunk(sum.counter, sum.bound, header);
+  auto* array = Reference(sum.array);
+  auto* length = LoadArrayStorageField(array, ArrayStorageField::Length);
+  auto* ready = llvm::BasicBlock::Create(module_.getContext(), "array.sum.ready", body_);
+  auto* end = chunk.end;
   auto* in_bounds = builder_.CreateICmpULE(end, builder_.CreateZExt(length, builder_.getInt64Ty()));
   auto* safe_sum = CanSumNonnegative31Array(array, builder_, initial);
   builder_.CreateCondBr(builder_.CreateAnd(in_bounds, safe_sum), ready, header);
   builder_.SetInsertPoint(ready);
-  auto* total = EmitNonnegativeArraySum(array, {.initial = initial, .first = index, .limit = end});
+  auto* total =
+      EmitNonnegativeArraySum(array, {.initial = initial, .first = chunk.first, .limit = end});
   Store(sum.accumulator, total, source_.value_types[sum.accumulator]);
-  Store(sum.counter, end, source_.value_types[sum.counter]);
-  builder_.CreateBr(blocks_.at(sum.backedge));
+  CommitArrayLoopChunk(sum.counter, end, sum.backedge);
 }
 
 void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction, Builtin builtin) {

@@ -20,6 +20,7 @@ REQUIRED_GROUPS = {
         'reinsert/', 'union/', 'intersection/', 'difference/', 'NaN_zero', 'numeric_kinds')),
     'Map operations': ('containers/map_ops/' + operation for operation in (
         'build/', 'duplicates/', 'get/', 'has_hit/', 'has_miss/', 'update/', 'delete/', 'clear/', 'keys/', 'iterate/', 'reinsert/')),
+    'Map literal semantics': ('containers/map/',),
     'Array builtins': ('containers/array_ops/' + operation for operation in (
         'map/', 'reduce/', 'forEach/', 'some/', 'every/', 'findIndex/', 'sort/', 'fill/', 'slice/',
         'splice/', 'reverse/', 'push/', 'unshift/', 'pop/', 'shift/', 'clear/', 'reserve/')),
@@ -70,8 +71,11 @@ def production_coverage(records: list[dict], registered: list[str]) -> list[dict
         missing = [prefix for prefix in prefixes if not any(name.startswith(prefix) for name in names)]
         if missing:
             raise ValueError(f'{group}: uncovered contracts: {missing}')
-        selected = [name for name in names if name.startswith(prefixes)]
-        result.append(dict(group=group, paired_workloads=len(selected), required_contracts=list(prefixes)))
+        selected = [case for case in records if case['name'].startswith(prefixes)]
+        paired = sum(case.get('ratio_comparable', True) for case in selected)
+        result.append(dict(group=group, paired_workloads=paired,
+                           unpaired_controls=len(selected) - paired,
+                           required_contracts=list(prefixes)))
     return result
 
 
@@ -124,15 +128,19 @@ def inventory(output: Path) -> dict:
     records = json.loads((output / 'gen/benchmarks/production_native/cases.json').read_text(encoding='utf-8'))
     registered = list_cases(output / executable_name('vela_production_benchmarks'), '^production/')
     existing = existing_catalog(output)
-    return dict(production_pairs=len(records), production=production_coverage(records, registered),
+    paired_workloads = sum(case.get('ratio_comparable', True) for case in records)
+    return dict(production_workloads=len(records), production_pairs=paired_workloads,
+                production_controls=len(records) - paired_workloads,
+                production=production_coverage(records, registered),
                 existing={label: {key: value for key, value in group.items() if key != 'executable'} for label, group in existing.items()},
                 note='Paired workloads, ABI references, qualified references and reactive JIT/shared-runtime controls retain distinct contracts')
 
 
 def render_inventory(catalog: dict) -> str:
-    lines = ['# Production coverage', '', '| Group | Paired workloads |', '| --- | ---: |']
+    lines = ['# Production coverage', '',
+             '| Group | Paired workloads | Unpaired controls |', '| --- | ---: | ---: |']
     for group in catalog['production']:
-        lines.append(f"| {group['group']} | {group['paired_workloads']} |")
+        lines.append(f"| {group['group']} | {group['paired_workloads']} | {group['unpaired_controls']} |")
     lines += ['', '| Existing suite | Pairs | Unpaired controls | Scope |', '| --- | ---: | ---: | --- |']
     for label, group in catalog['existing'].items():
         lines.append(f"| {label} | {len(group['pairs'])} | {len(group['unpaired_controls'])} | {group['scope']} |")

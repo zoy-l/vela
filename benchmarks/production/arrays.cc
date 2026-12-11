@@ -24,6 +24,9 @@ class ArrayReference final {
   explicit ArrayReference(const Case& problem) : problem_(problem) {
     input_.resize(static_cast<std::size_t>(problem.size));
     std::iota(input_.begin(), input_.end(), std::int64_t{0});
+    if (problem.array_operation == ArrayOperation::Filter && problem.argument == 1) {
+      std::ranges::transform(input_, input_.begin(), [](std::int64_t value) { return value + 1; });
+    }
     if (IsSort()) {
       constexpr std::int64_t kShuffleMultiplier = 197;
       constexpr std::int64_t kShuffleOffset = 17;

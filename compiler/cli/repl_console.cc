@@ -110,7 +110,8 @@ std::expected<compiler::DevelopmentResult, compiler::DevelopmentResult> LoadRepl
   }
   auto candidate = session.Prepare(std::move(update), compiler::DevelopmentOperation::Load, report);
   if (progress != nullptr) {
-    progress->Finish();
+    progress->Finish(candidate ? CompilationProgressStatus::Succeeded
+                               : CompilationProgressStatus::Failed);
   }
   if (!candidate) {
     return std::unexpected(std::move(candidate.error()));

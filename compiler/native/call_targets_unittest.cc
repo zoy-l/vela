@@ -112,15 +112,11 @@ TEST(NativeCallPlanTest, VirtualLoopTargetsRetainBodyDependenciesAndCanonicalIns
   for (const auto mode : {NativeProgramMode::Closed, NativeProgramMode::Reloadable}) {
     const auto program = ScalarVirtualProgram(mode);
     const auto baseline = PlanNativeCalls(program, NativeCodeTier::Baseline);
-    if (mode == NativeProgramMode::Reloadable) {
-      EXPECT_TRUE(baseline.direct_calls[0].empty());
-    } else {
-      ASSERT_EQ(baseline.direct_calls[0].size(), program.functions[0].instructions.size());
-      const auto target = baseline.direct_calls[0][1];
-      ASSERT_TRUE(target);
-      EXPECT_EQ(target->function, 1U);
-      EXPECT_EQ(baseline.dependencies[0], (std::vector<std::size_t>{1}));
-    }
+    ASSERT_EQ(baseline.direct_calls[0].size(), program.functions[0].instructions.size());
+    const auto baseline_target = baseline.direct_calls[0][1];
+    ASSERT_TRUE(baseline_target);
+    EXPECT_EQ(baseline_target->function, 1U);
+    EXPECT_EQ(baseline.dependencies[0], (std::vector<std::size_t>{1}));
     const auto optimized = PlanNativeCalls(program, NativeCodeTier::Optimized);
     const auto& direct = optimized.direct_calls[0];
     ASSERT_EQ(direct.size(), program.functions[0].instructions.size());

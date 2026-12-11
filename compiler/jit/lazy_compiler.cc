@@ -35,7 +35,6 @@
 #include "compiler/jit/engine.h"
 #include "compiler/jit/function_compiler.h"
 #include "compiler/jit/image_ownership.h"
-#include "compiler/native/compile_progress.h"
 #include "compiler/native/native_image_data.h"
 #include "runtime/native/host_callback.h"
 #include "runtime/native/native_image.h"
@@ -328,7 +327,7 @@ std::expected<CompiledImage, frontend::Diagnostics> LinkFunctions(
       }
     }
     const auto compiling = std::chrono::steady_clock::now();
-    auto compiled = functions->CompileBatch(requested, options.jobs, options.progress);
+    auto compiled = functions->CompileBatch(requested, options.jobs);
     if (!compiled) {
       return failure(std::move(compiled.error()));
     }
@@ -336,9 +335,6 @@ std::expected<CompiledImage, frontend::Diagnostics> LinkFunctions(
     timings.compilation = std::chrono::steady_clock::now() - compiling;
   }
   const auto linking = std::chrono::steady_clock::now();
-  if (options.progress) {
-    options.progress({.phase = native::NativeCompilePhase::Linking});
-  }
   auto library = jit->createJITDylib("vela_lazy_batch_" + std::to_string(batch_number));
   if (!library) {
     return failure(llvm::toString(library.takeError()));
@@ -367,10 +363,6 @@ std::expected<CompiledImage, frontend::Diagnostics> LinkFunctions(
   result.compiled_functions = plan.compiled_functions;
   timings.linking = std::chrono::steady_clock::now() - linking;
   result.timings = timings;
-  if (options.progress) {
-    options.progress(
-        {.phase = native::NativeCompilePhase::Linking, .completed = 1, .elapsed = timings.linking});
-  }
   if (options.materialization == Materialization::Eager) {
     // 全部目标文件已链接，不再为运行中的版本保留服务端代码生成计划。
     batch->compiler.reset();

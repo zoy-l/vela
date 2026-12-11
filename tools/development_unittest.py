@@ -77,16 +77,18 @@ class DevelopmentCommandTest(CommandTestCase):
         self.process.stdout.close()
         self.process.stderr.close()
 
-    def test_initial_compilation_reports_files_then_loading(self) -> None:
+    def test_initial_compilation_reports_files_then_overall_completion(self) -> None:
         (self.directory / "player.vela").write_text(
             "export func score(): int { return 42; }", encoding="utf-8", newline="\n")
         self.write("import 'player'; func main(): void { } export func read(): int { return score(); }")
         self.start(entry="main.vela")
         errors = [line for name, line in self.history if name == "err"]
-        files = [line for line in errors if re.match(r"\[\d+/\d+ · \d+%\] ", line)]
-        self.assertEqual(files, ["[1/2 · 50%] main.vela", "[2/2 · 100%] player.vela"])
+        files = [line for line in errors if re.match(r"\[\d+/\d+\] JIT /", line)]
+        self.assertEqual(len(files), 2)
+        self.assertRegex(files[0], r"^\[1/3\] JIT /main\.vela \(\d+\.\d+s\)$")
+        self.assertRegex(files[1], r"^\[2/3\] JIT /player\.vela \(\d+\.\d+s\)$")
         last_file = errors.index(files[-1])
-        self.assertEqual(errors[last_file + 1], "loading")
+        self.assertRegex(errors[last_file + 1], r"^\[3/3\] JIT compiled \(\d+\.\d+s\)$")
         self.send(".call read")
         self.wait("out", "^42$")
 

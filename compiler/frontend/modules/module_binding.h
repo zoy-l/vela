@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -16,6 +17,7 @@ struct SourceModule final {
   Program program;
   std::vector<std::uint32_t> dependencies;
   std::uint32_t binding_id = 0;
+  std::chrono::nanoseconds elapsed{};
 };
 
 [[nodiscard]] ParseResult BindModules(std::vector<SourceModule> modules,
