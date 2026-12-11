@@ -247,7 +247,7 @@ struct Slot final {
 };
 
 Slot IntegerSlot(const Table& table, std::int64_t key) noexcept {
-  if (static_cast<std::uint64_t>(key) >= table.buckets.size()) {
+  if (key < 0 || std::cmp_greater_equal(key, table.buckets.size())) {
     return {};
   }
   const auto bucket = static_cast<std::uint32_t>(key);
@@ -603,7 +603,7 @@ std::optional<Insertion> WriteIndexedInteger(CollectionStorage& storage,
                                              std::optional<std::int64_t> value) noexcept {
   const auto& table = storage.table;
   if (table.index != BucketIndex::Integer ||
-      static_cast<std::uint64_t>(key) >= table.buckets.size()) {
+      key < 0 || std::cmp_greater_equal(key, table.buckets.size())) {
     return std::nullopt;
   }
   const auto bucket = static_cast<std::uint32_t>(key);
