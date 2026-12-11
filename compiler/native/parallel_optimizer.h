@@ -7,8 +7,6 @@
 
 #include <llvm/ADT/STLFunctionalExtras.h>
 
-#include "compiler/native/compile_progress.h"
-
 namespace llvm {
 class Module;
 }  // namespace llvm
@@ -21,7 +19,6 @@ void RemoveDeadGlobals(llvm::Module& module);
 [[nodiscard]] std::expected<void, std::string> OptimizeModulePartitions(
     std::unique_ptr<llvm::Module>& module,
     std::uint32_t jobs,
-    llvm::function_ref<std::expected<void, std::string>(llvm::Module&)> optimize,
-    const NativeCompileProgressCallback& progress = {});
+    llvm::function_ref<std::expected<void, std::string>(llvm::Module&)> optimize);
 
 }  // namespace vela::compiler::native

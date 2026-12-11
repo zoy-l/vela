@@ -24,6 +24,25 @@ struct CapacityLoop final {
   ir::RegisterId bound;
 };
 
+bool HasIntegerSumBody(std::span<const ir::Instruction> code,
+                       std::size_t header,
+                       std::size_t latch) {
+  constexpr std::size_t kSumLoopInstructions = 8;
+  if (header >= latch || latch - header != kSumLoopInstructions) {
+    return false;
+  }
+  const auto& read = code[header + 2];
+  const auto& add = code[header + 3];
+  const auto& update = code[header + 4];
+  const auto counter = code[header].lhs;
+  const auto accumulator = update.dst;
+  return read.opcode == Opcode::GetIndex && read.rhs == counter &&
+         read.array_type != ir::kInvalidArrayType && add.opcode == Opcode::AddInt &&
+         update.opcode == Opcode::Move && update.lhs == add.dst && accumulator != counter &&
+         ((add.lhs == accumulator && add.rhs == read.dst) ||
+          (add.rhs == accumulator && add.lhs == read.dst));
+}
+
 class CapacityAnalysis final {
  public:
   CapacityAnalysis(const ir::Function& function,
@@ -33,7 +52,8 @@ class CapacityAnalysis final {
         graph_(ir::BuildFlowGraph(function)),
         accesses_(accesses),
         initialized_globals_(initialized_globals),
-        register_flow_(ir::AnalyzeRegisterFlow(function, accesses_)) {}
+        register_flow_(ir::AnalyzeRegisterFlow(function, accesses_)),
+        uses_(ir::FindRegisterUses(function, accesses_)) {}
 
   [[nodiscard]] std::vector<std::uint8_t> Run(std::vector<ReservedArrayCopy>* copies,
                                               std::vector<IntegerArraySum>* sums) const {
@@ -174,9 +194,9 @@ class CapacityAnalysis final {
         return false;
       }
       bool escaped = false;
+      const auto local_alias = instruction.opcode == Opcode::Move &&
+                               register_flow_.definitions[instruction.dst].count == 1;
       ir::ForEachUse(instruction, accesses_[index], [&](ir::RegisterId used) {
-        const auto local_alias = instruction.opcode == Opcode::Move &&
-                                 register_flow_.definitions[instruction.dst].count == 1;
         escaped = escaped || (register_flow_.origins[used] == array && !local_alias && !reserve);
       });
       if (escaped) {
@@ -243,26 +263,15 @@ class CapacityAnalysis final {
   [[nodiscard]] std::optional<IntegerArraySum> MatchSum(const CapacityLoop& loop) const {
     // 规范 IR 中只接受一次数组读取、一次受查加法和一次累加器写入。
     const auto& code = function_->instructions;
-    constexpr std::size_t kSumBodyStart = 2;
-    constexpr std::size_t kSumBodyInstructions = 3;
     constexpr std::size_t kUnitStepInstructions = 3;
-    if (loop.step_begin != loop.header + kSumBodyStart + kSumBodyInstructions ||
+    if (!HasIntegerSumBody(code, loop.header, loop.latch) ||
         loop.step_begin + kUnitStepInstructions != loop.latch) {
       return std::nullopt;
     }
     const auto counter = code[loop.header].lhs;
     const auto& read = code[loop.header + 2];
-    const auto& add = code[loop.header + 3];
     const auto& update = code[loop.header + 4];
     const auto accumulator = update.dst;
-    const auto adds_element = (add.lhs == accumulator && add.rhs == read.dst) ||
-                              (add.rhs == accumulator && add.lhs == read.dst);
-    if (read.opcode != Opcode::GetIndex || read.rhs != counter ||
-        read.array_type == ir::kInvalidArrayType || add.opcode != Opcode::AddInt ||
-        update.opcode != Opcode::Move || update.lhs != add.dst || accumulator == counter ||
-        !adds_element) {
-      return std::nullopt;
-    }
     using Kind = frontend::TypeDescriptor::Kind;
     const auto& array_type = function_->value_types[read.lhs];
     const auto& element_type = function_->value_types[read.dst];
@@ -284,7 +293,6 @@ class CapacityAnalysis final {
       const CapacityLoop& loop,
       ir::RegisterId counter,
       std::optional<ir::RegisterId> accumulator = std::nullopt) const {
-    const auto uses = ir::FindRegisterUses(*function_, accesses_);
     const auto& code = function_->instructions;
     for (auto position = loop.header; position < loop.latch; ++position) {
       const auto reg = code[position].dst;
@@ -293,7 +301,7 @@ class CapacityAnalysis final {
         continue;
       }
       if (reg == accumulator || register_flow_.definitions[reg].count != 1 ||
-          uses[reg].last_instruction >= loop.latch) {
+          uses_[reg].last_instruction >= loop.latch) {
         return false;
       }
     }
@@ -305,6 +313,7 @@ class CapacityAnalysis final {
   std::span<const ir::RegisterAccess> accesses_;
   std::span<const std::uint8_t> initialized_globals_;
   ir::RegisterFlow register_flow_;
+  std::vector<ir::RegisterUse> uses_;
 };
 
 }  // namespace
@@ -314,11 +323,19 @@ std::vector<std::uint8_t> FindReservedArrayPushes(const ir::Function& function,
                                                   std::span<const std::uint8_t> initialized_globals,
                                                   std::vector<ReservedArrayCopy>* copies,
                                                   std::vector<IntegerArraySum>* sums) {
-  if (!ir::CanAnalyzeSynchronousFunction(function) ||
-      std::ranges::none_of(function.instructions, [sums](const auto& instruction) {
-        return ir::IsBuiltinCall(instruction, Builtin::ArrayPush) ||
-               (sums != nullptr && instruction.opcode == Opcode::GetIndex);
-      })) {
+  const auto& code = function.instructions;
+  const auto has_candidate = [&] {
+    for (std::size_t index = 0; index < code.size(); ++index) {
+      const auto& instruction = code[index];
+      if (ir::IsBuiltinCall(instruction, Builtin::ArrayPush) ||
+          (sums != nullptr && instruction.opcode == Opcode::Jump &&
+           HasIntegerSumBody(code, instruction.index, index))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!ir::CanAnalyzeSynchronousFunction(function) || !has_candidate()) {
     return std::vector<std::uint8_t>(function.instructions.size());
   }
   return CapacityAnalysis(function, accesses, initialized_globals).Run(copies, sums);

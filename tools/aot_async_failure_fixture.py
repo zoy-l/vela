@@ -19,6 +19,10 @@ EXPORTS = {
 
 def fixture_source() -> str:
     bodies = {case['name']: case['body'] for case in async_cases() if 'body' in case}
+    # This fixture isolates scheduler transitions; the production benchmark records every callback input.
+    bodies['async/then_chain/64'] = (
+        'let task = Future.value(0); for (let i = 0; i < 64; i++) { '
+        'task = task.then(value => value + 1); } return await task;')
     return DECLARATIONS + '\n'.join(
         f'export async func {export}(): Future<int> {{ {bodies[name]} }}'
         for name, export in EXPORTS.items()

@@ -894,6 +894,7 @@ class Heap final {
   void ReleaseFieldCaches(std::vector<std::span<NativeFieldCache>>& caches,
                           std::size_t count) noexcept;
   void ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept;
+  void ReleaseSpareArrayBuffer() noexcept;
   void Publish(HeapObject& object, const Allocation& allocation) noexcept;
   void ReleaseRaw(HeapObject& object) noexcept;
   [[nodiscard]] static bool IsTrivialPooledObject(const HeapObject& object) noexcept;
@@ -970,6 +971,10 @@ class Heap final {
   std::expected<void, ExecutionStatus> ResizeCollection(HeapObject& object,
                                                         std::uint32_t capacity) noexcept;
   void StoreCollectionEntry(HeapObject& object, std::uint32_t entry, Value value) noexcept;
+  template <class Key>
+  std::expected<void, ExecutionStatus> StoreTypedMapValue(HeapObject& object,
+                                                          Key key,
+                                                          Value value) noexcept;
   template <class Key>
   std::expected<Insertion, ExecutionStatus> InsertTypedSetKey(HeapObject& object,
                                                               Key key,

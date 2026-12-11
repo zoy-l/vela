@@ -479,9 +479,8 @@ void Heap::StepMark(std::size_t& work_budget) noexcept {
 }
 
 void Heap::StepSweepCleanup(std::size_t& work_budget) noexcept {
-  if (!spare_array_buffer_.empty() && !used_spare_array_buffer_) {
-    const auto buffer = std::exchange(spare_array_buffer_, {});
-    ReleaseLargeBlock(buffer.data(), buffer.size());
+  if (!used_spare_array_buffer_) {
+    ReleaseSpareArrayBuffer();
   }
   if (retired_blocks_ != nullptr) {
     ReleaseRetiredBlockStep();
@@ -735,8 +734,8 @@ void Heap::TraceInstanceStep() noexcept {
   const auto references = layout.reference_fields();
   constexpr auto kFieldsPerStep = internal::kGcTraceBytesPerStep / sizeof(Value);
   const auto count = std::min(kFieldsPerStep, references.size() - object_scan_index_);
-  MarkInstanceReferences(object, layout.field_count(), references.subspan(object_scan_index_, count),
-                         nullptr);
+  MarkInstanceReferences(object, layout.field_count(),
+                         references.subspan(object_scan_index_, count), nullptr);
   object_scan_index_ += static_cast<std::uint32_t>(count);
   if (object_scan_index_ == references.size()) {
     scanning_object_ = nullptr;
@@ -1010,6 +1009,14 @@ void Heap::ReleaseBlockStorage(void* storage, BlockClass block) noexcept {
   } else {
     ReleaseLargeBlock(storage, block.bytes);
   }
+}
+
+void Heap::ReleaseSpareArrayBuffer() noexcept {
+  if (spare_array_buffer_.empty()) {
+    return;
+  }
+  const auto buffer = std::exchange(spare_array_buffer_, {});
+  ReleaseLargeBlock(buffer.data(), buffer.size());
 }
 
 void* Heap::AllocateLargeBlock(std::size_t bytes) noexcept {
@@ -1447,10 +1454,7 @@ void Heap::FinishSweep() noexcept {
 void Heap::DestroyAll() noexcept {
   EndNativeMetadataScan();
   barrier_state_.phase = GcPhase::Idle;
-  if (!spare_array_buffer_.empty()) {
-    ReleaseLargeBlock(spare_array_buffer_.data(), spare_array_buffer_.size());
-    spare_array_buffer_ = {};
-  }
+  ReleaseSpareArrayBuffer();
   if (old_objects_ != nullptr) {
     *objects_tail_ = old_objects_;
     old_objects_ = nullptr;

@@ -534,12 +534,12 @@ before accessing the nonnullable method receiver. Receiver register zero and add
 must not participate in copy propagation; writes through them are observable state effects.
 
 Concrete struct method calls bind directly because structs have no inheritance. Baseline calls
-resolve their stable declaration against the current publication. Interfaces, dynamic calls and
-bound methods operate on boxes. Internal synchronous declaration arguments may transport a
-StructPlace marker in a separate unscanned argument record; it never enters language Value,
-GC roots, async state or host arguments. Checkpoints retain the borrowed descriptor while the
-original caller frame is alive. Const receivers and rvalues use defensive copies; async receivers
-are value copies. Struct layout changes require Reload; method replacement uses ordinary code
+target the current publication through stable declarations and publication-guarded bounded bodies.
+Interfaces, dynamic calls and bound methods operate on boxes. Internal synchronous declaration
+arguments may transport a StructPlace marker in a separate unscanned argument record; it never
+enters language Value, GC roots, async state or host arguments. Checkpoints retain the borrowed
+descriptor while the original caller frame is alive. Const receivers and rvalues use defensive
+copies; async receivers are value copies. Struct layout changes require Reload; method replacement uses ordinary code
 version and recovery lifetimes.
 
 Dynamic member access retains both the receiver value evaluated at that source position and its
@@ -900,6 +900,16 @@ checks the private snapshot's range. A certified nonnegative 31-bit domain or an
 minus minimum within signed 64-bit range permits native ordering. Wider ranges run the original
 checked comparisons. The result is published only after the snapshot sort succeeds.
 
+Reloadable baseline JIT may inline bounded scalar functions, scalar-only struct methods and scalar
+receiver-field bodies called inside loops. Named inline edges check that their program state is
+still the current publication before executing the body. Publication replacement and Close clear
+that state. Old frames and captured callers resolve the current declaration or virtual selector.
+Receiver-field bodies also require the exact canonical layout and fully initialized field storage.
+The embedded bodies participate in code lifetime, caller invalidation and object-cache fingerprints for eager and
+on-demand compilation. Bounded baseline callers register their logical frame at entry, allowing
+stable guards to move outside loop chunks while retaining call-depth accounting. Recovery entries
+generated for optimized frames retain their original full-call storage and dispatch contract.
+
 Reloadable optimized JIT may inline small pure scalar functions, readonly array kernels and bounded
 scalar receiver-field methods called inside loops. Scalar leaves are statically bounded; readonly
 kernels use the shared dynamic work guard and retain ordinary safepoints when that guard does not
@@ -913,11 +923,12 @@ materializes its original source frame. Active callers retain baseline recovery 
 completed calls without replaying their effects.
 
 Direct calls and reflection share the scalar receiver-field body. Both validate the canonical receiver
-layout and fully initialized field storage before effects. Direct-call guard failures restore the
-caller's Instruction checkpoint before invoking the method; the baseline then resolves the current
-publication and establishes the observable callee frame. Callers retain roots and recovery state for
-arithmetic failures inside the shared body. Recovery descriptors and trace-frame writes use the
-execution-memory alias region, distinct from script globals, field payloads and array elements.
+layout and fully initialized field storage before effects. Optimized direct-call guard failures
+restore the caller's Instruction checkpoint before invoking the method; the baseline then resolves
+the current publication and establishes the observable callee frame. Callers retain roots and
+recovery state for arithmetic failures inside the shared body. Recovery descriptors and trace-frame
+writes use the execution-memory alias region, distinct from script globals, field payloads and array
+elements.
 Global cache misses retain their original binding and initialization flow. Bounded chunks project
 non-header PHIs only when their successful predecessors provide one value, retaining every original
 slow path and rechecking the epoch and storage guards at each chunk boundary. Persistent observation

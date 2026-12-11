@@ -45,6 +45,7 @@ struct InstructionEffects final {
 
 // 普通控制流分析不跨宿主实现、异步挂起或异常处理边。
 [[nodiscard]] bool CanAnalyzeSynchronousFunction(const Function& function);
+[[nodiscard]] bool IsBuiltinForwardingWrapper(const Function& function, Builtin builtin);
 [[nodiscard]] bool IsTrivialConstructor(const Function& function);
 [[nodiscard]] bool IsNullaryFunctionCall(const Function& function, const Instruction& instruction);
 

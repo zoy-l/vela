@@ -1,16 +1,13 @@
 #include "compiler/native/parallel_optimizer.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
-#include "compiler/native/compile_progress.h"
 
 #include <absl/container/flat_hash_map.h>
 
@@ -200,22 +197,9 @@ std::expected<void, std::string> LinkPartitions(
 std::expected<void, std::string> OptimizeModulePartitions(
     std::unique_ptr<llvm::Module>& module,
     std::uint32_t jobs,
-    llvm::function_ref<std::expected<void, std::string>(llvm::Module&)> optimize,
-    const NativeCompileProgressCallback& progress) {
+    llvm::function_ref<std::expected<void, std::string>(llvm::Module&)> optimize) {
   const auto count = PartitionCount(*module, jobs);
-  using Clock = std::chrono::steady_clock;
-  const auto partitioning = Clock::now();
-  if (progress) {
-    progress({.phase = NativeCompilePhase::Partitioning, .total = count});
-  }
   if (count == 1) {
-    if (progress) {
-      progress({
-          .phase = NativeCompilePhase::Partitioning,
-          .completed = 1,
-          .elapsed = Clock::now() - partitioning,
-      });
-    }
     return optimize(*module);
   }
   absl::flat_hash_map<std::string, SymbolLinkage> symbols;
@@ -242,38 +226,11 @@ std::expected<void, std::string> OptimizeModulePartitions(
       },
       false, true);
   std::vector<std::expected<Bitcode, std::string>> outputs(count);
-  if (progress) {
-    progress({
-        .phase = NativeCompilePhase::Partitioning,
-        .completed = count,
-        .total = count,
-        .elapsed = Clock::now() - partitioning,
-    });
-    progress({.phase = NativeCompilePhase::Partitions, .total = count});
-  }
-  const auto optimizing = Clock::now();
-  std::mutex reporting;
-  std::uint32_t completed = 0;
   llvm::StdThreadPool workers(llvm::hardware_concurrency(count));
   for (std::size_t index = 0; index < inputs.size(); ++index) {
-    workers.async([&, index] {
-      outputs[index] = OptimizePartition(inputs[index], optimize);
-      if (progress && outputs[index]) {
-        const std::scoped_lock lock(reporting);
-        progress({
-            .phase = NativeCompilePhase::Partitions,
-            .completed = ++completed,
-            .total = count,
-            .elapsed = Clock::now() - optimizing,
-        });
-      }
-    });
+    workers.async([&, index] { outputs[index] = OptimizePartition(inputs[index], optimize); });
   }
   workers.wait();
-  const auto merging = Clock::now();
-  if (progress) {
-    progress({.phase = NativeCompilePhase::Merging});
-  }
   auto combined =
       std::make_unique<llvm::Module>(module->getModuleIdentifier(), module->getContext());
   combined->setTargetTriple(module->getTargetTriple());
@@ -292,10 +249,6 @@ std::expected<void, std::string> OptimizeModulePartitions(
   }
   RemoveDeadGlobals(*combined);
   module = std::move(combined);
-  if (progress) {
-    progress(
-        {.phase = NativeCompilePhase::Merging, .completed = 1, .elapsed = Clock::now() - merging});
-  }
   return {};
 }
 

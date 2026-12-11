@@ -29,12 +29,9 @@
 
 namespace vela::compiler::native {
 bool IsReactiveUpdateWrapper(const ir::Function& function) {
-  const auto& code = function.instructions;
-  return function.parameter_count == 1 && !function.is_async &&
+  return ir::IsBuiltinForwardingWrapper(function, Builtin::ReactiveUpdate) &&
          function.return_type.kind == frontend::TypeDescriptor::Kind::Void &&
-         function.value_types.front().kind == frontend::TypeDescriptor::Kind::Function &&
-         code.size() == 2 && ir::IsBuiltinCall(code.front(), Builtin::ReactiveUpdate) &&
-         code.front().lhs == 0 && code.back().opcode == Opcode::Return;
+         function.value_types.front().kind == frontend::TypeDescriptor::Kind::Function;
 }
 
 namespace {
@@ -428,7 +425,7 @@ NativeCallPlan PlanNativeCalls(const ir::Program& program,
   const auto unique =
       !reloadable ? FindUniqueVirtualTargets(program) : std::vector<std::optional<std::uint32_t>>{};
   absl::flat_hash_map<std::string_view, const ir::Class*> classes;
-  if (reloadable && tier == NativeCodeTier::Optimized) {
+  if (reloadable) {
     for (const auto& owner : program.classes) {
       classes.emplace(owner.name, &owner);
     }
@@ -439,8 +436,8 @@ NativeCallPlan PlanNativeCalls(const ir::Program& program,
     auto& direct = plan.direct_calls[index];
     if (!reloadable || tier == NativeCodeTier::Optimized) {
       direct = FindDirectCalls(function, program);
-      PlanVirtualCalls(function, program, unique, classes, debugging, direct);
     }
+    PlanVirtualCalls(function, program, unique, classes, debugging, direct);
     edges[index] = FunctionCallees(function, program, direct);
   }
   if (reloadable && tier == NativeCodeTier::Optimized) {
@@ -449,12 +446,17 @@ NativeCallPlan PlanNativeCalls(const ir::Program& program,
   }
   plan.dependencies = std::move(edges);
   for (std::size_t index = 0; index < count; ++index) {
+    const auto repeated = tier == NativeCodeTier::Baseline && reloadable
+                              ? RepeatedCallees(functions[index], plan.direct_calls[index])
+                              : std::vector<std::size_t>{};
     std::erase_if(plan.dependencies.at(index), [&](std::size_t callee) {
       // 恢复入口仍可能直接引用版本内闭包；这些边也必须保活并参与失效。
       if (!IsNamedBaselineCall(functions.at(callee), program.native_mode)) {
         return false;
       }
-      return tier == NativeCodeTier::Baseline ||
+      return (tier == NativeCodeTier::Baseline &&
+              (!std::ranges::binary_search(repeated, callee) ||
+               !CanInlineBaselineCall(functions.at(callee), program.native_mode, debugging))) ||
              plan.IsEntrySlotRequired({.caller = index, .callee = callee});
     });
   }
@@ -530,6 +532,17 @@ bool CanUseScalarFieldBody(const ir::Function& function,
                            NativeDebugging debugging) {
   return debugging == NativeDebugging::Safepoints && CanInlineSmallFunction(function) &&
          HasScalarFieldBody(function, mode);
+}
+
+bool CanInlineBaselineCall(const ir::Function& function,
+                           NativeProgramMode mode,
+                           NativeDebugging debugging) {
+  // 标量边界无需给未使用的擦除实参装箱；接收者专用片段各自证明其位置和字段契约。
+  const auto parameters = std::span(function.value_types).first(function.parameter_count);
+  const auto scalar = std::ranges::all_of(parameters, IsScalar) &&
+                      PlanNonrecursiveLeaf(function, debugging) == LeafKind::Bounded;
+  return scalar || CanUseStructLeaf(function, debugging) ||
+         CanUseScalarFieldBody(function, mode, debugging);
 }
 
 namespace {

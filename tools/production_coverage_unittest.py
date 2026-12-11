@@ -30,9 +30,35 @@ class ProductionCoverageTest(unittest.TestCase):
     def test_all_declared_contract_groups_have_paired_registrations(self):
         cases = records()
         groups = production_coverage(cases, registry(cases))
-        self.assertEqual(len(groups), 8)
+        self.assertEqual(len(groups), 9)
         self.assertTrue(all(group['paired_workloads'] > 0 for group in groups))
         self.assertEqual(len(cases), len({case['name'] for case in cases}))
+        map_literals = next(group for group in groups if group['group'] == 'Map literal semantics')
+        self.assertEqual(map_literals['paired_workloads'], 6)
+        self.assertEqual(map_literals['unpaired_controls'], 1)
+
+    def test_anomalous_cases_keep_matched_work_and_only_empty_map_is_a_control(self):
+        containers = {case['name']: case for case in container_cases()}
+        for size in (64, 4096):
+            missing = containers[f'containers/find/missing/{size}']
+            self.assertEqual(missing['argument'], 42 + size)
+            self.assertIn(str(missing['argument']), missing['body'])
+            self.assertNotIn('-1', missing['body'])
+        map_empty = containers['containers/map/empty']
+        self.assertFalse(map_empty['ratio_comparable'])
+        self.assertIn('constant', map_empty['control_reason'])
+        self.assertTrue(containers['containers/map/small'].get('ratio_comparable', True))
+
+        arrays = {case['name']: case for case in array_cases()}
+        filter_empty = arrays['containers/array_ops/filter/0_percent/4096']
+        self.assertEqual(filter_empty['argument'], 1)
+        self.assertIn('i + 1', filter_empty['setup'])
+        self.assertIn('value < 1', filter_empty['body'])
+
+        chain = next(case for case in async_cases() if case['name'] == 'async/then_chain/64')
+        self.assertIn('productionThenValues.push(value)', chain['body'])
+        self.assertIn('callbacks == 64', chain['body'])
+        self.assertIn('total == 2016', chain['body'])
 
     def test_missing_set_delete_contract_and_missing_backend_are_rejected(self):
         cases = [case for case in records() if not case['name'].startswith('containers/set_ops/delete/')]

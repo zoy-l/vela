@@ -1198,7 +1198,14 @@ llvm::Constant* EmitPlan(llvm::Module& module,
     auto* trace = emit_trace(step.trace, "async.schedule.trace");
     steps.push_back(llvm::ConstantStruct::get(step_type, {trace, queue(step.queued)}));
   }
-  auto* plan_type = llvm::StructType::get(context, {table_type, integer, word, queue_type, word});
+  const auto has_linear_microtasks =
+      !schedule.steps.empty() && schedule.initial.microtasks == 1 &&
+      schedule.steps.back().queued.microtasks == 0 &&
+      std::ranges::all_of(std::span(schedule.steps).first(schedule.steps.size() - 1),
+                          [](const auto& step) { return step.queued.microtasks == 1; });
+  auto* flag = llvm::Type::getInt8Ty(context);
+  auto* plan_type =
+      llvm::StructType::get(context, {table_type, integer, word, queue_type, word, flag});
   auto* initializer = llvm::ConstantStruct::get(
       plan_type,
       {
@@ -1207,6 +1214,7 @@ llvm::Constant* EmitPlan(llvm::Module& module,
           llvm::ConstantInt::get(word, function),
           queue(schedule.initial),
           llvm::ConstantInt::get(word, maximum_depth),
+          llvm::ConstantInt::get(flag, static_cast<std::uint64_t>(has_linear_microtasks)),
       });
   auto* constant =
       new llvm::GlobalVariable(module, plan_type, true, llvm::GlobalValue::PrivateLinkage,

@@ -495,9 +495,8 @@ class VELA_CLASS("app.Service") Service { public:
         published = native_command(
             self, [sys.executable, package / "bin/vela-bindgen.py", "--config", config],
             cwd=self.directory)
-        self.assertEqual(published.stdout,
-                         "Binding generation published: /generated/app/app.bindings.json\n")
         manifest = self.directory / "generated/app/app.bindings.json"
+        self.assertEqual(published.stdout, f"Binding generation published: {manifest}\n")
         self.assertTrue(verify_manifest(manifest))
         parsed = json.loads(manifest.read_text())
         self.assertEqual(parsed["bindings"]["clang_version"], sdk_specification()[0])

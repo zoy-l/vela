@@ -375,12 +375,11 @@ std::int64_t CppRun(runtime::Isolate& isolate,
       sum = CppCalls(numeric_values);
       break;
     case AotKernel::Fields: {
-      auto box = std::make_unique<Box>();
-      benchmark::DoNotOptimize(box.get());
+      Box box;
       for (std::int64_t index = 0; index < size; ++index) {
-        box->value += 1;
+        box.value += 1;
       }
-      sum = box->value;
+      sum = box.value;
       break;
     }
     case AotKernel::Arrays: {

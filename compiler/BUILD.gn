@@ -555,7 +555,6 @@ source_set("jit") {
 source_set("native_contracts") {
   sources = [
     "native/compile_options.h",
-    "native/compile_progress.h",
     "native/development_builtin.h",
     "native/escape_analysis.h",
     "native/field_access.h",

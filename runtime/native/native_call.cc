@@ -132,6 +132,10 @@ std::uint8_t InvokeResolvedDeclaration(NativeExecution* execution,
                                        const NativeValue* arguments,
                                        std::uint64_t count,
                                        NativeValue* result) {
+  const auto& instance = execution->instance();
+  if (target.state == instance.state().front().AsObject()) {
+    return instance.image().function(target.function).entry(execution, arguments, count, result);
+  }
   auto origin = NativeInstance::Borrow(*target.state);
   const NativeInstanceScope scope(*execution, origin);
   return origin.image().function(target.function).entry(execution, arguments, count, result);

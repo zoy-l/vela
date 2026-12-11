@@ -81,6 +81,8 @@ struct NativeMemoryLayout final {
   static constexpr auto kExecutionExceptionAllocationFailed =
       offsetof(NativeExecution, exception_allocation_failed_);
   static constexpr auto kProgramImage = offsetof(NativeProgramState, image);
+  static constexpr auto kProgramCurrentPublication =
+      offsetof(NativeProgramState, is_current_publication);
   static constexpr auto kProgramImports = offsetof(NativeProgramState, imports);
   static constexpr auto kProgramHostTarget = offsetof(NativeProgramState, host_target);
   static constexpr unsigned kHostTargetBits =

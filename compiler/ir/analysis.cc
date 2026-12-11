@@ -24,6 +24,16 @@ bool CanAnalyzeSynchronousFunction(const Function& function) {
   return function.native_symbol.empty() && !function.is_async && function.handlers.empty();
 }
 
+bool IsBuiltinForwardingWrapper(const Function& function, Builtin builtin) {
+  const auto& code = function.instructions;
+  return !function.is_async && function.parameter_count == BuiltinArity(builtin) &&
+         code.size() == 2 && IsBuiltinCall(code.front(), builtin) && code.front().lhs == 0 &&
+         code.back().opcode == Opcode::Return &&
+         ((builtin == Builtin::ReactiveUpdate &&
+           function.return_type.kind == frontend::TypeDescriptor::Kind::Void) ||
+          code.back().dst == code.front().dst);
+}
+
 bool IsTrivialConstructor(const Function& function) {
   if (!function.is_generated_constructor || function.parameter_count != 1 ||
       !CanAnalyzeSynchronousFunction(function)) {

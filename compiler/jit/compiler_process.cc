@@ -12,13 +12,11 @@
 #include <span>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "base/binary.h"
 #include "compiler/frontend/modules/source_progress.h"
 #include "compiler/jit/compiler_protocol.h"
-#include "compiler/native/compile_progress.h"
 
 namespace vela::compiler::jit {
 
@@ -81,30 +79,6 @@ std::expected<void, std::string> CompilerProcess::QueueProgress(std::span<const 
   return {};
 }
 
-std::expected<void, std::string> CompilerProcess::QueueNativeProgress(
-    std::span<const std::byte> bytes) {
-  BinaryReader reader(bytes);
-  const auto fields = reader.Record<std::uint8_t, std::uint32_t, std::uint32_t, std::uint64_t>();
-  if (!fields || reader.remaining() != 0) {
-    return std::unexpected("invalid native compiler progress");
-  }
-  const auto [phase, completed, total, elapsed] = *fields;
-  if (phase > static_cast<std::uint8_t>(native::NativeCompilePhase::Linking) || completed > total) {
-    return std::unexpected("invalid native compiler progress");
-  }
-  {
-    const std::scoped_lock lock(response_mutex_);
-    progress_.emplace_back(native::NativeCompileProgress{
-        .phase = static_cast<native::NativeCompilePhase>(phase),
-        .completed = completed,
-        .total = total,
-        .elapsed = std::chrono::nanoseconds(elapsed),
-    });
-  }
-  response_ready_.notify_one();
-  return {};
-}
-
 void CompilerProcess::ReadMessages() {
   std::string failure;
   for (;;) {
@@ -128,12 +102,6 @@ void CompilerProcess::ReadMessages() {
       response_ready_.notify_one();
     } else if (kind == CompilerMessage::SourceProgress) {
       const auto queued = QueueProgress(*message);
-      if (!queued) {
-        failure = queued.error();
-        break;
-      }
-    } else if (kind == CompilerMessage::NativeProgress) {
-      const auto queued = QueueNativeProgress(*message);
       if (!queued) {
         failure = queued.error();
         break;
@@ -183,8 +151,7 @@ void CompilerProcess::CloseStreams() {
 
 std::expected<std::vector<std::byte>, std::string> CompilerProcess::Exchange(
     std::span<const std::byte> request,
-    const frontend::SourceProgressCallback& progress,
-    const native::NativeCompileProgressCallback& native_progress) {
+    const frontend::SourceProgressCallback& progress) {
   const std::scoped_lock lock(mutex_);
   {
     const std::scoped_lock response_lock(response_mutex_);
@@ -203,18 +170,14 @@ std::expected<std::vector<std::byte>, std::string> CompilerProcess::Exchange(
     progress_.clear();
     response_lock.unlock();
     for (const auto& event : pending) {
-      if (const auto* source = std::get_if<PendingProgress>(&event);
-          source != nullptr && progress) {
+      if (progress) {
         progress({
-            .kind = source->kind,
-            .path = source->path,
-            .completed = source->completed,
-            .total = source->total,
-            .elapsed = source->elapsed,
+            .kind = event.kind,
+            .path = event.path,
+            .completed = event.completed,
+            .total = event.total,
+            .elapsed = event.elapsed,
         });
-      } else if (const auto* compilation = std::get_if<native::NativeCompileProgress>(&event);
-                 compilation != nullptr && native_progress) {
-        native_progress(*compilation);
       }
     }
     response_lock.lock();

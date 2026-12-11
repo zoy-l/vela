@@ -14,10 +14,7 @@
 #include <span>
 #include <string>
 #include <thread>
-#include <variant>
 #include <vector>
-
-#include "compiler/native/compile_progress.h"
 
 #include <absl/container/flat_hash_map.h>
 
@@ -56,8 +53,7 @@ class CompilerProcess final {
   void Release(CompilerCommand command, std::uint64_t resource_id);
   std::expected<std::vector<std::byte>, std::string> Exchange(
       std::span<const std::byte> request,
-      const frontend::SourceProgressCallback& progress = {},
-      const native::NativeCompileProgressCallback& native_progress = {});
+      const frontend::SourceProgressCallback& progress = {});
 
  private:
   struct PendingProgress final {
@@ -72,7 +68,6 @@ class CompilerProcess final {
       CompilerProcessHandle process);
   void ReadMessages();
   std::expected<void, std::string> QueueProgress(std::span<const std::byte> bytes);
-  std::expected<void, std::string> QueueNativeProgress(std::span<const std::byte> bytes);
   void CloseStreams();
   CompilerStreams streams_;
   CompilerProcessHandle process_;
@@ -80,7 +75,7 @@ class CompilerProcess final {
   std::mutex response_mutex_;
   std::condition_variable response_ready_;
   std::optional<std::vector<std::byte>> response_;
-  std::vector<std::variant<PendingProgress, native::NativeCompileProgress>> progress_;
+  std::vector<PendingProgress> progress_;
   std::expected<void, std::string> channel_;
   std::mutex callbacks_mutex_;
   absl::flat_hash_map<std::uint64_t, std::function<void()>> callbacks_;

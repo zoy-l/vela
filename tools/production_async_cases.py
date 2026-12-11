@@ -4,6 +4,7 @@ from tools.config import ROOT
 
 
 DECLARATIONS = (ROOT / 'compiler/test_support/async_failure.vela').read_text(encoding='utf-8') + """
+let productionThenValues: int[] = [];
 external func productionDeadline(milliseconds: int): int;
 external func productionArrived(deadline: int): void;
 async func productionTask(input: Future<int>): Future<int> {
@@ -15,15 +16,21 @@ async func productionTask(input: Future<int>): Future<int> {
 
 def async_cases() -> list[dict]:
     records = []
-    def add(name, kind, size, expected, body):
+    def add(name, kind, size, expected, body, setup=''):
         records.append(dict(name='async/' + name, kind=kind, size=size, expected=expected,
-                            setup='', body=body, asynchronous=True))
+                            setup=setup, body=body, asynchronous=True))
     add('no_await', 'AsyncNoAwait', 1, 42, 'return 42;')
     add('completed_await', 'AsyncCompleted', 1, 42, 'return await Future.value(42);')
     add('suspend_resume', 'AsyncSuspend', 1, 42, 'return await Future.microtask(() => 42);')
     add('then_chain/64', 'AsyncChain', 64, 64,
-        'let task = Future.value(0); for (let i = 0; i < 64; i++) { '
-        'task = task.then(value => value + 1); } return await task;')
+        'productionThenValues.clear(); let task = Future.value(0); '
+        'for (let i = 0; i < 64; i++) { task = task.then(value => { '
+        'productionThenValues.push(value); return value + 1; }); } '
+        'const result = await task; let total = 0; '
+        'for (let i = 0; i < productionThenValues.length; i++) { total += productionThenValues[i]; } '
+        'const callbacks = productionThenValues.length; productionThenValues.clear(); '
+        'return result == 64 && callbacks == 64 && total == 2016 ? result : 0;',
+        setup='productionThenValues = []; productionThenValues.reserve(size);')
     for count in (1, 100, 1000):
         add(f'concurrent/{count}', 'AsyncConcurrent', count, count * 42,
             'const producer = Completer<int>(); const tasks: Future<int>[] = []; '

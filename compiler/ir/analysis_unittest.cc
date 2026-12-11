@@ -20,6 +20,31 @@
 namespace vela::ir {
 namespace {
 
+TEST(AnalysisTest, BuiltinForwardingWrappersDistinguishReturnedAndDiscardedValues) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  Function function;
+  function.parameter_count = 1;
+  function.return_type = {.kind = Kind::String, .name = "string"};
+  function.instructions = {
+      {
+          .opcode = Opcode::BuiltinCall,
+          .dst = 1,
+          .lhs = 0,
+          .index = static_cast<std::uint32_t>(Builtin::JsonStringify),
+          .location = {},
+      },
+      {.opcode = Opcode::Return, .dst = 1, .location = {}},
+  };
+  EXPECT_TRUE(IsBuiltinForwardingWrapper(function, Builtin::JsonStringify));
+  function.return_type = {.kind = Kind::Void, .name = "void"};
+  function.instructions.back().dst = 0;
+  EXPECT_FALSE(IsBuiltinForwardingWrapper(function, Builtin::JsonStringify));
+  function.instructions.front().index = static_cast<std::uint32_t>(Builtin::ReactiveUpdate);
+  EXPECT_TRUE(IsBuiltinForwardingWrapper(function, Builtin::ReactiveUpdate));
+  function.is_async = true;
+  EXPECT_FALSE(IsBuiltinForwardingWrapper(function, Builtin::ReactiveUpdate));
+}
+
 TEST(AnalysisTest, NullaryDoubleForwardersTrackMoveSnapshotsAcrossParameterWrites) {
   using Kind = frontend::TypeDescriptor::Kind;
   Function function;
