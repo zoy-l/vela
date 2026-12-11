@@ -303,22 +303,24 @@ void FunctionEmitter::EmitBorrowedCollectionBuiltin(const ir::Instruction& instr
 
 void FunctionEmitter::EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin) {
   const auto borrowed = ir::HasBorrowedCollectionKey(source_, instruction);
-  const auto deletion = builtin == Builtin::CollectionDelete;
-  const auto object_deletion =
-      deletion && IsTypedObjectKey(source_.value_types[instruction.lhs + 1]);
-  if (deletion && !borrowed && !object_deletion) {
-    EmitRuntimeBuiltin(instruction);
+  if (builtin == Builtin::CollectionDelete && !borrowed) {
+    const auto key_reg = instruction.lhs + 1;
+    const auto& type = source_.value_types[key_reg];
+    const auto integer = type.kind == Kind::Int && !type.nullable;
+    if (!integer && !IsTypedObjectKey(type)) {
+      EmitRuntimeBuiltin(instruction);
+      return;
+    }
+    auto* collection = CheckedReference(instruction.lhs);
+    auto* key = integer ? Payload(key_reg) : CheckedReference(key_reg);
+    const auto symbol = integer ? runtime::kNativeIntegerCollectionDeleteSymbol
+                                : runtime::kNativeObjectCollectionDeleteSymbol;
+    auto remove = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), builder_.getPtrTy(),
+                                               key->getType());
+    StoreBoolean(instruction.dst, builder_.CreateCall(remove, {collection, key}));
     return;
   }
   auto* map = CheckedReference(instruction.lhs);
-  if (object_deletion) {
-    auto remove =
-        module_.getOrInsertFunction(runtime::kNativeObjectCollectionDeleteSymbol,
-                                    builder_.getInt8Ty(), builder_.getPtrTy(), builder_.getPtrTy());
-    auto* removed = builder_.CreateCall(remove, {map, CheckedReference(instruction.lhs + 1)});
-    StoreBoolean(instruction.dst, removed);
-    return;
-  }
   if (builtin == Builtin::CollectionSize) {
     auto size = module_.getOrInsertFunction(runtime::kNativeCollectionSizeSymbol,
                                             builder_.getInt32Ty(), builder_.getPtrTy());

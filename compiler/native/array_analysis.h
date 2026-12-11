@@ -10,6 +10,7 @@
 #include <llvm/IR/ConstantRange.h>
 
 #include "compiler/ir/ir.h"
+#include "compiler/native/array_capacity_analysis.h"
 
 namespace vela::compiler::native {
 
@@ -23,6 +24,8 @@ struct ArrayEmissionFacts final {
   std::span<const std::uint8_t> no_overflow;
   std::span<const std::uint8_t> in_bounds;
   std::span<const std::uint8_t> reserved_pushes;
+  std::span<const ReservedArrayCopy> reserved_copies;
+  std::span<const IntegerArraySum> integer_sums;
 };
 
 // 索引空间与 ArrayEmissionFacts 相同；此类型拥有该函数的事实存储。
@@ -32,6 +35,8 @@ struct ArrayAccessFacts final {
   std::vector<std::uint8_t> no_overflow;
   std::vector<std::uint8_t> in_bounds;
   std::vector<std::uint8_t> reserved_pushes;
+  std::vector<ReservedArrayCopy> reserved_copies;
+  std::vector<IntegerArraySum> integer_sums;
 
   [[nodiscard]] ArrayEmissionFacts emission() const {
     return {
@@ -40,6 +45,8 @@ struct ArrayAccessFacts final {
         .no_overflow = no_overflow,
         .in_bounds = in_bounds,
         .reserved_pushes = reserved_pushes,
+        .reserved_copies = reserved_copies,
+        .integer_sums = integer_sums,
     };
   }
 };
@@ -64,18 +71,21 @@ struct ProgramArrayAccessFacts final {
 // 别名组失效；可重载程序只证明函数内数组，不能假设其他代码版本的全局写入受约束。
 // 数组复制通过读取依赖传播到不动点；任一来源的未知写入会传递到所有派生数组。
 // 通用入口与直接调用域分别持有别名关系；同一域的元素写入、固定存储和长度共享扫描。
-[[nodiscard]] ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program,
-                                                         ArrayAnalysisMode mode);
+[[nodiscard]] ProgramArrayAccessFacts AnalyzeArrayAccess(
+    const ir::Program& program,
+    ArrayAnalysisMode mode,
+    std::span<const std::vector<std::uint8_t>> initialized_globals = {});
 
-enum class FrameArrayLifetime : std::uint8_t { LastAllocation, RootedResult };
+enum class FrameStorageLifetime : std::uint8_t { LastAllocation, RootedResult, ByteStorage };
 
-struct FrameLocalArray final {
-  std::size_t instruction;
-  FrameArrayLifetime lifetime;
+struct FrameLocalStorage final {
+  std::size_t instruction = 0;
+  FrameStorageLifetime lifetime = FrameStorageLifetime::LastAllocation;
+  std::optional<std::size_t> byte_view;
 };
 
-// 成功返回时释放独占数组。跨越分配的结果必须一直保根，回收器可在此期间改变对象链。
-[[nodiscard]] std::optional<FrameLocalArray> FindFrameLocalArray(
+// 成功返回时释放独占存储。跨越分配的结果必须一直保根，回收器可改变对象链。
+[[nodiscard]] std::optional<FrameLocalStorage> FindFrameLocalStorage(
     const ir::Function& function,
     std::span<const ir::Function> functions);
 

@@ -112,7 +112,7 @@ def build(arguments: argparse.Namespace) -> None:
     entries = json.loads(database.read_text(encoding="utf-8"))
     sources = [source.resolve(strict=True) for source in arguments.source]
     dependencies = {database, compiler, arguments.linker.resolve(strict=True),
-                    arguments.extractor.resolve(strict=True), Path(__file__).resolve()}
+                    arguments.optimizer.resolve(strict=True), Path(__file__).resolve()}
     objects = []
     with tempfile.TemporaryDirectory(prefix="vela-runtime-bitcode-") as temporary:
         work = Path(temporary)
@@ -129,8 +129,9 @@ def build(arguments: argparse.Namespace) -> None:
         linked = work / "linked.bc"
         selected = work / "helpers.bc"
         subprocess.run([str(arguments.linker), *map(str, objects), "-o", str(linked)], check=True)
-        subprocess.run([str(arguments.extractor), "--recursive", "--keep-const-init",
-                        *["--func=" + name for name in arguments.root], str(linked),
+        # GlobalDCE 同时追踪调用与函数地址依赖，保留回调及其所有权管理函数。
+        subprocess.run([str(arguments.optimizer), "-passes=internalize,globaldce",
+                        "-internalize-public-api-list=" + ",".join(arguments.root), str(linked),
                         "-o", str(selected)], check=True)
         content = embedded_header(selected.read_bytes(), arguments.root, arguments.build_identity)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -154,7 +155,7 @@ def main() -> None:
     parser.add_argument("--compilation-database", type=Path, required=True)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--linker", type=Path, required=True)
-    parser.add_argument("--extractor", type=Path, required=True)
+    parser.add_argument("--optimizer", type=Path, required=True)
     parser.add_argument("--source", type=Path, action="append", required=True)
     parser.add_argument("--root", action="append", required=True)
     parser.add_argument("--build-identity", required=True)

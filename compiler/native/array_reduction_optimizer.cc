@@ -36,6 +36,8 @@
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/DCE.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/LICM.h>
+#include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/LCSSA.h>
 #include <llvm/Transforms/Utils/LoopSimplify.h>
@@ -896,6 +898,8 @@ class ArrayReductionPass : public llvm::PassInfoMixin<ArrayReductionPass> {
 void AddArrayReductionPasses(llvm::FunctionPassManager& passes) {
   passes.addPass(llvm::LoopSimplifyPass());
   passes.addPass(llvm::LCSSAPass());
+  // 分块与内联产生的新循环先提升稳定存储，归约器才能识别连续数组的基址和长度。
+  passes.addPass(llvm::createFunctionToLoopPassAdaptor(llvm::LICMPass(llvm::LICMOptions()), true));
   passes.addPass(ArrayReductionPass());
   passes.addPass(ConsecutiveArrayLoadPass());
   passes.addPass(ArrayAccessUnrollHintsPass());

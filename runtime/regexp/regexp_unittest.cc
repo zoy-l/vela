@@ -1,4 +1,6 @@
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <initializer_list>
 #include <sstream>
@@ -115,6 +117,75 @@ TEST_F(RegExpTest, EmptyMatchesAdvanceOneUnicodeScalarAndIncludeTheEndBoundary) 
   EXPECT_EQ(Call(Builtin::RegExpMatchStart, {middle})->AsInteger(), 1);
   const auto end = heap().GetElement(array, 2).value();
   EXPECT_EQ(Call(Builtin::RegExpMatchStart, {end})->AsInteger(), 2);
+}
+
+TEST_F(RegExpTest, GrowingMatchArrayKeepsEveryCaptureAliveAcrossCollection) {
+  constexpr std::uint32_t kMatches = 130;
+  Compile("(中)");
+  std::string text;
+  for (std::uint32_t index = 0; index < kMatches; ++index) {
+    text += "😀中";
+  }
+  Input(text);
+  const ArrayLayout layout{
+      .element = {.kind = ValueKind::Object, .object_kind = ObjectKind::RegExpMatch},
+  };
+  const auto matches =
+      Call(Builtin::RegExpAllMatches,
+           {roots().at(0), roots().at(1), Value::Integer(0), Value::Integer(0)}, &layout);
+  ASSERT_TRUE(matches);
+  roots() = {Value::Null(), Value::Null(), *matches};
+  heap().Collect();
+
+  auto& array = *matches->AsObject();
+  ASSERT_EQ(Heap::ArrayLength(array), kMatches);
+  EXPECT_EQ(Heap::ArrayMutation(array), kMatches);
+  for (std::uint32_t index = 0; index < kMatches; ++index) {
+    const auto match = heap().GetElement(array, index);
+    ASSERT_TRUE(match);
+    const auto start = Call(Builtin::RegExpMatchStart, {*match});
+    ASSERT_TRUE(start);
+    EXPECT_EQ(start->AsInteger(), static_cast<std::int64_t>((2 * index) + 1));
+    const auto end = Call(Builtin::RegExpMatchEnd, {*match});
+    ASSERT_TRUE(end);
+    EXPECT_EQ(end->AsInteger(), static_cast<std::int64_t>((2 * index) + 2));
+    const auto group = Call(Builtin::RegExpMatchGroup, {*match, Value::Integer(1)});
+    ASSERT_TRUE(group);
+    EXPECT_EQ(group->AsString()->value(), "中");
+  }
+  roots().at(2) = Value::Null();
+  heap().Collect();
+  EXPECT_EQ(heap().object_count(), 0);
+}
+
+TEST_F(RegExpTest, CapturesPreserveUnicodeAbsentAndEmptyValuesAcrossCacheReplacementAndCollection) {
+  Compile("(?<letter>中)(x)?()(a)(b)");
+  constexpr auto kCaptures = std::to_array<std::string_view>({"中", "x", "", "a", "b"});
+  for (const std::string_view input : {"😀中xab", "😀中ab"}) {
+    Input(input);
+    const auto found = Call(Builtin::RegExpFirstMatch, {roots()[0], roots()[1]});
+    ASSERT_TRUE(found);
+    roots()[2] = *found;
+    const auto name = Value::String(heap().AllocateString("letter"));
+    const RootRange name_root(heap(), &name, 1);
+    const auto named = ReadRegExpNamedGroup(heap(), *found->AsObject(), *name.AsString());
+    ASSERT_TRUE(named);
+    EXPECT_EQ(named->AsString()->value(), "中");
+    for (const auto index : {1, 5, 1, 3, 2}) {
+      heap().Collect();
+      const auto group = ReadRegExpGroup(heap(), *found->AsObject(), index);
+      ASSERT_TRUE(group);
+      if (index == 2 && input == "😀中ab") {
+        EXPECT_TRUE(group->IsNull());
+      } else {
+        EXPECT_EQ(group->AsString()->value(), kCaptures.at(static_cast<std::size_t>(index - 1)));
+      }
+    }
+    EXPECT_EQ(ReadRegExpGroup(heap(), *found->AsObject(), -1).error().status,
+              ExecutionStatus::IndexOutOfBounds);
+    EXPECT_EQ(ReadRegExpGroup(heap(), *found->AsObject(), 6).error().status,
+              ExecutionStatus::IndexOutOfBounds);
+  }
 }
 
 TEST_F(RegExpTest, DebugDescriptionsExposeSourceAndCodePointRange) {

@@ -242,7 +242,7 @@ class CollectionReference final {
   std::int64_t Special() {
     Map values;
     if constexpr (std::is_same_v<Key, double>) {
-      const auto nan = std::numeric_limits<double>::quiet_NaN();
+      const auto nan = std::pow(-1.0, 0.5);
       if (values.Insert(nan, Value(0)) != Insertion::Inserted ||
           values.Insert(nan, Value(0)) != Insertion::Updated ||
           values.Insert(0.0, Value(0)) != Insertion::Inserted ||
@@ -252,7 +252,7 @@ class CollectionReference final {
       }
       const auto keys = values.Keys();
       return keys.size() == 3 && std::isnan(keys[0]) && keys[1] == 0.0 && keys[2] == 1.0 &&
-                     values.Has(nan)
+                     values.Has(nan) && values.Has(-0.0)
                  ? kSuccess
                  : 0;
     } else if constexpr (std::is_same_v<Key, std::variant<std::int64_t, double>>) {
@@ -261,7 +261,7 @@ class CollectionReference final {
       values.Insert(Key{std::int64_t{0}}, Value(0));
       values.Insert(Key{-0.0}, Value(0));
       return values.size() == 4 && values.Has(Key{std::int64_t{1}}) && values.Has(Key{1.0}) &&
-                     values.Has(Key{0.0})
+                     values.Has(Key{std::int64_t{0}}) && values.Has(Key{0.0})
                  ? kSuccess
                  : 0;
     } else {

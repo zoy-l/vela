@@ -324,8 +324,8 @@ TEST(ReactiveSourceTest, SmallReadSetSurvivesFailedPromotionAndCollection) {
   using reactive_internal::Read;
   EXPECT_TRUE(Read(computation, ComputedStorageField::DependencyIndex).IsNull());
   const auto* head = reactive_internal::DependencyHead(computation);
-  // 溢出块还有空位；空 Map 可分配，迁移其首项时失败。
-  heap.SetAllocationCountLimit(heap.allocation_statistics().count + 1);
+  // 溢出块还有空位，依赖索引携带内联表；在创建索引时注入失败。
+  heap.SetAllocationCountLimit(heap.allocation_statistics().count);
   const auto failed = RecordReactiveSignalRead(isolate, *owners.back().AsObject(), kField);
   ASSERT_FALSE(failed);
   EXPECT_EQ(failed.error(), ExecutionStatus::OutOfMemory);

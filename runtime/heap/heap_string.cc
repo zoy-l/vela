@@ -69,12 +69,14 @@ StringText(Value value, std::span<char, kScalarTextCapacity> buffer, TextContext
   return FormatScalar(value, buffer);
 }
 
+// 通用拼接的变长标量缓存留在独立入口；固定参数的原生插值可继续内联其专用路径。
 template <class Read, class Allocate>
-std::expected<StringObject*, StringJoinError> JoinFormatted(std::size_t count,
-                                                            std::string_view separator,
-                                                            TextContext context,
-                                                            const Read& read,
-                                                            const Allocate& allocate) {
+[[clang::noinline]] std::expected<StringObject*, StringJoinError> JoinFormatted(
+    std::size_t count,
+    std::string_view separator,
+    TextContext context,
+    const Read& read,
+    const Allocate& allocate) {
   const auto separators = SeparatorBytes(count, separator);
   if (!separators) {
     return std::unexpected(StringJoinError::OutOfMemory);

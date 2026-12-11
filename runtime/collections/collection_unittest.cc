@@ -152,6 +152,36 @@ TEST_F(OrderedCollectionTest, SnapshotPreservesWideIntegersAndConvertsDifferentL
   EXPECT_EQ(heap().GetElement(*snapshots[1].AsObject(), 0)->AsInteger(), -1);
 }
 
+TEST_F(OrderedCollectionTest, SparseIntegerKeyAfterDenseDeletionKeepsOrderAndUpdates) {
+  auto& collection = map();
+  auto& storage = heap();
+  constexpr auto kSparse = std::numeric_limits<std::int64_t>::min();
+  constexpr auto kInitial = std::to_array<std::int64_t>({0, 7, 3, 1});
+  for (const auto key : kInitial) {
+    ASSERT_TRUE(storage.StoreMapValue(collection, Value::Integer(key), Value::Integer(key)));
+  }
+  EXPECT_EQ(Heap::RemoveCollection(collection, std::int64_t{7}), Removal::Removed);
+  EXPECT_EQ(Heap::RemoveCollection(collection, std::int64_t{7}), Removal::Missing);
+  EXPECT_EQ(Heap::LoadMapValue(collection, std::int64_t{3}).AsInteger(), 3);
+  storage.SetAllocationCountLimit(0);
+  ASSERT_TRUE(storage.StoreMapValue(collection, Value::Integer(kSparse), Value::Integer(42)));
+  ASSERT_TRUE(storage.StoreMapValue(collection, Value::Integer(3), Value::Integer(42)));
+  ASSERT_TRUE(storage.StoreMapValue(collection, Value::Integer(7), Value::Integer(42)));
+  auto iterator = Heap::IterateCollection(collection);
+  ASSERT_TRUE(iterator);
+  for (const auto key : std::to_array<std::int64_t>({0, 3, 1, kSparse, 7})) {
+    const auto next = iterator->Next();
+    ASSERT_TRUE(next);
+    const auto& entry = *next;
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(entry->key.AsInteger(), key);
+    EXPECT_EQ(entry->value.AsInteger(), key == 0 || key == 1 ? key : 42);
+    EXPECT_TRUE(Heap::HasTypedCollectionKey(collection, key));
+  }
+  EXPECT_EQ(iterator->Next(), std::nullopt);
+  EXPECT_EQ(Heap::RemoveCollection(collection, kSparse), Removal::Removed);
+}
+
 TEST_F(OrderedCollectionTest, CompactsExistingCapacityWithoutAllocatingAndInvalidatesIterators) {
   ASSERT_NO_FATAL_FAILURE(InsertEntries());
   constexpr std::uint32_t kStride = 4;
@@ -177,6 +207,18 @@ TEST_F(OrderedCollectionTest, CompactsExistingCapacityWithoutAllocatingAndInvali
     EXPECT_EQ(heap().GetElement(*snapshot.AsObject(), index)->AsInteger(), index * kStride);
   }
   ASSERT_NO_FATAL_FAILURE(ExpectInteger(Value::Integer(kEntryCount), 42));
+}
+
+TEST_F(OrderedCollectionTest, ReusesCapacityWhenExactlyHalfOfTheIntegerKeysRemain) {
+  ASSERT_NO_FATAL_FAILURE(InsertEntries());
+  auto& collection = map();
+  for (std::uint32_t key = 0; key < kEntryCount; key += 2) {
+    ASSERT_EQ(Heap::RemoveCollection(collection, key), Removal::Removed);
+  }
+  heap().SetAllocationCountLimit(0);
+  ASSERT_NO_FATAL_FAILURE(InsertEntries(2));
+  EXPECT_EQ(Heap::CollectionLength(collection), kEntryCount);
+  ASSERT_NO_FATAL_FAILURE(ExpectInteger(Value::Integer(0), 1000));
 }
 
 TEST(OrderedStringMapTest, LocatedUpdatesPreserveEqualStringsNullableValuesAndGrowthUnderGc) {

@@ -940,6 +940,8 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
         case Builtin::CollectionSize:
         case Builtin::StringLength:
         case Builtin::StringByteLength:
+        case Builtin::RegExpMatchStart:
+        case Builtin::RegExpMatchEnd:
         case Builtin::StringIsCodePointBoundary:
         case Builtin::StringByteOffsetAt:
         case Builtin::StringStartsWith:

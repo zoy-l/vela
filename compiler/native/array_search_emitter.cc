@@ -13,6 +13,7 @@
 #include "base/builtin.h"
 #include "base/execution_limits.h"
 #include "compiler/frontend/typing/type_names.h"
+#include "compiler/native/array_capacity_analysis.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
 #include "runtime/heap/array_storage.h"
@@ -43,34 +44,74 @@ void FunctionEmitter::EmitGuardedArrayScan(const ir::Instruction& instruction, B
   auto& context = module_.getContext();
   auto* entry = builder_.GetInsertBlock();
   auto* start = llvm::BasicBlock::Create(context, "array.sum.start", body_);
-  auto* loop = llvm::BasicBlock::Create(context, "array.sum.values", body_);
   auto* done = llvm::BasicBlock::Create(context, "array.sum.done", body_);
   builder_.CreateCondBr(ready, start, done);
   builder_.SetInsertPoint(start);
   auto* limit = builder_.CreateBinaryIntrinsic(
       llvm::Intrinsic::umin, length,
       builder_.CreateAdd(first, builder_.getInt64(kNativeMaximumUnpolledIterations)));
+  auto* sum = EmitNonnegativeArraySum(array, {.initial = initial, .first = first, .limit = limit});
+  auto* summed = builder_.GetInsertBlock();
+  builder_.CreateBr(done);
+  builder_.SetInsertPoint(done);
+  auto* value = builder_.CreatePHI(word, 2);
+  value->addIncoming(builder_.getInt64(0), entry);
+  value->addIncoming(sum, summed);
+  const auto& type = source_.value_types[instruction.dst];
+  Store(instruction.dst, MakeOptional(builder_, ready, value, type), type);
+}
+
+llvm::Value* FunctionEmitter::EmitNonnegativeArraySum(llvm::Value* array,
+                                                      const ArraySumRange& range) {
+  using runtime::NativeMemoryLayout;
+  auto& context = module_.getContext();
+  auto* start = builder_.GetInsertBlock();
+  auto* loop = llvm::BasicBlock::Create(context, "array.sum.values", body_);
+  auto* done = llvm::BasicBlock::Create(context, "array.sum.complete", body_);
+  auto* word = builder_.getInt64Ty();
   auto* data = LoadMemory(builder_.getPtrTy(), ByteAddress(array, NativeMemoryLayout::kArrayData),
                           MemoryRegion::HeapHeader);
   builder_.CreateBr(loop);
   builder_.SetInsertPoint(loop);
   auto* index = builder_.CreatePHI(word, 2);
   auto* total = builder_.CreatePHI(word, 2);
-  index->addIncoming(first, start);
-  total->addIncoming(initial, start);
+  index->addIncoming(range.first, start);
+  total->addIncoming(range.initial, start);
   auto* item =
       LoadMemory(word, builder_.CreateInBoundsGEP(word, data, index), MemoryRegion::Elements);
   auto* sum = builder_.CreateNUWAdd(total, item);
   auto* next = builder_.CreateNUWAdd(index, builder_.getInt64(1));
   index->addIncoming(next, loop);
   total->addIncoming(sum, loop);
-  builder_.CreateCondBr(builder_.CreateICmpULT(next, limit), loop, done);
+  builder_.CreateCondBr(builder_.CreateICmpULT(next, range.limit), loop, done);
   builder_.SetInsertPoint(done);
-  auto* value = builder_.CreatePHI(word, 2);
-  value->addIncoming(builder_.getInt64(0), entry);
-  value->addIncoming(sum, loop);
-  const auto& type = source_.value_types[instruction.dst];
-  Store(instruction.dst, MakeOptional(builder_, ready, value, type), type);
+  return sum;
+}
+
+void FunctionEmitter::EmitIntegerArraySum(const IntegerArraySum& sum, llvm::BasicBlock* header) {
+  auto& context = module_.getContext();
+  auto* index = Payload(sum.counter);
+  auto* bound = Payload(sum.bound);
+  auto* initial = Payload(sum.accumulator);
+  auto* candidate = llvm::BasicBlock::Create(context, "array.sum.check", body_);
+  auto* ready = llvm::BasicBlock::Create(context, "array.sum.ready", body_);
+  auto* more = builder_.CreateICmpSLT(index, bound);
+  auto* no_requests = builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0));
+  builder_.CreateCondBr(builder_.CreateAnd(more, no_requests), candidate, header);
+  builder_.SetInsertPoint(candidate);
+  auto* array = Reference(sum.array);
+  auto* length = LoadArrayStorageField(array, ArrayStorageField::Length);
+  auto* end = builder_.CreateBinaryIntrinsic(
+      llvm::Intrinsic::umin, bound,
+      builder_.CreateAdd(index, builder_.getInt64(kNativeMaximumUnpolledIterations)));
+  auto* in_bounds = builder_.CreateICmpULE(end, builder_.CreateZExt(length, builder_.getInt64Ty()));
+  auto* safe_sum = CanSumNonnegative31Array(array, builder_, initial);
+  builder_.CreateCondBr(builder_.CreateAnd(in_bounds, safe_sum), ready, header);
+  builder_.SetInsertPoint(ready);
+  auto* total = EmitNonnegativeArraySum(array, {.initial = initial, .first = index, .limit = end});
+  Store(sum.accumulator, total, source_.value_types[sum.accumulator]);
+  Store(sum.counter, end, source_.value_types[sum.counter]);
+  builder_.CreateBr(blocks_.at(sum.backedge));
 }
 
 void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction, Builtin builtin) {

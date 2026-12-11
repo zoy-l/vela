@@ -9,6 +9,7 @@
 
 #include "base/builtin.h"
 #include "base/opcode.h"
+#include "compiler/frontend/typing/semantic_model.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
 
@@ -25,22 +26,36 @@ struct CapacityLoop final {
 
 class CapacityAnalysis final {
  public:
-  CapacityAnalysis(const ir::Function& function, std::span<const ir::RegisterAccess> accesses)
+  CapacityAnalysis(const ir::Function& function,
+                   std::span<const ir::RegisterAccess> accesses,
+                   std::span<const std::uint8_t> initialized_globals)
       : function_(&function),
         graph_(ir::BuildFlowGraph(function)),
         accesses_(accesses),
+        initialized_globals_(initialized_globals),
         register_flow_(ir::AnalyzeRegisterFlow(function, accesses_)) {}
 
-  [[nodiscard]] std::vector<std::uint8_t> Run() const {
+  [[nodiscard]] std::vector<std::uint8_t> Run(std::vector<ReservedArrayCopy>* copies,
+                                              std::vector<IntegerArraySum>* sums) const {
     std::vector<std::uint8_t> result(function_->instructions.size());
     for (std::size_t latch = 1; latch < result.size(); ++latch) {
       const auto loop = MatchLoop(latch);
       if (!loop) {
         continue;
       }
+      if (sums != nullptr) {
+        if (const auto sum = MatchSum(*loop)) {
+          sums->push_back(*sum);
+        }
+      }
       const auto push = FindPush(*loop);
       if (push && HasReservedCapacity(*loop, *push)) {
         result[*push] = 1;
+        if (copies != nullptr) {
+          if (const auto copy = MatchCopy(*loop, *push)) {
+            copies->push_back(*copy);
+          }
+        }
       }
     }
     return result;
@@ -114,6 +129,10 @@ class CapacityAnalysis final {
         push = index;
         continue;
       }
+      if (instruction.opcode == Opcode::GetGlobal && !initialized_globals_.empty() &&
+          initialized_globals_[index] != 0) {
+        continue;
+      }
       const auto effects = ir::AnalyzeEffects(*function_, instruction);
       if (effects.MayCollectOnSuccess() || effects.writes_state ||
           (effects.changes_control &&
@@ -149,13 +168,16 @@ class CapacityAnalysis final {
                            register_flow_.origins[instruction.lhs] == array;
       reserved = reserved || (reserve && register_flow_.origins[instruction.lhs + 1] == loop.bound);
       const auto effects = ir::AnalyzeEffects(*function_, instruction);
-      if (!reserve && (effects.MayCollectOnSuccess() || effects.writes_state)) {
+      // 全局初始化器没有接收这个新数组。只要局部别名尚未发布，它不能改变数组长度。
+      if (!reserve && instruction.opcode != Opcode::GetGlobal &&
+          (effects.MayCollectOnSuccess() || effects.writes_state)) {
         return false;
       }
       bool escaped = false;
       ir::ForEachUse(instruction, accesses_[index], [&](ir::RegisterId used) {
-        escaped = escaped || (register_flow_.origins[used] == array &&
-                              instruction.opcode != Opcode::Move && !reserve);
+        const auto local_alias = instruction.opcode == Opcode::Move &&
+                                 register_flow_.definitions[instruction.dst].count == 1;
+        escaped = escaped || (register_flow_.origins[used] == array && !local_alias && !reserve);
       });
       if (escaped) {
         return false;
@@ -164,23 +186,142 @@ class CapacityAnalysis final {
     return reserved;
   }
 
+  [[nodiscard]] std::optional<ReservedArrayCopy> MatchCopy(const CapacityLoop& loop,
+                                                           std::size_t push) const {
+    const auto& code = function_->instructions;
+    const auto& append = code[push];
+    const auto& input_type = function_->value_types[append.lhs + 1];
+    const auto element = register_flow_.OriginDefinition(append.lhs + 1);
+    const auto counter = code[loop.header].lhs;
+    using Kind = frontend::TypeDescriptor::Kind;
+    if (loop.step_begin + 3 != loop.latch || append.array_type == ir::kInvalidArrayType ||
+        input_type.kind != Kind::Int || input_type.nullable || !element ||
+        *element < loop.header + 2 || *element >= push) {
+      return std::nullopt;
+    }
+    const auto& load = code[*element];
+    const auto source = register_flow_.origins[load.lhs];
+    const auto destination = register_flow_.origins[append.lhs];
+    if (load.opcode != Opcode::GetIndex || load.rhs != counter ||
+        load.array_type != append.array_type || !source || !destination || source == destination) {
+      return std::nullopt;
+    }
+    const auto& source_type = function_->value_types[*source];
+    if (source_type.kind != Kind::Array || source_type.nullable) {
+      return std::nullopt;
+    }
+    const auto source_definition = register_flow_.OriginDefinition(*source);
+    std::optional<std::uint32_t> source_global;
+    if (source_definition && *source_definition >= loop.header) {
+      const auto& global = code[*source_definition];
+      if (global.opcode != Opcode::GetGlobal || *source_definition >= *element ||
+          initialized_globals_.empty() || initialized_globals_[*source_definition] == 0) {
+        return std::nullopt;
+      }
+      source_global = global.index;
+    }
+    for (auto position = loop.header + 2; position < loop.step_begin; ++position) {
+      if (position != *element && position != push && position != source_definition &&
+          code[position].opcode != Opcode::Move) {
+        return std::nullopt;
+      }
+    }
+    if (!HasOnlyLoopLocalWrites(loop, counter)) {
+      return std::nullopt;
+    }
+    return ReservedArrayCopy{
+        .backedge = loop.latch,
+        .counter = counter,
+        .bound = loop.bound,
+        .destination = *destination,
+        .source = *source,
+        .source_global = source_global,
+        .array_type = append.array_type,
+    };
+  }
+
+  [[nodiscard]] std::optional<IntegerArraySum> MatchSum(const CapacityLoop& loop) const {
+    // 规范 IR 中只接受一次数组读取、一次受查加法和一次累加器写入。
+    const auto& code = function_->instructions;
+    constexpr std::size_t kSumBodyStart = 2;
+    constexpr std::size_t kSumBodyInstructions = 3;
+    constexpr std::size_t kUnitStepInstructions = 3;
+    if (loop.step_begin != loop.header + kSumBodyStart + kSumBodyInstructions ||
+        loop.step_begin + kUnitStepInstructions != loop.latch) {
+      return std::nullopt;
+    }
+    const auto counter = code[loop.header].lhs;
+    const auto& read = code[loop.header + 2];
+    const auto& add = code[loop.header + 3];
+    const auto& update = code[loop.header + 4];
+    const auto accumulator = update.dst;
+    const auto adds_element = (add.lhs == accumulator && add.rhs == read.dst) ||
+                              (add.rhs == accumulator && add.lhs == read.dst);
+    if (read.opcode != Opcode::GetIndex || read.rhs != counter ||
+        read.array_type == ir::kInvalidArrayType || add.opcode != Opcode::AddInt ||
+        update.opcode != Opcode::Move || update.lhs != add.dst || accumulator == counter ||
+        !adds_element) {
+      return std::nullopt;
+    }
+    using Kind = frontend::TypeDescriptor::Kind;
+    const auto& array_type = function_->value_types[read.lhs];
+    const auto& element_type = function_->value_types[read.dst];
+    if (array_type.kind != Kind::Array || array_type.nullable || element_type.kind != Kind::Int ||
+        element_type.nullable || !HasOnlyLoopLocalWrites(loop, counter, accumulator)) {
+      return std::nullopt;
+    }
+    return IntegerArraySum{
+        .backedge = loop.latch,
+        .counter = counter,
+        .bound = loop.bound,
+        .array = read.lhs,
+        .accumulator = accumulator,
+        .array_type = read.array_type,
+    };
+  }
+
+  [[nodiscard]] bool HasOnlyLoopLocalWrites(
+      const CapacityLoop& loop,
+      ir::RegisterId counter,
+      std::optional<ir::RegisterId> accumulator = std::nullopt) const {
+    const auto uses = ir::FindRegisterUses(*function_, accesses_);
+    const auto& code = function_->instructions;
+    for (auto position = loop.header; position < loop.latch; ++position) {
+      const auto reg = code[position].dst;
+      if (!accesses_[position].defines_value || reg == counter ||
+          (reg == accumulator && position == loop.header + 4)) {
+        continue;
+      }
+      if (reg == accumulator || register_flow_.definitions[reg].count != 1 ||
+          uses[reg].last_instruction >= loop.latch) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   const ir::Function* function_;
   ir::FlowGraph graph_;
   std::span<const ir::RegisterAccess> accesses_;
+  std::span<const std::uint8_t> initialized_globals_;
   ir::RegisterFlow register_flow_;
 };
 
 }  // namespace
 
 std::vector<std::uint8_t> FindReservedArrayPushes(const ir::Function& function,
-                                                  std::span<const ir::RegisterAccess> accesses) {
+                                                  std::span<const ir::RegisterAccess> accesses,
+                                                  std::span<const std::uint8_t> initialized_globals,
+                                                  std::vector<ReservedArrayCopy>* copies,
+                                                  std::vector<IntegerArraySum>* sums) {
   if (!ir::CanAnalyzeSynchronousFunction(function) ||
-      std::ranges::none_of(function.instructions, [](const auto& instruction) {
-        return ir::IsBuiltinCall(instruction, Builtin::ArrayPush);
+      std::ranges::none_of(function.instructions, [sums](const auto& instruction) {
+        return ir::IsBuiltinCall(instruction, Builtin::ArrayPush) ||
+               (sums != nullptr && instruction.opcode == Opcode::GetIndex);
       })) {
     return std::vector<std::uint8_t>(function.instructions.size());
   }
-  return CapacityAnalysis(function, accesses).Run();
+  return CapacityAnalysis(function, accesses, initialized_globals).Run(copies, sums);
 }
 
 }  // namespace vela::compiler::native

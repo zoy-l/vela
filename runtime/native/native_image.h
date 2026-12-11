@@ -219,6 +219,7 @@ struct NativeReactiveRead final {
     ReaderAdd,
     RepeatedSignalSum,
     GlobalSignalSum,
+    ComputedArrayElement,
   };
   enum class OperandKind : std::uint8_t { Literal, Capture };
   static constexpr std::uint64_t kMaxSignalSumTerms = 64;
@@ -238,7 +239,8 @@ struct NativeReactiveRead final {
     return kind == Kind::Signal || kind == Kind::SignalAdd || kind == Kind::RepeatedSignalSum;
   }
   [[nodiscard]] bool IsFixedRead() const noexcept {
-    return IsSignalRead() || kind == Kind::ComputedAdd || kind == Kind::Cutoff;
+    return IsSignalRead() || kind == Kind::ComputedAdd || kind == Kind::Cutoff ||
+           kind == Kind::ComputedArrayElement;
   }
 };
 

@@ -1,4 +1,5 @@
 #include "runtime/json/parsed_json.h"
+#include "runtime/heap/host_memory.h"
 
 #include <bit>
 #include <cstddef>
@@ -25,12 +26,12 @@
 namespace vela::runtime {
 namespace {
 
-std::size_t ParseStorageWords(std::size_t source_size) {
+std::size_t ParseStorageBytes(std::size_t source_size) {
   const auto bytes = yyjson_read_max_memory_usage(source_size, YYJSON_READ_NOFLAG);
-  if (bytes == 0) {
-    return std::numeric_limits<std::size_t>::max();
+  if (bytes == 0 || bytes > std::numeric_limits<std::size_t>::max() - YYJSON_PADDING_SIZE) {
+    return 0;
   }
-  return (bytes + YYJSON_PADDING_SIZE + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
+  return bytes + YYJSON_PADDING_SIZE;
 }
 
 std::size_t TokenEnd(std::string_view source, std::size_t cursor) {
@@ -64,10 +65,29 @@ JsonRuntimeError WithErrorPath(JsonRuntimeError error, std::string_view source, 
 
 }  // namespace
 
+void JSONWorkspace::StorageDeleter::operator()(std::byte* memory) const noexcept {
+  ::operator delete(memory);
+}
+
+JSONWorkspace::JSONWorkspace(Heap& heap, std::size_t bytes) {
+  if (bytes <= inline_.size()) {
+    bytes_ = std::span(inline_).first(bytes);
+    return;
+  }
+  HostMemory budget(heap, bytes);
+  if (budget.IsReserved()) {
+    external_.reset(static_cast<std::byte*>(::operator new(bytes, std::nothrow)));
+    if (external_ != nullptr) {
+      bytes_ = {external_.get(), bytes};
+      budget_ = std::move(budget);
+    }
+  }
+}
+
 ParsedJSONStorage::ParsedJSONStorage(Heap& heap, std::size_t source_size)
-    : heap_(&heap), storage_(heap, ParseStorageWords(source_size)) {
-  if (storage_.IsAllocated()) {
-    const auto bytes = std::as_writable_bytes(storage_.values());
+    : heap_(&heap), storage_(heap, ParseStorageBytes(source_size)) {
+  const auto bytes = storage_.bytes();
+  if (!bytes.empty()) {
     yyjson_alc_pool_init(&allocator_, bytes.data(), bytes.size());
   }
 }

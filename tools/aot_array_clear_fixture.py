@@ -5,6 +5,7 @@ struct Item { text: string; value: int; }
 let words: string?[] = [];
 let numbers: int?[] = [];
 let items: Item?[] = [];
+let integers: int[] = [];
 external func collectResult(): void;
 func privateMap(collectAfter: bool): int {
   const result = numbers.map(value => value ?? 0);
@@ -52,6 +53,41 @@ func observe(rounds: int): int {
   for (let index = 0; index < rounds; index++) { count += result.length; }
   result.clear(); return count >= 0 ? 42 : 0;
 }
+func reservedCopy(length: int): int {
+  const result: int[] = [];
+  const size = integers.length;
+  result.reserve(size);
+  for (let index = 0; index < size; index++) { result.push(integers[index]); }
+  if (result.length != length || result[0] != -9223372036854775807 ||
+      result[length - 1] != 40) { return 0; }
+  result[0] = 0;
+  return integers[0] == -9223372036854775807 ? 42 : 0;
+}
+func sumPrefix(values: int[], count: int, initial: int): int {
+  let sum = initial;
+  for (let index = 0; index < count; index++) { sum += values[index]; }
+  return sum;
+}
+func checkSum(mode: int): int {
+  const values: int[] = [];
+  for (let index = 0; index < 2052; index++) { values.push(40); }
+  if (mode == 14) { return sumPrefix(values, values.length, 9); }
+  if (mode == 15) { return sumPrefix(values, values.length + 1, 9); }
+  values[1030] = 9223372036854775807;
+  return sumPrefix(values, values.length, 9);
+}
+func privateBytes(): int {
+  const bytes = ByteArray(1025);
+  const view = ByteData.view(bytes, offset: 1);
+  for (let index = 0; index < 128; index++) { view.setInt64(index * 8, index); }
+  return view.getInt64(42 * 8);
+}
+func escapedView(): ByteData {
+  const bytes = ByteArray(1025);
+  const view = ByteData.view(bytes, offset: 1);
+  view.setInt64(0, 42);
+  return view;
+}
 export func calculate(mode: int): int {
   if (mode == 0) {
     words = []; numbers = []; items = [];
@@ -60,6 +96,9 @@ export func calculate(mode: int): int {
       numbers.push(index % 2 == 0 ? 42 : null);
       items.push(index % 2 == 0 ? Item(text: 'retained', value: 42) : null);
     }
+    integers = [];
+    for (let index = 0; index < 2052; index++) { integers.push(40); }
+    integers[0] = -9223372036854775807;
     return 42;
   }
   if (mode == 1) { return clearWords(); }
@@ -73,6 +112,14 @@ export func calculate(mode: int): int {
   if (mode == 10) { return removed(); }
   if (mode == 11) { return spliceCopy(); }
   if (mode == 12) { return reserveCopy(); }
+  if (mode == 13) { return reservedCopy(2052); }
+  if (mode == 17) { return privateBytes(); }
+  if (mode == 18) {
+    const view = escapedView();
+    collectResult();
+    return view.getInt64(0);
+  }
+  if (mode >= 14) { return checkSum(mode); }
   const item = items[0];
   if (words.length != 129) { return 1; }
   if (words[0] != 'retained') { return 2; }
@@ -211,6 +258,37 @@ TEST_F(ArrayClearAotTest, PrivateOutputsReleaseBuffersAtSuccessfulExit) {
     EXPECT_EQ(heap.allocated_bytes(), baseline);
     EXPECT_EQ(heap.object_count(), objects);
   }
+}
+
+TEST_F(ArrayClearAotTest, ReservedIntegerCopyKeepsWideValuesAndReleasesIndependentStorage) {
+  auto& heap = isolate_.heap();
+  const auto baseline = heap.allocated_bytes();
+  const auto result = Run(13);
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  EXPECT_EQ(result.value.AsInteger(), 42);
+  EXPECT_EQ(heap.allocated_bytes(), baseline);
+}
+
+TEST_F(ArrayClearAotTest, IntegerSumChecksEverySegmentAndPreservesFailures) {
+  const auto sum = Run(14);
+  ASSERT_TRUE(sum.Succeeded()) << sum.message;
+  EXPECT_EQ(sum.value.AsInteger(), 82089);
+  EXPECT_EQ(Run(15).status, ExecutionStatus::IndexOutOfBounds);
+  EXPECT_EQ(Run(16).status, ExecutionStatus::IntegerOverflow);
+}
+
+TEST_F(ArrayClearAotTest, ReleasesPrivateByteViewsAndKeepsEscapedOwnersAlive) {
+  auto& heap = isolate_.heap();
+  const auto baseline = heap.allocated_bytes();
+  const auto objects = heap.object_count();
+  const auto result = Run(17);
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  EXPECT_EQ(result.value.AsInteger(), 42);
+  EXPECT_EQ(heap.allocated_bytes(), baseline);
+  EXPECT_EQ(heap.object_count(), objects);
+  const auto escaped = Run(18);
+  ASSERT_TRUE(escaped.Succeeded()) << escaped.message;
+  EXPECT_EQ(escaped.value.AsInteger(), 42);
 }
 
 TEST_F(ArrayClearAotTest, SplicedSliceReturnsItsExternalBufferBeforeCollection) {

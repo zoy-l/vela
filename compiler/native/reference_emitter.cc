@@ -5,6 +5,7 @@
 #include "runtime/native/native_symbols.h"
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -38,6 +39,7 @@
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
 #include "compiler/native/transient_computed.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/native/native_abi.h"
 #include "runtime/native/native_control.h"
 #include "runtime/native/native_memory_layout.h"
@@ -641,16 +643,21 @@ void FunctionEmitter::EmitArraySlice(const ir::Instruction& instruction) {
                                            });
   Check(builder_.CreateIsNotNull(copy), ExecutionStatus::OutOfMemory);
   Store(instruction.dst, copy, source_.value_types.at(instruction.dst));
-  RecordFrameArray(copy);
+  RecordFrameAllocation(copy);
 }
 
-void FunctionEmitter::RecordFrameArray(llvm::Value* array) {
-  if (frame_array_plan_ && frame_array_plan_->instruction == instruction_index_) {
-    frame_array_ = array;
-    frame_array_epoch_ = LoadMemory(
+void FunctionEmitter::RecordFrameAllocation(llvm::Value* object) {
+  if (!frame_storage_plan_) {
+    return;
+  }
+  if (frame_storage_plan_->instruction == instruction_index_) {
+    frame_result_ = object;
+    frame_storage_epoch_ = LoadMemory(
         builder_.getInt64Ty(),
         ByteAddress(ControlState(), offsetof(runtime::NativeControlState, observation_epoch)),
         MemoryRegion::Execution);
+  } else if (frame_storage_plan_->byte_view == instruction_index_) {
+    frame_result_ = object;
   }
 }
 
@@ -695,6 +702,30 @@ void FunctionEmitter::EmitNumericParse(const ir::Instruction& instruction, Built
       instruction.dst);
 }
 
+void FunctionEmitter::EmitRegExpMatch(const ir::Instruction& instruction, Builtin builtin) {
+  auto* match = CheckedReference(instruction.lhs);
+  if (builtin == Builtin::RegExpMatchStart || builtin == Builtin::RegExpMatchEnd) {
+    const auto offset = builtin == Builtin::RegExpMatchStart
+                            ? runtime::NativeMemoryLayout::kRegExpMatchStart
+                            : runtime::NativeMemoryLayout::kRegExpMatchEnd;
+    auto* point =
+        LoadMemory(builder_.getInt32Ty(), ByteAddress(match, offset), MemoryRegion::HeapHeader);
+    MarkInvariant(*point);
+    Store(instruction.dst, builder_.CreateZExt(point, builder_.getInt64Ty()),
+          source_.value_types.at(instruction.dst));
+    return;
+  }
+  const auto named = builtin == Builtin::RegExpMatchNamedGroup;
+  auto* argument = named ? CheckedReference(instruction.lhs + 1) : Payload(instruction.lhs + 1);
+  const auto symbol =
+      named ? runtime::kNativeRegExpNamedGroupSymbol : runtime::kNativeRegExpGroupSymbol;
+  auto* pointer = builder_.getPtrTy();
+  auto read = module_.getOrInsertFunction(symbol, builder_.getInt8Ty(), pointer, pointer,
+                                          argument->getType(), pointer);
+  CompleteCall(builder_.CreateCall(read, {body_->getArg(0), match, argument, result_}),
+               instruction.dst);
+}
+
 std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruction& instruction) {
   const auto builtin = static_cast<Builtin>(instruction.index);
   if (builtin == Builtin::ReactiveUpdate && escape_.update_callback) {
@@ -721,6 +752,10 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     return {};
   }
   switch (builtin) {
+    case Builtin::NewByteArray:
+    case Builtin::ByteDataView:
+      EmitByteAllocation(instruction, builtin);
+      return {};
     case Builtin::ReactiveReadComputed: {
       auto* cell = CheckedReference(instruction.lhs);
       EmitComputedRead(instruction, cell);
@@ -755,6 +790,12 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::StringCodePoints:
     case Builtin::StringGraphemes:
       EmitStringArray(instruction, builtin);
+      return {};
+    case Builtin::RegExpMatchStart:
+    case Builtin::RegExpMatchEnd:
+    case Builtin::RegExpMatchGroup:
+    case Builtin::RegExpMatchNamedGroup:
+      EmitRegExpMatch(instruction, builtin);
       return {};
     case Builtin::StringByteOffsetAt: {
       auto* string = CheckedReference(instruction.lhs);
@@ -1025,13 +1066,16 @@ void FunctionEmitter::EmitNewArray(const ir::Instruction& instruction) {
   auto helper = module_.getOrInsertFunction(symbol, pointer, pointer, word, builder_.getInt64Ty());
   auto& allocation = *llvm::cast<llvm::Function>(helper.getCallee());
   MarkHeapAllocation(allocation);
+  if (!reactive) {
+    allocation.addRetAttr(llvm::Attribute::getWithDereferenceableOrNullBytes(
+        module_.getContext(),
+        sizeof(runtime::HeapObject) + sizeof(runtime::internal::ArrayStorage)));
+  }
   auto* array = builder_.CreateCall(helper, {context, index, length});
   Check(builder_.CreateIsNotNull(array), ExecutionStatus::OutOfMemory);
   auto* record = EncodeValue(builder_, array, {.kind = Kind::Array, .name = {}});
   Store(instruction.dst, DecodeValue(builder_, record, type), type);
-  if (reserved || instruction.opcode == Opcode::NewMapResultArray) {
-    RecordFrameArray(array);
-  }
+  RecordFrameAllocation(array);
   if (reactive) {
     return;
   }

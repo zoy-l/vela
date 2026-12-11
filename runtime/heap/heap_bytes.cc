@@ -85,4 +85,23 @@ void Heap::MarkByteData(HeapObject& object) noexcept {
   MarkObject(*StorageAfter<ByteView>(object)->owner);
 }
 
+void Heap::ReleasePrivateByteStorage(HeapObject& view) noexcept {
+  assert(IsByteData(view));
+  auto* owner = StorageAfter<ByteView>(view)->owner;
+  if (IsCollecting() || objects_ != &view || view.next != owner) {
+    return;
+  }
+  // 两个对象都由当前帧独占且连续位于链首；释放视图后才释放其 backing buffer。
+  objects_ = owner->next;
+  if (native_metadata_cursor_ == &view || native_metadata_cursor_ == owner) {
+    native_metadata_cursor_ = objects_;
+  }
+  if (objects_ == nullptr) {
+    objects_tail_ = &objects_;
+  }
+  ReleaseRaw(view);
+  ReleaseRaw(*owner);
+  object_count_ -= 2;
+}
+
 }  // namespace vela::runtime

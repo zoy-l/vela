@@ -7,12 +7,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "base/async_operation.h"
@@ -628,18 +628,33 @@ HeapObject* AllocateManagedAwait(NativeExecution& execution,
 
 }  // namespace
 
-ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() const {
+ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() {
   auto& future = *Heap::GetFuture(*output);
   if (future.local_isolate_ == nullptr) {
     return Completion::NeedsResume;
   }
   const auto& control = future.local_isolate_->native_control().state();
-  if (const auto* folded = folded_plan()) {
-    if (HasPendingFoldedObservation(control)) {
-      return Completion::NeedsResume;
+  if (auto* folded = std::get_if<FoldedContinuation>(&continuation)) {
+    auto& scheduler = future.local_isolate_->scheduler();
+    const auto steps = folded->plan->steps.values();
+    const auto stack_status = FoldedStackStatus(control);
+    while (true) {
+      const auto& step = steps[folded->next_step];
+      if (step.trace.size != 0 && (stack_status != ExecutionStatus::Returned ||
+                                   control.requests->Load(std::memory_order_relaxed) != 0)) {
+        return Completion::NeedsResume;
+      }
+      if (++folded->next_step == steps.size()) {
+        std::ignore = future.CompleteInteger(folded->plan->value);
+        scheduler.PostObservedErrorCheckpoints(step.queued.checkpoints);
+        return Completion::Completed;
+      }
+      if (step.queued.checkpoints != 0 || !scheduler.CanContinueMicrotask()) {
+        scheduler.PostManagedMicrotask(*this);
+        scheduler.PostObservedErrorCheckpoints(step.queued.checkpoints);
+        return Completion::Rescheduled;
+      }
     }
-    std::ignore = future.CompleteInteger(folded->value);
-    return Completion::Completed;
   }
   const auto& awaited = *awaited_source();
   const auto& plan = *awaited.plan;
@@ -657,22 +672,35 @@ ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() const {
   return Completion::Completed;
 }
 
-void ManagedFutureAwait::Resume() const {
+ManagedFutureAwait::Completion ManagedFutureAwait::Resume() {
   auto& future = *Heap::GetFuture(*output);
   auto instance = NativeInstance::BorrowRooted(*program);
   auto execution = NativeExecution::ResumeInScheduler(instance);
-  if (const auto* folded = folded_plan()) {
-    const auto& plan = *folded;
-    const auto trace = plan.steps.values().front().trace.values();
-    const auto stack_status = FoldedStackStatus(instance.isolate().native_control().state());
-    const FoldedTraceScope scope(execution, stack_status, trace);
-    const auto status = ProcessFoldedSafepoint(execution, stack_status);
-    if (status == ExecutionStatus::Returned) {
+  if (auto* folded = std::get_if<FoldedContinuation>(&continuation)) {
+    const auto& plan = *folded->plan;
+    auto& isolate = instance.isolate();
+    const auto& step = plan.steps.values()[folded->next_step++];
+    if (step.trace.size != 0) {
+      const auto stack_status = FoldedStackStatus(isolate.native_control().state());
+      const FoldedTraceScope scope(execution, stack_status, step.trace.values());
+      if (const auto status = ProcessFoldedSafepoint(execution, stack_status);
+          status != ExecutionStatus::Returned) {
+        std::ignore = PublishResumeFailure(execution, future, status);
+        return Completion::Completed;
+      }
+      if (future.IsRunClosed()) {
+        return Completion::Completed;
+      }
+    }
+    auto& scheduler = isolate.scheduler();
+    const auto final = folded->next_step == plan.steps.size;
+    if (final) {
       std::ignore = future.CompleteInteger(plan.value);
     } else {
-      std::ignore = PublishResumeFailure(execution, future, status);
+      scheduler.PostManagedMicrotask(*this);
     }
-    return;
+    scheduler.PostObservedErrorCheckpoints(step.queued.checkpoints);
+    return final ? Completion::Completed : Completion::Rescheduled;
   }
   const auto& awaited = *awaited_source();
   const auto& plan = *awaited.plan;
@@ -688,6 +716,7 @@ void ManagedFutureAwait::Resume() const {
   if (status != ExecutionStatus::Returned) [[unlikely]] {
     std::ignore = PublishResumeFailure(execution, future, status);
   }
+  return Completion::Completed;
 }
 
 std::expected<Value, ExecutionStatus> ExecuteNativeDynamicAsync(NativeExecution& execution,
@@ -991,15 +1020,18 @@ static std::uint8_t StartFoldedAsync(NativeExecution& execution,
   auto& scheduler = isolate.scheduler();
   const auto* signature = AsyncResultType(execution, plan.function).signature;
   const auto steps = plan.steps.values();
-  if (timer == nullptr && scheduler.IsUnscoped() && steps.size() == 1 &&
-      plan.initial.microtasks == 1 && plan.initial.checkpoints == 0 &&
-      steps.front().queued.microtasks == 0 && steps.front().queued.checkpoints == 0) {
-    auto* output = AllocateManagedAwait(execution, scheduler, *signature, {}, std::cref(plan));
+  if (timer == nullptr && scheduler.IsUnscoped() && plan.initial.microtasks == 1 &&
+      steps.back().queued.microtasks == 0 &&
+      std::ranges::all_of(steps.first(steps.size() - 1),
+                          [](const auto& step) { return step.queued.microtasks == 1; })) {
+    auto* output = AllocateManagedAwait(execution, scheduler, *signature, {},
+                                        ManagedFutureAwait::FoldedContinuation{.plan = &plan});
     if (output == nullptr) {
-      return ToNativeStatus(execution.HandleLeafFailure(steps.front().trace.values().front(),
+      return ToNativeStatus(execution.HandleLeafFailure(steps.back().trace.values().front(),
                                                         ExecutionStatus::OutOfMemory, {}));
     }
     scheduler.PostManagedMicrotask(*StorageAfter<ManagedFutureAwait>(*Heap::GetFuture(*output)));
+    scheduler.PostObservedErrorCheckpoints(plan.initial.checkpoints);
     result = output;
     return ToNativeStatus(ExecutionStatus::Returned);
   }

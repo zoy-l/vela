@@ -2391,14 +2391,15 @@ TEST(NativeCompilerTest, UsesScalarMapKeysWithoutChangingTheResultAbi) {
 export func integerGet(map: Map<int, int>, key: int): int? { return map.get(key); }
 export func stringGet(map: Map<string, string>, key: string): string? { return map.get(key); }
 export func dynamicGet(map: Map<dynamic, int>, key: dynamic): int? { return map.get(key); }
+export func integerDelete(set: Set<int?>, key: int): bool { return set.delete(key); }
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
-  const auto result =
-      Compile(prepared.program, {
-                                    .optimization = NativeOptimization::None,
-                                    .exports = {"integerGet", "stringGet", "dynamicGet"},
-                                    .preserve_ir = true,
-                                });
+  const auto result = Compile(
+      prepared.program, {
+                            .optimization = NativeOptimization::None,
+                            .exports = {"integerGet", "stringGet", "dynamicGet", "integerDelete"},
+                            .preserve_ir = true,
+                        });
   ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
   llvm::LLVMContext context;
   const auto module = ParseModule(result->llvm_ir, context);
@@ -2419,6 +2420,12 @@ export func dynamicGet(map: Map<dynamic, int>, key: dynamic): int? { return map.
   EXPECT_TRUE(
       integers->getArg(1)->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits));
   EXPECT_FALSE(integers->hasParamAttribute(1, llvm::Attribute::ReadOnly));
+  const auto* remove = module->getFunction(runtime::kNativeIntegerCollectionDeleteSymbol);
+  ASSERT_NE(remove, nullptr);
+  EXPECT_FALSE(remove->use_empty());
+  EXPECT_TRUE(
+      remove->getArg(1)->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits));
+  EXPECT_FALSE(remove->onlyReadsMemory());
 }
 
 TEST(NativeCompilerTest, TypedArraySearchKeepsSameValueZeroSeparateFromLanguageEquality) {
@@ -2832,6 +2839,53 @@ export func formattedCaller(values: int[]): string { return '${sum(values)}'; }
   }
 }
 
+TEST(NativeCompilerTest, SelectsWideTargetsForNumericArraysButNotStructArrays) {
+  const auto prepared = Prepare(R"(
+export struct Vec2 { x: double; y: double; }
+export struct Body {
+  position: Vec2;
+  velocity: Vec2;
+  step(dt: double): void {
+    this.position.x += this.velocity.x * dt;
+    this.position.y += this.velocity.y * dt;
+  }
+}
+export func update(values: Body[]): int {
+  const length = values.length;
+  for (let index = 0; index < length; index++) { values[index].step(0.5); }
+  return 42;
+}
+export func sum(values: int[]): int {
+  let total = 0;
+  for (let index = 0; index < values.length; index++) { total += values[index]; }
+  return total;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {
+                                                    .exports = {"update", "sum"},
+                                                    .preserve_ir = true,
+                                                });
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  if (module->getTargetTriple().getArch() != llvm::Triple::x86_64) {
+    GTEST_SKIP() << "wide target versions are x86-64 only";
+  }
+  for (const auto& exported : result->exports) {
+    SCOPED_TRACE(exported.name);
+    const auto entry = "vela_aot_entry_" + std::to_string(exported.function);
+    const auto* wide = module->getFunction(entry + "_v4");
+    if (exported.name == "sum") {
+      ASSERT_NE(wide, nullptr) << result->llvm_ir;
+      ExpectWideProfile(*wide);
+    } else {
+      EXPECT_EQ(wide, nullptr) << result->llvm_ir;
+    }
+  }
+}
+
 TEST(NativeCompilerTest, KeepsCheckedParameterArraySumsInterruptible) {
   for (const auto* const expression : {
            "counter.value = values[index]; total += counter.value;",
@@ -3102,6 +3156,33 @@ export func append(values: int[], value: int): int { return values.push(value); 
   const auto line = std::string_view(text).substr(address, text.find('\n', address) - address);
   EXPECT_NE(line.find(", i64 "), std::string_view::npos);
   EXPECT_EQ(line.find(", i32 "), std::string_view::npos);
+}
+
+TEST(NativeCompilerTest, CopiesAndSumsReservedIntegerArraysInBoundedSegments) {
+  const auto prepared = Prepare(R"(
+export func copy(source: int[], size: int): int {
+  const values: int[] = [];
+  values.reserve(size);
+  for (let index = 0; index < size; index++) { values.push(source[index]); }
+  let total = 0;
+  for (let index = 0; index < size; index++) { total += values[index]; }
+  return total;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto generated =
+      GenerateForTest(prepared.program, "reserved_copy", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  auto& module = *generated->module;
+  EXPECT_FALSE(llvm::verifyModule(module));
+  EXPECT_NE(module.getFunction("llvm.memcpy.p0.p0.i64"), nullptr);
+  EXPECT_TRUE(std::ranges::any_of(module, [](const llvm::Function& function) {
+    return std::ranges::any_of(function, [](const llvm::BasicBlock& block) {
+      return block.getName() == "array.sum.ready";
+    });
+  }));
+  EXPECT_NE(module.getFunction(std::string(runtime::kNativeReleaseArrayResultSymbol)), nullptr);
+  EXPECT_GT(native::test::CountLoopsCalling(module, runtime::kNativeSafepointSymbol), 0U);
 }
 
 TEST(NativeCompilerTest, ExportsOnlyPublicFunctionsFromTheEntryModule) {

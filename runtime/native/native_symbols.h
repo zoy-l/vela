@@ -8,6 +8,8 @@ namespace vela::runtime {
 inline constexpr std::string_view kNativeFieldCachesSymbol = "vela_native_v10_field_caches";
 inline constexpr std::string_view kNativeLoadGlobalSymbol = "vela_native_v33_load_global";
 inline constexpr std::string_view kNativeNewArraySymbol = "vela_native_v10_new_array";
+inline constexpr std::string_view kNativeNewByteArraySymbol = "vela_native_v1_new_byte_array";
+inline constexpr std::string_view kNativeNewByteViewSymbol = "vela_native_v1_new_byte_view";
 inline constexpr std::string_view kNativeNewReservedArraySymbol =
     "vela_native_v1_new_reserved_array";
 inline constexpr std::string_view kNativeNewMapResultArraySymbol =
@@ -17,6 +19,8 @@ inline constexpr std::string_view kNativeReleaseFrameArraySymbol =
     "vela_native_v1_release_frame_array";
 inline constexpr std::string_view kNativeReleaseArrayResultSymbol =
     "vela_native_v1_release_array_result";
+inline constexpr std::string_view kNativeReleaseFrameBytesSymbol =
+    "vela_native_v1_release_frame_bytes";
 inline constexpr std::string_view kNativeNewReactiveListSymbol = "vela_native_v1_new_reactive_list";
 inline constexpr std::string_view kNativeReadComputedSymbol = "vela_native_v1_read_computed";
 inline constexpr std::string_view kNativeCallTransientComputedSymbol =
@@ -55,6 +59,8 @@ inline constexpr std::string_view kNativeStringSetAddSymbol = "vela_native_v1_st
 inline constexpr std::string_view kNativeObjectSetAddSymbol = "vela_native_v1_object_set_add";
 inline constexpr std::string_view kNativeObjectCollectionDeleteSymbol =
     "vela_native_v1_object_collection_delete";
+inline constexpr std::string_view kNativeIntegerCollectionDeleteSymbol =
+    "vela_native_v1_integer_collection_delete";
 inline constexpr std::string_view kNativeCollectionHasSymbol = "vela_native_v1_collection_has";
 inline constexpr std::string_view kNativeCollectionSizeSymbol = "vela_native_v1_collection_size";
 inline constexpr std::string_view kNativeIntegerCollectionHasSymbol =
@@ -90,6 +96,9 @@ inline constexpr std::string_view kNativeStringSliceBytesSymbol =
     "vela_native_v1_string_slice_bytes";
 inline constexpr std::string_view kNativeStringSliceSymbol = "vela_native_v1_string_slice";
 inline constexpr std::string_view kNativeStringIndexOfSymbol = "vela_native_v1_string_index_of";
+inline constexpr std::string_view kNativeRegExpGroupSymbol = "vela_native_v1_regexp_group";
+inline constexpr std::string_view kNativeRegExpNamedGroupSymbol =
+    "vela_native_v1_regexp_named_group";
 inline constexpr std::string_view kNativeStringTrimSymbol = "vela_native_v1_string_trim";
 inline constexpr std::string_view kNativeStringAffixSymbol = "vela_native_v1_string_affix";
 inline constexpr std::string_view kNativeReflectionInvokeSymbol =

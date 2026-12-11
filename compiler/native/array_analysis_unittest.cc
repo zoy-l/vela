@@ -35,9 +35,9 @@ TEST(ArrayAnalysisTest, FrameArrayKeepsOnlyPrivateEntryAllocationsWithoutLaterPu
     const auto& functions = prepared.program.functions;
     const auto function = std::ranges::find(functions, "run", &ir::Function::name);
     ASSERT_NE(function, functions.end());
-    const auto plan = FindFrameLocalArray(*function, functions);
+    const auto plan = FindFrameLocalStorage(*function, functions);
     ASSERT_TRUE(plan) << source;
-    EXPECT_EQ(plan->lifetime, FrameArrayLifetime::LastAllocation);
+    EXPECT_EQ(plan->lifetime, FrameStorageLifetime::LastAllocation);
   }
 }
 
@@ -64,9 +64,9 @@ TEST(ArrayAnalysisTest, FrameArrayRetainsPrivateSlicesAcrossMutationsAndAllocati
     const auto& functions = prepared.program.functions;
     const auto function = std::ranges::find(functions, "run", &ir::Function::name);
     ASSERT_NE(function, functions.end());
-    const auto plan = FindFrameLocalArray(*function, functions);
+    const auto plan = FindFrameLocalStorage(*function, functions);
     ASSERT_TRUE(plan) << source;
-    EXPECT_EQ(plan->lifetime, FrameArrayLifetime::RootedResult);
+    EXPECT_EQ(plan->lifetime, FrameStorageLifetime::RootedResult);
   }
 }
 
@@ -96,7 +96,7 @@ TEST(ArrayAnalysisTest, FrameArrayRejectsEscapesBoxedRemovalAndRepeatedConstruct
     const auto& functions = prepared.program.functions;
     const auto function = std::ranges::find(functions, "run", &ir::Function::name);
     ASSERT_NE(function, functions.end());
-    EXPECT_FALSE(FindFrameLocalArray(*function, functions).has_value()) << source;
+    EXPECT_FALSE(FindFrameLocalStorage(*function, functions).has_value()) << source;
   }
 }
 

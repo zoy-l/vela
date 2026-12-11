@@ -10,6 +10,7 @@
 #include "compiler/frontend/diagnostic.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
+#include "compiler/native/global_analysis.h"
 #include "compiler/test_support/preparation_test_support.h"
 
 namespace vela::compiler::native {
@@ -56,6 +57,38 @@ TEST(ArrayCapacityAnalysisTest, RetainsGrowthForUnprovedBoundsAliasesAndControlF
            "0; i < bound; i++) { values.push(i); }",
        }) {
     ExpectReservedPushes(body, 0);
+  }
+}
+
+TEST(ArrayCapacityAnalysisTest, CopiesInitializedGlobalsIntoPrivateReservedArrays) {
+  const auto prepared = ir::test::Prepare(R"(
+let source: int[] = [1, 2, 3];
+export func copy(): int {
+  const values: int[] = [];
+  const size = source.length;
+  values.reserve(size);
+  for (let index = 0; index < size; index++) { values.push(source[index]); }
+  return values.length;
+}
+export func firstRead(bound: int): int {
+  const values: int[] = [];
+  values.reserve(bound);
+  for (let index = 0; index < bound; index++) { values.push(source[index]); }
+  return values.length;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto& program = prepared.program;
+  const auto globals = AnalyzeGlobalAccess(program);
+  for (std::size_t index = 0; index < program.functions.size(); ++index) {
+    const auto& function = program.functions[index];
+    if (function.name != "copy" && function.name != "firstRead") {
+      continue;
+    }
+    const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+    const auto pushes =
+        FindReservedArrayPushes(function, accesses, globals.initialized_accesses[index]);
+    EXPECT_EQ(std::ranges::count(pushes, 1), function.name == "copy" ? 1 : 0) << function.name;
   }
 }
 

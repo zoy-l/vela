@@ -18,6 +18,7 @@
 #include "compiler/native/memory_regions.h"
 #include "compiler/native/native_values.h"
 #include "runtime/native/native_memory_layout.h"
+#include "runtime/native/native_symbols.h"
 #include "runtime/value/object.h"
 
 namespace vela::compiler::native {
@@ -43,6 +44,48 @@ llvm::Value* DecodeByteNumber(Builder& builder, llvm::Value* bits, ByteNumber nu
 }
 
 }  // namespace
+
+void FunctionEmitter::EmitByteAllocation(const ir::Instruction& instruction, Builtin builtin) {
+  auto* pointer = builder_.getPtrTy();
+  auto* wide = builder_.getInt64Ty();
+  auto* word = builder_.getInt32Ty();
+  auto* execution = body_->getArg(0);
+  llvm::CallInst* allocated = nullptr;
+  if (builtin == Builtin::NewByteArray) {
+    auto* length = Payload(instruction.lhs);
+    Check(builder_.CreateICmpSGE(length, builder_.getInt64(0)),
+          ExecutionStatus::InvalidNumericConversion);
+    auto create =
+        module_.getOrInsertFunction(runtime::kNativeNewByteArraySymbol, pointer, pointer, wide);
+    allocated = builder_.CreateCall(create, {execution, length});
+  } else {
+    auto* owner = CheckedReference(instruction.lhs);
+    auto* length = LoadMemory(word, ByteAddress(owner, runtime::NativeMemoryLayout::kObjectLength),
+                              MemoryRegion::HeapHeader);
+    MarkInvariant(*length);
+    auto* size = builder_.CreateZExt(length, wide);
+    auto* offset = Payload(instruction.lhs + 1);
+    Check(builder_.CreateICmpULE(offset, size), ExecutionStatus::IndexOutOfBounds);
+    auto* remaining = builder_.CreateSub(size, offset);
+    auto* encoded = Encode(instruction.lhs + 2);
+    auto* count = builder_.CreateSelect(
+        builder_.CreateICmpEQ(builder_.CreateExtractValue(encoded, 1), builder_.getInt8(0)),
+        remaining, builder_.CreateExtractValue(encoded, 0));
+    Check(builder_.CreateICmpULE(count, remaining), ExecutionStatus::IndexOutOfBounds);
+    auto create = module_.getOrInsertFunction(runtime::kNativeNewByteViewSymbol, pointer, pointer,
+                                              pointer, word, word);
+    allocated = builder_.CreateCall(create, {
+                                                execution,
+                                                owner,
+                                                builder_.CreateTrunc(offset, word),
+                                                builder_.CreateTrunc(count, word),
+                                            });
+  }
+  MarkHeapAllocation(*allocated->getCalledFunction());
+  Check(builder_.CreateIsNotNull(allocated), ExecutionStatus::OutOfMemory);
+  Store(instruction.dst, allocated, source_.value_types.at(instruction.dst));
+  RecordFrameAllocation(allocated);
+}
 
 llvm::Value* FunctionEmitter::ByteOrderSwap(ir::RegisterId order) {
   auto* value = Payload(order);

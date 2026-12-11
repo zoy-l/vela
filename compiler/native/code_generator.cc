@@ -964,7 +964,7 @@ void DeclareBorrowedEntries(llvm::Module& module,
   baseline.borrowed = llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
                                              borrowed_name, module);
   current.borrowed = baseline.borrowed;
-  if (CanUseBorrowedLeaf(borrow.plan, debugging)) {
+  if (baseline.leaf_forwarding_position || CanUseBorrowedLeaf(borrow.plan, debugging)) {
     baseline.borrowed_leaf =
         llvm::Function::Create(borrowed_type, llvm::GlobalValue::InternalLinkage,
                                llvm::Twine(borrowed_name) + "_leaf", module);
@@ -1204,6 +1204,8 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
   // 范围证明不扩大参数数组缓存，叶入口继续使用通用入口的物理帧预算。
   range_access.fixed_storage = generic_access.fixed_storage;
   range_access.reserved_pushes = generic_access.reserved_pushes;
+  range_access.reserved_copies = generic_access.reserved_copies;
+  range_access.integer_sums = generic_access.integer_sums;
   const auto root_access = range_root ? range_access : generic_access;
   if (range_root) {
     emission_entries = declarations.specialized;
@@ -1817,7 +1819,8 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   const auto array_mode =
       SelectArrayAnalysisMode(program.native_mode, placement, debugging, optimization);
   // 在逃逸改写前分析一次规范程序，同一调用域的所有入口共享不可变事实。
-  const auto array_access = AnalyzeArrayAccess(program, array_mode);
+  const auto global_access = AnalyzeGlobalAccess(program);
+  const auto array_access = AnalyzeArrayAccess(program, array_mode, global_access.initialized_accesses);
   const auto& closed_access = array_access.closed;
   auto description = DescribeNativeImage(program);
   HostEntryPlan host_plan{.needed = {}, .globals = {}};
@@ -1845,7 +1848,6 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
   }
   auto* image = *emitted_image;
   std::vector<NativeFunctionMetrics> metrics;
-  const auto global_access = AnalyzeGlobalAccess(program);
   for (std::size_t index = 0; index < program.functions.size(); ++index) {
     if (!reused.empty() && reused[index] != 0) {
       metrics.emplace_back();

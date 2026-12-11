@@ -203,6 +203,30 @@ TEST(IncrementalTimeBudgetTest,
   EXPECT_EQ(heap.allocated_bytes(), 0U);
 }
 
+TEST(IncrementalTimeBudgetTest, SweepsLocalIntegerFuturesTogetherAndRetainsSharedCompletion) {
+  constexpr std::size_t kCount = 128;
+  constexpr std::int64_t kSharedResult = 42;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  auto* object = heap.AllocateIntegerFuture(kSharedResult);
+  ASSERT_NE(object, nullptr);
+  const auto shared = Heap::GetFuture(*object)->Rooted();
+  for (std::size_t index = 0; index < kCount; ++index) {
+    ASSERT_NE(heap.AllocateIntegerFuture(static_cast<std::int64_t>(index)), nullptr);
+  }
+  heap.StartCollection();
+  test::FinishMarking(heap);
+  const auto count = heap.object_count();
+  heap.Step(1);
+  EXPECT_LT(heap.object_count(), count - 1);
+  EXPECT_GT(heap.object_count(), 1U);
+  heap.FinishCollection();
+  EXPECT_EQ(heap.object_count(), 0U);
+  const auto value = shared.succeeded_value();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->AsInteger(), 42);
+}
+
 class SegmentedTraceTest : public testing::TestWithParam<std::uint8_t> {};
 
 class BatchedInstanceTraceTest : public testing::TestWithParam<GcStrategy> {};

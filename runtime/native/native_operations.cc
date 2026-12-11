@@ -211,13 +211,13 @@ const ArrayLayout& AllocationLayout(NativeExecution& execution,
   return *execution.instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
 }
 
-void ReleaseUnobservedArray(NativeExecution& execution,
-                            HeapObject* array,
-                            std::uint64_t epoch,
-                            void (Heap::*release)(HeapObject&) noexcept) noexcept {
+void ReleaseUnobservedStorage(NativeExecution& execution,
+                              HeapObject* object,
+                              std::uint64_t epoch,
+                              void (Heap::*release)(HeapObject&) noexcept) noexcept {
   auto& isolate = execution.isolate();
-  if (array != nullptr && isolate.native_control().state().observation_epoch == epoch) {
-    (isolate.heap().*release)(*array);
+  if (object != nullptr && isolate.native_control().state().observation_epoch == epoch) {
+    (isolate.heap().*release)(*object);
   }
 }
 
@@ -240,6 +240,18 @@ extern "C" HeapObject* vela_native_v10_new_array(NativeExecution* execution,
                                                  std::uint64_t length) noexcept {
   return execution->isolate().heap().AllocateArray(AllocationLayout(*execution, index),
                                                    static_cast<std::size_t>(length));
+}
+
+extern "C" HeapObject* vela_native_v1_new_byte_array(NativeExecution* execution,
+                                                     std::uint64_t length) noexcept {
+  return execution->isolate().heap().AllocateByteArray(length);
+}
+
+extern "C" HeapObject* vela_native_v1_new_byte_view(NativeExecution* execution,
+                                                    HeapObject* bytes,
+                                                    std::uint32_t offset,
+                                                    std::uint32_t length) noexcept {
+  return execution->isolate().heap().AllocateByteData(*bytes, {.offset = offset, .length = length});
 }
 
 extern "C" HeapObject* vela_native_v1_new_reserved_array(NativeExecution* execution,
@@ -275,13 +287,19 @@ extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* executi
 extern "C" void vela_native_v1_release_frame_array(NativeExecution* execution,
                                                    HeapObject* array,
                                                    std::uint64_t observation_epoch) noexcept {
-  ReleaseUnobservedArray(*execution, array, observation_epoch, &Heap::ReleaseFrameArray);
+  ReleaseUnobservedStorage(*execution, array, observation_epoch, &Heap::ReleaseFrameArray);
 }
 
 extern "C" void vela_native_v1_release_array_result(NativeExecution* execution,
                                                     HeapObject* array,
                                                     std::uint64_t observation_epoch) noexcept {
-  ReleaseUnobservedArray(*execution, array, observation_epoch, &Heap::ReleasePrivateArrayResult);
+  ReleaseUnobservedStorage(*execution, array, observation_epoch, &Heap::ReleasePrivateArrayResult);
+}
+
+extern "C" void vela_native_v1_release_frame_bytes(NativeExecution* execution,
+                                                   HeapObject* view,
+                                                   std::uint64_t observation_epoch) noexcept {
+  ReleaseUnobservedStorage(*execution, view, observation_epoch, &Heap::ReleasePrivateByteStorage);
 }
 
 extern "C" std::uint8_t vela_native_v2_new_collection(NativeExecution* execution,
@@ -437,6 +455,11 @@ extern "C" std::uint8_t vela_native_v1_object_collection_delete(HeapObject* coll
   return static_cast<std::uint8_t>(Heap::RemoveCollection(*collection, key) == Removal::Removed);
 }
 
+extern "C" std::uint8_t vela_native_v1_integer_collection_delete(HeapObject* collection,
+                                                                 std::int64_t key) noexcept {
+  return static_cast<std::uint8_t>(Heap::RemoveCollection(*collection, key) == Removal::Removed);
+}
+
 extern "C" std::uint8_t vela_native_v1_object_set_add(NativeExecution* execution,
                                                       HeapObject* collection,
                                                       HeapObject* key,
@@ -518,6 +541,24 @@ extern "C" HeapObject* vela_native_v1_string_graphemes(NativeExecution* executio
                                                        NativeArrayLayoutIndex index) {
   const auto* layout = execution->instance().layouts().arrays.at(static_cast<std::uint32_t>(index));
   return execution->isolate().heap().AllocateGraphemes(*layout, *string);
+}
+
+extern "C" std::uint8_t vela_native_v1_regexp_group(NativeExecution* execution,
+                                                    HeapObject* match,
+                                                    std::int64_t index,
+                                                    NativeValue* result) {
+  auto& heap = execution->isolate().heap();
+  return StoreNativeResult(result,
+                           NativeLibraryResult(*execution, ReadRegExpGroup(heap, *match, index)));
+}
+
+extern "C" std::uint8_t vela_native_v1_regexp_named_group(NativeExecution* execution,
+                                                          HeapObject* match,
+                                                          const StringObject* name,
+                                                          NativeValue* result) {
+  auto& heap = execution->isolate().heap();
+  return StoreNativeResult(
+      result, NativeLibraryResult(*execution, ReadRegExpNamedGroup(heap, *match, *name)));
 }
 
 extern "C" std::uint8_t vela_native_v1_string_slice_bytes(NativeExecution* execution,

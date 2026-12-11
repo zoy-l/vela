@@ -679,7 +679,11 @@ class AsyncEvaluator final {
       if (!completed || completed->value.kind == ValueKind::Future) {
         return EvaluationStep::Unsupported;
       }
-      Settle(*output, *completed);
+      // Future.microtask 采用回调返回的已完成 Future，转交和外层 await 分别入队。
+      tasks_.emplace_back([this, output, completion = *completed] {
+        Settle(*output, completion);
+        return EvaluationStep::Advanced;
+      });
       return EvaluationStep::Advanced;
     });
     return ConstantValue{.kind = ValueKind::Future, .future = output};

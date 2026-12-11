@@ -104,7 +104,12 @@ TEST(UnicodeOperationsTest, GraphemeSliceUsesClusterBoundariesAndValidatesEnd) {
 TEST(UnicodeOperationsTest, LongGraphemeFillKeepsEverySegmentAliveAcrossCollections) {
   Isolate isolate(1);
   auto& heap = isolate.heap();
-  const std::string source(80, 'x');
+  constexpr int kUniqueAsciiClusters = 96;
+  std::string source;
+  for (int index = 0; index < kUniqueAsciiClusters; ++index) {
+    const auto cluster = static_cast<char>(' ' + index);
+    source.append(2, cluster);
+  }
   std::array<Value, 2> arguments;
   RootRange roots(heap, arguments.data(), arguments.size());
   auto* text = heap.AllocateString(source);

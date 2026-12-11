@@ -84,6 +84,7 @@ void FutureScheduler::Shutdown() {
   ReceiveMessages();
   host_events_.clear();
   DiscardMicrotasks();
+  observed_checkpoints_ = 0;
   checkpoints_.clear();
   for (auto next = NextTimerQueue(); next != TimerQueue::Empty; next = NextTimerQueue()) {
     if (next == TimerQueue::Managed) {
@@ -229,6 +230,14 @@ void FutureScheduler::DiscardMicrotasks() noexcept {
 
 void FutureScheduler::EnqueueObservedErrorCheckpoints(std::uint32_t count) {
   if (run_ != nullptr && run_->closed) {
+    return;
+  }
+  if (run_ == nullptr && checkpoints_.empty()) {
+    const auto was_empty = observed_checkpoints_ == 0;
+    observed_checkpoints_ += count;
+    if (was_empty) {
+      NotifyHostOnOwner(WakeupReason::Microtask);
+    }
     return;
   }
   if (!checkpoints_.empty()) {
@@ -453,12 +462,17 @@ void FutureScheduler::FireManagedTimer(const std::function<bool()>& pending) {
   DrainMicrotasks(pending);
 }
 
-void FutureScheduler::ExecuteManagedMicrotask(const ManagedFutureAwait& await) {
+void FutureScheduler::ExecuteManagedMicrotask(ManagedFutureAwait& await) {
   auto& output = *await.output;
   const auto unscoped = IsUnscoped();
   // Completing a local integer Future only publishes state and enqueues its observer.
-  if (unscoped && await.CompleteConstant() == ManagedFutureAwait::Completion::Completed) {
+  using Completion = ManagedFutureAwait::Completion;
+  auto completion = unscoped ? await.CompleteConstant() : Completion::NeedsResume;
+  if (completion == Completion::Completed) {
     heap_->ReleaseFutureFrame(output);
+    return;
+  }
+  if (completion == Completion::Rescheduled) {
     return;
   }
   const auto anchor = Value::Object(&output);
@@ -469,12 +483,14 @@ void FutureScheduler::ExecuteManagedMicrotask(const ManagedFutureAwait& await) {
   if (unscoped) [[likely]] {
     // 托管续延只来自绑定了堆和响应式上下文的 Isolate。
     const ReactiveTaskScope reactive(*reactivity_);
-    await.Resume();
+    completion = await.Resume();
     context_.reset();
   } else {
-    ExecuteAction({}, {}, [&await] { await.Resume(); });
+    ExecuteAction({}, {}, [&] { completion = await.Resume(); });
   }
-  heap_->ReleaseFutureFrame(output);
+  if (completion != Completion::Rescheduled) {
+    heap_->ReleaseFutureFrame(output);
+  }
   *head = roots.previous;
 }
 
@@ -545,6 +561,11 @@ bool FutureScheduler::HasPendingWakeup() const noexcept {
 }
 
 void FutureScheduler::DrainCheckpoint(const std::function<bool()>& pending) {
+  if (observed_checkpoints_ != 0) {
+    // 队首无回调检查点与队列共享顺序；逐步 pump 仍观察每一次边界。
+    observed_checkpoints_ = pending ? observed_checkpoints_ - 1 : 0;
+    return;
+  }
   auto& checkpoint = checkpoints_.front();
   if (!checkpoint.task.action) {
     // 逐任务 pump 仍消耗每个原检查点。

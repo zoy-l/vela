@@ -302,6 +302,32 @@ class FixedReadForwarder {
   const evaluate: () => double;
   computed value: double = this.evaluate();
 }
+class ProjectedSnapshot {
+  signal short: bool = false;
+  signal value: double = 40.0;
+  computed values: double[] {
+    return this.short ? [0.0] : [0.0, this.value];
+  }
+}
+export func computedArrayProjection(index: int): double {
+  const snapshot = ProjectedSnapshot();
+  const slot = index;
+  const split = FixedReadForwarder(evaluate: () => snapshot.values[slot]);
+  const leaf = FixedReadForwarder(evaluate: () => split.value + 1.0);
+  const watch = Reactive.watch(leaf.value, (current, previous) => {});
+  Reactive.update(() => { snapshot.value = 41.0; });
+  if (leaf.value != 42.0) { throw Error(message: 'stale projection'); }
+  collect();
+  Reactive.update(() => { snapshot.short = true; });
+  let outOfBounds = false;
+  try { const value = leaf.value; }
+  catch (error: Error) { outOfBounds = error.code == 'IndexOutOfBounds'; }
+  if (!outOfBounds) { throw Error(message: 'missing index failure'); }
+  Reactive.update(() => { snapshot.short = false; snapshot.value = 42.0; });
+  const result = leaf.value;
+  watch.dispose();
+  return result;
+}
 export func repeatedSignalSum(value: double): double {
   const input = FixedReadInput(value: 0.0);
   const node = FixedReadForwarder(evaluate: () => {
@@ -789,6 +815,24 @@ TEST_F(ReactiveAotTest, FixedReadsReuseOnlySuccessfulUpstreamCachesAndHonorDebug
     ASSERT_TRUE(value.Succeeded()) << value.message;
     EXPECT_EQ(value.value.AsDouble(), result);
   }
+}
+
+TEST_F(ReactiveAotTest, ComputedArrayProjectionRefreshesAndPreservesIndexFailures) {
+  using namespace vela::runtime;
+  const auto plans = REACTIVITY_IMAGE()->functions.values();
+  const auto projection = std::ranges::find_if(plans, [](const NativeFunctionDescription& entry) {
+    return entry.reactive_read != nullptr &&
+           entry.reactive_read->kind == NativeReactiveRead::Kind::ComputedArrayElement;
+  });
+  ASSERT_NE(projection, plans.end());
+  EXPECT_EQ(projection->reactive_read->operand_kind, NativeReactiveRead::OperandKind::Capture);
+  EXPECT_EQ(projection->reactive_read->operand, 1U);
+  const auto run = (*instance)->FindFunction("computedArrayProjection");
+  ASSERT_TRUE(run);
+  const std::array arguments{Value::Integer(1)};
+  const auto result = ExecuteNativeFunction(**instance, *run, arguments);
+  ASSERT_TRUE(result.Succeeded()) << result.message;
+  EXPECT_EQ(result.value.AsDouble(), 43.0);
 }
 
 TEST_F(ReactiveAotTest, ReadyReadWatchReportsARefreshedFailureAndRecovers) {

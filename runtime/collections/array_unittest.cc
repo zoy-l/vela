@@ -35,6 +35,7 @@ using IntegerArrayRangeTest = IntegerArrayFixture<1>;
 using MutableIntegerArrayRangeTest = IntegerArrayFixture<kDefaultGcThreshold>;
 using ArraySortTest = IntegerArrayFixture<1>;
 using ArrayIncludesTest = IntegerArrayFixture<1>;
+using MapResultArrayTest = IntegerArrayFixture<1>;
 
 class InlineArrayFillTest : public testing::TestWithParam<GcPhase> {};
 
@@ -220,6 +221,25 @@ TEST_F(ArrayIncludesTest, DoesNotAllocateMutateOrInvalidateIntegerRanges) {
   const auto failed = ExecuteArrayBuiltin(Builtin::ArrayIncludes, invalid, heap);
   ASSERT_FALSE(failed);
   EXPECT_EQ(failed.error(), ExecutionStatus::TypeError);
+}
+
+TEST_F(MapResultArrayTest, LeavesIntegerStorageUninitializedUntilEachResultIsWritten) {
+  constexpr std::array<std::int64_t, 4> kValues{42, -7, 0, 19};
+  const auto array = Value::Object(heap.AllocateMapResultArray(*layout, kValues.size()));
+  ASSERT_NE(array.AsObject(), nullptr);
+  const RootRange root(heap, &array, 1);
+  auto& object = *array.AsObject();
+  EXPECT_EQ(Heap::ArrayLength(object), kValues.size());
+  EXPECT_EQ(internal::ArrayBuffer(object).integer_range, internal::IntegerArrayRange::Unknown);
+  for (std::uint32_t index = 0; index < kValues.size(); ++index) {
+    ASSERT_TRUE(heap.SetElement(object, index, Value::Integer(kValues[index])));
+  }
+  for (std::uint32_t index = 0; index < kValues.size(); ++index) {
+    const auto value = heap.GetElement(object, index);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->AsInteger(), kValues[index]);
+  }
+  EXPECT_EQ(internal::ArrayBuffer(object).integer_range, internal::IntegerArrayRange::Unknown);
 }
 
 TEST(RecordArrayTest, AppendsWholeRecordsAndPreservesStateWhenGrowthFails) {

@@ -151,7 +151,7 @@ struct DecodeStorageSizes final {
   std::size_t objects;
 };
 
-std::size_t DecodeStorageWords(DecodeStorageSizes sizes) {
+std::size_t DecodeStorageBytes(DecodeStorageSizes sizes) {
   const std::array parts{
       std::pair{sizes.tasks, sizeof(DecodeTask)},
       std::pair{sizes.tasks, sizeof(std::size_t)},
@@ -165,8 +165,7 @@ std::size_t DecodeStorageWords(DecodeStorageSizes sizes) {
   for (const auto& [count, stride] : parts) {
     bytes += count * stride;
   }
-  return (bytes / sizeof(std::max_align_t)) +
-         static_cast<std::size_t>(bytes % sizeof(std::max_align_t) != 0);
+  return bytes;
 }
 
 template <class T>
@@ -185,11 +184,11 @@ std::span<T> BorrowDecodeStorage(std::span<std::byte>& storage, std::size_t coun
 class DecodeStorage final {
  public:
   DecodeStorage(Heap& heap, DecodeStorageSizes sizes)
-      : allocation_(heap, DecodeStorageWords(sizes)) {
-    if (!allocation_.IsAllocated()) {
+      : allocation_(heap, DecodeStorageBytes(sizes)) {
+    auto storage = allocation_.bytes();
+    if (storage.empty()) {
       return;
     }
-    auto storage = std::as_writable_bytes(allocation_.values());
     tasks_ = BorrowDecodeStorage<DecodeTask>(storage, sizes.tasks);
     order_ = BorrowDecodeStorage<std::size_t>(storage, sizes.tasks);
     values_ = BorrowDecodeStorage<Value>(storage, sizes.tasks);
@@ -197,7 +196,7 @@ class DecodeStorage final {
     objects_ = BorrowDecodeStorage<BoundObject>(storage, sizes.objects);
   }
 
-  [[nodiscard]] bool IsAllocated() const noexcept { return allocation_.IsAllocated(); }
+  [[nodiscard]] bool IsAllocated() const noexcept { return !allocation_.bytes().empty(); }
   [[nodiscard]] std::span<DecodeTask> tasks() const noexcept { return tasks_; }
   [[nodiscard]] std::span<std::size_t> order() const noexcept { return order_; }
   [[nodiscard]] std::span<Value> values() const noexcept { return values_; }
@@ -205,8 +204,7 @@ class DecodeStorage final {
   [[nodiscard]] std::span<BoundObject> objects() const noexcept { return objects_; }
 
  private:
-  static constexpr std::size_t kInlineWords = 1024 / sizeof(std::max_align_t);
-  NativeBuffer<std::max_align_t, kInlineWords> allocation_;
+  JSONWorkspace allocation_;
   std::span<DecodeTask> tasks_;
   std::span<std::size_t> order_;
   std::span<Value> values_;

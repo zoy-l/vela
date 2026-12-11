@@ -69,7 +69,11 @@ extern "C" const NativeImage* MAP_LOOKUP_IMAGE() noexcept;
 class NativeMapLookupTest : public NativeImageTest<MAP_LOOKUP_IMAGE, 1> {
  protected:
   void RegisterNatives() override {
-    ASSERT_TRUE(isolate.RegisterNative(NativeFunction::Bind<FreezeAllocations>("lookup.freeze")));
+    ASSERT_TRUE(isolate.RegisterNative(NativeFunction::Bind<FreezeGrowth>("lookup.freeze")));
+  }
+  static void FreezeGrowth(NativeContext& context) noexcept {
+    auto& heap = context.isolate().heap();
+    heap.SetAllocationCountLimit(heap.allocation_statistics().count);
   }
 };
 
@@ -84,6 +88,14 @@ TEST_F(NativeMapLookupTest, PreservesGrowthAliasesNullableValuesAndOverflowUnder
     EXPECT_EQ(execution.current_frame(), nullptr);
     EXPECT_EQ(*isolate.heap().native_stack_roots_head(), nullptr);
   }
-  ExpectOutOfMemoryAndRetry(MAP_LOOKUP_ENTRY, execution, 8, 1000);
+  const std::array fail{Integer(8)};
+  NativeValue output;
+  EXPECT_EQ(Execute(MAP_LOOKUP_ENTRY, execution, fail, output), ExecutionStatus::OutOfMemory);
+  isolate.heap().SetAllocationCountLimit(std::numeric_limits<std::uint64_t>::max());
+  EXPECT_EQ(execution.current_frame(), nullptr);
+  EXPECT_EQ(*isolate.heap().native_stack_roots_head(), nullptr);
+  const std::array retry{Integer(0)};
+  ASSERT_EQ(Execute(MAP_LOOKUP_ENTRY, execution, retry, output), ExecutionStatus::Returned);
+  EXPECT_EQ(std::bit_cast<std::int64_t>(output.payload), 1000);
 }
 '''

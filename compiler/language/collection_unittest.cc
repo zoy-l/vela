@@ -402,7 +402,12 @@ let calls = 0;
 func key(): int { calls++; return 1; }
 func item(): int { calls++; return 42; }
 func allocate(): int { const map = [key(): item()]; return map.size; }
-func insert(): int { const map = [freeze(): item(), key(): item()]; return map.size; }
+func insert(): int {
+  // 前八项使用内联表，第九项在值表达式求值后首次扩容。
+  const map = [0: 0, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8,
+    freeze(): item(), key(): item()];
+  return map.size;
+}
 func count(): int { return calls; }
 )",
                                                 isolate);

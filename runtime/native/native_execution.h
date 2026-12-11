@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <span>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 namespace vela::runtime {
 
 class NativeInstance;
+class NativeExecution;
 
 struct ExecutionResult final {
   // 返回值或异常载荷借用 Isolate 堆；宿主须在下一次分配前保根。
@@ -32,6 +34,9 @@ struct ExecutionResult final {
 // 像普通入口一样用 AsFuture 识别需等待的值。
 [[nodiscard]] ExecutionResult ExecuteNativeFunctionForAwait(NativeInstance& instance,
                                                             std::uint32_t function);
+[[nodiscard]] std::expected<Value, ExecutionStatus> InvokeNativeFunctionForAwait(
+    NativeExecution& execution,
+    std::uint32_t function);
 [[nodiscard]] ExecutionResult ExecuteNativeCallable(NativeInstance& instance,
                                                     Value callable,
                                                     std::span<const Value> arguments = {});

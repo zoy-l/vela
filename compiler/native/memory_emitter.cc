@@ -27,6 +27,7 @@
 #include "base/builtin.h"
 #include "base/callable.h"
 #include "base/declaration.h"
+#include "base/execution_limits.h"
 #include "base/execution_status.h"
 #include "base/layout_description.h"
 #include "base/opcode.h"
@@ -37,6 +38,7 @@
 #include "compiler/ir/ir.h"
 #include "compiler/ir/layout_description.h"
 #include "compiler/native/array_analysis.h"
+#include "compiler/native/array_capacity_analysis.h"
 #include "compiler/native/field_access.h"
 #include "compiler/native/loop_hints.h"
 #include "compiler/native/memory_regions.h"
@@ -1112,6 +1114,58 @@ void FunctionEmitter::EmitArrayBuiltin(const ir::Instruction& instruction, Built
         {.kind = Kind::Int, .name = frontend::kIntTypeName});
   builder_.CreateBr(done);
   builder_.SetInsertPoint(done);
+}
+
+void FunctionEmitter::EmitReservedArrayCopy(const ReservedArrayCopy& copy,
+                                            llvm::BasicBlock* header) {
+  using runtime::NativeMemoryLayout;
+  auto& context = module_.getContext();
+  auto* index = Payload(copy.counter);
+  auto* bound = Payload(copy.bound);
+  auto* candidate = llvm::BasicBlock::Create(context, "array.copy.check", body_);
+  auto* transfer = llvm::BasicBlock::Create(context, "array.copy.transfer", body_);
+  auto* no_requests = builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0));
+  auto* more = builder_.CreateICmpSLT(index, bound);
+  builder_.CreateCondBr(builder_.CreateAnd(more, no_requests), candidate, header);
+  builder_.SetInsertPoint(candidate);
+  auto* source = copy.source_global ? ReadHeapValue(GlobalValueAddress(*copy.source_global),
+                                                    source_.value_types[copy.source])
+                                    : Payload(copy.source);
+  auto* destination = Payload(copy.destination);
+  auto* length = LoadArrayStorageField(source, ArrayStorageField::Length);
+  auto* end = builder_.CreateBinaryIntrinsic(
+      llvm::Intrinsic::umin, bound,
+      builder_.CreateAdd(index, builder_.getInt64(kNativeMaximumUnpolledIterations)));
+  auto* source_ready =
+      builder_.CreateICmpULE(end, builder_.CreateZExt(length, builder_.getInt64Ty()));
+  builder_.CreateCondBr(source_ready, transfer, header);
+  builder_.SetInsertPoint(transfer);
+  auto* count = builder_.CreateSub(end, index);
+  auto* destination_length = LoadArrayStorageField(destination, ArrayStorageField::Length);
+  auto* destination_data = LoadArrayStorageField(destination, ArrayStorageField::Data);
+  auto* source_data = LoadArrayStorageField(source, ArrayStorageField::Data);
+  auto* output = builder_.CreateGEP(builder_.getInt64Ty(), destination_data,
+                                    builder_.CreateZExt(destination_length, builder_.getInt64Ty()));
+  auto* input = builder_.CreateGEP(builder_.getInt64Ty(), source_data, index);
+  constexpr auto kIntegerSize = sizeof(std::int64_t);
+  builder_.CreateMemCpy(output, llvm::Align(kIntegerSize), input, llvm::Align(kIntegerSize),
+                        builder_.CreateMul(count, builder_.getInt64(kIntegerSize)));
+  auto* length_address = ByteAddress(destination, NativeMemoryLayout::kObjectLength);
+  StoreMemory(
+      builder_.CreateNUWAdd(destination_length, builder_.CreateTrunc(count, builder_.getInt32Ty())),
+      length_address, MemoryRegion::HeapHeader);
+  auto* mutation = LoadArrayStorageField(destination, ArrayStorageField::Mutation);
+  StoreMemory(builder_.CreateAdd(mutation, count),
+              ByteAddress(destination, NativeMemoryLayout::kArrayMutation),
+              MemoryRegion::HeapHeader);
+  auto* range = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin,
+                                               LoadArrayIntegerRange(builder_, destination),
+                                               LoadArrayIntegerRange(builder_, source));
+  StoreMemory(range, ByteAddress(destination, NativeMemoryLayout::kArrayIntegerRange),
+              MemoryRegion::ArrayIntegerRange);
+  Store(copy.counter, end, source_.value_types[copy.counter]);
+  // 提交后的回边仍处理控制请求；失败的范围检查交由原循环逐元素执行。
+  builder_.CreateBr(blocks_.at(copy.backedge));
 }
 
 }  // namespace vela::compiler::native

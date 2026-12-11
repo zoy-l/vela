@@ -54,10 +54,18 @@ static Task<Counted> PropagateFailure(Scheduler<Counted>* scheduler) {
   co_return IsExpectedFailure(result) ? kSuccess : 0;
 }
 template <bool Counted>
+static Task<Counted> RecoverError(Scheduler<Counted>* scheduler, FailureTask<Counted>* source) {
+  const auto failure = co_await source->AwaitQueued();
+  const auto value = IsExpectedFailure(failure) ? kSuccess : 0;
+  co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
+  co_return value;
+}
+
+template <bool Counted>
 static Task<Counted> RecoverFailure(Scheduler<Counted>* scheduler) {
   auto ready = Ready(scheduler, MakeFailure<Counted>());
-  const auto result = co_await ready.AwaitQueued();
-  co_return IsExpectedFailure(result) ? kSuccess : 0;
+  auto recovered = RecoverError(scheduler, &ready);
+  co_return co_await recovered.AwaitQueued();
 }
 
 template <bool Counted>

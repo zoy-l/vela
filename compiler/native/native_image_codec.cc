@@ -203,7 +203,7 @@ auto Fields(Record& value) {
 struct ImageRecords final {
   static constexpr bool IsValidEnum(NativeReactiveRead::Kind value) {
     return std::to_underlying(value) <=
-           std::to_underlying(NativeReactiveRead::Kind::GlobalSignalSum);
+           std::to_underlying(NativeReactiveRead::Kind::ComputedArrayElement);
   }
   static constexpr bool IsValidEnum(NativeReactiveRead::OperandKind value) {
     return std::to_underlying(value) <=

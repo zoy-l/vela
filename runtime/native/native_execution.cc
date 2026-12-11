@@ -125,16 +125,21 @@ std::optional<Value> TryCompletePrivateAsync(NativeExecution& execution,
   return Complete(execution, InvokeNativeFunction(execution, function, arguments));
 }
 
-ExecutionResult ExecuteNativeFunctionForAwait(NativeInstance& instance, std::uint32_t function) {
-  NativeExecution execution(instance);
-  const auto* target = internal::FindNamedNativeFunction(instance, function);
+std::expected<Value, ExecutionStatus> InvokeNativeFunctionForAwait(NativeExecution& execution,
+                                                                   std::uint32_t function) {
+  const auto* target = internal::FindNamedNativeFunction(execution.instance(), function);
   if (target == nullptr) {
-    return CompleteFailure(execution, ExecutionStatus::InvalidEntry);
+    return std::unexpected(ExecutionStatus::InvalidEntry);
   }
   if (const auto completed = TryCompletePrivateAsync(execution, *target)) {
-    return Complete(execution, *completed);
+    return *completed;
   }
-  return Complete(execution, internal::InvokeNamedNativeFunction(execution, function, *target, {}));
+  return internal::InvokeNamedNativeFunction(execution, function, *target, {});
+}
+
+ExecutionResult ExecuteNativeFunctionForAwait(NativeInstance& instance, std::uint32_t function) {
+  NativeExecution execution(instance);
+  return Complete(execution, InvokeNativeFunctionForAwait(execution, function));
 }
 
 ExecutionResult ExecuteNativeCallable(NativeInstance& instance,

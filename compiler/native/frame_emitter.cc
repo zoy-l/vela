@@ -113,7 +113,8 @@ bool FunctionEmitter::CanUseLeafEntry() const {
         instruction.opcode == Opcode::Call && instruction.index == function_index_) {
       return true;
     }
-    if (kind_ == NativeEntryKind::Leaf && instruction.opcode == Opcode::Call &&
+    if ((kind_ == NativeEntryKind::Leaf || kind_ == NativeEntryKind::BorrowedLeaf) &&
+        instruction.opcode == Opcode::Call &&
         generated_[function_index_].leaf_forwarding_position) {
       return true;
     }
@@ -354,9 +355,9 @@ void FunctionEmitter::EmitFrameEntry() {
   cleanup_ = llvm::BasicBlock::Create(context, "cleanup", body_);
   Builder cleanup(cleanup_);
   status_ = cleanup.CreatePHI(builder_.getInt8Ty(), 0, "status");
-  if (frame_array_plan_) {
-    released_array_ = cleanup.CreatePHI(pointer, 0, "released.array");
-    released_array_epoch_ = cleanup.CreatePHI(cleanup.getInt64Ty(), 0, "released.array.epoch");
+  if (frame_storage_plan_) {
+    released_storage_ = cleanup.CreatePHI(pointer, 0, "released.storage");
+    released_storage_epoch_ = cleanup.CreatePHI(cleanup.getInt64Ty(), 0, "released.storage.epoch");
   }
   if (construction_depth_ != nullptr) {
     ExitInitializations(cleanup, cleanup.CreateLoad(cleanup.getInt32Ty(), construction_depth_));
@@ -374,13 +375,21 @@ void FunctionEmitter::EmitFrameEntry() {
                                                cleanup.getVoidTy(), pointer);
     cleanup.CreateCall(release, {resources});
   }
-  if (frame_array_plan_) {
-    const auto private_result = frame_array_plan_->lifetime == FrameArrayLifetime::RootedResult;
-    auto release =
-        module_.getOrInsertFunction(private_result ? runtime::kNativeReleaseArrayResultSymbol
-                                                   : runtime::kNativeReleaseFrameArraySymbol,
-                                    cleanup.getVoidTy(), pointer, pointer, cleanup.getInt64Ty());
-    cleanup.CreateCall(release, {execution, released_array_, released_array_epoch_});
+  if (frame_storage_plan_) {
+    auto symbol = runtime::kNativeReleaseFrameArraySymbol;
+    switch (frame_storage_plan_->lifetime) {
+      case FrameStorageLifetime::LastAllocation:
+        break;
+      case FrameStorageLifetime::RootedResult:
+        symbol = runtime::kNativeReleaseArrayResultSymbol;
+        break;
+      case FrameStorageLifetime::ByteStorage:
+        symbol = runtime::kNativeReleaseFrameBytesSymbol;
+        break;
+    }
+    auto release = module_.getOrInsertFunction(symbol, cleanup.getVoidTy(), pointer, pointer,
+                                               cleanup.getInt64Ty());
+    cleanup.CreateCall(release, {execution, released_storage_, released_storage_epoch_});
   }
   cleanup.CreateRet(status_);
 }

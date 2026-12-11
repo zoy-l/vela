@@ -51,8 +51,9 @@ bool CanSeedWideVersion(const ir::Function& function) {
     if (instruction.opcode == Opcode::GetIndex &&
         function.value_types[instruction.lhs].kind == Kind::Array) {
       const auto& type = function.value_types[instruction.dst];
-      if (!type.nullable &&
-          (type.kind == Kind::Int || type.kind == Kind::Double || type.value_layout != nullptr)) {
+      // Wide loop versions suit contiguous numeric elements. Struct arrays interleave fields;
+      // cloning them to x86-64-v4 turns ordinary field updates into gather/scatter sequences.
+      if (!type.nullable && (type.kind == Kind::Int || type.kind == Kind::Double)) {
         last_array_read = index + 1;
       }
     }

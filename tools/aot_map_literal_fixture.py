@@ -8,7 +8,8 @@ func item(): int { calls++; return 42; }
 export func calculate(operation: int): int {
   if (operation == 0) { return calls; }
   if (operation == 1) { const map = [key(): item()]; return map.size; }
-  const map = [freeze(): item(), key(): item()];
+  const map = [0: 0, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8,
+    freeze(): item(), key(): item()];
   return map.size;
 }
 """

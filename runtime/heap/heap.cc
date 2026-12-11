@@ -479,6 +479,10 @@ void Heap::StepMark(std::size_t& work_budget) noexcept {
 }
 
 void Heap::StepSweepCleanup(std::size_t& work_budget) noexcept {
+  if (!spare_array_buffer_.empty() && !used_spare_array_buffer_) {
+    const auto buffer = std::exchange(spare_array_buffer_, {});
+    ReleaseLargeBlock(buffer.data(), buffer.size());
+  }
   if (retired_blocks_ != nullptr) {
     ReleaseRetiredBlockStep();
     // 页表操作本身有固定系统调用开销；一次调用只归还一片大块，不叠加其他工作。
@@ -631,6 +635,17 @@ std::size_t Heap::TraceGrayInstances() noexcept {
 void Heap::TraceGrayStep() noexcept {
   if (scanning_object_ != nullptr) {
     TraceObjectStep();
+    return;
+  }
+  if (gray_->kind == ObjectKind::RegExpMatch) {
+    // 每个 Match 只有输入和模式两条边；使用与实例批次相同的固定引用预算。
+    constexpr auto kMatchesPerTrace = internal::kGcTraceBytesPerStep / (2 * sizeof(Value));
+    for (std::size_t count = 0; count < kMatchesPerTrace; ++count) {
+      MarkRegExp(*PopGrayObject());
+      if (gray_ == nullptr || gray_->kind != ObjectKind::RegExpMatch) {
+        break;
+      }
+    }
     return;
   }
   if (TraceGrayInstances() != 0) {
@@ -875,7 +890,6 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
   }
   switch (object.kind) {
     case ObjectKind::RegExp:
-    case ObjectKind::RegExpMatch:
       MarkRegExp(object);
       return;
     case ObjectKind::ByteData:
@@ -999,6 +1013,9 @@ void Heap::ReleaseBlockStorage(void* storage, BlockClass block) noexcept {
 }
 
 void* Heap::AllocateLargeBlock(std::size_t bytes) noexcept {
+  if (spare_array_buffer_.size() == bytes) {
+    return std::exchange(spare_array_buffer_, {}).data();
+  }
   const auto cacheable = bytes <= kLargestCachedBlock;
   if (cacheable) {
     auto** link = &cached_large_blocks_[LargeBlockBin(bytes)];
@@ -1193,7 +1210,12 @@ bool Heap::IsTrivialPooledObject(const HeapObject& object) noexcept {
       return static_cast<const StringObject*>(storage)->IsInline();
     }
     case ObjectKind::ByteArray:
+    case ObjectKind::RegExpMatch:
       return true;
+    case ObjectKind::Future:
+      // 普通本地 Future 尚无共享状态，帧与宿主句柄的释放仍由各自的析构路径负责。
+      return object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::Plain) &&
+             StorageAfter<Future>(object)->local_isolate_ != nullptr;
     case ObjectKind::Instance:
       return object.layout->storage() == ClassStorage::Inline && object.length == 0;
     default:
@@ -1367,7 +1389,8 @@ std::size_t Heap::ReleaseExcessCachedPages(std::size_t work_budget) noexcept {
     const auto class_index = index - 1U;
     auto& head = empty_pages_[class_index];
     while (head != nullptr &&
-           committed_bytes_ - allocated_bytes_ - cached_large_bytes_ > cache_budget &&
+           committed_bytes_ - allocated_bytes_ - cached_large_bytes_ - spare_array_buffer_.size() >
+               cache_budget &&
            work_budget != 0) {
       ReleasePage(*head);
       --work_budget;
@@ -1397,6 +1420,7 @@ std::size_t Heap::ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept {
 
 void Heap::FinishSweep() noexcept {
   allocated_cacheable_block_ = false;
+  used_spare_array_buffer_ = false;
   if (barrier_state_.strategy == GcStrategy::kGenerational) {
     PromoteSurvivors();
   }
@@ -1423,6 +1447,10 @@ void Heap::FinishSweep() noexcept {
 void Heap::DestroyAll() noexcept {
   EndNativeMetadataScan();
   barrier_state_.phase = GcPhase::Idle;
+  if (!spare_array_buffer_.empty()) {
+    ReleaseLargeBlock(spare_array_buffer_.data(), spare_array_buffer_.size());
+    spare_array_buffer_ = {};
+  }
   if (old_objects_ != nullptr) {
     *objects_tail_ = old_objects_;
     old_objects_ = nullptr;

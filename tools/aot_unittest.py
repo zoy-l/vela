@@ -919,7 +919,8 @@ class NativeObjectTest(CommandTestCase):
                            "makeClosureRootReader",
                            "deepSetup", "deepWork", "deepObsolete", "deepFail", "deepRecover",
                            "streamedReduction", "forwardedReduction", "forwardedReductionFailure", "boundReaderSum",
-                           "fixedReadSetup", "fixedReadWrite", "repeatedSignalSum",
+                           "fixedReadSetup", "fixedReadWrite", "computedArrayProjection",
+                           "repeatedSignalSum",
                            "repeatedConditionalSum", "globalSignalSum",
                            "fixedReadVerify", "failingReadSetup", "failingReadWrite",
                            "countedWatchSetup", "countedWatchWrite", "countedWatchReplace", "countedWatchCount",
@@ -1504,7 +1505,7 @@ export func calculate(): int {
     def test_reactivity_and_host_list_bindings_execute_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("reactivity", REACTIVITY_SOURCE)
         host = REACTIVITY_TESTS.replace("REACTIVITY_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 19 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 20 tests.")
 
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """
@@ -1583,7 +1584,7 @@ TEST(ArraySearchAotTest, RetainsPredicateTypesAcrossCollection) {
     def test_frame_local_array_copies_preserve_nullable_storage_and_observed_gc(self) -> None:
         object_file, manifest = self.emit("array_clear", ARRAY_CLEAR_SOURCE)
         host = ARRAY_CLEAR_TESTS.replace("ARRAY_CLEAR_IMAGE", manifest["image"])
-        self.check_object_host(object_file, host, "[  PASSED  ] 5 tests.")
+        self.check_object_host(object_file, host, "[  PASSED  ] 8 tests.")
 
     def test_statically_linked_optimized_native_contracts_without_vm(self) -> None:
         fixtures = {

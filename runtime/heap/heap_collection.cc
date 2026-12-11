@@ -64,6 +64,21 @@ BufferLayout LayoutFor(const CollectionLayout& type, std::size_t capacity) noexc
   return layout;
 }
 
+enum class BucketIndex : std::uint8_t { Hash, Integer, FirstIntegerField };
+
+BucketIndex InitialIndex(const ArrayLayout& keys) noexcept {
+  const auto& element = keys.element;
+  if (!keys.HasTaggedElements()) {
+    if (element.kind == ValueKind::Integer) {
+      return BucketIndex::Integer;
+    }
+    if (!element.nullable && element.nominal != nullptr && element.nominal->IsStruct()) {
+      return BucketIndex::FirstIntegerField;
+    }
+  }
+  return BucketIndex::Hash;
+}
+
 struct Table final {
   std::span<std::byte> keys;
   std::span<std::byte> values;
@@ -71,6 +86,8 @@ struct Table final {
   std::span<std::uint32_t> buckets;
   std::span<std::uint32_t> previous;
   std::span<std::uint32_t> next;
+  // 非空整数键落在桶数组范围内时，可直接用键定位桶。越界插入时重建散列索引。
+  BucketIndex index = BucketIndex::Hash;
 };
 
 struct CollectionStorage final {
@@ -229,6 +246,24 @@ struct Slot final {
   bool found = false;
 };
 
+Slot IntegerSlot(const Table& table, std::int64_t key) noexcept {
+  if (static_cast<std::uint64_t>(key) >= table.buckets.size()) {
+    return {};
+  }
+  const auto bucket = static_cast<std::uint32_t>(key);
+  const auto entry = table.buckets[bucket];
+  return {.bucket = bucket, .entry = entry, .found = entry != kEmpty};
+}
+
+std::uint32_t EmptyHashBucket(const Table& table, std::size_t hash) noexcept {
+  const auto mask = static_cast<std::uint32_t>(table.buckets.size() - 1);
+  auto bucket = static_cast<std::uint32_t>(hash) & mask;
+  while (table.buckets[bucket] != kEmpty) {
+    bucket = (bucket + 1) & mask;
+  }
+  return bucket;
+}
+
 template <class Fields = std::span<const Value>>
 struct BorrowedStructKey final {
   const NominalType* nominal;
@@ -271,6 +306,12 @@ std::size_t HashKey(IdentityKey key) noexcept {
 template <class Fields>
 std::size_t HashKey(BorrowedStructKey<Fields> key) noexcept {
   return absl::HashOf(key);
+}
+
+template <class Key>
+std::size_t IndexHash(const HeapObject& object, Key key) noexcept {
+  const auto& table = StorageAfter<CollectionStorage>(object)->table;
+  return table.index == BucketIndex::Hash ? HashKey(key) : 0;
 }
 
 template <class Fields>
@@ -364,10 +405,34 @@ bool IsSameCollectionKey(Value stored, StringObject* searched) noexcept {
   return stored.IsString() && IsEqualString(*stored.AsString(), *searched);
 }
 
+template <class Key>
+Slot StructFieldSlot(const Table& table, Value first, Key key) noexcept {
+  if (!first.IsInteger()) {
+    return {};
+  }
+  const auto slot = IntegerSlot(table, first.AsInteger());
+  if (slot.found) {
+    const auto keys = ElementSlots<HeapObject*>(std::span<const std::byte>(table.keys));
+    if (!IsSameCollectionKey(keys[slot.entry], key)) {
+      return {};
+    }
+  }
+  return slot;
+}
+
 Slot FindSlot(const Table& table,
               const CollectionLayout& layout,
               Value key,
               std::size_t hash) noexcept {
+  if (table.index == BucketIndex::Integer) {
+    return IntegerSlot(table, key.AsInteger());
+  }
+  if (table.index == BucketIndex::FirstIntegerField) {
+    auto* object = key.AsObject();
+    return Heap::ClassOf(*object)->field_count() == 0
+               ? Slot{}
+               : StructFieldSlot(table, Heap::LoadField(*object, 0), object);
+  }
   const std::span<const std::byte> key_bytes = table.keys;
   return VisitElementStorage(layout.keys, key_bytes, [&]<class T>(std::span<const T> keys) {
     const auto target = ElementValue<T>(key);
@@ -380,6 +445,9 @@ template <class Fields>
 Slot FindNominalStructSlot(const Table& table,
                            BorrowedStructKey<Fields> key,
                            std::size_t hash) noexcept {
+  if (table.index == BucketIndex::FirstIntegerField) {
+    return key.fields.empty() ? Slot{} : StructFieldSlot(table, key.FieldValue(0), key);
+  }
   const auto keys = ElementSlots<HeapObject*>(std::span<const std::byte>(table.keys));
   return FindSlot(table, hash,
                   [&](std::uint32_t entry) { return IsSameCollectionKey(keys[entry], key); });
@@ -434,6 +502,11 @@ Slot FindSlot(const Table& table,
               std::size_t hash) noexcept {
   static_assert(std::is_same_v<Key, std::int64_t> || std::is_same_v<Key, double> ||
                 std::is_same_v<Key, StringObject*>);
+  if constexpr (std::is_same_v<Key, std::int64_t>) {
+    if (table.index == BucketIndex::Integer) {
+      return IntegerSlot(table, key);
+    }
+  }
   const std::span<const std::byte> key_bytes = table.keys;
   // Typed IR 的非空整数/字符串键只可能进入对应的标量表示或 tagged 表示。
   // 保留查询类型直到探测阶段；可空和 dynamic 集合仍检查实际存储标签。
@@ -472,7 +545,7 @@ CollectionLookup FindTypedEntry(const HeapObject& object,
     return {};
   }
   const auto& table = storage.table;
-  return {.table = &table, .slot = FindSlot(table, layout, key, HashKey(key))};
+  return {.table = &table, .slot = FindSlot(table, layout, key, IndexHash(object, key))};
 }
 
 std::expected<CollectionLookup, ExecutionStatus> FindEntry(const HeapObject& object,
@@ -513,6 +586,40 @@ void LinkTail(CollectionStorage& storage, const Table& table, std::uint32_t entr
     storage.head = entry;
   }
   storage.tail = entry;
+}
+
+std::uint32_t AppendEntry(CollectionStorage& storage, std::uint32_t bucket) noexcept {
+  const auto entry = storage.used++;
+  const auto& table = storage.table;
+  table.buckets[bucket] = entry;
+  LinkTail(storage, table, entry);
+  ++storage.size;
+  ++storage.mutation;
+  return entry;
+}
+
+std::optional<Insertion> WriteIndexedInteger(CollectionStorage& storage,
+                                             std::int64_t key,
+                                             std::optional<std::int64_t> value) noexcept {
+  const auto& table = storage.table;
+  if (table.index != BucketIndex::Integer ||
+      static_cast<std::uint64_t>(key) >= table.buckets.size()) {
+    return std::nullopt;
+  }
+  const auto bucket = static_cast<std::uint32_t>(key);
+  auto entry = table.buckets[bucket];
+  const bool inserted = entry == kEmpty;
+  if (inserted) {
+    if (storage.used == storage.capacity) {
+      return std::nullopt;
+    }
+    entry = AppendEntry(storage, bucket);
+    ElementSlots<std::int64_t>(table.keys)[entry] = key;
+  }
+  if (value) {
+    ElementSlots<std::int64_t>(table.values)[entry] = *value;
+  }
+  return inserted ? Insertion::Inserted : Insertion::Existing;
 }
 
 void CopyOrderedElements(const CollectionStorage& storage,
@@ -558,11 +665,22 @@ HeapObject* Heap::AllocateCollection(const CollectionLayout& layout,
   if (capacity > kMaximumCapacity) {
     return nullptr;
   }
-  const auto size = sizeof(HeapObject) + sizeof(CollectionStorage);
-  auto* collection = AllocateObject(ObjectKind::Collection, size, [&layout](HeapObject& object) {
-    object.SetTypeMetadata(&layout);
-    std::construct_at(StorageAfter<CollectionStorage>(object));
-  });
+  const auto buffer = LayoutFor(layout, kInitialCapacity);
+  const auto header = sizeof(HeapObject) + sizeof(CollectionStorage);
+  const auto inline_bytes = buffer.bytes <= kSizeClasses.back() - header ? buffer.bytes : 0;
+  auto* collection =
+      AllocateObject(ObjectKind::Collection, header + inline_bytes, [&](HeapObject& object) {
+        object.SetTypeMetadata(&layout);
+        auto& storage = *std::construct_at(StorageAfter<CollectionStorage>(object));
+        if (inline_bytes != 0) {
+          storage.data = StorageAfter<std::byte>(storage);
+          storage.bytes = inline_bytes;
+          storage.capacity = kInitialCapacity;
+          storage.table = View({storage.data, inline_bytes}, buffer, kInitialCapacity);
+          storage.table.index = InitialIndex(layout.keys);
+          std::ranges::fill(storage.table.buckets, kEmpty);
+        }
+      });
   if (collection != nullptr && capacity > kInitialCapacity) {
     const auto owner = Value::Object(collection);
     const RootRange root(*this, &owner, 1, std::nullopt);
@@ -582,7 +700,8 @@ std::expected<void, ExecutionStatus> Heap::ResizeCollection(HeapObject& object,
   auto* memory = current.data;
   if (capacity != current.capacity) {
     MaybeCollect(bytes);
-    memory = static_cast<std::byte*>(AllocateExternal(bytes, current.bytes));
+    const auto replaced = current.data == StorageAfter<std::byte>(current) ? 0 : current.bytes;
+    memory = static_cast<std::byte*>(AllocateExternal(bytes, replaced));
     if (memory == nullptr) {
       return std::unexpected(ExecutionStatus::OutOfMemory);
     }
@@ -594,7 +713,8 @@ std::expected<void, ExecutionStatus> Heap::ResizeCollection(HeapObject& object,
       .table = View({memory, bytes}, buffer, capacity),
       .capacity = capacity,
   };
-  const auto& target = replacement.table;
+  auto& target = replacement.table;
+  target.index = current.capacity == 0 ? InitialIndex(layout.keys) : current.table.index;
   if (current.size != 0) {
     const auto& source = current.table;
     CopyOrderedElements(current, layout.keys, source.keys,
@@ -611,12 +731,14 @@ std::expected<void, ExecutionStatus> Heap::ResizeCollection(HeapObject& object,
       // 原地压实时目标索引不大于源索引；先保存后继，避免 LinkTail 覆盖当前链接。
       const auto following = source.next[entry];
       const auto next = replacement.used++;
-      const auto hash = source.hashes[entry];
-      target.hashes[next] = hash;
-      const auto mask = static_cast<std::uint32_t>(target.buckets.size() - 1);
-      auto bucket = static_cast<std::uint32_t>(hash) & mask;
-      while (target.buckets[bucket] != kEmpty) {
-        bucket = (bucket + 1) & mask;
+      std::uint32_t bucket = 0;
+      if (target.index == BucketIndex::Integer) {
+        bucket = static_cast<std::uint32_t>(ElementSlots<std::int64_t>(target.keys)[next]);
+      } else {
+        const auto hash = source.hashes[entry];
+        target.hashes[next] = hash;
+        bucket = target.index == BucketIndex::Hash ? EmptyHashBucket(target, hash)
+                                                   : static_cast<std::uint32_t>(hash);
       }
       target.buckets[bucket] = next;
       LinkTail(replacement, target, next);
@@ -624,7 +746,7 @@ std::expected<void, ExecutionStatus> Heap::ResizeCollection(HeapObject& object,
       entry = following;
     }
   }
-  if (memory != current.data) {
+  if (memory != current.data && current.data != StorageAfter<std::byte>(current)) {
     ReleaseExternalStorage(current.data, current.bytes);
   }
   current = replacement;
@@ -642,16 +764,20 @@ std::expected<Insertion, ExecutionStatus> Heap::InsertCollection(HeapObject& obj
       (layout.values && !IsValueOfType(value, layout.values->element))) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  return InsertCollectionHashed(object, key, HashKey(key), value);
+  return InsertCollectionHashed(object, key, IndexHash(object, key), value);
 }
 
 std::expected<Insertion, ExecutionStatus> Heap::InsertSetKey(HeapObject& object,
                                                              Value key) noexcept {
-  return InsertCollectionHashed(object, key, HashKey(key), Value::Null());
+  return InsertCollectionHashed(object, key, IndexHash(object, key), Value::Null());
 }
 
 std::expected<Insertion, ExecutionStatus> Heap::InsertSetKey(HeapObject& object,
                                                              std::int64_t key) noexcept {
+  if (const auto indexed =
+          WriteIndexedInteger(*StorageAfter<CollectionStorage>(object), key, std::nullopt)) {
+    return *indexed;
+  }
   return InsertTypedSetKey(object, key, Value::Integer(key));
 }
 
@@ -672,31 +798,53 @@ std::expected<Insertion, ExecutionStatus> Heap::InsertTypedSetKey(HeapObject& ob
                                                                   Value stored) noexcept {
   return InsertCollectionLocated(
       object, stored, Value::Null(),
-      ProbeInsertion(object, *object.collection_layout(), key, HashKey(key)));
+      ProbeInsertion(object, *object.collection_layout(), key, IndexHash(object, key)));
 }
 
 std::expected<void, ExecutionStatus> Heap::StoreMapValue(HeapObject& object,
                                                          Value key,
                                                          Value value) noexcept {
   auto& storage = *StorageAfter<CollectionStorage>(object);
+  const auto& layout = *object.collection_layout();
+  const auto& values = layout.values;
+  if (storage.table.index == BucketIndex::Integer && value.IsInteger() && values &&
+      !values->HasTaggedElements() &&
+      WriteIndexedInteger(storage, key.AsInteger(), value.AsInteger())) {
+    return {};
+  }
   const auto bucket = std::exchange(storage.read_bucket, kEmpty);
   const auto& table = storage.table;
   if (bucket != kEmpty) {
     const auto entry = table.buckets[bucket];
-    const auto& layout = *object.collection_layout();
     if (entry < storage.used &&
         IsSameValueZero(LoadElementStorage(layout.keys, table.keys, entry), key)) {
       StoreCollectionEntry(object, entry, value);
       return {};
     }
   }
-  return InsertCollectionHashed(object, key, HashKey(key), value).transform([](auto) {});
+  return InsertCollectionHashed(object, key, IndexHash(object, key), value).transform([](auto) {});
 }
 
 std::expected<void, ExecutionStatus> Heap::StoreMapValue(HeapObject& object,
                                                          double key,
                                                          Value value) noexcept {
-  return StoreMapValue(object, Value::Double(key), value);
+  auto& storage = *StorageAfter<CollectionStorage>(object);
+  const auto& layout = *object.collection_layout();
+  if (layout.keys.element.kind != ValueKind::Double || layout.keys.HasTaggedElements()) {
+    return StoreMapValue(object, Value::Double(key), value);
+  }
+  const auto bucket = std::exchange(storage.read_bucket, kEmpty);
+  const auto& table = storage.table;
+  if (bucket != kEmpty) {
+    const auto entry = table.buckets[bucket];
+    if (entry < storage.used && IsSameCollectionKey(ElementSlots<double>(table.keys)[entry], key)) {
+      StoreCollectionEntry(object, entry, value);
+      return {};
+    }
+  }
+  const auto hash = IndexHash(object, key);
+  const auto lookup = ProbeInsertion(object, layout, key, hash);
+  return InsertCollectionLocated(object, Value::Double(key), value, lookup).transform([](auto) {});
 }
 
 Value Heap::LoadMapValue(HeapObject& object, Value key) noexcept {
@@ -776,8 +924,8 @@ std::expected<Insertion, ExecutionStatus> Heap::InsertCollectionLocated(HeapObje
                                                                         MapLookup lookup) noexcept {
   const auto& layout = *object.collection_layout();
   auto& storage = *StorageAfter<CollectionStorage>(object);
-  const auto& table = storage.table;
-  const auto hash = lookup.hash;
+  auto& table = storage.table;
+  auto hash = lookup.hash;
   Slot slot{.bucket = lookup.bucket, .entry = lookup.entry, .found = lookup.entry != kEmpty};
   if (slot.found) {
     if (layout.values) {
@@ -789,7 +937,7 @@ std::expected<Insertion, ExecutionStatus> Heap::InsertCollectionLocated(HeapObje
     auto capacity = storage.capacity;
     if (capacity == 0) {
       capacity = kInitialCapacity;
-    } else if (storage.size >= capacity / 2) {
+    } else if (storage.size > capacity / 2) {
       if (capacity >= kMaximumCapacity) {
         return std::unexpected(ExecutionStatus::OutOfMemory);
       }
@@ -801,16 +949,27 @@ std::expected<Insertion, ExecutionStatus> Heap::InsertCollectionLocated(HeapObje
     }
     slot = FindSlot(table, layout, key, hash);
   }
-  const auto entry = storage.used++;
+  if (slot.bucket == kEmpty) {
+    // 直接索引期间不计算哈希，首次越界插入时按活动键重建；条目和顺序保持稳定。
+    table.index = BucketIndex::Hash;
+    storage.read_bucket = kEmpty;
+    std::ranges::fill(table.buckets, kEmpty);
+    for (auto entry = storage.head; entry != kEmpty; entry = table.next[entry]) {
+      const auto stored_hash = HashKey(LoadElementStorage(layout.keys, table.keys, entry));
+      table.hashes[entry] = stored_hash;
+      table.buckets[EmptyHashBucket(table, stored_hash)] = entry;
+    }
+    hash = HashKey(key);
+    slot.bucket = EmptyHashBucket(table, hash);
+  }
+  const auto entry = AppendEntry(storage, slot.bucket);
   StoreElementStorage(layout.keys, table.keys, entry, key);
   if (layout.values) {
     StoreElementStorage(*layout.values, table.values, entry, value);
   }
-  table.hashes[entry] = hash;
-  table.buckets[slot.bucket] = entry;
-  LinkTail(storage, table, entry);
-  ++storage.size;
-  ++storage.mutation;
+  if (table.index != BucketIndex::Integer) {
+    table.hashes[entry] = table.index == BucketIndex::Hash ? hash : slot.bucket;
+  }
   if (key.IsReference()) {
     WriteBarrier(object, key);
   }
@@ -916,7 +1075,7 @@ Removal UnlinkEntry(HeapObject& object, const CollectionLookup& entry) noexcept 
   } else {
     table.previous[next] = previous;
   }
-  table.buckets[slot.bucket] = kDeleted;
+  table.buckets[slot.bucket] = table.index == BucketIndex::Hash ? kDeleted : kEmpty;
   --storage.size;
   ++storage.mutation;
   return Removal::Removed;
@@ -929,6 +1088,10 @@ std::expected<Removal, ExecutionStatus> Heap::RemoveCollection(HeapObject& objec
   return FindEntry(object, key).transform([&](const CollectionLookup& entry) {
     return UnlinkEntry(object, entry);
   });
+}
+
+Removal Heap::RemoveCollection(HeapObject& object, std::int64_t key) noexcept {
+  return UnlinkEntry(object, FindTypedEntry(object, *object.collection_layout(), key));
 }
 
 Removal Heap::RemoveCollection(HeapObject& object, HeapObject* key) noexcept {
@@ -980,6 +1143,13 @@ std::expected<HeapObject*, ExecutionStatus> Heap::CombineSets(const HeapObject& 
   RootRange root(*this, &rooted, 1, std::nullopt);
   const auto& right_storage = *StorageAfter<CollectionStorage>(right);
   const auto& right_table = right_storage.table;
+  const auto include = [&](Value key, std::size_t hash) {
+    if (operation == SetOperation::Union) {
+      return true;
+    }
+    const auto found = right_storage.size != 0 && FindSlot(right_table, layout, key, hash).found;
+    return found == (operation == SetOperation::Intersection);
+  };
   const auto append = [&](const HeapObject& input) -> std::expected<void, ExecutionStatus> {
     const auto& storage = *StorageAfter<CollectionStorage>(input);
     if (storage.size == 0) {
@@ -988,13 +1158,9 @@ std::expected<HeapObject*, ExecutionStatus> Heap::CombineSets(const HeapObject& 
     const auto& table = storage.table;
     for (auto entry = storage.head; entry != kEmpty; entry = table.next[entry]) {
       const auto key = LoadElementStorage(layout.keys, table.keys, entry);
-      const auto hash = table.hashes[entry];
-      if (operation != SetOperation::Union) {
-        const auto found =
-            right_storage.size != 0 && FindSlot(right_table, layout, key, hash).found;
-        if (found != (operation == SetOperation::Intersection)) {
-          continue;
-        }
+      const auto hash = table.index == BucketIndex::Hash ? table.hashes[entry] : HashKey(key);
+      if (!include(key, hash)) {
+        continue;
       }
       const auto inserted = InsertCollectionHashed(*result, key, hash, Value::Null());
       if (!inserted) {
@@ -1202,7 +1368,9 @@ void Heap::TraceInlineCollectionStep() noexcept {
 
 void Heap::ReleaseCollection(HeapObject& object) noexcept {
   auto& storage = *StorageAfter<CollectionStorage>(object);
-  ReleaseExternalStorage(storage.data, storage.bytes);
+  if (storage.data != StorageAfter<std::byte>(storage)) {
+    ReleaseExternalStorage(storage.data, storage.bytes);
+  }
   std::destroy_at(&storage);
 }
 

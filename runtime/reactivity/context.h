@@ -43,7 +43,7 @@ class ReactiveContext final {
   [[nodiscard]] const ReactiveStatistics& statistics() const noexcept { return statistics_; }
   void ResetStatistics() noexcept { statistics_ = {}; }
   void RecordComputation() noexcept { ++statistics_.computed_evaluations; }
-  void RecordDependencyCheck() noexcept { ++statistics_.dependency_checks; }
+  void RecordDependencyCheck(std::size_t count = 1) noexcept { statistics_.dependency_checks += count; }
   void RecordWatchCallback() noexcept { ++statistics_.watch_callback_attempts; }
   void RecordSnapshotSeal(std::size_t bytes) noexcept { statistics_.snapshot_seal_bytes += bytes; }
   void RecordInitialSnapshot(std::size_t bytes) noexcept {

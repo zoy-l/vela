@@ -135,11 +135,16 @@ HeapObject* Heap::AllocateArray(const ArrayLayout& layout, std::size_t length) n
 }
 
 HeapObject* Heap::AllocateMapResultArray(const ArrayLayout& layout, std::size_t length) noexcept {
-  if (layout.HasReferences() || layout.element.kind == ValueKind::Integer) {
+  if (layout.HasReferences()) {
     return AllocateArray(layout, length);
   }
-  // map 的私有结果在成功返回前逐项写满。没有 GC 引用的存储可跨回调与异常保留未写后缀。
-  return AllocateArrayStorage(layout, length, length, [](HeapObject&, std::span<std::byte>) {});
+  // map 的私有结果在成功返回前逐项写满。整数范围保持未知，避免使用未初始化元素的证明。
+  return AllocateArrayStorage(
+      layout, length, length, [&](HeapObject& object, std::span<std::byte>) {
+        if (layout.element.kind == ValueKind::Integer) {
+          internal::ArrayBuffer(object).integer_range = internal::IntegerArrayRange::Unknown;
+        }
+      });
 }
 
 HeapObject* Heap::AllocateReservedArray(const ArrayLayout& layout, std::size_t capacity) noexcept {
@@ -181,6 +186,9 @@ HeapObject* Heap::AllocateArrayStorage(const ArrayLayout& layout,
   const auto external_bytes = inline_capacity == 0 ? capacity * element_size : 0;
   if (external_bytes > std::numeric_limits<std::size_t>::max() - header_bytes) {
     return nullptr;
+  }
+  if (external_bytes != 0 && spare_array_buffer_.size() == external_bytes) {
+    used_spare_array_buffer_ = true;
   }
   MaybeCollect(header_bytes + external_bytes);
   auto* memory =
@@ -339,6 +347,8 @@ std::expected<void, ArrayAccessError> Heap::ReserveArrayStorage(HeapObject& arra
   const auto root = Value::Object(&array);
   RootRange roots(*this, &root, 1, std::nullopt);
   const auto bytes = capacity * element_size;
+  // 本次扩容即将复用缓冲；扩容前推进的 GC 不能把它按空闲周期退休。
+  used_spare_array_buffer_ |= spare_array_buffer_.size() == bytes;
   MaybeCollect(bytes);
   const auto previous_bytes =
       buffer.data == internal::InlineArrayData(buffer) ? 0 : buffer.capacity * element_size;
@@ -390,6 +400,29 @@ std::expected<std::uint32_t, ArrayAccessError> Heap::PushArray(HeapObject& array
   WriteBarrier(array, layout,
                internal::ArrayBytes(array, layout).subspan((array.length - 1) * stride, stride));
   return array.length;
+}
+
+std::expected<void, ArrayAccessError> Heap::PushRegExpMatch(HeapObject& array,
+                                                            HeapObject& match) noexcept {
+  [[maybe_unused]] const auto& layout = *array.array_layout();
+  assert(array.kind == ObjectKind::Array && match.kind == ObjectKind::RegExpMatch &&
+         layout.element.kind == ValueKind::Object &&
+         layout.element.object_kind == ObjectKind::RegExpMatch && !layout.HasTaggedElements() &&
+         layout.record_fields == 0 && layout.value_layout == nullptr);
+  auto& buffer = internal::ArrayBuffer(array);
+  const auto value = Value::Object(&match);
+  if (array.length == buffer.capacity) {
+    if (const auto grown = GrowArray(array, value); !grown) {
+      return grown;
+    }
+  }
+  auto elements = ElementSlots<HeapObject*>(
+      std::span(buffer.data, static_cast<std::size_t>(buffer.capacity) * sizeof(HeapObject*)));
+  elements.subspan(array.length).front() = &match;
+  ++array.length;
+  ++buffer.mutation;
+  WriteBarrier(array, value);
+  return {};
 }
 
 std::expected<std::uint32_t, ArrayAccessError> Heap::PushRecordArray(HeapObject& array,
@@ -617,19 +650,35 @@ Heap::TraceProgress Heap::TraceElementStep(const ArrayLayout& layout,
   return TraceProgress::Complete;
 }
 
+void Heap::ReleasePrivateArrayBuffer(HeapObject& array) noexcept {
+  auto& buffer = internal::ArrayBuffer(array);
+  auto* inline_data = internal::InlineArrayData(buffer);
+  if (buffer.data == inline_data) {
+    return;
+  }
+  const auto bytes =
+      static_cast<std::size_t>(buffer.capacity) * array.array_layout()->element_size();
+  auto* data = std::exchange(buffer.data, inline_data);
+  buffer.capacity = 0;
+  array.length = 0;
+  // 暂存上限为 1 MiB，也不能超过其余活跃数据；普通小块使用原有大小档。
+  constexpr std::size_t kMaximumSpareBytes = std::size_t{1024} * 1024U;
+  if (bytes > kLargestCachedBlock && bytes <= kMaximumSpareBytes &&
+      bytes <= allocated_bytes_ - bytes && spare_array_buffer_.empty()) {
+    allocated_bytes_ -= bytes;
+    spare_array_buffer_ = {data, bytes};
+    used_spare_array_buffer_ = true;
+  } else {
+    ReleaseExternalStorage(data, bytes);
+  }
+}
+
 void Heap::ReleasePrivateArrayResult(HeapObject& array) noexcept {
   if (!IsCollecting() && objects_ == &array) {
     ReleaseFrameArray(array);
-    return;
-  }
-  // 活跃回收或后续分配仍拥有对象链。独占缓冲可立即归还，空头部留给普通 GC。
-  auto& buffer = internal::ArrayBuffer(array);
-  auto* inline_data = internal::InlineArrayData(buffer);
-  if (buffer.data != inline_data) {
-    const auto bytes = buffer.capacity * array.array_layout()->element_size();
-    ReleaseExternalStorage(std::exchange(buffer.data, inline_data), bytes);
-    buffer.capacity = 0;
-    array.length = 0;
+  } else {
+    // 活跃回收或后续分配仍拥有对象链。独占缓冲可立即归还，空头部留给普通 GC。
+    ReleasePrivateArrayBuffer(array);
   }
 }
 
@@ -657,7 +706,8 @@ void Heap::ReleaseFrameArray(HeapObject& array) noexcept {
   }
   const auto bytes = array.allocation_size;
   const auto class_index = array.size_class;
-  ReleaseArray(array);
+  ReleasePrivateArrayBuffer(array);
+  std::destroy_at(&internal::ArrayBuffer(array));
   allocated_bytes_ -= bytes;
   void* memory = &array;
   std::destroy_at(&array);

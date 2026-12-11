@@ -337,13 +337,21 @@ class Heap final {
   void FreeNative(void* pointer) noexcept;
   [[nodiscard]] HeapObject* AllocateRegExp(const RegExpStorage& storage) noexcept;
   // 引用在发布前初始化；调用者随后填充不含引用的 captures，完成前不得暴露给消费者。
-  [[nodiscard]] HeapObject* AllocateRegExpMatch(const RegExpMatchStorage& storage) noexcept;
+  [[nodiscard]] HeapObject* AllocateRegExpMatch(const RegExpMatchStorage& storage,
+                                                std::uint32_t start,
+                                                std::uint32_t end) noexcept;
+  // allMatches 的输出布局固定为 RegExpMatch[]；扩容期间保留待写入的匹配。
+  [[nodiscard]] std::expected<void, ArrayAccessError> PushRegExpMatch(HeapObject& array,
+                                                                      HeapObject& match) noexcept;
   [[nodiscard]] static RegExpStorage& RegExpOf(HeapObject& object) noexcept;
   [[nodiscard]] static RegExpMatchStorage& RegExpMatchOf(HeapObject& object) noexcept;
+  [[nodiscard]] static std::uint32_t RegExpMatchStart(const HeapObject& object) noexcept;
+  [[nodiscard]] static std::uint32_t RegExpMatchEnd(const HeapObject& object) noexcept;
   [[nodiscard]] static bool IsRegExp(const HeapObject& object) noexcept;
   [[nodiscard]] static bool IsRegExpMatch(const HeapObject& object) noexcept;
   // 调用者保证范围合法；构造过程保根 owner，发布后由视图追踪其强引用。
   [[nodiscard]] HeapObject* AllocateByteData(HeapObject& owner, ByteViewRange range) noexcept;
+  void ReleasePrivateByteStorage(HeapObject& view) noexcept;
   [[nodiscard]] static bool IsByteArray(const HeapObject& object) noexcept;
   [[nodiscard]] static bool IsByteData(const HeapObject& object) noexcept;
   // 借用对象的固定原始存储；调用者先验证对象种类并在借用期间保根。
@@ -429,6 +437,7 @@ class Heap final {
       Value key) noexcept;
   [[nodiscard]] static std::expected<Removal, ExecutionStatus> RemoveCollection(HeapObject& object,
                                                                                 Value key) noexcept;
+  [[nodiscard]] static Removal RemoveCollection(HeapObject& object, std::int64_t key) noexcept;
   [[nodiscard]] static Removal RemoveCollection(HeapObject& object, HeapObject* key) noexcept;
   [[nodiscard]] static Removal RemoveCollection(HeapObject& object,
                                                 const ClassLayout& type,
@@ -936,6 +945,7 @@ class Heap final {
   void ReleaseMutableString(HeapObject& object) noexcept;
   void TraceArrayStep() noexcept;
   void ReleaseArray(HeapObject& array) noexcept;
+  void ReleasePrivateArrayBuffer(HeapObject& array) noexcept;
   template <class Initialize>
   [[nodiscard]] HeapObject* AllocateArrayStorage(const ArrayLayout& layout,
                                                  std::size_t length,
@@ -1046,6 +1056,9 @@ class Heap final {
       cached_large_blocks_{};
   std::size_t cached_large_bytes_ = 0;
   bool allocated_cacheable_block_ = false;
+  // 急切归还的帧数组可立即复用同尺寸存储。只留一块，并在整轮空闲后退休。
+  std::span<std::byte> spare_array_buffer_;
+  bool used_spare_array_buffer_ = false;
   struct RetiredBlock final {
     RetiredBlock* next;
     std::size_t committed_bytes;

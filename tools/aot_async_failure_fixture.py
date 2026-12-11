@@ -60,14 +60,15 @@ TEST(NativeHostTest, FoldedAsyncFailurePreservesEveryQueueBoundaryUnderGc) {
   auto* future = Heap::GetFuture(*value.AsObject());
   ASSERT_NE(future, nullptr);
   EXPECT_TRUE(future->is_pending());
-  for (int step = 0; step < 4; ++step) {
+  constexpr int kQueueSteps = 5;
+  for (int step = 0; step < kQueueSteps; ++step) {
     SCOPED_TRACE(step);
     int checks = 0;
     ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::AvailableWork,
                                [&checks] { return ++checks <= 2; }),
               FuturePumpStep::Executed);
     heap.Collect();
-    EXPECT_EQ(future->is_pending(), step != 3);
+    EXPECT_EQ(future->is_pending(), step + 1 != kQueueSteps);
   }
   ExpectFutureAnswer(isolate, *future);
 }
@@ -172,7 +173,7 @@ TEST(NativeHostTest, ClosingFoldedAsyncRunReleasesInlineActivationAndProgramRoot
 }
 
 TEST(NativeHostTest, FoldedAsyncCompositionMatchesOrdinaryMicrotaskAndCheckpointOrder) {
-  for (std::string_view name : {"readyAwait", "recover", "finalize", "waitCleanup"}) {
+  for (std::string_view name : {"readyAwait", "microtaskAwait", "recover", "finalize", "waitCleanup"}) {
     SCOPED_TRACE(name);
     std::vector<std::array<std::int64_t, 3>> ordinary;
     for (const bool force_ordinary : {true, false}) {
@@ -210,6 +211,8 @@ TEST(NativeHostTest, FoldedAsyncCompositionMatchesOrdinaryMicrotaskAndCheckpoint
       auto step_count = 9;
       if (name == "readyAwait") {
         step_count = 6;
+      } else if (name == "microtaskAwait") {
+        step_count = 8;
       } else if (name == "waitCleanup") {
         step_count = 11;
       }
@@ -243,7 +246,7 @@ struct PrivateAsyncSchedule final {
 constexpr std::array kPrivateAsyncSchedules{
     PrivateAsyncSchedule{"noAwait", 0, 42},
     PrivateAsyncSchedule{"readyAwait", 1, 42},
-    PrivateAsyncSchedule{"microtaskAwait", 2, 42},
+    PrivateAsyncSchedule{"microtaskAwait", 3, 42},
     PrivateAsyncSchedule{"thenChain", 129, 64},
 };
 
@@ -254,6 +257,7 @@ TEST(NativeHostTest, DirectAsyncWaitHonorsQueuedWorkAndAvoidsPrivateFutureAlloca
   const auto instance = NativeInstance::Instantiate(isolate, *ASYNC_FAILURE_IMAGE());
   ASSERT_TRUE(instance);
   const auto& image = (*instance)->image();
+  NativeExecution execution(**instance);
   for (const auto& test : kPrivateAsyncSchedules) {
     SCOPED_TRACE(test.name);
     const auto function = (*instance)->FindFunction(test.name);
@@ -261,22 +265,22 @@ TEST(NativeHostTest, DirectAsyncWaitHonorsQueuedWorkAndAvoidsPrivateFutureAlloca
     const auto& target = image.function(*function);
     ASSERT_NE(target.awaited, nullptr);
     const auto baseline = heap.object_count();
-    const auto completed = ExecuteNativeFunctionForAwait(**instance, *function);
-    ASSERT_TRUE(completed.Succeeded());
-    ASSERT_TRUE(completed.value.IsInteger());
-    EXPECT_EQ(completed.value.AsInteger(), test.result);
+    const auto completed = InvokeNativeFunctionForAwait(execution, *function);
+    ASSERT_TRUE(completed);
+    ASSERT_TRUE(completed->IsInteger());
+    EXPECT_EQ(completed->AsInteger(), test.result);
     EXPECT_EQ(heap.object_count(), baseline);
 
     int calls = 0;
     scheduler.PostMicrotask([&] { ++calls; });
-    auto with_work = ExecuteNativeFunctionForAwait(**instance, *function);
-    ASSERT_TRUE(with_work.Succeeded());
+    auto with_work = InvokeNativeFunctionForAwait(execution, *function);
+    ASSERT_TRUE(with_work);
     if (test.steps == 0) {
-      ASSERT_TRUE(with_work.value.IsInteger());
-      EXPECT_EQ(with_work.value.AsInteger(), test.result);
+      ASSERT_TRUE(with_work->IsInteger());
+      EXPECT_EQ(with_work->AsInteger(), test.result);
     } else {
-      const RootRange root(heap, &with_work.value, 1);
-      auto* future = AsFuture(with_work.value);
+      const RootRange root(heap, &*with_work, 1);
+      auto* future = AsFuture(*with_work);
       ASSERT_NE(future, nullptr);
       ASSERT_EQ(scheduler.PumpUntil(*future), FuturePumpResult::Completed);
       const auto result = future->succeeded_value();

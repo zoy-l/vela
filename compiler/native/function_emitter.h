@@ -27,6 +27,7 @@
 #include "base/reflection_operation.h"
 #include "compiler/ir/ir.h"
 #include "compiler/native/array_analysis.h"
+#include "compiler/native/array_capacity_analysis.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/compile_options.h"
 #include "compiler/native/escape_analysis.h"
@@ -209,7 +210,7 @@ struct FunctionEmissionFacts final {
   std::vector<std::optional<reflection::Operation>> reflection_operations;
   CollectionStoragePlan collections;
   ArrayEmissionFacts arrays;
-  std::optional<FrameLocalArray> frame_array;
+  std::optional<FrameLocalStorage> frame_storage;
   const GlobalAccessFacts* global_access = nullptr;
 };
 
@@ -252,7 +253,7 @@ class FunctionEmitter final {
         string_constant_registers_(facts.string_constants),
         collection_storage_(facts.collections),
         array_access_(facts.arrays),
-        frame_array_plan_(kind == NativeEntryKind::Initial ? facts.frame_array : std::nullopt),
+        frame_storage_plan_(kind == NativeEntryKind::Initial ? facts.frame_storage : std::nullopt),
         global_access_(*facts.global_access),
         roots_(roots),
         reflection_operations_(facts.reflection_operations),
@@ -421,6 +422,13 @@ class FunctionEmitter final {
   void EmitArrayIncludes(const ir::Instruction& instruction);
   void EmitIntegerArraySearch(const ir::Instruction& instruction, Builtin builtin);
   void EmitGuardedArrayScan(const ir::Instruction& instruction, Builtin builtin);
+  struct ArraySumRange final {
+    llvm::Value* initial;
+    llvm::Value* first;
+    llvm::Value* limit;
+  };
+  llvm::Value* EmitNonnegativeArraySum(llvm::Value* array, const ArraySumRange& range);
+  void EmitIntegerArraySum(const IntegerArraySum& sum, llvm::BasicBlock* header);
   struct ReceiverLayout final {
     llvm::Value* object;
     llvm::Value* expected;
@@ -493,9 +501,14 @@ class FunctionEmitter final {
                      llvm::Type* storage);
   void EmitRecordField(const ir::Instruction& instruction);
   void EmitArrayBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  void EmitReservedArrayCopy(const ReservedArrayCopy& copy, llvm::BasicBlock* header);
   void EmitArraySlice(const ir::Instruction& instruction);
-  void RecordFrameArray(llvm::Value* array);
+  void RecordFrameAllocation(llvm::Value* object);
+  void EmitJump(const ir::Instruction& instruction);
+  void EmitDirectCall(const ir::Instruction& instruction);
+  void EmitRegExpMatch(const ir::Instruction& instruction, Builtin builtin);
   void EmitByteBuiltin(const ir::Instruction& instruction, Builtin builtin);
+  void EmitByteAllocation(const ir::Instruction& instruction, Builtin builtin);
   llvm::Value* ByteOrderSwap(ir::RegisterId order);
   void EmitStringCodePointAt(const ir::Instruction& instruction);
   void EmitStringLength(const ir::Instruction& instruction, Builtin builtin);
@@ -731,10 +744,10 @@ class FunctionEmitter final {
   llvm::Value* reactive_loop_epoch_ = nullptr;
   llvm::BasicBlock* cleanup_ = nullptr;
   llvm::PHINode* status_ = nullptr;
-  llvm::PHINode* released_array_ = nullptr;
-  llvm::PHINode* released_array_epoch_ = nullptr;
-  llvm::Value* frame_array_ = nullptr;
-  llvm::Value* frame_array_epoch_ = nullptr;
+  llvm::PHINode* released_storage_ = nullptr;
+  llvm::PHINode* released_storage_epoch_ = nullptr;
+  llvm::Value* frame_result_ = nullptr;
+  llvm::Value* frame_storage_epoch_ = nullptr;
   llvm::Value* arguments_ = nullptr;
   llvm::Value* struct_receiver_ = nullptr;
   llvm::Value* struct_receiver_value_ = nullptr;
@@ -810,7 +823,7 @@ class FunctionEmitter final {
   std::size_t fixed_array_cache_bytes_ = 0;
   const CollectionStoragePlan& collection_storage_;
   ArrayEmissionFacts array_access_;
-  std::optional<FrameLocalArray> frame_array_plan_;
+  std::optional<FrameLocalStorage> frame_storage_plan_;
   const GlobalAccessFacts& global_access_;
   const NativeRootPlan& roots_;
   std::span<const std::optional<reflection::Operation>> reflection_operations_;
@@ -824,7 +837,7 @@ class FunctionEmitter final {
 struct NativeFunctionAnalysis final {
   EscapePlan escape;
   NativeRootPlan roots;
-  std::optional<FrameLocalArray> frame_array;
+  std::optional<FrameLocalStorage> frame_storage;
 };
 
 std::vector<llvm::Constant*> EmitJSONConstructorTable(llvm::Module& module,

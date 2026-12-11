@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "base/builtin.h"
+#include "base/byte_access.h"
 #include "base/callable.h"
 #include "base/declaration.h"
 #include "base/layout_description.h"
@@ -584,6 +585,8 @@ std::vector<ArrayAccessFacts> PackArrayAccessFacts(ArrayDomainFacts domain) {
         .no_overflow = {},
         .in_bounds = {},
         .reserved_pushes = {},
+        .reserved_copies = {},
+        .integer_sums = {},
     });
   }
   return facts;
@@ -639,7 +642,10 @@ std::vector<std::uint8_t> ProveArrayAccessBounds(
 
 }  // namespace
 
-ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program, ArrayAnalysisMode mode) {
+ProgramArrayAccessFacts AnalyzeArrayAccess(
+    const ir::Program& program,
+    ArrayAnalysisMode mode,
+    std::span<const std::vector<std::uint8_t>> initialized_globals) {
   const auto track_storage = mode != ArrayAnalysisMode::Elements;
   if (!track_storage) {
     const auto has_integer_array =
@@ -661,8 +667,21 @@ ProgramArrayAccessFacts AnalyzeArrayAccess(const ir::Program& program, ArrayAnal
   ProgramArrayAccessFacts result{.generic = std::move(generic), .closed = {}};
   if (track_storage) {
     for (std::size_t index = 0; index < program.functions.size(); ++index) {
-      result.generic[index].reserved_pushes =
-          FindReservedArrayPushes(program.functions[index], accesses[index]);
+      const std::span<const std::uint8_t> ready = initialized_globals.empty()
+                                                      ? std::span<const std::uint8_t>{}
+                                                      : initialized_globals[index];
+      auto& facts = result.generic[index];
+      facts.reserved_pushes =
+          FindReservedArrayPushes(program.functions[index], accesses[index], ready,
+                                  &facts.reserved_copies, &facts.integer_sums);
+      const auto has_non_integer_storage = [&](const auto& loop) {
+        const auto& layouts = program.layouts;
+        const auto& array = layouts.arrays[layouts.array_types[loop.array_type]];
+        return array.record_fields != 0 || array.element.kind != layout::Type::Kind::Int ||
+               array.element.nullable;
+      };
+      std::erase_if(facts.reserved_copies, has_non_integer_storage);
+      std::erase_if(facts.integer_sums, has_non_integer_storage);
     }
   }
   if (mode != ArrayAnalysisMode::Ranges && mode != ArrayAnalysisMode::NamedEntryRanges) {
@@ -700,15 +719,15 @@ namespace {
 
 std::optional<ir::RegisterId> PrivateArrayOperand(const ir::Instruction& instruction,
                                                   const ir::RegisterFlow& flow,
-                                                  FrameArrayLifetime lifetime) {
+                                                  FrameStorageLifetime lifetime) {
   if (instruction.opcode == Opcode::Move && flow.definitions[instruction.dst].count != 1) {
     return std::nullopt;
   }
   const auto access = ClassifyArrayAccess(instruction);
-  if (access && (lifetime == FrameArrayLifetime::LastAllocation || access->private_result)) {
+  if (access && (lifetime == FrameStorageLifetime::LastAllocation || access->private_result)) {
     return access->reg;
   }
-  if (lifetime == FrameArrayLifetime::RootedResult && instruction.opcode == Opcode::BuiltinCall) {
+  if (lifetime == FrameStorageLifetime::RootedResult && instruction.opcode == Opcode::BuiltinCall) {
     switch (static_cast<Builtin>(instruction.index)) {
       case Builtin::ArrayFilterIntLess:
         return instruction.lhs + 1;
@@ -727,7 +746,7 @@ bool IsFrameArrayUse(const ir::Instruction& instruction,
                      const ir::RegisterFlow& flow,
                      std::size_t candidate,
                      const ir::RegisterAccess& access,
-                     FrameArrayLifetime lifetime) {
+                     FrameStorageLifetime lifetime) {
   const auto operand = PrivateArrayOperand(instruction, flow, lifetime);
   bool escapes = false;
   ir::ForEachUse(instruction, access, [&](ir::RegisterId reg) {
@@ -757,7 +776,8 @@ std::optional<std::size_t> FindEntryArray(std::span<const ir::Instruction> code)
       break;
     }
     if (ir::IsBuiltinCall(instruction, Builtin::ArraySlice) ||
-        IsPrivateArrayAllocation(instruction.opcode)) {
+        IsPrivateArrayAllocation(instruction.opcode) ||
+        (instruction.opcode == Opcode::NewArray && instruction.immediate == 0)) {
       candidate = index;
     }
   }
@@ -776,17 +796,91 @@ bool IsPrivateSliceMutation(const ir::Function& function,
          (builtin == Builtin::ArrayReverse && uses[instruction.dst].count == 0);
 }
 
+bool IsByteViewCreation(const ir::Instruction& instruction,
+                        std::span<const ir::Function> functions) {
+  if (ir::IsBuiltinCall(instruction, Builtin::ByteDataView)) {
+    return true;
+  }
+  if (instruction.opcode != Opcode::Call) {
+    return false;
+  }
+  const auto& target = functions[instruction.index];
+  const auto& code = target.instructions;
+  return target.parameter_count == BuiltinArity(Builtin::ByteDataView) && code.size() == 2 &&
+         ir::IsBuiltinCall(code.front(), Builtin::ByteDataView) && code.front().lhs == 0 &&
+         code.back().opcode == Opcode::Return && code.back().dst == code.front().dst;
+}
+
+std::optional<FrameLocalStorage> FindFrameLocalBytes(const ir::Function& function,
+                                                     std::span<const ir::Function> functions) {
+  const auto& code = function.instructions;
+  const auto entry_end = std::ranges::find_if(code, [](const auto& instruction) {
+    return IsJumpOpcode(instruction.opcode) || instruction.opcode == Opcode::Return;
+  });
+  const auto allocation =
+      std::ranges::find_if(code.begin(), entry_end, [](const auto& instruction) {
+        return ir::IsBuiltinCall(instruction, Builtin::NewByteArray);
+      });
+  if (allocation == entry_end) {
+    return std::nullopt;
+  }
+  const auto accesses = ir::AnalyzeRegisterAccesses(function, functions);
+  const auto flow = ir::AnalyzeRegisterFlow(function, accesses);
+  if (flow.definitions[allocation->dst].count != 1) {
+    return std::nullopt;
+  }
+  const auto owner = static_cast<std::size_t>(allocation - code.begin());
+  const auto paired_view =
+      std::ranges::find_if(allocation + 1, entry_end, [&](const auto& instruction) {
+        return IsByteViewCreation(instruction, functions) &&
+               flow.OriginDefinition(instruction.lhs) == owner &&
+               flow.definitions[instruction.dst].count == 1;
+      });
+  if (paired_view == entry_end) {
+    return std::nullopt;
+  }
+  const auto view = static_cast<std::size_t>(paired_view - code.begin());
+  for (auto index = owner + 1; index < code.size(); ++index) {
+    const auto& instruction = code[index];
+    if (IsJumpOpcode(instruction.opcode) && instruction.index <= view) {
+      return std::nullopt;
+    }
+    const auto builtin = static_cast<Builtin>(instruction.index);
+    const auto local_move =
+        instruction.opcode == Opcode::Move && flow.definitions[instruction.dst].count == 1 &&
+        function.value_types[instruction.dst].kind == function.value_types[instruction.lhs].kind;
+    const auto local_access = instruction.opcode == Opcode::BuiltinCall &&
+                              IsByteStorageAccess(builtin) &&
+                              builtin != Builtin::ByteDataSetFloat32;
+    bool escapes = false;
+    ir::ForEachUse(instruction, accesses[index], [&](ir::RegisterId reg) {
+      const auto definition = flow.OriginDefinition(reg);
+      if (definition == owner || definition == view) {
+        escapes |= reg != instruction.lhs || (!local_move && !local_access && index != view);
+      }
+    });
+    if (escapes) {
+      return std::nullopt;
+    }
+  }
+  return FrameLocalStorage{
+      .instruction = owner,
+      .lifetime = FrameStorageLifetime::ByteStorage,
+      .byte_view = view,
+  };
+}
+
 }  // namespace
 
-std::optional<FrameLocalArray> FindFrameLocalArray(const ir::Function& function,
-                                                   std::span<const ir::Function> functions) {
+std::optional<FrameLocalStorage> FindFrameLocalStorage(const ir::Function& function,
+                                                       std::span<const ir::Function> functions) {
   if (!ir::CanAnalyzeSynchronousFunction(function) || function.struct_receiver) {
     return std::nullopt;
   }
   const auto& code = function.instructions;
   const auto candidate = FindEntryArray(code);
   if (!candidate) {
-    return std::nullopt;
+    return FindFrameLocalBytes(function, functions);
   }
   const auto accesses = ir::AnalyzeRegisterAccesses(function, functions);
   const auto values = ir::AnalyzeRegisterFlow(function, accesses);
@@ -796,8 +890,8 @@ std::optional<FrameLocalArray> FindFrameLocalArray(const ir::Function& function,
   }
   const auto uses = ir::FindRegisterUses(function, accesses);
   auto lifetime = code[*candidate].opcode == Opcode::BuiltinCall
-                      ? FrameArrayLifetime::LastAllocation
-                      : FrameArrayLifetime::RootedResult;
+                      ? FrameStorageLifetime::LastAllocation
+                      : FrameStorageLifetime::RootedResult;
   for (std::size_t index = *candidate + 1; index < code.size(); ++index) {
     const auto& instruction = code[index];
     if (IsJumpOpcode(instruction.opcode) && instruction.index <= *candidate) {
@@ -808,17 +902,17 @@ std::optional<FrameLocalArray> FindFrameLocalArray(const ir::Function& function,
         IsPrivateSliceMutation(function, instruction, uses)) {
       continue;
     }
-    if (lifetime == FrameArrayLifetime::LastAllocation &&
+    if (lifetime == FrameStorageLifetime::LastAllocation &&
         HasFrameArrayEffects(function, instruction) &&
         IsFrameArrayUse(instruction, values, *candidate, accesses[index], lifetime)) {
       continue;
     }
-    lifetime = FrameArrayLifetime::RootedResult;
+    lifetime = FrameStorageLifetime::RootedResult;
     if (!IsFrameArrayUse(instruction, values, *candidate, accesses[index], lifetime)) {
       return std::nullopt;
     }
   }
-  return FrameLocalArray{.instruction = *candidate, .lifetime = lifetime};
+  return FrameLocalStorage{.instruction = *candidate, .lifetime = lifetime, .byte_view = {}};
 }
 
 }  // namespace vela::compiler::native

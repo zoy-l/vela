@@ -4,6 +4,7 @@
 #include "base/reflection.h"
 #include "base/reflection_operation.h"
 #include "compiler/native/array_analysis.h"
+#include "compiler/native/array_capacity_analysis.h"
 #include "compiler/native/array_reduction_optimizer.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/compile_options.h"
@@ -250,17 +251,17 @@ void FunctionEmitter::Store(ir::RegisterId reg, llvm::Value* value, const Source
 }
 
 void FunctionEmitter::Finish(llvm::Value* status) {
-  if (released_array_ != nullptr) {
+  if (released_storage_ != nullptr) {
     const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(status);
     const auto release =
         constant != nullptr &&
         constant->getZExtValue() == static_cast<std::uint8_t>(ExecutionStatus::Returned) &&
-        frame_array_ != nullptr;
-    released_array_->addIncoming(
-        release ? frame_array_ : llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+        frame_result_ != nullptr;
+    released_storage_->addIncoming(
+        release ? frame_result_ : llvm::ConstantPointerNull::get(builder_.getPtrTy()),
         builder_.GetInsertBlock());
-    released_array_epoch_->addIncoming(release ? frame_array_epoch_ : builder_.getInt64(0),
-                                       builder_.GetInsertBlock());
+    released_storage_epoch_->addIncoming(release ? frame_storage_epoch_ : builder_.getInt64(0),
+                                         builder_.GetInsertBlock());
   }
   status_->addIncoming(status, builder_.GetInsertBlock());
   builder_.CreateBr(cleanup_);
@@ -650,15 +651,9 @@ std::expected<void, std::string> FunctionEmitter::EmitInstruction(
       Store(instruction.dst, builder_.CreateNot(Payload(instruction.lhs)),
             {.kind = Kind::Bool, .name = frontend::kBoolTypeName});
       break;
-    case Opcode::Jump: {
-      const auto& loop = repeated_reactive_loop_;
-      if (loop && loop->backedge == instruction_index_) {
-        EmitReactiveLoopBackedge(*loop);
-      } else {
-        builder_.CreateBr(blocks_.at(instruction.index));
-      }
+    case Opcode::Jump:
+      EmitJump(instruction);
       break;
-    }
     case Opcode::JumpIfFalse:
     case Opcode::JumpIfNull: {
       if (repeated_reactive_loop_ && repeated_reactive_loop_->exit_test == instruction_index_) {
@@ -678,11 +673,7 @@ std::expected<void, std::string> FunctionEmitter::EmitInstruction(
       break;
     }
     case Opcode::Call:
-      if (CanInlineForwardedComputedRead(instruction)) {
-        EmitForwardedComputedRead(instruction);
-      } else {
-        EmitCall(instruction, {.function = instruction.index});
-      }
+      EmitDirectCall(instruction);
       break;
     case Opcode::Await:
       EmitAwait(instruction);
@@ -879,6 +870,42 @@ void FunctionEmitter::BindFrameStorage() {
   BindFrameSlots([&](unsigned field, const char*, std::optional<std::size_t>) {
     return builder_.CreateStructGEP(frame_type_, frame_storage_, field);
   });
+}
+
+void FunctionEmitter::EmitJump(const ir::Instruction& instruction) {
+  const auto& loop = repeated_reactive_loop_;
+  if (loop && loop->backedge == instruction_index_) {
+    EmitReactiveLoopBackedge(*loop);
+    return;
+  }
+  auto* header = blocks_.at(instruction.index);
+  if (IsClosedLinkedProgram(program_.native_mode, placement_) && roots_.bounded_polls &&
+      &source_ == &program_.functions[function_index_]) {
+    const auto copies = array_access_.reserved_copies;
+    const auto copy = std::ranges::find(copies, instruction_index_, &ReservedArrayCopy::backedge);
+    if (copy != copies.end()) {
+      EmitReservedArrayCopy(*copy, header);
+      return;
+    }
+    const auto sums = array_access_.integer_sums;
+    const auto sum = std::ranges::find(sums, instruction_index_, &IntegerArraySum::backedge);
+    if (sum != sums.end()) {
+      EmitIntegerArraySum(*sum, header);
+      return;
+    }
+  }
+  builder_.CreateBr(header);
+}
+
+void FunctionEmitter::EmitDirectCall(const ir::Instruction& instruction) {
+  if (CanInlineForwardedComputedRead(instruction)) {
+    EmitForwardedComputedRead(instruction);
+  } else {
+    EmitCall(instruction, {.function = instruction.index});
+  }
+  if (frame_storage_plan_ && frame_storage_plan_->byte_view == instruction_index_) {
+    RecordFrameAllocation(Reference(instruction.dst));
+  }
 }
 
 std::expected<void, std::string> FunctionEmitter::EmitInstructionBlock(std::size_t index) {
@@ -1124,7 +1151,7 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
                            const EscapePlan& escape,
                            NativeDebugging debugging,
                            std::span<const std::uint8_t> readonly_globals,
-                           std::optional<FrameLocalArray> frame_array) {
+                           std::optional<FrameLocalStorage> frame_storage) {
   const auto& function = escape.function.get();
   std::vector<std::vector<ir::RegisterId>> required;
   std::vector<std::uint8_t> safepoints;
@@ -1171,10 +1198,10 @@ NativeRootPlan EscapeRoots(const ir::Program& program,
     requirements.values = required;
     requirements.materialized = materialized;
   }
-  if (frame_array && frame_array->lifetime == FrameArrayLifetime::RootedResult) {
+  if (frame_storage && frame_storage->lifetime != FrameStorageLifetime::LastAllocation) {
     // 后续分配或回调可以收集。让成功返回边持有独立结果，存活性会回传至创建点。
     required.resize(function.instructions.size());
-    const auto allocation = frame_array->instruction;
+    const auto allocation = frame_storage->byte_view.value_or(frame_storage->instruction);
     const auto result = function.instructions[allocation].dst;
     for (std::size_t index = allocation + 1; index < function.instructions.size(); ++index) {
       if (function.instructions[index].opcode == Opcode::Return) {
@@ -1257,7 +1284,7 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
                                         const NativeRootPlan& roots,
                                         NativeCodeTier tier,
                                         NativeCodePlacement placement,
-                                        std::optional<FrameLocalArray> frame_array) {
+                                        std::optional<FrameLocalStorage> frame_storage) {
   const auto& function = escape.function.get();
   FunctionEmissionFacts facts{
       .placement = placement,
@@ -1272,7 +1299,7 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       .reflection_operations = {},
       .collections = {},
       .arrays = {},
-      .frame_array = frame_array,
+      .frame_storage = frame_storage,
       .global_access = &global_access,
   };
   PlanConstantOperands(function, program.functions, facts);
@@ -1392,13 +1419,13 @@ NativeFunctionAnalysis PlanFunctionAnalysis(
       debugging == NativeDebugging::Safepoints && optimization == EscapeOptimization::Enabled) {
     ScalarReplaceAsyncArrays(escape, program);
   }
-  const auto frame_array = debugging == NativeDebugging::Safepoints &&
-                                   IsClosedLinkedProgram(program.native_mode, placement)
-                               ? FindFrameLocalArray(escape.function.get(), program.functions)
-                               : std::nullopt;
+  const auto frame_storage = debugging == NativeDebugging::Safepoints &&
+                                     IsClosedLinkedProgram(program.native_mode, placement)
+                                 ? FindFrameLocalStorage(escape.function.get(), program.functions)
+                                 : std::nullopt;
   auto roots = EscapeRoots(program, field_targets, function_index, escape, debugging,
-                           readonly_globals, frame_array);
-  return {.escape = std::move(escape), .roots = std::move(roots), .frame_array = frame_array};
+                           readonly_globals, frame_storage);
+  return {.escape = std::move(escape), .roots = std::move(roots), .frame_storage = frame_storage};
 }
 
 std::expected<NativeFunctionMetrics, std::string> EmitFunction(
@@ -1422,7 +1449,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitFunction(
   const auto& function = generated[function_index];
   const auto facts =
       PlanEmissionFacts(program, calls, field_targets, array_access, global_access, generated,
-                        function_index, escape, roots, tier, placement, analysis.frame_array);
+                        function_index, escape, roots, tier, placement, analysis.frame_storage);
   FunctionEmitter initial(module, program, calls, image, json_constructors, function_index, escape,
                           generated, roots, facts, NativeEntryKind::Initial, tier);
   if (std::ranges::any_of(escape.allocations, &AllocationSite::stack_record)) {

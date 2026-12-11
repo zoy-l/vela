@@ -107,14 +107,17 @@ struct FutureResult final {
 
 // 续延位于结果对象中；源和排队任务在各自负责的阶段保活该对象。
 struct ManagedFutureAwait final {
-  enum class Completion : std::uint8_t { NeedsResume, Completed };
+  enum class Completion : std::uint8_t { NeedsResume, Rescheduled, Completed };
   struct ManagedAwaitSource final {
     HeapObject* source;
     Future* input;
     const NativeManagedAwaitPlan* plan;
   };
-  using ManagedContinuation =
-      std::variant<ManagedAwaitSource, std::reference_wrapper<const NativeFoldedAsyncPlan>>;
+  struct FoldedContinuation final {
+    const NativeFoldedAsyncPlan* plan;
+    std::size_t next_step = 0;
+  };
+  using ManagedContinuation = std::variant<ManagedAwaitSource, FoldedContinuation>;
 
   HeapObject* output = nullptr;
   HeapObject* program = nullptr;
@@ -124,17 +127,11 @@ struct ManagedFutureAwait final {
   [[nodiscard]] const ManagedAwaitSource* awaited_source() const noexcept {
     return std::get_if<ManagedAwaitSource>(&continuation);
   }
-  [[nodiscard]] const NativeFoldedAsyncPlan* folded_plan() const noexcept {
-    const auto* plan =
-        std::get_if<std::reference_wrapper<const NativeFoldedAsyncPlan>>(&continuation);
-    return plan == nullptr ? nullptr : &plan->get();
-  }
-
   [[nodiscard]] static constexpr std::size_t Bytes(std::size_t count) noexcept {
     return sizeof(ManagedFutureAwait) + (count * sizeof(Value));
   }
-  [[nodiscard]] Completion CompleteConstant() const;
-  void Resume() const;
+  [[nodiscard]] Completion CompleteConstant();
+  [[nodiscard]] Completion Resume();
 };
 
 // Future 的状态只允许由所属 Isolate 线程推进；Complete 可由宿主线程安全投递。
@@ -639,7 +636,7 @@ class FutureScheduler final {
   }
   void TraceManagedMicrotasks(Heap& heap) const noexcept;
   void DiscardMicrotasks() noexcept;
-  void ExecuteManagedMicrotask(const ManagedFutureAwait& await);
+  void ExecuteManagedMicrotask(ManagedFutureAwait& await);
   [[nodiscard]] Timer ScheduleTimer(std::chrono::milliseconds delay,
                                     std::chrono::milliseconds interval,
                                     std::shared_ptr<Timer::State> state);
@@ -707,7 +704,9 @@ class FutureScheduler final {
   void EnqueueObservedErrorCheckpoints(std::uint32_t count);
   void PostErrorCheckpoint(Task task);
   void DrainCheckpoint(const std::function<bool()>& pending);
-  [[nodiscard]] bool HasCheckpoint() const noexcept { return !checkpoints_.empty(); }
+  [[nodiscard]] bool HasCheckpoint() const noexcept {
+    return observed_checkpoints_ != 0 || !checkpoints_.empty();
+  }
   std::deque<Task> host_events_;
   std::shared_ptr<std::counting_semaphore<>> wakeup_ =
       std::make_shared<std::counting_semaphore<>>(0);
@@ -726,6 +725,7 @@ class FutureScheduler final {
   bool has_microtask_boundary_ = false;
   bool draining_microtasks_ = false;
   WakeupReason deferred_wakeup_ = WakeupReason::None;
+  std::size_t observed_checkpoints_ = 0;
   std::deque<Checkpoint> checkpoints_;
   std::deque<Event> immediate_events_;
   std::size_t first_immediate_index_ = 0;

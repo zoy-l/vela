@@ -356,7 +356,6 @@ void FunctionEmitter::EmitLeafCall(const ir::Instruction& instruction,
     target.leaf = target.borrowed_leaf;
     target.leaf_guard = nullptr;
     target.budgeted_recursion = false;
-    target.leaf_forwarding_position.reset();
   }
   const auto& callee = program_.functions.at(selected.function);
   auto* result = arguments.back();
@@ -723,7 +722,8 @@ void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarge
     EmitHostLeafCall(instruction, selected);
     return;
   }
-  if (kind_ == NativeEntryKind::Leaf && generated_[function_index_].leaf_forwarding_position) {
+  if ((kind_ == NativeEntryKind::Leaf || kind_ == NativeEntryKind::BorrowedLeaf) &&
+      generated_[function_index_].leaf_forwarding_position) {
     EmitForwardedLeafCall(instruction, selected);
     return;
   }

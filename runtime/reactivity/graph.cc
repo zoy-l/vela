@@ -245,6 +245,14 @@ BoundReactiveRead BindFixedRead(const HeapObject& closure,
         .slot = target->slot,
     };
   }
+  if (target->kind == NativeReactiveRead::Kind::ComputedArrayElement) {
+    const auto capture_slot = static_cast<std::uint32_t>(target->operand);
+    const auto index = Heap::LoadField(*reader, capture_slot).AsInteger();
+    if (!std::in_range<std::uint32_t>(index)) {
+      return {};
+    }
+    return {.kind = target->kind, .slot = static_cast<std::uint32_t>(index)};
+  }
   const auto operand =
       target->operand_kind == NativeReactiveRead::OperandKind::Capture
           ? Heap::LoadField(*reader, static_cast<std::uint32_t>(target->operand)).AsDouble()

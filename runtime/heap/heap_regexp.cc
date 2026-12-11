@@ -8,6 +8,7 @@
 
 #include <pcre2.h>
 
+#include "runtime/regexp/match_storage.h"
 #include "runtime/regexp/regexp_storage.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
@@ -40,14 +41,28 @@ HeapObject* Heap::AllocateRegExp(const RegExpStorage& storage) noexcept {
   });
 }
 
-HeapObject* Heap::AllocateRegExpMatch(const RegExpMatchStorage& storage) noexcept {
+std::uint32_t Heap::RegExpMatchStart(const HeapObject& object) noexcept {
+  assert(IsRegExpMatch(object));
+  return object.length;
+}
+
+std::uint32_t Heap::RegExpMatchEnd(const HeapObject& object) noexcept {
+  assert(IsRegExpMatch(object));
+  return object.auxiliary_length;
+}
+
+HeapObject* Heap::AllocateRegExpMatch(const RegExpMatchStorage& storage,
+                                      std::uint32_t start,
+                                      std::uint32_t end) noexcept {
   constexpr auto kHeader = sizeof(HeapObject) + sizeof(RegExpMatchStorage);
   if (storage.capture_count >
       (std::numeric_limits<std::uint32_t>::max() - kHeader) / sizeof(RegExpCapture)) {
     return nullptr;
   }
   const auto size = kHeader + (storage.capture_count * sizeof(RegExpCapture));
-  return AllocateObject(ObjectKind::RegExpMatch, size, [&storage](HeapObject& object) {
+  return AllocateObject(ObjectKind::RegExpMatch, size, [&storage, start, end](HeapObject& object) {
+    object.length = start;
+    object.auxiliary_length = end;
     auto* match = std::construct_at(StorageAfter<RegExpMatchStorage>(object), storage);
     std::ranges::uninitialized_default_construct(match->captures());
   });
@@ -55,7 +70,13 @@ HeapObject* Heap::AllocateRegExpMatch(const RegExpMatchStorage& storage) noexcep
 
 void Heap::MarkRegExp(HeapObject& object) noexcept {
   if (IsRegExp(object)) {
-    MarkValue(Value::String(RegExpOf(object).source));
+    const auto& pattern = RegExpOf(object);
+    MarkValue(Value::String(pattern.source));
+    for (auto* string : pattern.recent_captures) {
+      if (string != nullptr) {
+        MarkValue(Value::String(string));
+      }
+    }
     return;
   }
   const auto& match = RegExpMatchOf(object);

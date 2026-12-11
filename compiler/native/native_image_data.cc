@@ -250,6 +250,46 @@ NativeReactiveRead SimpleCapturedRead(const ir::Function& function,
   return plan;
 }
 
+NativeReactiveRead ComputedArrayElement(const ir::Function& function) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  const auto code = std::span(function.instructions);
+  constexpr std::size_t kInstructionCount = 8;
+  if (code.size() != kInstructionCount || !IsNonNullableDouble(function.return_type)) {
+    return {};
+  }
+  const auto& receiver = code[0];
+  const auto& index = code[1];
+  const auto& move = code[2];
+  const auto arguments = code.subspan(3);
+  const auto& declaration = arguments[0];
+  const auto& slot = arguments[1];
+  const auto& read = arguments[2];
+  const auto& element = arguments[3];
+  const auto& returned = code.back();
+  const auto& array = function.value_types[read.dst];
+  const auto& index_type = function.value_types[index.dst];
+  if (index.opcode != Opcode::GetField || index.lhs != 0 || index.index != 1 ||
+      index.field_declaration || index.inline_value || index_type.kind != Kind::Int ||
+      index_type.nullable || move.opcode != Opcode::Move || move.lhs != receiver.dst ||
+      move.dst != read.lhs || declaration.opcode != Opcode::LoadInt ||
+      declaration.dst != read.lhs + 1 || slot.opcode != Opcode::LoadInt ||
+      slot.dst != read.lhs + 2 || !ir::IsBuiltinCall(read, Builtin::ReactiveReadComputedField) ||
+      element.opcode != Opcode::GetIndex || element.lhs != read.dst || element.rhs != index.dst ||
+      returned.dst != element.dst || array.kind != Kind::Array || array.nullable ||
+      !IsNonNullableDouble(function.value_types[element.dst])) {
+    return {};
+  }
+  const auto flow = ir::AnalyzeRegisterFlow(function, ir::AnalyzeRegisterAccesses(function, {}));
+  auto plan =
+      CapturedFieldRead(function, flow, read, NativeReactiveRead::Kind::ComputedArrayElement);
+  if (plan.kind == NativeReactiveRead::Kind::None || flow.OriginDefinition(index.dst) != 1) {
+    return {};
+  }
+  plan.operand_kind = NativeReactiveRead::OperandKind::Capture;
+  plan.operand = index.index;
+  return plan;
+}
+
 struct ReactiveReadInstructions final {
   std::optional<std::size_t> read;
   std::optional<std::size_t> addition;
@@ -765,6 +805,10 @@ NativeReactiveRead PlanReactiveRead(const ir::Program& program,
   }
   if (!IsReceiverCapture(capture)) {
     return {};
+  }
+  if (const auto array_element = ComputedArrayElement(function);
+      array_element.kind != NativeReactiveRead::Kind::None) {
+    return array_element;
   }
   const auto forward = ForwardedReactiveRead(fields, function);
   if (forward.kind != NativeReactiveRead::Kind::None) {

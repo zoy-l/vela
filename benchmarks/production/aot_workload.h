@@ -7,6 +7,7 @@
 #include "base/execution_status.h"
 #include "benchmarks/production/contract.h"
 #include "runtime/native/native_call.h"
+#include "runtime/native/native_execution.h"
 #include "runtime/value/value.h"
 
 namespace vela::runtime {
@@ -23,8 +24,14 @@ inline std::expected<runtime::Value, ExecutionStatus> InvokeAotWorkload(
     runtime::NativeExecution& execution,
     std::uint32_t function,
     Completion completion) {
-  auto value = runtime::InvokeNativeTarget(execution, function, {});
-  return completion == Completion::Future ? CompleteWorkloadFuture(execution, value) : value;
+  if (completion == Completion::Immediate) {
+    return runtime::InvokeNativeTarget(execution, function, {});
+  }
+  auto value = runtime::InvokeNativeFunctionForAwait(execution, function);
+  if (value && value->IsInteger()) {
+    return value;
+  }
+  return CompleteWorkloadFuture(execution, value);
 }
 
 inline std::expected<std::int64_t, const char*> InvokeCheckedAotWorkload(

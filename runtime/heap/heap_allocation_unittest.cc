@@ -370,6 +370,50 @@ TEST(HeapAllocationTest, LargeBlockCacheIsBoundedAndRetiresThroughIncrementalSwe
   EXPECT_EQ(heap.committed_bytes(), 0U);
 }
 
+TEST(HeapAllocationTest, KeepsTheMatchingPrivateArrayBufferDuringGrowthCollection) {
+  constexpr std::size_t kElements = 16384;
+  constexpr auto kBytes = kElements * sizeof(std::int64_t);
+  Heap heap;
+  const ArrayLayout layout{.element = {.kind = ValueKind::Integer}};
+  auto* live = heap.AllocateArray(layout, kElements);
+  ASSERT_NE(live, nullptr);
+  const auto live_value = Value::Object(live);
+  const RootRange live_root(heap, &live_value, 1);
+  auto* temporary = heap.AllocateReservedArray(layout, kElements);
+  ASSERT_NE(temporary, nullptr);
+  {
+    const auto value = Value::Object(temporary);
+    const RootRange root(heap, &value, 1);
+    heap.FinishCollection();
+  }
+  auto previous = Heap::IntegerElements(*temporary);
+  ASSERT_TRUE(previous);
+  const auto address = std::bit_cast<std::uintptr_t>(previous->data());
+  heap.ReleasePrivateArrayResult(*temporary);
+  heap.Collect();
+
+  auto* destination = heap.AllocateArray(layout, 0);
+  ASSERT_NE(destination, nullptr);
+  const auto destination_value = Value::Object(destination);
+  const RootRange destination_root(heap, &destination_value, 1);
+  heap.StartCollection();
+  test::FinishMarking(heap);
+  const auto committed = heap.committed_bytes();
+  const auto allocated = heap.allocated_bytes();
+  heap.SetAllocationLimit(allocated + kBytes - 1);
+  const auto failed = heap.ReserveArray(*destination, kElements);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error(), ArrayAccessError::OutOfMemory);
+  EXPECT_EQ(heap.committed_bytes(), committed);
+
+  heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
+  ASSERT_TRUE(heap.ReserveArray(*destination, kElements));
+  const auto elements = Heap::IntegerElements(*destination);
+  ASSERT_TRUE(elements);
+  EXPECT_EQ(std::bit_cast<std::uintptr_t>(elements->data()), address);
+  EXPECT_EQ(heap.allocated_bytes(), allocated + kBytes);
+}
+
 TEST(HeapAllocationTest, BudgetRejectsManagedAndExternalAllocationsWithoutChangingAccounting) {
   Isolate isolate;
   auto& heap = isolate.heap();
@@ -410,6 +454,10 @@ TEST(HeapAllocationTest, FailedGrowthPreservesArraySlotsStringAndCollectionState
   auto& text = *values.at(2).AsObject();
   auto& entries = *values.at(3).AsObject();
   constexpr std::int64_t kRetainedValue = 42;
+  constexpr std::int64_t kInitialEntries = 8;
+  for (std::int64_t key = 0; key < kInitialEntries; ++key) {
+    ASSERT_TRUE(heap.InsertCollection(entries, Value::Integer(key)));
+  }
   ASSERT_TRUE(heap.SetElement(elements, 0, Value::Integer(kRetainedValue)));
   heap.SetValueSlot(slots, 0, Value::Integer(kRetainedValue));
   const auto bytes = heap.allocated_bytes();
@@ -420,7 +468,7 @@ TEST(HeapAllocationTest, FailedGrowthPreservesArraySlotsStringAndCollectionState
   const auto appended = heap.AppendString(text, "value");
   ASSERT_FALSE(appended);
   EXPECT_EQ(appended.error(), ExecutionStatus::OutOfMemory);
-  const auto inserted = heap.InsertCollection(entries, Value::Integer(1));
+  const auto inserted = heap.InsertCollection(entries, Value::Integer(kInitialEntries));
   ASSERT_FALSE(inserted);
   EXPECT_EQ(inserted.error(), ExecutionStatus::OutOfMemory);
   EXPECT_EQ(heap.allocated_bytes(), bytes);
@@ -428,11 +476,11 @@ TEST(HeapAllocationTest, FailedGrowthPreservesArraySlotsStringAndCollectionState
   const auto retained_slots = Heap::ValueSlots(slots);
   ASSERT_EQ(retained_slots.size(), 1U);
   EXPECT_EQ(retained_slots.front().AsInteger(), kRetainedValue);
-  EXPECT_EQ(Heap::CollectionLength(entries), 0U);
+  EXPECT_EQ(Heap::CollectionLength(entries), kInitialEntries);
   heap.SetAllocationLimit(std::numeric_limits<std::size_t>::max());
   ASSERT_TRUE(heap.ReserveArray(elements, 32));
   ASSERT_TRUE(heap.AppendString(text, "value"));
-  ASSERT_TRUE(heap.InsertCollection(entries, Value::Integer(1)));
+  ASSERT_TRUE(heap.InsertCollection(entries, Value::Integer(kInitialEntries)));
   EXPECT_EQ(heap.GetElement(elements, 0)->AsInteger(), 42);
 }
 

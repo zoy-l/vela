@@ -288,6 +288,27 @@ TEST(ParsedJSONTest, ChecksOverwrittenNumericTokensBeforeDiscardingDuplicateValu
   EXPECT_EQ(isolate.heap().allocated_bytes(), 0U);
 }
 
+TEST(ParsedJSONTest, TemporaryWorkspaceChargesAndReleasesItsExactSizeAcrossNestedCalls) {
+  constexpr std::size_t kBytes = std::size_t{96} * 1024U;
+  constexpr auto kSentinel = std::byte{42};
+  Heap heap;
+  heap.SetAllocationLimit(kBytes);
+  {
+    JSONWorkspace first(heap, kBytes);
+    ASSERT_EQ(first.bytes().size(), kBytes);
+    first.bytes().back() = kSentinel;
+    JSONWorkspace nested(heap, kBytes);
+    EXPECT_TRUE(nested.bytes().empty());
+    EXPECT_EQ(first.bytes().back(), kSentinel);
+    EXPECT_EQ(heap.allocated_bytes(), kBytes);
+    EXPECT_EQ(heap.committed_bytes(), kBytes);
+  }
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), 0U);
+  JSONWorkspace next(heap, kBytes);
+  EXPECT_EQ(next.bytes().size(), kBytes);
+}
+
 TEST(ParsedJSONTest, LocatesSyntaxErrorsInTheKnownStructuralPrefix) {
   Isolate isolate(1);
   constexpr std::string_view kSource = R"({"display\u002ename":[0,{"value":truX}]})";

@@ -366,11 +366,12 @@ struct HeapObject final {
   // 为元素数，ByteArray/ByteData 为可见字节数；native callable 的 Instance 为函数编号。
   // 非 callable Instance 和 ReactiveList 保存一基的弱源句柄，零表示尚未登记。
   // Host 保存弱身份索引的稳定键哈希；Collection 的大小存于尾部 CollectionStorage。
-  // 其他 kind 不使用本槽。
+  // RegExpMatch 保存整场匹配的起始码点位置。其他 kind 不使用本槽。
   std::uint32_t length = 0;
   // 字符串逻辑长度、内联实例的物理字段数或新构造 Host 的内联载荷字节数。
   // 外部 unique/shared Host 为零，内联 Host 不再重复核算这段载荷的外部预算。
   // Future 记录普通载荷、尾部原生激活或 Completer 视图的存储形态。
+  // RegExpMatch 保存整场匹配的结束码点位置。
   std::uint32_t auxiliary_length = 0;
   // kind 区分互斥的元数据；与 Value 一样以对象表示保存，避免 inactive union 读取。
   // 字符串仅在此保存整数位置，GC 不将其视为引用。其他 kind 的原生载荷指针

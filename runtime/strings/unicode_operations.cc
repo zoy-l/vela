@@ -1,5 +1,6 @@
 #include "runtime/strings/unicode_operations.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -8,6 +9,7 @@
 #include <string_view>
 #include <utility>
 
+#include <absl/hash/hash.h>
 #include <utf8proc.h>
 
 #include "base/builtin.h"
@@ -113,13 +115,19 @@ HeapObject* Heap::AllocateGraphemes(const ArrayLayout& layout, const StringObjec
   const auto output = Value::Object(array);
   const RootRange root(*this, &output, 1, std::nullopt);
   const auto slots = ElementSlots<StringObject*>(internal::ArrayBytes(*array, layout));
+  // 每个借用都指向已写进结果数组的不可变字符串。冲突只替换借用，不改变已有元素。
+  constexpr std::size_t kSegmentSlots = 32;
+  std::array<StringObject*, kSegmentSlots> recent{};
   GraphemeBoundary begin{.byte = 0, .point = 0};
   for (std::size_t index = 0; index < count; ++index) {
     const auto end = bounds[index];
-    auto* segment =
-        AllocateString(text.substr(begin.byte, end.byte - begin.byte), end.point - begin.point);
-    if (segment == nullptr) {
-      return nullptr;
+    const auto bytes = text.substr(begin.byte, end.byte - begin.byte);
+    auto& segment = recent[absl::HashOf(bytes) % kSegmentSlots];
+    if (segment == nullptr || segment->value() != bytes) {
+      segment = AllocateString(bytes, end.point - begin.point);
+      if (segment == nullptr) {
+        return nullptr;
+      }
     }
     slots[index] = segment;
     WriteBarrier(*array, Value::String(segment));

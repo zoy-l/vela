@@ -75,6 +75,10 @@ class OrderedMap final {
       entries_[found->second].second = std::move(value);
     }
   }
+  [[nodiscard]] const Value* FindValue(const Key& key) const {
+    const auto found = positions_.find(key);
+    return found == positions_.end() ? nullptr : &entries_[found->second].second;
+  }
   [[nodiscard]] const auto& entries() const noexcept { return entries_; }
 
  private:
@@ -110,7 +114,8 @@ class ContainerReference final {
     } else if constexpr (Kernel == Kind::IncludesDoubles || Kernel == Kind::IncludesNaN) {
       tagged_.resize(count_, Tagged{1.0});
       if constexpr (Kernel == Kind::IncludesNaN) {
-        tagged_.push_back(std::numeric_limits<double>::quiet_NaN());
+        constexpr double kSquareRootExponent = 0.5;
+        tagged_.push_back(std::pow(-1.0, kSquareRootExponent));
         tagged_.push_back(-0.0);
       }
     } else if constexpr (Kernel == Kind::IncludesIntegers) {
@@ -198,13 +203,14 @@ class ContainerReference final {
           Kernel == Kind::IncludesIntegers ? Tagged{kSeed} : Tagged{static_cast<double>(kSeed)};
       return std::ranges::find(tagged_, needle) == tagged_.end() ? kSeed : 0;
     } else if constexpr (Kernel == Kind::IncludesNaN) {
+      const auto nan = std::pow(-1.0, 0.5);
       const auto includes = [&](double needle) {
         return std::ranges::any_of(tagged_, [&](const Tagged& value) {
           const auto* number = std::get_if<double>(&value);
           return number != nullptr && SameDouble{}(*number, needle);
         });
       };
-      return includes(std::numeric_limits<double>::quiet_NaN()) && includes(0.0) &&
+      return includes(nan) && includes(0.0) &&
                      !includes(static_cast<double>(kSeed))
                  ? kSeed
                  : 0;
@@ -214,10 +220,16 @@ class ContainerReference final {
   std::int64_t ConstructMap() {
     if constexpr (Kernel == Kind::MapNaN) {
       OrderedMap<double, std::int64_t, Counted, DoubleHash, SameDouble> map(kNaNEntries);
-      const auto nan = std::numeric_limits<double>::quiet_NaN();
+      const auto nan = std::pow(-1.0, 0.5);
       const std::array keys{nan, 0.0, -0.0, nan, 1.0};
       for (std::size_t index = 0; index < keys.size(); ++index) {
         map.Set(keys[index], static_cast<std::int64_t>(index) + 1);
+      }
+      if (const auto* value = map.FindValue(nan); value == nullptr || *value != 4) {
+        return 0;
+      }
+      if (const auto* value = map.FindValue(0.0); value == nullptr || *value != 3) {
+        return 0;
       }
       return MapChecksum(map, [](std::int64_t value) { return value; });
     } else if constexpr (Kernel == Kind::MapNested) {

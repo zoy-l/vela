@@ -498,21 +498,13 @@ void PublishFixedRead(Isolate& isolate,
   PublishFixedValue(isolate, cell, next, pull_consumer);
 }
 
-FixedReadRefresh RefreshGlobalSignalSum(NativeExecution& execution,
-                                        HeapObject& cell,
-                                        ReactiveDependency& record) noexcept {
+FixedReadRefresh RefreshGlobalSignalSum(NativeExecution& execution, HeapObject& cell) noexcept {
   const auto* array = DecodePointer<const HeapObject>(Read(cell, CellField::GlobalSignalSumArray));
-  if (array == nullptr || Heap::ArrayLength(*array) != 1) {
+  if (array == nullptr) {
     return FixedReadRefresh::NeedsEvaluation;
   }
-  const auto& source = *record.source;
-  const auto* element =
-      ElementSlots<HeapObject*>(
-          std::span<const std::byte>(internal::ArrayBuffer(*array).data, sizeof(HeapObject*)))
-          .front();
-  const auto* plan =
-      DecodePointer<const NativeReactiveRead>(Read(cell, CellField::GlobalSignalSumPlan));
-  if (element != source.owner || source.declaration != plan->declaration) {
+  const auto length = *Heap::ArrayLength(*array);
+  if (length == 0 || length > NativeReactiveRead::kMaxSignalSumTerms) {
     return FixedReadRefresh::NeedsEvaluation;
   }
   auto* environment = Read(cell, CellField::BorrowedGetterState).AsObjectOrNull();
@@ -524,12 +516,46 @@ FixedReadRefresh RefreshGlobalSignalSum(NativeExecution& execution,
       !CanRunBoundedComputedRead(execution, kGetterFrames)) {
     return FixedReadRefresh::NeedsEvaluation;
   }
-  const auto value = Heap::LoadField(*element, plan->slot);
-  if (!value.IsDouble()) {
+  const auto* plan =
+      DecodePointer<const NativeReactiveRead>(Read(cell, CellField::GlobalSignalSumPlan));
+  const auto elements = ElementSlots<HeapObject*>(
+      std::span<const std::byte>(internal::ArrayBuffer(*array).data, length * sizeof(HeapObject*)));
+  auto* first = DependencyHead(cell);
+  auto* record = first;
+  std::size_t checked = 0;
+  bool changed = false;
+  double total = 0.0;
+  for (const auto* element : elements) {
+    if (record == nullptr || record->kind != ReactiveDependencyKind::Signal ||
+        record->source->owner != element || record->source->declaration != plan->declaration) {
+      return FixedReadRefresh::NeedsEvaluation;
+    }
+    const auto value = Heap::LoadField(*element, plan->slot);
+    if (!value.IsDouble()) {
+      return FixedReadRefresh::NeedsEvaluation;
+    }
+    total += value.AsDouble();
+    if (!changed) {
+      ++checked;
+      changed = record->version != record->source->stamp.version;
+    }
+    record = record->next;
+  }
+  if (record != nullptr) {
     return FixedReadRefresh::NeedsEvaluation;
   }
   auto& isolate = execution.isolate();
-  PublishFixedRead(isolate, cell, record, 0.0 + value.AsDouble(), isolate.reactivity().collector());
+  auto& context = isolate.reactivity();
+  context.RecordDependencyCheck(checked);
+  if (changed) {
+    // 确认完整有序读集后才提交；重排、重复输入和替换仍交由原 getter 登记依赖。
+    for (auto* input = first; input != nullptr; input = input->next) {
+      input->version = input->source->stamp.version;
+    }
+    PublishFixedValue(isolate, cell, total, context.collector());
+  } else {
+    CompleteCacheValidation(isolate, cell);
+  }
   return FixedReadRefresh::Ready;
 }
 
@@ -692,24 +718,47 @@ std::optional<PreparedReaderInput> PrepareReaderInput(ReactiveContext& context,
   return FixedReadRefresh::Ready;
 }
 
+std::optional<double> ReadCachedArrayElement(const HeapObject& owner, std::uint32_t slot) noexcept {
+  const auto* array = Read(owner, CellField::Value).AsObjectOrNull();
+  const auto* layout = array == nullptr ? nullptr : Heap::ArrayTypeOf(*array);
+  if (layout == nullptr || layout->element.kind != ValueKind::Double ||
+      layout->HasTaggedElements()) {
+    return std::nullopt;
+  }
+  const auto length = *Heap::ArrayLength(*array);
+  if (slot >= length) {
+    // 数组缩短时由原 getter 在索引表达式处报告越界。
+    return std::nullopt;
+  }
+  return ElementSlots<double>(internal::ElementBytes(*array, *layout, length))[slot];
+}
+
+FixedReadRefresh RefreshFixedObserver(NativeExecution& execution,
+                                      ReactiveObserver& observer,
+                                      ComputedState state,
+                                      const HeapObject* pull_consumer) noexcept {
+  if (observer.reader_sum != nullptr) {
+    return RefreshReaderSum(execution, observer, state, pull_consumer);
+  }
+  constexpr std::size_t kReaderFrames = 6;
+  const auto& environment = *execution.instance().state().front().AsObject();
+  if (observer.reader_reduction == nullptr || observer.evaluate.state != &environment ||
+      !CanRunBoundedComputedRead(execution, kReaderFrames)) {
+    return FixedReadRefresh::NeedsEvaluation;
+  }
+  return RefreshReaderReduction(execution.isolate(), observer, state, pull_consumer);
+}
+
 FixedReadRefresh RefreshFixedRead(NativeExecution& execution,
                                   HeapObject& cell,
                                   const HeapObject* pull_consumer) noexcept {
   using Kind = NativeReactiveRead::Kind;
   const auto state = ReadComputedState(cell);
   const auto& environment = *execution.instance().state().front().AsObject();
-  if (auto* observer = ComputationObserver(cell)) {
-    if (observer->reader_sum != nullptr) {
-      return RefreshReaderSum(execution, *observer, state, pull_consumer);
-    }
-    if (observer->reader_reduction != nullptr) {
-      constexpr std::size_t kReaderFrames = 6;
-      if (observer->evaluate.state != &environment ||
-          !CanRunBoundedComputedRead(execution, kReaderFrames)) {
-        return FixedReadRefresh::NeedsEvaluation;
-      }
-      return RefreshReaderReduction(execution.isolate(), *observer, state, pull_consumer);
-    }
+  if (auto* observer = ComputationObserver(cell);
+      observer != nullptr &&
+      (observer->reader_sum != nullptr || observer->reader_reduction != nullptr)) {
+    return RefreshFixedObserver(execution, *observer, state, pull_consumer);
   }
   const auto* read = FindBoundRead(cell, state, environment);
   if (read == nullptr || !CanRunBoundedComputedRead(execution, read->call_frames)) {
@@ -732,7 +781,13 @@ FixedReadRefresh RefreshFixedRead(NativeExecution& execution,
     if (!upstream.has_ready_cache() || !HasCurrentCache(isolate.reactivity(), owner, upstream)) {
       return FixedReadRefresh::NeedsEvaluation;
     }
-    if (read->kind == Kind::ComputedAdd) {
+    if (read->kind == Kind::ComputedArrayElement) {
+      const auto value = ReadCachedArrayElement(owner, read->slot);
+      if (!value) {
+        return FixedReadRefresh::NeedsEvaluation;
+      }
+      next = *value;
+    } else if (read->kind == Kind::ComputedAdd) {
       const auto value = Read(owner, CellField::Value);
       if (!value.IsDouble()) {
         return FixedReadRefresh::NeedsEvaluation;
@@ -1347,10 +1402,6 @@ std::optional<ExecutionStatus> ValidateSingleInput(NativeExecution& execution,
   }
   isolate.reactivity().RecordDependencyCheck();
   if (record->version != source.stamp.version) {
-    if (state.invalidation() == ReactiveInvalidation::Dormant &&
-        RefreshGlobalSignalSum(execution, cell, *record) == FixedReadRefresh::Ready) {
-      return ExecutionStatus::Returned;
-    }
     return EvaluateDirectComputed(execution, cell);
   }
   CompleteCacheValidation(isolate, cell);
@@ -1732,7 +1783,10 @@ std::optional<Value> TryReadCachedComputed(NativeExecution& execution, HeapObjec
   auto& isolate = execution.isolate();
   auto& context = isolate.reactivity();
   const auto state = ReadComputedState(cell);
-  if (state.has_ready_cache() && HasCurrentCache(context, cell, state)) {
+  if (state.has_ready_cache() &&
+      (HasCurrentCache(context, cell, state) ||
+       (state.invalidation() == ReactiveInvalidation::Dormant && context.collector() == nullptr &&
+        RefreshGlobalSignalSum(execution, cell) == FixedReadRefresh::Ready))) {
     auto* collector = context.collector();
     if (collector == nullptr) {
       return Read(cell, CellField::Value);

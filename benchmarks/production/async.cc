@@ -24,6 +24,8 @@ static Task<Counted> Completed(Scheduler<Counted>* scheduler) {
 template <bool Counted>
 static Task<Counted> Microtask(Scheduler<Counted>* scheduler) {
   co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
+  // 回调产生的完成值经一次转交后，再恢复等待者。
+  co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
   co_return kSuccess;
 }
 

@@ -142,6 +142,8 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeObjectSetAddSymbol, &runtime::vela_native_v1_object_set_add);
   bind(runtime::kNativeObjectCollectionDeleteSymbol,
        &runtime::vela_native_v1_object_collection_delete);
+  bind(runtime::kNativeIntegerCollectionDeleteSymbol,
+       &runtime::vela_native_v1_integer_collection_delete);
   bind(runtime::kNativeCollectionHasSymbol, &runtime::vela_native_v1_collection_has);
   bind(runtime::kNativeCollectionSizeSymbol, &runtime::vela_native_v1_collection_size);
   bind(runtime::kNativeIntegerCollectionHasSymbol, &runtime::vela_native_v1_integer_collection_has);
@@ -161,11 +163,14 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewObjectSymbol, &runtime::vela_native_v10_new_object);
   bind(runtime::kNativeNewCallableSymbol, &runtime::vela_native_v10_new_callable);
   bind(runtime::kNativeNewArraySymbol, &runtime::vela_native_v10_new_array);
+  bind(runtime::kNativeNewByteArraySymbol, &runtime::vela_native_v1_new_byte_array);
+  bind(runtime::kNativeNewByteViewSymbol, &runtime::vela_native_v1_new_byte_view);
   bind(runtime::kNativeNewReservedArraySymbol, &runtime::vela_native_v1_new_reserved_array);
   bind(runtime::kNativeNewMapResultArraySymbol, &runtime::vela_native_v1_new_map_result_array);
   bind(runtime::kNativeSliceArraySymbol, &runtime::vela_native_v1_slice_array);
   bind(runtime::kNativeReleaseFrameArraySymbol, &runtime::vela_native_v1_release_frame_array);
   bind(runtime::kNativeReleaseArrayResultSymbol, &runtime::vela_native_v1_release_array_result);
+  bind(runtime::kNativeReleaseFrameBytesSymbol, &runtime::vela_native_v1_release_frame_bytes);
   bind(runtime::kNativeNewReactiveListSymbol, &runtime::vela_native_v1_new_reactive_list);
   bind(runtime::kNativePushRecordSymbol, &runtime::vela_native_v1_push_record);
   bind(runtime::kNativeNewCollectionSymbol, &runtime::vela_native_v2_new_collection);
@@ -190,6 +195,8 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeStringSliceBytesSymbol, &runtime::vela_native_v1_string_slice_bytes);
   bind(runtime::kNativeStringSliceSymbol, &runtime::vela_native_v1_string_slice);
   bind(runtime::kNativeStringIndexOfSymbol, &runtime::vela_native_v1_string_index_of);
+  bind(runtime::kNativeRegExpGroupSymbol, &runtime::vela_native_v1_regexp_group);
+  bind(runtime::kNativeRegExpNamedGroupSymbol, &runtime::vela_native_v1_regexp_named_group);
   bind(runtime::kNativeStringTrimSymbol, &runtime::vela_native_v1_string_trim);
   bind(runtime::kNativeStringAffixSymbol, &runtime::vela_native_v1_string_affix);
   bind(runtime::kNativeReflectionInvokeSymbol, &runtime::vela_native_v12_reflection_invoke);

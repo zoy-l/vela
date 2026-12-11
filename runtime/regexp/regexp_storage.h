@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -8,7 +9,6 @@
 
 #include "base/regexp.h"
 #include "runtime/strings/string.h"
-#include "runtime/value/object.h"
 
 namespace vela::runtime {
 
@@ -16,23 +16,12 @@ struct RegExpStorage final {
   StringObject* source{};
   pcre2_code* code{};
   RegExpOptions options;
-};
-
-struct RegExpCapture final {
-  std::size_t byte_start;
-  std::size_t byte_end;
-  std::size_t start;
-  std::size_t end;
-};
-
-struct RegExpMatchStorage final {
-  HeapObject* pattern;
-  StringObject* input;
-  std::uint32_t capture_count;
-
-  [[nodiscard]] std::span<RegExpCapture> captures() noexcept {
-    return {StorageAfter<RegExpCapture>(*this), capture_count};
-  }
+  std::span<const PCRE2_UCHAR> names;
+  std::uint32_t name_width = 0;
+  // 每个槽只保留一个短捕获，跨同一模式的匹配复用不可变字符串。
+  static constexpr std::size_t kCaptureSlots = 4;
+  static constexpr std::size_t kCachedCaptureBytes = 32;
+  std::array<StringObject*, kCaptureSlots> recent_captures{};
 };
 
 }  // namespace vela::runtime

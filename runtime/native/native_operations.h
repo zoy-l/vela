@@ -12,6 +12,15 @@ namespace vela::runtime {
 class StringObject;
 struct NativeProgramState;
 
+extern "C" std::uint8_t vela_native_v1_regexp_group(NativeExecution* execution,
+                                                    HeapObject* match,
+                                                    std::int64_t index,
+                                                    NativeValue* result);
+extern "C" std::uint8_t vela_native_v1_regexp_named_group(NativeExecution* execution,
+                                                          HeapObject* match,
+                                                          const StringObject* name,
+                                                          NativeValue* result);
+
 // 全部指针与编号来自已实例化的映像；借用参数在整个 helper 调用期间由调用帧保根。
 extern "C" std::uint8_t vela_native_v1_type_test(NativeExecution* execution,
                                                  std::uint32_t type,
@@ -19,6 +28,12 @@ extern "C" std::uint8_t vela_native_v1_type_test(NativeExecution* execution,
 enum class NativeGlobalFrame : std::uint8_t { Current, Leaf };
 enum class NativeGlobalIndex : std::uint32_t {};
 enum class NativeArrayLayoutIndex : std::uint32_t {};
+extern "C" HeapObject* vela_native_v1_new_byte_array(NativeExecution* execution,
+                                                     std::uint64_t length) noexcept;
+extern "C" HeapObject* vela_native_v1_new_byte_view(NativeExecution* execution,
+                                                    HeapObject* bytes,
+                                                    std::uint32_t offset,
+                                                    std::uint32_t length) noexcept;
 enum class NativeFutureTypeIndex : std::uint32_t {};
 
 // Ready 槽由生成代码读取；叶函数调用者需要在初始化期间临时登记逻辑帧。
@@ -51,6 +66,9 @@ extern "C" void vela_native_v1_release_frame_array(NativeExecution* execution,
 extern "C" void vela_native_v1_release_array_result(NativeExecution* execution,
                                                     HeapObject* array,
                                                     std::uint64_t observation_epoch) noexcept;
+extern "C" void vela_native_v1_release_frame_bytes(NativeExecution* execution,
+                                                   HeapObject* view,
+                                                   std::uint64_t observation_epoch) noexcept;
 extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* execution,
                                                         NativeArrayLayoutIndex index,
                                                         std::uint64_t length) noexcept;
@@ -169,6 +187,8 @@ extern "C" std::uint8_t vela_native_v1_identity_collection_has(const HeapObject*
                                                                HeapObject* key) noexcept;
 extern "C" std::uint8_t vela_native_v1_object_collection_delete(HeapObject* collection,
                                                                 HeapObject* key) noexcept;
+extern "C" std::uint8_t vela_native_v1_integer_collection_delete(HeapObject* collection,
+                                                                 std::int64_t key) noexcept;
 extern "C" std::uint8_t vela_native_v1_object_set_add(NativeExecution* execution,
                                                       HeapObject* collection,
                                                       HeapObject* key,
