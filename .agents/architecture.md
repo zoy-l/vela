@@ -75,6 +75,14 @@ for execution and validation.
   repeating defensive checks at every layer. When removing redundant checks, also remove their
   result enums, branches, and tests.
 
+JIT code memory reuses pages within reservations while preserving each reservation's identity.
+Adjacent free ranges may coalesce only when they belong to the same reservation: Windows
+`VirtualProtect` cannot span independent `VirtualAlloc` reservations. Abandoned links return their
+uninitialized ranges to that pool. Finalized allocations return only after deallocation actions
+and protection reset succeed; failed initialization or reset keeps the affected ranges unavailable
+until the mapper releases their reservations. Allocation actions also run for graphs without
+allocated sections, and deallocation preserves reverse action and allocation order.
+
 ### Reactive observations
 
 `Reactive.read<T>` has a distinct language and runtime type. Its declared payload is covariant.

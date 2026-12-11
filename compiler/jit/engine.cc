@@ -1,6 +1,5 @@
 #include "compiler/jit/engine.h"
 
-#include <cstddef>
 #include <memory>
 #include <utility>
 
@@ -8,8 +7,6 @@
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 #include <llvm/ExecutionEngine/Orc/Core.h>
 #include <llvm/ExecutionEngine/Orc/Mangling.h>
-#include <llvm/ExecutionEngine/Orc/MapperJITLinkMemoryManager.h>
-#include <llvm/ExecutionEngine/Orc/MemoryMapper.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/SelfExecutorProcessControl.h>
 #include <llvm/ExecutionEngine/Orc/SymbolStringPool.h>
@@ -18,6 +15,7 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/TargetParser/Triple.h>
 
+#include "compiler/jit/code_memory.h"
 #include "compiler/jit/platform_support.h"
 #include "compiler/jit/runtime_symbols.h"
 
@@ -61,11 +59,7 @@ llvm::Expected<std::unique_ptr<CodeLinker>> CreateEngine(const llvm::Triple& tri
   if (!control) {
     return control.takeError();
   }
-  // 在保留区内按系统页复用小代码对象，避免 Windows 每个对象提交至少 64 KiB。
-  constexpr std::size_t kCodeReservationBytes = std::size_t{64} * 1024;
-  auto memory =
-      llvm::orc::MapperJITLinkMemoryManager::CreateWithMapper<llvm::orc::InProcessMemoryMapper>(
-          kCodeReservationBytes);
+  auto memory = CodeMemory::Create();
   if (!memory) {
     return memory.takeError();
   }
