@@ -411,6 +411,7 @@ action("runtime_helpers_bitcode") {
   foreach(root,
           [
             "vela_native_v1_slice_array",
+            "vela_native_v1_filter_integer_range",
             "vela_native_v1_new_byte_array",
             "vela_native_v1_new_byte_view",
             "vela_native_v1_release_frame_array",
@@ -440,6 +441,7 @@ action("runtime_helpers_bitcode") {
             "vela_native_v1_ascii_format_integer",
             "vela_native_v1_interpolate",
             "vela_native_v1_integer_future",
+            "vela_native_v1_bind_future_type",
             "vela_native_v1_folded_async",
             "vela_native_v11_map_set",
             "vela_native_v1_set_add",

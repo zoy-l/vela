@@ -28,16 +28,17 @@ bool IsDoubleConstant(const frontend::Expression& expression) {
           expression.operand->kind == Expression::Kind::DoubleLiteral);
 }
 
-std::optional<Opcode> DoubleReductionOperation(const frontend::Expression& expression,
-                                               const frontend::FunctionDescriptor& signature) {
+std::optional<frontend::TokenKind> ScalarReductionOperator(
+    const frontend::Expression& expression,
+    const frontend::FunctionDescriptor& signature,
+    frontend::TypeDescriptor::Kind kind) {
   using frontend::Expression;
-  using Kind = frontend::TypeDescriptor::Kind;
   if (expression.kind != Expression::Kind::Lambda || signature.parameters.size() != 2 ||
-      signature.return_type.kind != Kind::Double || signature.return_type.nullable) {
+      signature.return_type.kind != kind || signature.return_type.nullable) {
     return std::nullopt;
   }
   for (const auto& parameter : signature.parameters) {
-    if (parameter.type.kind != Kind::Double || parameter.type.nullable) {
+    if (parameter.type.kind != kind || parameter.type.nullable) {
       return std::nullopt;
     }
   }
@@ -53,7 +54,17 @@ std::optional<Opcode> DoubleReductionOperation(const frontend::Expression& expre
       value.right->text != function.parameters[1].name) {
     return std::nullopt;
   }
-  switch (value.operation) {
+  return value.operation;
+}
+
+std::optional<Opcode> DoubleReductionOperation(const frontend::Expression& expression,
+                                               const frontend::FunctionDescriptor& signature) {
+  const auto operation =
+      ScalarReductionOperator(expression, signature, frontend::TypeDescriptor::Kind::Double);
+  if (!operation) {
+    return std::nullopt;
+  }
+  switch (*operation) {
     case frontend::TokenKind::Plus:
       return Opcode::AddDouble;
     case frontend::TokenKind::Minus:
@@ -76,7 +87,7 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerCapturedIntegerSum(
   using frontend::Expression;
   using frontend::Statement;
   using Kind = frontend::TypeDescriptor::Kind;
-  if (callback.kind != Expression::Kind::Lambda || inputs.callback_arity != 1) {
+  if (inputs.callback_arity != 1) {
     return std::nullopt;
   }
   const auto& function = *callback.function;
@@ -96,6 +107,32 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerCapturedIntegerSum(
       add.right->text != function.parameters.front().name) {
     return std::nullopt;
   }
+  return LowerIntegerSumChunks(inputs, add.left.get(), receiver, result, location);
+}
+
+std::optional<Lowerer::LoweredValue> Lowerer::LowerIntegerReduce(
+    const ArrayAlgorithmRegisters& inputs,
+    const frontend::Expression& callback,
+    const frontend::TypeDescriptor& receiver,
+    const frontend::TypeDescriptor& result,
+    SourceLocation location) {
+  using Kind = frontend::TypeDescriptor::Kind;
+  if (result.kind != Kind::Int || result.nullable ||
+      ScalarReductionOperator(callback, *inputs.signature, Kind::Int) !=
+          frontend::TokenKind::Plus) {
+    return std::nullopt;
+  }
+  return LowerIntegerSumChunks(inputs, nullptr, receiver, result, location);
+}
+
+Lowerer::LoweredValue Lowerer::LowerIntegerSumChunks(const ArrayAlgorithmRegisters& inputs,
+                                                     const frontend::Expression* capture,
+                                                     const frontend::TypeDescriptor& receiver,
+                                                     const frontend::TypeDescriptor& result,
+                                                     SourceLocation location) {
+  const auto algorithm = capture == nullptr ? ArrayAlgorithm::Reduce : ArrayAlgorithm::ForEach;
+  const auto output =
+      InitializeArrayAlgorithmResult(inputs, algorithm, result, std::nullopt, location);
   const auto index = EmitTemporary({.opcode = Opcode::LoadInt, .location = location});
   const auto chunk = EmitTemporary({
       .opcode = Opcode::LoadInt,
@@ -108,12 +145,18 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerCapturedIntegerSum(
   Emit({.opcode = Opcode::JumpIfFalse, .lhs = nonempty, .location = location});
   const auto loop = static_cast<std::uint32_t>(current_function_->instructions.size());
   // 每段边界重读可能被观察修改的捕获槽；已经完成的片段只提交一次。
-  auto destination = LowerMutationTarget(*add.left);
-  const std::array args{inputs.array, inputs.guard + 1, destination.value.reg, index};
+  const auto destination =
+      capture == nullptr ? std::nullopt : std::optional(LowerMutationTarget(*capture));
+  const auto accumulator = destination ? destination->value.reg : output;
+  const std::array args{inputs.array, inputs.guard + 1, accumulator, index};
   const auto sum = AllocateRegister(location);
   EmitBuiltinCall(Builtin::ArrayTrySumInt, sum, args, location);
   const auto ordinary = BeginNullSafe(sum, location);
-  StoreMutationTarget(destination, {.reg = sum, .type = destination.value.type}, location);
+  if (destination) {
+    StoreMutationTarget(*destination, {.reg = sum, .type = destination->value.type}, location);
+  } else {
+    Emit({.opcode = Opcode::Move, .dst = output, .lhs = sum, .location = location});
+  }
   const auto next =
       EmitTemporary({.opcode = Opcode::AddInt, .lhs = index, .rhs = chunk, .location = location});
   const auto more = EmitTemporary(
@@ -123,13 +166,15 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerCapturedIntegerSum(
   Emit({.opcode = Opcode::Move, .dst = index, .lhs = next, .location = location});
   Emit({.opcode = Opcode::Jump, .index = loop, .location = location});
   BindJump(ordinary);
-  LowerArrayTraversal(inputs, ArrayAlgorithm::ForEach, receiver, result, location,
-                      {.start = index});
+  const auto initial = algorithm == ArrayAlgorithm::Reduce ? std::optional(output) : std::nullopt;
+  const auto checked = LowerArrayTraversal(inputs, algorithm, receiver, result, location,
+                                           {.output = initial, .start = index});
+  if (initial) {
+    Emit({.opcode = Opcode::Move, .dst = output, .lhs = checked.reg, .location = location});
+  }
   BindJump(done);
   BindJump(empty);
-  const auto output = EmitTemporary({.opcode = Opcode::LoadNull, .location = location});
-  RecordValueType(output, result);
-  return LoweredValue{.reg = output, .type = result};
+  return {.reg = output, .type = result};
 }
 
 std::optional<Lowerer::LoweredValue> Lowerer::LowerArrayMapReduction(

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -60,8 +61,9 @@ TEST(ArrayCapacityAnalysisTest, RetainsGrowthForUnprovedBoundsAliasesAndControlF
   }
 }
 
-TEST(ArrayCapacityAnalysisTest, CopiesInitializedGlobalsIntoPrivateReservedArrays) {
+TEST(ArrayCapacityAnalysisTest, CopiesOnlyWhenTheRemainingLoopBodyHasNoEffects) {
   const auto prepared = ir::test::Prepare(R"(
+struct Point { x: int; }
 let source: int[] = [1, 2, 3];
 export func copy(): int {
   const values: int[] = [];
@@ -76,19 +78,31 @@ export func firstRead(bound: int): int {
   for (let index = 0; index < bound; index++) { values.push(source[index]); }
   return values.length;
 }
+export func boxing(input: int[], point: Point): int {
+  const values: int[] = [];
+  const size = input.length;
+  values.reserve(size);
+  for (let index = 0; index < size; index++) {
+    const boxed: dynamic = point;
+    values.push(input[index]);
+  }
+  return values.length;
+}
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   const auto& program = prepared.program;
   const auto globals = AnalyzeGlobalAccess(program);
   for (std::size_t index = 0; index < program.functions.size(); ++index) {
     const auto& function = program.functions[index];
-    if (function.name != "copy" && function.name != "firstRead") {
+    if (function.name != "copy" && function.name != "firstRead" && function.name != "boxing") {
       continue;
     }
     const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+    std::vector<ReservedArrayCopy> copies;
     const auto pushes =
-        FindReservedArrayPushes(function, accesses, globals.initialized_accesses[index]);
-    EXPECT_EQ(std::ranges::count(pushes, 1), function.name == "copy" ? 1 : 0) << function.name;
+        FindReservedArrayPushes(function, accesses, globals.initialized_accesses[index], &copies);
+    EXPECT_EQ(std::ranges::count(pushes, 1), 1) << function.name;
+    EXPECT_EQ(copies.size(), function.name == "copy" ? 1U : 0U) << function.name;
   }
 }
 

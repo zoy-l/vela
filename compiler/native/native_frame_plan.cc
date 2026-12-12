@@ -23,6 +23,9 @@
 namespace vela::compiler::native {
 namespace {
 std::size_t TemporaryArgumentCount(const ir::Function& source, const ir::Instruction& instruction) {
+  if (ir::IsIntegerArrayBatch(instruction)) {
+    return 0;
+  }
   if (ir::HasBorrowedCollectionKey(source, instruction)) {
     const auto& type = source.value_types.at(instruction.lhs + 1);
     // 空结构体仍需要非空的 present 地址；与缺失的可空键区分。

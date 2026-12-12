@@ -967,6 +967,11 @@ void FunctionEmitter::EmitRecordField(const ir::Instruction& instruction) {
 void FunctionEmitter::UpdateArrayIntegerRange(llvm::Value* array,
                                               ir::RegisterId reg,
                                               llvm::Value* value) {
+  // 范围证明只能减弱。同一数组读出的整数不会扩大当前范围。
+  if (!range_preserving_array_writes_.empty() && !IsBorrowedEntry() &&
+      range_preserving_array_writes_[instruction_index_] != 0) {
+    return;
+  }
   if (reg < array_access_.element_bits.size() &&
       array_access_.element_bits[reg] <= runtime::internal::kNonnegative31Mask) {
     return;

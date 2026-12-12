@@ -775,7 +775,12 @@ llvm::Value* FunctionEmitter::EmitBodyCall(const ir::Instruction& instruction,
     }
   }
   auto* body = selection.entry == CallEntry::Borrowed ? target.borrowed : target.body;
-  return CreateDirectCall(instruction, *body, arguments);
+  auto* call = CreateDirectCall(instruction, *body, arguments);
+  if (frame_storage_plan_ && frame_storage_plan_->byte_view == instruction_index_) {
+    // 调用点独占视图的生存期，内联构造可共享帧状态并消除常量实参的解包。
+    call->addFnAttr(llvm::Attribute::AlwaysInline);
+  }
+  return call;
 }
 
 void FunctionEmitter::EmitCall(const ir::Instruction& instruction, CallableTarget selected) {

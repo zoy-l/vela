@@ -37,7 +37,6 @@
 #include "compiler/native/function_emitter.h"
 #include "compiler/native/memory_regions.h"
 #include "compiler/test_support/native_pass_test_support.h"
-#include "runtime/native/native_control.h"
 #include "runtime/native/native_memory_layout.h"
 
 namespace vela::compiler::native {
@@ -374,8 +373,9 @@ TEST_P(BoundedPollOptimizerTest, TracksReadyStateAfterBranchInversionAndRejectsO
     auto* requests = llvm::cast<llvm::LoadInst>(symbols.lookup("requests"));
     auto* pending = llvm::cast<llvm::ICmpInst>(symbols.lookup("pending"));
     llvm::IRBuilder<> builder(pending);
+    // 构造独立探测被合并后的条件，验证两次读取的就绪事实均参与证明。
     auto* address = builder.CreateConstGEP1_64(builder.getInt8Ty(), requests->getPointerOperand(),
-                                               offsetof(runtime::NativeSafepointRequests, owner));
+                                               sizeof(std::uint8_t));
     auto* local = builder.CreateLoad(builder.getInt8Ty(), address);
     local->setAtomic(llvm::AtomicOrdering::Monotonic);
     local->setMetadata(kNativePollRequestMetadata,
@@ -425,11 +425,120 @@ void AddEarlyBoundedPollPasses(llvm::FunctionPassManager& passes) {
   AddBoundedPollPasses(passes, FieldLoopUnrolling::Disabled);
 }
 
+enum class ArrayScan : std::uint8_t { Ascending, Descending, DescendingSameSign };
+
+class ChunkArrayScanTest : public testing::TestWithParam<ArrayScan> {};
+
+TEST_P(ChunkArrayScanTest, UsesTheFirstInvalidIndexAsTheExclusiveArrayBound) {
+  llvm::LLVMContext context;
+  const auto module = test::ParseModule(R"(
+declare void @process()
+declare void @invalid(i64)
+define i64 @scan(ptr %array, ptr %values, ptr %requests, i64 %start, i64 %pivot) {
+entry:
+  br label %header
+header:
+  %index = phi i64 [ %start, %entry ], [ %next, %latch ]
+  %length.address = getelementptr i8, ptr %array, i64 0
+  %length = load i32, ptr %length.address, align 4
+  %wide = zext i32 %length to i64
+  %inside = icmp ult i64 %index, %wide
+  br i1 %inside, label %poll, label %outside
+poll:
+  %request = load atomic i8, ptr %requests monotonic, align 1, !vela.poll.ready.state !0, !vela.poll.request !1
+  %pending = icmp ne i8 %request, 0
+  br i1 %pending, label %process, label %read, !vela.poll.bounded !1
+process:
+  call void @process()
+  br label %read
+read:
+  %slot = getelementptr i64, ptr %values, i64 %index
+  %element = load i64, ptr %slot, align 8
+  %more = icmp slt i64 %element, %pivot
+  br i1 %more, label %latch, label %hit
+latch:
+  %next = add nsw i64 %index, 1
+  br label %header
+outside:
+  call void @invalid(i64 %index)
+  ret i64 -1
+hit:
+  ret i64 %index
+}
+!0 = !{i8 0}
+!1 = !{}
+)",
+                                        context);
+  ASSERT_NE(module, nullptr);
+  auto& function = *module->getFunction("scan");
+  const auto& symbols = *function.getValueSymbolTable();
+  auto* address = llvm::cast<llvm::GetElementPtrInst>(symbols.lookup("length.address"));
+  auto* size = llvm::cast<llvm::LoadInst>(symbols.lookup("length"));
+  address->setOperand(1, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context),
+                                                runtime::NativeMemoryLayout::kObjectLength));
+  size->setMetadata(llvm::LLVMContext::MD_tbaa, NativeMemoryTag(context, MemoryRegion::HeapHeader));
+  const auto scan = GetParam();
+  const auto descending = scan != ArrayScan::Ascending;
+  if (descending) {
+    auto* next = llvm::cast<llvm::BinaryOperator>(symbols.lookup("next"));
+    next->setOperand(1, llvm::ConstantInt::getSigned(next->getType(), -1));
+  }
+  if (scan == ArrayScan::DescendingSameSign) {
+    // 从非负位置开始，读到第零项就退出，原始比较的两个操作数始终同号。
+    llvm::cast<llvm::ICmpInst>(symbols.lookup("inside"))->setSameSign();
+    auto* read = llvm::cast<llvm::BasicBlock>(symbols.lookup("read"));
+    auto* branch = llvm::cast<llvm::CondBrInst>(read->getTerminator());
+    llvm::IRBuilder<> builder(branch);
+    auto* positive = builder.CreateICmpSGT(symbols.lookup("index"), builder.getInt64(0));
+    branch->setCondition(builder.CreateAnd(branch->getCondition(), positive));
+  }
+  test::RunFunctionPasses(function, AddEarlyBoundedPollPasses);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  EXPECT_EQ(test::CountLoopsCalling(*module, "process"), 1U);
+  const auto clip = descending ? llvm::Intrinsic::smax : llvm::Intrinsic::umin;
+  const auto instructions = llvm::instructions(function);
+  const auto range_end = std::ranges::find_if(instructions, [&](const auto& item) {
+    const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&item);
+    return intrinsic != nullptr && intrinsic->getIntrinsicID() == clip;
+  });
+  ASSERT_NE(range_end, instructions.end());
+  const auto& bound = llvm::cast<llvm::IntrinsicInst>(*range_end);
+  // 首次读取使用原循环头的边界检查，只有首次回边之后才到达分块计算。
+  const auto* index = llvm::dyn_cast_or_null<llvm::PHINode>(symbols.lookup("index"));
+  ASSERT_NE(index, nullptr);
+  EXPECT_EQ(index->getIncomingValueForBlock(&function.getEntryBlock()), function.getArg(3));
+  EXPECT_NE(index->getParent(), bound.getParent());
+  const auto arguments = bound.args();
+  if (descending) {
+    EXPECT_TRUE(std::ranges::any_of(arguments, [](const auto& argument) {
+      const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(argument.get());
+      return constant != nullptr && constant->isMinusOne();
+    }));
+    EXPECT_TRUE(std::ranges::any_of(bound.users(), [](const auto* user) {
+      const auto* check = llvm::dyn_cast<llvm::ICmpInst>(user);
+      return check != nullptr && !check->hasSameSign();
+    }));
+  } else {
+    EXPECT_TRUE(std::ranges::any_of(arguments, [&](const auto& argument) {
+      const auto* wide = llvm::dyn_cast<llvm::ZExtInst>(argument.get());
+      const auto* length =
+          wide == nullptr ? nullptr : llvm::dyn_cast<llvm::LoadInst>(wide->getOperand(0));
+      return length != nullptr && ArrayLengthOwner(*length) == function.getArg(0);
+    }));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Directions,
+                         ChunkArrayScanTest,
+                         testing::Values(ArrayScan::Ascending,
+                                         ArrayScan::Descending,
+                                         ArrayScan::DescendingSameSign));
+
 enum class ChunkLengthSource : std::uint8_t { Current, Previous, OtherArray, Modified };
 
 class ChunkArrayBoundsTest : public testing::TestWithParam<ChunkLengthSource> {};
 
-TEST_P(ChunkArrayBoundsTest, RemovesOnlyBoundsUsingTheCurrentLengthOfTheSameArray) {
+TEST_P(ChunkArrayBoundsTest, RechecksTheCurrentArrayLengthBeforeSkippingElementChecks) {
   llvm::LLVMContext context;
   const auto module = test::ParseModule(R"(
 declare void @process()
@@ -513,7 +622,21 @@ done:
     }
     ++length_checks;
   }
-  EXPECT_EQ(length_checks, source == ChunkLengthSource::Current ? 1U : 2U);
+  const auto guarded =
+      source == ChunkLengthSource::Current || source == ChunkLengthSource::OtherArray;
+  EXPECT_EQ(length_checks, guarded ? 1U : 2U);
+  if (guarded) {
+    EXPECT_TRUE(std::ranges::any_of(llvm::instructions(function), [&](const auto& instruction) {
+      const auto* check = llvm::dyn_cast<llvm::ICmpInst>(&instruction);
+      if (check == nullptr || check->getPredicate() != llvm::CmpInst::ICMP_ULE) {
+        return false;
+      }
+      const auto* wide = llvm::dyn_cast<llvm::ZExtInst>(check->getOperand(1));
+      const auto* checked_length =
+          wide == nullptr ? nullptr : llvm::dyn_cast<llvm::LoadInst>(wide->getOperand(0));
+      return checked_length != nullptr && ArrayLengthOwner(*checked_length) == owner;
+    }));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(ArrayLengths,

@@ -15,6 +15,12 @@ inline constexpr std::string_view kNativeNewReservedArraySymbol =
 inline constexpr std::string_view kNativeNewMapResultArraySymbol =
     "vela_native_v1_new_map_result_array";
 inline constexpr std::string_view kNativeSliceArraySymbol = "vela_native_v1_slice_array";
+inline constexpr std::string_view kNativeIntegerArrayOrderSymbol =
+    "vela_native_v1_integer_array_order";
+inline constexpr std::string_view kNativeIntegerArrayBatchSymbol =
+    "vela_native_v1_integer_array_batch";
+inline constexpr std::string_view kNativeFilterIntegerRangeSymbol =
+    "vela_native_v1_filter_integer_range";
 inline constexpr std::string_view kNativeReleaseFrameArraySymbol =
     "vela_native_v1_release_frame_array";
 inline constexpr std::string_view kNativeReleaseArrayResultSymbol =
@@ -82,9 +88,12 @@ inline constexpr std::string_view kNativeStringIntMapGetSymbol =
 inline constexpr std::string_view kNativeStringIntMapSetSymbol =
     "vela_native_v1_string_int_map_set";
 inline constexpr std::string_view kNativeAsyncCallSymbol = "vela_native_v1_async_call";
+inline constexpr std::string_view kNativeFutureThenSymbol = "vela_native_v1_future_then";
+inline constexpr std::string_view kNativeChainThenSymbol = "vela_native_v1_chain_then";
 inline constexpr std::string_view kNativeAsyncErrorSymbol = "vela_native_v1_async_error";
 inline constexpr std::string_view kNativeAsyncReturnSymbol = "vela_native_v1_async_return";
 inline constexpr std::string_view kNativeBuiltinSymbol = "vela_native_v1_builtin";
+inline constexpr std::string_view kNativeBindFutureTypeSymbol = "vela_native_v1_bind_future_type";
 inline constexpr std::string_view kNativeNumericParseSymbol = "vela_native_v1_numeric_parse";
 inline constexpr std::string_view kNativeIntegerFutureSymbol = "vela_native_v1_integer_future";
 inline constexpr std::string_view kNativeStringCodePointsSymbol =

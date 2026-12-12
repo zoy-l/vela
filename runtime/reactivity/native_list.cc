@@ -1,6 +1,5 @@
 #include "runtime/reactivity/native_list.h"
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -63,16 +62,17 @@ std::expected<Value, ExecutionStatus> ReplaceRange(Isolate& isolate,
       Heap::ArrayTypeOf(*values) != Heap::TypeOf(Value::Object(&list)).array) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  std::uint32_t start = builtin == Builtin::ReactiveListPushMany ? length : 0;
-  std::uint32_t count = 0;
+  SpliceRange range{.start = builtin == Builtin::ReactiveListPushMany ? length : 0, .count = 0};
   if (splice) {
-    if (!arguments[1].IsInteger() || !arguments[2].IsInteger()) {
+    const auto position = arguments[1];
+    const auto deleted = arguments[2];
+    if (!position.IsInteger() || !deleted.IsInteger()) {
       return std::unexpected(ExecutionStatus::TypeError);
     }
-    start = RelativeIndex(arguments[1].AsInteger(), length);
-    count = static_cast<std::uint32_t>(
-        std::clamp<std::int64_t>(arguments[2].AsInteger(), 0, length - start));
+    range = ClampSpliceRange({.position = position.AsInteger(), .deleted = deleted.AsInteger()},
+                             length);
   }
+  const auto [start, count] = range;
   Value removed;
   const RootRange root(isolate.heap(), &removed, 1, std::nullopt);
   if (splice) {

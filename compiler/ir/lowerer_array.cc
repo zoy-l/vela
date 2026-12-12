@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -36,9 +37,15 @@ Lowerer::LoweredValue Lowerer::LowerArrayMutation(const frontend::Expression& ex
   auto builtin = model_.builtin_calls.at(&expression);
   const auto location = expression.location;
   const bool splice = builtin == Builtin::ArraySplice;
-  const auto base = AllocateRegisterWindow(BuiltinArity(builtin), location);
   const auto receiver = LowerExpression(*expression.callee->object);
   const bool reactive = receiver.type.kind == frontend::TypeDescriptor::Kind::ReactiveList;
+  const auto& element = model_.array_elements.at(receiver.type.name);
+  const bool integers =
+      !reactive && element.kind == frontend::TypeDescriptor::Kind::Int && !element.nullable;
+  const auto prefix = BuiltinArity(builtin) - 1;
+  const auto count = expression.arguments.size();
+  const auto arity = integers ? std::max(prefix, count + 1) : prefix + 1;
+  const auto base = AllocateRegisterWindow(arity, location);
   Emit({.opcode = Opcode::Move, .dst = base, .lhs = receiver.reg, .location = location});
   if (!splice && expression.arguments.empty()) {
     if (reactive) {
@@ -53,6 +60,7 @@ Lowerer::LoweredValue Lowerer::LowerArrayMutation(const frontend::Expression& ex
       location);
   const auto& order = model_.argument_order.at(&expression);
   std::vector<RegisterId> items;
+  auto item = static_cast<RegisterId>(base + prefix);
   for (std::size_t index = 0; index < expression.arguments.size(); ++index) {
     const auto value = LowerExpression(*expression.arguments.at(index).value);
     if (splice && order.at(index) < 2) {
@@ -62,19 +70,32 @@ Lowerer::LoweredValue Lowerer::LowerArrayMutation(const frontend::Expression& ex
           .lhs = value.reg,
           .location = location,
       });
+    } else if (integers) {
+      Emit({.opcode = Opcode::Move, .dst = item++, .lhs = value.reg, .location = location});
     } else {
       items.push_back(
           EmitTemporary({.opcode = Opcode::Move, .lhs = value.reg, .location = location}));
     }
   }
-  const auto packed = base + (splice ? 3 : 1);
+  if (integers) {
+    // 静态 int 批次直接占用连续参数槽。接收者、边界和插入值均已按源码顺序求值。
+    const auto result = AllocateRegister(location);
+    Emit({
+        .opcode = Opcode::BuiltinCall,
+        .dst = result,
+        .lhs = base,
+        .immediate = static_cast<std::int64_t>(arity),
+        .index = static_cast<std::uint32_t>(builtin),
+        .location = location,
+    });
+    return {.reg = result, .type = result_type};
+  }
+  const auto packed = item;
   Emit({
       .opcode = Opcode::NewArray,
       .dst = packed,
       .immediate = static_cast<std::int64_t>(items.size()),
-      .index = RegisterArrayType(reactive
-                                    ? frontend::MakeArrayType(model_.array_elements.at(receiver.type.name))
-                                    : receiver.type),
+      .index = RegisterArrayType(reactive ? frontend::MakeArrayType(element) : receiver.type),
       .location = location,
   });
   for (std::size_t index = 0; index < items.size(); ++index) {

@@ -16,11 +16,13 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 #include "base/execution_status.h"
 #include "base/inline_layout.h"
 #include "runtime/async/future.h"
 #include "runtime/exceptions/exception.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/block_page_memory.h"
 #include "runtime/heap/field_storage.h"
 #include "runtime/heap/gc_work_budget.h"
@@ -98,7 +100,11 @@ Heap::Heap(std::size_t gc_threshold, GcScheduling scheduling, GcStrategy strateg
     : major_gc_threshold_(std::max<std::size_t>(gc_threshold, 1)),
       gc_threshold_(major_gc_threshold_),
       minimum_gc_threshold_(gc_threshold_),
-      large_block_cache_budget_(2U * std::min(minimum_gc_threshold_, kDefaultGcThreshold)),
+      largest_cached_block_(minimum_gc_threshold_ < kDefaultGcThreshold ? kDefaultGcThreshold
+                                                                        : kLargestCachedBlock),
+      large_block_cache_budget_(2U * (minimum_gc_threshold_ < kDefaultGcThreshold
+                                          ? minimum_gc_threshold_
+                                          : kLargestCachedBlock)),
       gc_scheduling_(scheduling),
       barrier_state_{.strategy = strategy, .color = {}},
       host_index_(*this),
@@ -152,6 +158,29 @@ std::expected<void, ExecutionStatus> Heap::ReserveHostMemory(std::size_t bytes) 
 void Heap::ReleaseHostMemory(std::size_t bytes) noexcept {
   allocated_bytes_ -= bytes;
   committed_bytes_ -= bytes;
+}
+
+std::byte* Heap::AllocateWorkspace(std::size_t bytes) noexcept {
+  spare_workspace_.Protect(bytes);
+  MaybeCollect(bytes);
+  if (spare_workspace_.storage.size() != bytes) {
+    return static_cast<std::byte*>(AllocateExternal(bytes));
+  }
+  if (!CanAllocate(bytes)) {
+    return nullptr;
+  }
+  RecordAllocation(bytes);
+  return spare_workspace_.Take();
+}
+
+void Heap::ReleaseWorkspace(std::span<std::byte> storage) noexcept {
+  const auto bytes = storage.size();
+  if (minimum_gc_threshold_ >= kDefaultGcThreshold && bytes > largest_cached_block_ &&
+      bytes <= kLargestCachedWorkspace && bytes >= spare_workspace_.storage.size()) {
+    CacheSpareBlock(spare_workspace_, storage);
+    return;
+  }
+  ReleaseExternalStorage(storage.data(), bytes);
 }
 
 void* Heap::AllocateNative(std::size_t size) noexcept {
@@ -251,7 +280,9 @@ void Heap::ReleaseFutureFrame(HeapObject& output) noexcept {
   auto& frame = *StorageAfter<ManagedFutureAwait>(future);
   output.auxiliary_length = static_cast<std::uint32_t>(FutureStorage::Plain);
   future.ClearFrameOwner();
-  isolate_->scheduler().RemoveSuspendedFrame(ManagedFutureAwait::Bytes(frame.saved.size()));
+  const auto* awaited = frame.awaited_source();
+  isolate_->scheduler().RemoveSuspendedFrame(
+      ManagedFutureAwait::Bytes(awaited == nullptr ? 0 : awaited->saved.size()));
   std::destroy_at(&frame);
 }
 
@@ -283,6 +314,10 @@ HeapObject* Heap::AllocateTimer(Timer timer) noexcept {
 
 Timer* Heap::GetTimer(HeapObject& object) noexcept {
   return object.kind == ObjectKind::Timer ? StorageAfter<Timer>(object) : nullptr;
+}
+
+HeapObject* Heap::AllocateCancellationToken() noexcept {
+  return AllocateCancellationToken(CancellationToken(CancellationToken::Storage::Managed));
 }
 
 HeapObject* Heap::AllocateCancellationToken(CancellationToken token) noexcept {
@@ -383,6 +418,7 @@ void Heap::StartCollection(GcCollection collection) noexcept {
     return;
   }
 
+  collection_ = collection;
   PrepareGenerationalCollection(collection);
   if (minor_collection_) {
     young_mark_bit_ ^= kGcYoungMarkMask;
@@ -479,8 +515,10 @@ void Heap::StepMark(std::size_t& work_budget) noexcept {
 }
 
 void Heap::StepSweepCleanup(std::size_t& work_budget) noexcept {
-  if (!used_spare_array_buffer_) {
-    ReleaseSpareArrayBuffer();
+  for (auto* spare : {&spare_array_buffer_, &spare_workspace_}) {
+    if (!spare->used) {
+      ReleaseSpareBlock(*spare);
+    }
   }
   if (retired_blocks_ != nullptr) {
     ReleaseRetiredBlockStep();
@@ -912,14 +950,7 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
       const auto& future = *StorageAfter<Future>(object);
       future.Trace(*this);
       if (object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::Frame)) {
-        const auto& frame = *StorageAfter<ManagedFutureAwait>(future);
-        MarkObject(*frame.program);
-        if (const auto* awaited = frame.awaited_source()) {
-          MarkObject(*awaited->source);
-        }
-        for (const auto value : frame.saved) {
-          MarkValue(value);
-        }
+        TraceFutureFrame(*StorageAfter<ManagedFutureAwait>(future));
       }
       return;
     }
@@ -937,6 +968,20 @@ void Heap::ProcessGrayObject(HeapObject& object) noexcept {
       return;
     default:
       return;
+  }
+}
+
+void Heap::TraceFutureFrame(const ManagedFutureAwait& frame) noexcept {
+  MarkObject(*frame.program);
+  if (const auto* awaited = frame.awaited_source()) {
+    MarkObject(*awaited->source);
+    for (const auto value : awaited->saved) {
+      MarkValue(value);
+    }
+  } else if (const auto* then =
+                 std::get_if<ManagedFutureAwait::IntegerThenCall>(&frame.continuation)) {
+    MarkObject(*then->source);
+    MarkObject(*then->callback);
   }
 }
 
@@ -1011,19 +1056,25 @@ void Heap::ReleaseBlockStorage(void* storage, BlockClass block) noexcept {
   }
 }
 
-void Heap::ReleaseSpareArrayBuffer() noexcept {
-  if (spare_array_buffer_.empty()) {
-    return;
-  }
-  const auto buffer = std::exchange(spare_array_buffer_, {});
-  ReleaseLargeBlock(buffer.data(), buffer.size());
+void Heap::CacheSpareBlock(SpareBlock& spare, std::span<std::byte> storage) noexcept {
+  ReleaseSpareBlock(spare);
+  allocated_bytes_ -= storage.size();
+  spare = {.storage = storage, .used = true};
 }
 
-void* Heap::AllocateLargeBlock(std::size_t bytes) noexcept {
-  if (spare_array_buffer_.size() == bytes) {
-    return std::exchange(spare_array_buffer_, {}).data();
+void Heap::ReleaseSpareBlock(SpareBlock& spare) noexcept {
+  const auto bytes = spare.storage.size();
+  if (bytes != 0) {
+    ReleaseLargeBlock(spare.Take(), bytes);
   }
-  const auto cacheable = bytes <= kLargestCachedBlock;
+}
+
+// 独立大块的缓存和虚拟内存处理保持独立，使池化槽分配可直接内联到调用处。
+[[clang::noinline]] void* Heap::AllocateLargeBlock(std::size_t bytes) noexcept {
+  if (spare_array_buffer_.storage.size() == bytes) {
+    return spare_array_buffer_.Take();
+  }
+  const auto cacheable = bytes <= std::min(largest_cached_block_, large_block_cache_budget_);
   if (cacheable) {
     auto** link = &cached_large_blocks_[LargeBlockBin(bytes)];
     while (*link != nullptr && (*link)->bytes != bytes) {
@@ -1046,9 +1097,8 @@ void* Heap::AllocateLargeBlock(std::size_t bytes) noexcept {
 }
 
 void Heap::ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept {
-  // 保留至多两个默认 GC 阈值的空闲大块，较小的 Heap 按自己的阈值缩减。
-  // 上限同时限制每档查找的长度，避免一次回收留下与历史峰值成比例的链。
-  if (bytes <= kLargestCachedBlock && bytes <= large_block_cache_budget_ - cached_large_bytes_) {
+  // 按 Heap 的固定预算保留空闲块，避免缓存随历史峰值增长。
+  if (bytes <= largest_cached_block_ && bytes <= large_block_cache_budget_ - cached_large_bytes_) {
     auto& head = cached_large_blocks_[LargeBlockBin(bytes)];
     head = std::construct_at(static_cast<CachedLargeBlock*>(memory),
                              CachedLargeBlock{.next = head, .bytes = bytes});
@@ -1101,6 +1151,7 @@ std::size_t Heap::BlockCapacity(std::size_t class_index) noexcept {
   auto* page = empty_pages_[block.index];
   if (page != nullptr) {
     internal::UnlinkIntrusive(*page, &BlockPage::next, &BlockPage::previous_link);
+    empty_page_bytes_ -= page->committed;
     // 空页不含活槽；复用已经提交的容量，避免稳定周转反复撤销和重新提交同一尾部。
     // 空页总量仍由清扫的缓存预算限制，工作集收缩时按页退休。
     page->free_blocks = nullptr;
@@ -1121,6 +1172,7 @@ std::size_t Heap::BlockCapacity(std::size_t class_index) noexcept {
   }
   internal::PrependIntrusive(*page, available_pages_[block.index], &BlockPage::next,
                              &BlockPage::previous_link);
+  opened_page_classes_[block.index] = true;
   return page;
 }
 
@@ -1204,6 +1256,7 @@ void Heap::ReleasePooledSlots(BlockPage& page,
     internal::UnlinkIntrusive(page, &BlockPage::next, &BlockPage::previous_link);
     internal::PrependIntrusive(page, empty_pages_[class_index], &BlockPage::next,
                                &BlockPage::previous_link);
+    empty_page_bytes_ += page.committed;
   }
 }
 
@@ -1219,10 +1272,17 @@ bool Heap::IsTrivialPooledObject(const HeapObject& object) noexcept {
     case ObjectKind::ByteArray:
     case ObjectKind::RegExpMatch:
       return true;
+    case ObjectKind::Array: {
+      // 扩容可将内联数组迁移到独立缓冲区。只有仍在同一池化块内的元素无需单独释放。
+      const auto& buffer = internal::ArrayBuffer(object);
+      return buffer.data == internal::InlineArrayData(buffer);
+    }
     case ObjectKind::Future:
-      // 普通本地 Future 尚无共享状态，帧与宿主句柄的释放仍由各自的析构路径负责。
-      return object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::Plain) &&
-             StorageAfter<Future>(object)->local_isolate_ != nullptr;
+    case ObjectKind::Completer:
+      // 视图只持有到生产者的托管边。本地状态没有共享所有权，挂起帧仍需单独注销。
+      return IsCompleterView(object) ||
+             (object.auxiliary_length == static_cast<std::uint32_t>(FutureStorage::Plain) &&
+              StorageAfter<Future>(object)->local_isolate_ != nullptr);
     case ObjectKind::Instance:
       return object.layout->storage() == ClassStorage::Inline && object.length == 0;
     default:
@@ -1385,20 +1445,37 @@ void Heap::ReleasePage(BlockPage& page) noexcept {
   internal::UnlinkIntrusive(page, &BlockPage::next, &BlockPage::previous_link);
   std::destroy_at(&page);
   internal::ReleaseHeapBlockPage(&page);
+  empty_page_bytes_ -= committed;
   committed_bytes_ -= committed;
 }
 
 std::size_t Heap::ReleaseExcessCachedPages(std::size_t work_budget) noexcept {
-  // 复用预算只跟随池中活槽；原生资源压力和独立大块不会复用小对象页，不能放大缓存。
-  // 释放也消耗增量工作预算，页面卸载不会把历史高峰变成一次同步清理停顿。
-  const auto cache_budget = std::max(minimum_gc_threshold_, pooled_live_bytes_);
-  for (std::size_t index = empty_pages_.size(); index != 0 && work_budget != 0; --index) {
-    const auto class_index = index - 1U;
-    auto& head = empty_pages_[class_index];
-    while (head != nullptr &&
-           committed_bytes_ - allocated_bytes_ - cached_large_bytes_ - spare_array_buffer_.size() >
-               cache_budget &&
-           work_budget != 0) {
+  // 仅计入可以整页回收的提交字节，活页内的空槽不占用空页预算。
+  auto cache_budget = std::max(minimum_gc_threshold_, pooled_live_bytes_);
+  if (empty_page_bytes_ <= cache_budget || work_budget == 0) {
+    return work_budget;
+  }
+  if (collection_ == GcCollection::kScheduled) {
+    // 两次清扫之间曾补充分配页的尺寸档仍有分配需求。每档至多计入一张空页的额度，
+    // 总余量受 GC 阈值限制。主动完整回收和整轮无分配需求时使用常规预算。
+    std::size_t recent_bytes = 0;
+    for (std::size_t index = 0; index < empty_pages_.size(); ++index) {
+      const auto* page = empty_pages_[index];
+      if (page != nullptr && opened_page_classes_[index]) {
+        recent_bytes += page->committed;
+      }
+    }
+    cache_budget += std::min({
+        recent_bytes,
+        minimum_gc_threshold_,
+        kDefaultGcThreshold,
+        empty_page_bytes_ - cache_budget,
+    });
+  }
+  for (auto index = empty_pages_.size();
+       index != 0 && empty_page_bytes_ > cache_budget && work_budget != 0; --index) {
+    auto& head = empty_pages_[index - 1];
+    while (head != nullptr && empty_page_bytes_ > cache_budget && work_budget != 0) {
       ReleasePage(*head);
       --work_budget;
     }
@@ -1426,8 +1503,11 @@ std::size_t Heap::ReleaseCachedLargeBlocks(std::size_t work_budget) noexcept {
 }
 
 void Heap::FinishSweep() noexcept {
+  opened_page_classes_.reset();
   allocated_cacheable_block_ = false;
-  used_spare_array_buffer_ = false;
+  for (auto* spare : {&spare_array_buffer_, &spare_workspace_}) {
+    spare->used = false;
+  }
   if (barrier_state_.strategy == GcStrategy::kGenerational) {
     PromoteSurvivors();
   }
@@ -1454,7 +1534,9 @@ void Heap::FinishSweep() noexcept {
 void Heap::DestroyAll() noexcept {
   EndNativeMetadataScan();
   barrier_state_.phase = GcPhase::Idle;
-  ReleaseSpareArrayBuffer();
+  for (auto* spare : {&spare_array_buffer_, &spare_workspace_}) {
+    ReleaseSpareBlock(*spare);
+  }
   if (old_objects_ != nullptr) {
     *objects_tail_ = old_objects_;
     old_objects_ = nullptr;

@@ -147,6 +147,8 @@ extern "C" std::uint8_t vela_native_v3_capture_receiver(NativeExecution* executi
 
 // 仅捕获 Isolate 与代码身份；回调的实例状态由 callable 的 managed 边保留。
 [[nodiscard]] FutureCallbacks NativeFutureCallbacks(const NativeInstance& instance);
+[[nodiscard]] Future CaptureNativeFutureCallbackFailure(NativeExecution& execution,
+                                                        ExecutionStatus status);
 enum class TimerHandlePublication : std::uint8_t { Publish, Discard, CancelImmediately };
 extern "C" std::uint8_t vela_native_v1_post_immediate_timer(NativeExecution* execution,
                                                             HeapObject* callable);

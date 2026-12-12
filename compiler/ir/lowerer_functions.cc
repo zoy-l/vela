@@ -217,7 +217,7 @@ Lowerer::LoweredValue Lowerer::LowerClosureValue(const frontend::Expression& exp
   plan.target = closure_ids_.at(index);
   plan.mode = CallableMode::Closure;
   plan.captures = closure.captures;
-  plan.shared_reader = closure.reader_constant.has_value();
+  plan.shared_callable = closure.reader_constant.has_value();
   const auto& type = closure.type;
   const auto& signature = type.kind == frontend::TypeDescriptor::Kind::ReactiveRead
                               ? closure.signature
@@ -233,18 +233,18 @@ Lowerer::LoweredValue Lowerer::EmitFunctionValue(const frontend::Expression& exp
   const std::array receiver_captures{
       receiver ? MakeReceiverCapture(receiver->type) : frontend::Capture{},
   };
-  const auto captures = receiver ? std::span<const frontend::Capture>(receiver_captures)
-                                 : plan.captures;
+  const auto captures =
+      receiver ? std::span<const frontend::Capture>(receiver_captures) : plan.captures;
   const auto mode = plan.mode;
   const bool reader = type.kind == frontend::TypeDescriptor::Kind::ReactiveRead;
   const auto layout = CallableClass(plan.target, mode, captures, &signature,
                                     reader ? Class::Kind::ReactiveRead : Class::Kind::Instance);
   const auto object = AllocateRegister(expression.location);
   RecordValueType(object, type);
-  if (plan.shared_reader) {
-    program_.classes.at(layout).shared_reader = true;
+  if (plan.shared_callable) {
+    program_.classes.at(layout).shared_callable = true;
     Emit({
-        .opcode = Opcode::LoadConstantReader,
+        .opcode = Opcode::LoadConstantCallable,
         .dst = object,
         .index = layout,
         .location = expression.location,

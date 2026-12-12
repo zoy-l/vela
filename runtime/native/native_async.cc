@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "base/async_operation.h"
+#include "base/callable.h"
 #include "base/execution_status.h"
 #include "runtime/async/async_state.h"
 #include "runtime/async/execution_context.h"
@@ -110,6 +111,10 @@ struct AwaitSource final {
   Value value;
   Future* future = nullptr;
 };
+
+Value NullableObject(HeapObject* object) noexcept {
+  return object == nullptr ? Value::Null() : Value::Object(object);
+}
 
 AwaitSource DecodeAwaitSource(const NativeValue& source) {
   const auto value = DecodeNativeValue(source);
@@ -613,17 +618,79 @@ HeapObject* AllocateManagedAwait(NativeExecution& execution,
   return heap.AllocateManagedFutureFrame(
       scheduler, signature, ManagedFutureAwait::Bytes(saved.size()),
       [&](HeapObject& anchor, ManagedFutureAwait& storage) {
-        const std::span destination(StorageAfter<Value>(storage), saved.size());
-        for (std::size_t index = 0; index < saved.size(); ++index) {
-          std::construct_at(&destination[index], DecodeNativeValue(saved[index]));
+        if (auto* awaited = std::get_if<ManagedFutureAwait::ManagedAwaitSource>(&continuation)) {
+          const std::span destination(StorageAfter<Value>(storage), saved.size());
+          for (std::size_t index = 0; index < saved.size(); ++index) {
+            std::construct_at(&destination[index], DecodeNativeValue(saved[index]));
+          }
+          awaited->saved = destination;
         }
         std::construct_at(&storage, ManagedFutureAwait{
                                         .output = &anchor,
                                         .program = execution.instance().state().front().AsObject(),
                                         .continuation = continuation,
-                                        .saved = destination,
                                     });
       });
+}
+
+bool IsIntegerPayload(const TypeConstraint& type) noexcept {
+  return type.kind == ValueKind::Integer && !type.nullable &&
+         type.category == TypeConstraint::Category::Value;
+}
+
+std::optional<std::expected<HeapObject*, ExecutionStatus>> TryStartIntegerThen(
+    NativeExecution& execution,
+    HeapObject* receiver,
+    HeapObject* callable,
+    const TypeConstraint& output_type) {
+  auto& isolate = execution.isolate();
+  auto& scheduler = isolate.scheduler();
+  const auto& instance = execution.instance();
+  if (!scheduler.IsUnscoped() || instance.image().IsReloadable() || receiver == nullptr ||
+      callable == nullptr) {
+    return std::nullopt;
+  }
+  auto* source = Heap::GetFuture(*receiver);
+  if (source == nullptr || !source->CanObserveManagedAwait(isolate, scheduler)) {
+    return std::nullopt;
+  }
+  const auto* signature = Heap::TypeOf(Value::Object(receiver)).signature;
+  if (signature == nullptr || !signature->result || !IsIntegerPayload(*signature->result) ||
+      output_type.signature != signature) {
+    return std::nullopt;
+  }
+  // 托管帧保活当前实例及函数值；回调的 typed 入口随该实例的封闭映像存活。
+  if (Heap::NativeEnvironment(*callable) != instance.state().front().AsObject()) {
+    return std::nullopt;
+  }
+  const auto& layout = *Heap::ClassOf(*callable);
+  const auto mode = layout.callable()->mode;
+  if (mode != CallableMode::Plain && mode != CallableMode::Closure) {
+    return std::nullopt;
+  }
+  const auto& target = instance.image().function(Heap::NativeFunctionIndex(*callable));
+  const auto hidden = static_cast<std::uint32_t>(mode == CallableMode::Closure);
+  if ((target.flags & (kNativeTypedFunction | kNativeAsyncFunction)) != kNativeTypedFunction ||
+      target.hidden_parameters != hidden || target.parameter_count != hidden + 1) {
+    return std::nullopt;
+  }
+  const auto& type = *layout.callable_type();
+  if (!type.result || !IsIntegerPayload(*type.result) || type.parameters.size() != 1 ||
+      !IsIntegerPayload(type.parameters.front().type) || type.parameters.front().optional ||
+      type.parameters.front().rest) {
+    return std::nullopt;
+  }
+  auto* output = AllocateManagedAwait(execution, scheduler, *signature, {},
+                                      ManagedFutureAwait::IntegerThenCall{
+                                          .source = receiver,
+                                          .callback = callable,
+                                          .target = &target,
+                                      });
+  if (output == nullptr) [[unlikely]] {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
+  }
+  source->ObserveManagedAwait(*StorageAfter<ManagedFutureAwait>(*Heap::GetFuture(*output)));
+  return output;
 }
 
 }  // namespace
@@ -647,6 +714,11 @@ ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() {
   auto& future = *Heap::GetFuture(*output);
   if (future.local_isolate_ == nullptr) {
     return Completion::NeedsResume;
+  }
+  if (auto* call = std::get_if<IntegerThenCall>(&continuation)) {
+    return call->phase == IntegerThenCall::Phase::Forward
+               ? ForwardIntegerThen(future, future.local_isolate_->scheduler(), *call)
+               : Completion::NeedsResume;
   }
   const auto& control = future.local_isolate_->native_control().state();
   if (auto* folded = std::get_if<FoldedContinuation>(&continuation)) {
@@ -681,10 +753,92 @@ ManagedFutureAwait::Completion ManagedFutureAwait::CompleteConstant() {
   return Completion::Completed;
 }
 
+ManagedFutureAwait::Completion ManagedFutureAwait::ForwardIntegerThen(Future& future,
+                                                                      FutureScheduler& scheduler,
+                                                                      IntegerThenCall& call) {
+  if (--call.remaining == 0) {
+    if (call.phase == IntegerThenCall::Phase::Propagate) {
+      std::ignore = future.Settle(Heap::GetFuture(*call.source)->result());
+    } else {
+      std::ignore = future.CompleteInteger(call.value);
+    }
+    return Completion::Completed;
+  }
+  if (call.phase == IntegerThenCall::Phase::Forward) {
+    call.phase = IntegerThenCall::Phase::Invoke;
+  }
+  scheduler.PostManagedMicrotask(*this);
+  return Completion::Rescheduled;
+}
+
+ManagedFutureAwait::Completion ManagedFutureAwait::RunIntegerThen(NativeExecution& execution,
+                                                                  Future& future,
+                                                                  IntegerThenCall& call) {
+  using Phase = IntegerThenCall::Phase;
+  auto& isolate = execution.isolate();
+  auto& scheduler = isolate.scheduler();
+  if (call.phase == Phase::Input) {
+    const auto input = Heap::GetFuture(*call.source)->succeeded_value();
+    if (!input) {
+      call.phase = Phase::Propagate;
+      return ForwardIntegerThen(future, scheduler, call);
+    }
+    call.value = input->AsInteger();
+    call.phase = Phase::Invoke;
+  }
+  const auto& target = *call.target;
+  while (true) {
+    const std::array arguments{
+        EncodeNativeValue(Value::Object(call.callback)),
+        EncodeNativeValue(Value::Integer(call.value)),
+    };
+    const auto invoked =
+        InvokeNativeTarget(execution, target, std::span(arguments).last(target.parameter_count));
+    if (!invoked) {
+      auto failure = CaptureNativeFutureCallbackFailure(execution, invoked.error());
+      auto& heap = isolate.heap();
+      auto* object = heap.AllocateFuture(failure);
+      if (object == nullptr) {
+        CompleteFutureStatus(isolate, future, ExecutionStatus::OutOfMemory);
+        return Completion::Completed;
+      }
+      call.source = object;
+      call.phase = Phase::Propagate;
+      heap.WriteBarrier(*output, Value::Object(object));
+      failure.MarkObserved();
+      break;
+    }
+    call.phase = Phase::Forward;
+    call.value = invoked->AsInteger();
+    // 回调可自行排入微任务，须在它返回后再判断下一 FIFO 位置是否可直接消费。
+    if ((call.remaining == 1 && future.local_isolate_ == nullptr) || !scheduler.IsUnscoped() ||
+        !scheduler.CanContinueMicrotask()) {
+      break;
+    }
+    if (--call.remaining == 0) {
+      std::ignore = future.CompleteInteger(call.value);
+      return Completion::Completed;
+    }
+    // 继续通过函数入口执行下次调用，保留原有栈检查、控制轮询和错误位置。
+    call.phase = Phase::Invoke;
+    execution.ResetInvocation();
+  }
+  scheduler.PostManagedMicrotask(*this);
+  return Completion::Rescheduled;
+}
+
 ManagedFutureAwait::Completion ManagedFutureAwait::Resume() {
   auto& future = *Heap::GetFuture(*output);
   auto instance = NativeInstance::BorrowRooted(*program);
+  auto* then = std::get_if<IntegerThenCall>(&continuation);
+  if (then != nullptr && (then->phase == IntegerThenCall::Phase::Propagate ||
+                          then->phase == IntegerThenCall::Phase::Forward)) {
+    return ForwardIntegerThen(future, instance.isolate().scheduler(), *then);
+  }
   auto execution = NativeExecution::ResumeInScheduler(instance);
+  if (then != nullptr) {
+    return RunIntegerThen(execution, future, *then);
+  }
   if (auto* folded = std::get_if<FoldedContinuation>(&continuation)) {
     const auto& plan = *folded->plan;
     auto& isolate = instance.isolate();
@@ -708,7 +862,7 @@ ManagedFutureAwait::Completion ManagedFutureAwait::Resume() {
   const auto& plan = *awaited.plan;
   const auto value = awaited.input->succeeded_value();
   NativeResumeState state{
-      .saved = saved.data(),
+      .saved = awaited.saved.data(),
       .failure = value ? nullptr : &awaited.input->result(),
       .instruction = DecodeNativeTracePosition(plan.position).instruction,
       .output = &future,
@@ -736,6 +890,14 @@ std::expected<Value, ExecutionStatus> ExecuteNativeDynamicAsync(NativeExecution&
       instance.layouts().types, NativeFutureCallbacks(instance), diagnostic);
 }
 
+extern "C" std::uint8_t vela_native_v1_bind_future_type(NativeExecution* execution,
+                                                        HeapObject* object,
+                                                        std::uint64_t type) noexcept {
+  const auto& expected = execution->instance().layouts().types.at(type);
+  const auto bound = BindValueType(NullableObject(object), expected);
+  return ToNativeStatus(bound ? ExecutionStatus::Returned : bound.error());
+}
+
 extern "C" HeapObject* vela_native_v1_new_completer(NativeExecution* execution,
                                                     std::uint32_t type) {
   const auto* signature = execution->instance().layouts().types[type].signature;
@@ -748,7 +910,7 @@ extern "C" HeapObject* vela_native_v1_completer_future(NativeExecution* executio
 }
 
 extern "C" HeapObject* vela_native_v1_new_cancellation_token(NativeExecution* execution) {
-  return execution->isolate().heap().AllocateCancellationToken(CancellationToken());
+  return execution->isolate().heap().AllocateCancellationToken();
 }
 
 extern "C" void vela_native_v1_cancel_token(HeapObject* object) noexcept {
@@ -814,6 +976,27 @@ extern "C" std::uint8_t vela_native_v1_async_return(NativeExecution* execution,
   return ToNativeStatus(ExecutionStatus::Returned);
 }
 
+[[clang::noinline]] static std::expected<Value, ExecutionStatus> ExecuteNativeFutureCall(
+    NativeExecution& execution,
+    AsyncOperation operation,
+    std::span<const Value> arguments,
+    std::optional<std::uint32_t> error_type) {
+  const auto& instance = execution.instance();
+  const auto& layouts = instance.layouts();
+  auto call = DescribeFutureCall(execution, operation, arguments);
+  if (error_type) {
+    call.runtime_type = layouts.types[*error_type];
+  }
+  if (operation == AsyncOperation::Wait) {
+    const auto index = arguments.back().AsInteger();
+    if (index >= 0) {
+      call.wait_layout = layouts.arrays[static_cast<std::size_t>(index)];
+    }
+  }
+  return ExecuteFutureOperation(execution.isolate(), std::move(call),
+                                NativeFutureCallbacks(instance));
+}
+
 extern "C" std::uint8_t vela_native_v1_async_call(NativeExecution* execution,
                                                   std::uint32_t operation,
                                                   const NativeValue* arguments,
@@ -845,21 +1028,58 @@ extern "C" std::uint8_t vela_native_v1_async_call(NativeExecution* execution,
     return StoreNativeResult(result,
                              ExecuteAsyncState(state, decoded, execution->isolate(), diagnostic));
   }
-  const auto& instance = execution->instance();
-  const auto& layouts = instance.layouts();
-  auto call = DescribeFutureCall(*execution, state, decoded);
-  if (state == AsyncOperation::Then || state == AsyncOperation::CatchError ||
-      state == AsyncOperation::Timeout) {
-    call.runtime_type = layouts.types[static_cast<std::size_t>(decoded.back().AsInteger())];
+  std::optional<std::uint32_t> error_type;
+  if (state == AsyncOperation::CatchError || state == AsyncOperation::Timeout) {
+    error_type = static_cast<std::uint32_t>(decoded.back().AsInteger());
   }
-  if (state == AsyncOperation::Wait) {
-    const auto index = decoded.back().AsInteger();
-    if (index >= 0) {
-      call.wait_layout = layouts.arrays[static_cast<std::size_t>(index)];
+  return StoreNativeResult(result, ExecuteNativeFutureCall(*execution, state, decoded, error_type));
+}
+
+extern "C" std::uint8_t vela_native_v1_future_then(NativeExecution* execution,
+                                                   HeapObject* receiver,
+                                                   HeapObject* callback,
+                                                   HeapObject* on_error,
+                                                   std::uint32_t error_type,
+                                                   NativeFutureTypeIndex output_type,
+                                                   HeapObject** result) {
+  const auto& type = execution->instance().layouts().types[static_cast<std::uint32_t>(output_type)];
+  if (on_error == nullptr) {
+    if (const auto started = TryStartIntegerThen(*execution, receiver, callback, type)) {
+      if (!*started) [[unlikely]] {
+        return ToNativeStatus(started->error());
+      }
+      *result = **started;
+      return ToNativeStatus(ExecutionStatus::Returned);
     }
   }
-  return StoreNativeResult(result, ExecuteFutureOperation(execution->isolate(), std::move(call),
-                                                          NativeFutureCallbacks(instance)));
+  const std::array arguments{
+      NullableObject(receiver),
+      NullableObject(callback),
+      NullableObject(on_error),
+  };
+  const auto output =
+      ExecuteNativeFutureCall(*execution, AsyncOperation::Then, arguments, error_type)
+          .and_then([&](Value value) { return BindValueType(value, type); });
+  if (!output) [[unlikely]] {
+    return ToNativeStatus(output.error());
+  }
+  *result = output->AsObject();
+  return ToNativeStatus(ExecutionStatus::Returned);
+}
+
+extern "C" std::uint8_t vela_native_v1_chain_then(NativeExecution* execution,
+                                                  HeapObject* receiver,
+                                                  HeapObject* callback,
+                                                  std::uint32_t error_type,
+                                                  NativeFutureTypeIndex output_type,
+                                                  HeapObject** result) {
+  if (execution->isolate().scheduler().IsUnscoped() &&
+      Heap::GetFuture(*receiver)->TryAppendPrivateThen(*callback)) {
+    *result = receiver;
+    return ToNativeStatus(ExecutionStatus::Returned);
+  }
+  return vela_native_v1_future_then(execution, receiver, callback, nullptr, error_type, output_type,
+                                    result);
 }
 
 extern "C" std::uint8_t vela_native_v1_schedule_cancelled_timer(NativeExecution* execution,
@@ -925,7 +1145,7 @@ extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* executio
   if (!scheduler.IsUnscoped() || future == nullptr ||
       !future->CanObserveManagedAwait(isolate, scheduler)) [[unlikely]] {
     const SuspensionPoint point{.entry = plan->resume, .instruction = position.instruction};
-    const auto input = source == nullptr ? Value::Null() : Value::Object(source);
+    const auto input = NullableObject(source);
     const auto output =
         Suspend(*execution, position.function, point, {.value = input, .future = future},
                 std::span(saved, plan->saved), plan->saved);
@@ -936,9 +1156,13 @@ extern "C" std::uint8_t vela_native_v1_suspend_managed(NativeExecution* executio
     return ToNativeStatus(ExecutionStatus::Returned);
   }
   const auto* signature = AsyncResultType(*execution, position.function).signature;
-  auto* output = AllocateManagedAwait(
-      *execution, scheduler, *signature, {saved, plan->saved},
-      ManagedFutureAwait::ManagedAwaitSource{.source = source, .input = future, .plan = plan});
+  auto* output = AllocateManagedAwait(*execution, scheduler, *signature, {saved, plan->saved},
+                                      ManagedFutureAwait::ManagedAwaitSource{
+                                          .source = source,
+                                          .input = future,
+                                          .plan = plan,
+                                          .saved = {},
+                                      });
   if (output == nullptr) [[unlikely]] {
     return ToNativeStatus(ExecutionStatus::OutOfMemory);
   }

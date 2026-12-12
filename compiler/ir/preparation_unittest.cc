@@ -482,10 +482,26 @@ func selfCompare(values: int[]): bool { return values.some(value => value == val
           ASSERT_NE(source, program.functions.end());
           const auto eligible =
               std::string_view(name) == "capture" || std::string_view(name) == "negative";
-          EXPECT_EQ(FindBuiltinCall(*source, Builtin::ArrayFindInt) != nullptr,
-                    mode == NativeProgramMode::Closed && eligible);
-          EXPECT_EQ(FindBuiltinCall(*source, Builtin::ArrayPredicateCanInline) != nullptr,
-                    mode == NativeProgramMode::Closed && eligible);
+          const auto* scan = FindBuiltinCall(*source, Builtin::ArrayFindInt);
+          const auto* guard = FindBuiltinCall(*source, Builtin::ArrayPredicateCanInline);
+          if (mode == NativeProgramMode::Closed && eligible) {
+            ASSERT_NE(scan, nullptr);
+            ASSERT_NE(guard, nullptr);
+            const auto& code = source->instructions;
+            const auto first_read = std::ranges::find(code, Opcode::GetIndex, &Instruction::opcode);
+            ASSERT_NE(first_read, code.end());
+            const auto branch_position = static_cast<std::size_t>(guard - code.data()) + 1;
+            ASSERT_LT(branch_position, code.size());
+            const auto& branch = code[branch_position];
+            ASSERT_EQ(branch.opcode, Opcode::JumpIfFalse);
+            EXPECT_EQ(branch.lhs, guard->dst);
+            EXPECT_LT(&branch, scan);
+            EXPECT_GT(branch.index, static_cast<std::uint32_t>(scan - code.data()));
+            EXPECT_LE(branch.index, static_cast<std::uint32_t>(first_read - code.begin()));
+          } else {
+            EXPECT_EQ(scan, nullptr);
+            EXPECT_EQ(guard, nullptr);
+          }
           EXPECT_GT(
               std::ranges::count(source->instructions, Opcode::CallIndirect, &Instruction::opcode),
               0);
@@ -522,6 +538,51 @@ func writes(values: int[]): int {
               std::ranges::count(found->instructions, Opcode::CallIndirect, &Instruction::opcode),
               0);
         }
+      },
+      ArrayReductionOptimization::Enabled);
+}
+
+TEST(PreparationTest, ClosedReduceBatchesOnlyDirectIntegerAddition) {
+  WithPreparedModes(
+      R"(
+let calls = 0;
+func add(values: int[], initial: int): int {
+  return values.reduce((total, value) => total + value, initial);
+}
+func subtract(values: int[], initial: int): int {
+  return values.reduce((total, value) => total - value, initial);
+}
+func observe(values: int[], initial: int): int {
+  return values.reduce((total, value) => { calls++; return total + value; }, initial);
+}
+)",
+      [](const Program& program, NativeProgramMode mode) {
+        for (const auto* name : {"add", "subtract", "observe"}) {
+          SCOPED_TRACE(name);
+          const auto function = std::ranges::find(program.functions, name, &Function::name);
+          ASSERT_NE(function, program.functions.end());
+          EXPECT_EQ(FindBuiltinCall(*function, Builtin::ArrayTrySumInt) != nullptr,
+                    mode == NativeProgramMode::Closed && std::string_view(name) == "add");
+          EXPECT_TRUE(std::ranges::contains(function->instructions, Opcode::CallIndirect,
+                                            &Instruction::opcode));
+        }
+      },
+      ArrayReductionOptimization::Enabled);
+}
+
+TEST(PreparationTest, OmittedSortParametersDoNotBindCapturedOperands) {
+  WithPreparedModes(
+      R"(
+func sortCaptured(values: int[], x: int, y: int): int[] {
+  return values.sort { return x - y; };
+}
+)",
+      [](const Program& program, NativeProgramMode) {
+        const auto found = std::ranges::find(program.functions, "sortCaptured", &Function::name);
+        ASSERT_NE(found, program.functions.end());
+        EXPECT_EQ(FindBuiltinCall(*found, Builtin::ArrayIntegerDifferencesFit), nullptr);
+        EXPECT_TRUE(
+            std::ranges::contains(found->instructions, Opcode::CallIndirect, &Instruction::opcode));
       },
       ArrayReductionOptimization::Enabled);
 }
@@ -976,8 +1037,8 @@ export func main(): int { return increment(41) as int; }
     ASSERT_NE(cast, function->instructions.end());
     ASSERT_NE(addition, function->instructions.end());
     auto writes = function->instructions | std::views::filter([&](const auto& instruction) {
-      return instruction.opcode == Opcode::Move && instruction.lhs == addition->dst;
-    });
+                    return instruction.opcode == Opcode::Move && instruction.lhs == addition->dst;
+                  });
     auto write = writes.begin();
     ASSERT_NE(write, writes.end());
     EXPECT_EQ(write->dst, cast->lhs);

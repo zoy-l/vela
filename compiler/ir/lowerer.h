@@ -84,7 +84,7 @@ class Lowerer final {
     std::span<const frontend::Capture> captures;
     std::optional<LoweredValue> receiver;
     std::optional<DeclarationId> binding_receiver;
-    bool shared_reader = false;
+    bool shared_callable = false;
   };
 
   struct MethodCallTarget final {
@@ -529,9 +529,16 @@ class Lowerer final {
                                                           frontend::SourceLocation location);
   std::size_t BeginArrayPredicate(const ArrayAlgorithmRegisters& inputs,
                                   frontend::SourceLocation location);
-  RegisterId EmitObservedArrayPredicate(const ArrayAlgorithmRegisters& inputs,
-                                        RegisterId element,
-                                        frontend::SourceLocation location);
+  struct ArrayPredicateLoop final {
+    RegisterId index;
+    RegisterId one;
+    std::uint32_t header;
+  };
+  void EmitObservedArrayPredicate(const ArrayAlgorithmRegisters& inputs,
+                                  ArrayAlgorithm algorithm,
+                                  const LoweredValue& result,
+                                  ArrayPredicateLoop loop,
+                                  frontend::SourceLocation location);
   LoweredValue LowerIntArraySearch(const ArrayAlgorithmRegisters& inputs,
                                    ArrayAlgorithm algorithm,
                                    const frontend::TypeDescriptor& result_type,
@@ -546,6 +553,16 @@ class Lowerer final {
                                                       const frontend::TypeDescriptor& receiver,
                                                       const frontend::TypeDescriptor& result,
                                                       frontend::SourceLocation location);
+  std::optional<LoweredValue> LowerIntegerReduce(const ArrayAlgorithmRegisters& inputs,
+                                                 const frontend::Expression& callback,
+                                                 const frontend::TypeDescriptor& receiver,
+                                                 const frontend::TypeDescriptor& result,
+                                                 frontend::SourceLocation location);
+  LoweredValue LowerIntegerSumChunks(const ArrayAlgorithmRegisters& inputs,
+                                     const frontend::Expression* capture,
+                                     const frontend::TypeDescriptor& receiver,
+                                     const frontend::TypeDescriptor& result,
+                                     frontend::SourceLocation location);
   struct ArrayTraversalState final {
     std::optional<RegisterId> output = std::nullopt;
     std::optional<RegisterId> start = std::nullopt;

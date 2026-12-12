@@ -85,6 +85,10 @@ extern "C" std::uint8_t vela_native_v1_folded_timer_async(NativeExecution* execu
     NativeExecution& execution,
     std::span<const Value> arguments);
 
+extern "C" std::uint8_t vela_native_v1_bind_future_type(NativeExecution* execution,
+                                                        HeapObject* object,
+                                                        std::uint64_t type) noexcept;
+
 extern "C" std::uint8_t vela_native_v1_new_future(NativeExecution* execution,
                                                   const NativeValue* payload,
                                                   std::uint8_t error,
@@ -96,6 +100,19 @@ extern "C" std::uint8_t vela_native_v1_async_call(NativeExecution* execution,
                                                   std::uint32_t operation,
                                                   const NativeValue* arguments,
                                                   NativeValue* result);
+extern "C" std::uint8_t vela_native_v1_future_then(NativeExecution* execution,
+                                                   HeapObject* receiver,
+                                                   HeapObject* callback,
+                                                   HeapObject* on_error,
+                                                   std::uint32_t error_type,
+                                                   NativeFutureTypeIndex output_type,
+                                                   HeapObject** result);
+extern "C" std::uint8_t vela_native_v1_chain_then(NativeExecution* execution,
+                                                  HeapObject* receiver,
+                                                  HeapObject* callback,
+                                                  std::uint32_t error_type,
+                                                  NativeFutureTypeIndex output_type,
+                                                  HeapObject** result);
 extern "C" std::uint8_t vela_native_v1_schedule_cancelled_timer(NativeExecution* execution,
                                                                 const NativeValue* arguments);
 extern "C" std::uint8_t vela_native_v1_async_return(NativeExecution* execution,

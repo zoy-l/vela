@@ -23,4 +23,20 @@ constexpr std::pair<Size, Size> ClampIndexRange(std::int64_t first,
   return {start, std::max(start, RelativeIndex(last, length))};
 }
 
+struct SpliceRange final {
+  std::uint32_t start;
+  std::uint32_t count;
+};
+
+struct SpliceArguments final {
+  std::int64_t position;
+  std::int64_t deleted;
+};
+
+constexpr SpliceRange ClampSpliceRange(SpliceArguments arguments, std::uint32_t length) noexcept {
+  const auto start = RelativeIndex(arguments.position, length);
+  const auto count = std::clamp<std::int64_t>(arguments.deleted, 0, length - start);
+  return {.start = start, .count = static_cast<std::uint32_t>(count)};
+}
+
 }  // namespace vela::runtime

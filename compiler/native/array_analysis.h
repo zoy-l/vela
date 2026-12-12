@@ -26,6 +26,7 @@ struct ArrayEmissionFacts final {
   std::span<const std::uint8_t> reserved_pushes;
   std::span<const ReservedArrayCopy> reserved_copies;
   std::span<const IntegerArraySum> integer_sums;
+  std::span<const WeightedArraySum> weighted_sums;
 };
 
 // 索引空间与 ArrayEmissionFacts 相同；此类型拥有该函数的事实存储。
@@ -37,6 +38,7 @@ struct ArrayAccessFacts final {
   std::vector<std::uint8_t> reserved_pushes;
   std::vector<ReservedArrayCopy> reserved_copies;
   std::vector<IntegerArraySum> integer_sums;
+  std::vector<WeightedArraySum> weighted_sums;
 
   [[nodiscard]] ArrayEmissionFacts emission() const {
     return {
@@ -47,6 +49,7 @@ struct ArrayAccessFacts final {
         .reserved_pushes = reserved_pushes,
         .reserved_copies = reserved_copies,
         .integer_sums = integer_sums,
+        .weighted_sums = weighted_sums,
     };
   }
 };
@@ -75,6 +78,10 @@ struct ProgramArrayAccessFacts final {
     const ir::Program& program,
     ArrayAnalysisMode mode,
     std::span<const std::vector<std::uint8_t>> initialized_globals = {});
+
+// 按实际发射指令的位置标记在同一基本块内读取并写回同一 int[] 的值。
+[[nodiscard]] std::vector<std::uint8_t> FindRangePreservingArrayWrites(const ir::Function& function,
+                                                                       const ir::Program& program);
 
 enum class FrameStorageLifetime : std::uint8_t { LastAllocation, RootedResult, ByteStorage };
 

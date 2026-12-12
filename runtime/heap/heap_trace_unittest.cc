@@ -203,6 +203,62 @@ TEST(IncrementalTimeBudgetTest,
   EXPECT_EQ(heap.allocated_bytes(), 0U);
 }
 
+TEST(IncrementalTimeBudgetTest, SweepsInlineArraysTogetherAndReleasesGrownStorageSeparately) {
+  constexpr std::size_t kCount = 128;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  const auto* layout = isolate.CreateArrayLayout({.element = {.kind = ValueKind::Integer}});
+  auto* grown = heap.AllocateArray(*layout, 1);
+  ASSERT_NE(grown, nullptr);
+  ASSERT_TRUE(heap.ReserveArray(*grown, kCount));
+  const auto grown_bytes = heap.allocated_bytes();
+  for (std::size_t index = 0; index < kCount; ++index) {
+    ASSERT_NE(heap.AllocateArray(*layout, 2), nullptr);
+  }
+  heap.StartCollection();
+  test::FinishMarking(heap);
+  heap.Step(1);
+  EXPECT_LT(heap.object_count(), kCount);
+  while (heap.object_count() > 1) {
+    heap.Step(1);
+  }
+  EXPECT_EQ(heap.object_count(), 1U);
+  EXPECT_EQ(heap.allocated_bytes(), grown_bytes);
+  heap.FinishCollection();
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+}
+
+TEST(IncrementalTimeBudgetTest, BatchesLocalCompletersAndViewsButKeepsRootedProducersAlive) {
+  constexpr std::size_t kCount = 64;
+  Isolate isolate(std::numeric_limits<std::size_t>::max(), GcScheduling::kHostDriven);
+  auto& heap = isolate.heap();
+  auto* retained = heap.AllocateCompleter(nullptr);
+  ASSERT_NE(retained, nullptr);
+  auto view = Value::Object(heap.AllocateCompleterView(*retained));
+  ASSERT_NE(view.AsObject(), nullptr);
+  const RootRange root(heap, &view, 1);
+  for (std::size_t index = 0; index < kCount; ++index) {
+    auto* producer = heap.AllocateCompleter(nullptr);
+    ASSERT_NE(producer, nullptr);
+    ASSERT_NE(heap.AllocateCompleterView(*producer), nullptr);
+  }
+  heap.StartCollection();
+  test::FinishMarking(heap);
+  const auto count = heap.object_count();
+  heap.Step(1);
+  EXPECT_LT(heap.object_count(), count - 2);
+  heap.FinishCollection();
+  EXPECT_EQ(heap.object_count(), 2U);
+  ASSERT_TRUE(Heap::GetCompleter(*retained)->CompleteInteger(42));
+  const auto result = Heap::GetFuture(*view.AsObject())->succeeded_value();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result->IsInteger());
+  EXPECT_EQ(result->AsInteger(), 42);
+  view = Value::Null();
+  heap.Collect();
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+}
+
 TEST(IncrementalTimeBudgetTest, SweepsLocalIntegerFuturesTogetherAndRetainsSharedCompletion) {
   constexpr std::size_t kCount = 128;
   constexpr std::int64_t kSharedResult = 42;

@@ -197,6 +197,27 @@ using NullaryCallTargets = absl::flat_hash_map<std::size_t, std::vector<Callable
 CollectionStoragePlan PlanCollectionStorage(const ir::Function& function,
                                             std::span<const ir::Function> functions);
 
+enum class AsyncAction : std::uint8_t {
+  Ordinary,
+  DiscardTimer,
+  PostImmediateTimer,
+  CancelTimer,
+  SkipTimer,
+  BorrowFuture,
+  ChainThen,
+  SkipSleep,
+  SuspendSleep,
+};
+
+struct AsyncEmissionPlan final {
+  std::vector<AsyncAction> actions;
+  std::optional<std::size_t> managed_await;
+};
+
+[[nodiscard]] AsyncEmissionPlan PlanAsyncOperations(const ir::Program& program,
+                                                    const ir::Function& function,
+                                                    std::span<const std::uint8_t> safepoints);
+
 struct FunctionEmissionFacts final {
   NativeCodePlacement placement;
   const FieldTargets* field_targets = nullptr;
@@ -209,7 +230,10 @@ struct FunctionEmissionFacts final {
   std::vector<std::optional<std::uint32_t>> string_constants;
   std::vector<std::optional<reflection::Operation>> reflection_operations;
   CollectionStoragePlan collections;
+  AsyncEmissionPlan async;
   ArrayEmissionFacts arrays;
+  std::vector<WeightedArraySum> rewritten_weighted_sums;
+  std::vector<std::uint8_t> range_preserving_array_writes;
   std::optional<FrameLocalStorage> frame_storage;
   const GlobalAccessFacts* global_access = nullptr;
 };
@@ -252,7 +276,12 @@ class FunctionEmitter final {
         builder_(module.getContext()),
         string_constant_registers_(facts.string_constants),
         collection_storage_(facts.collections),
+        async_(facts.async),
         array_access_(facts.arrays),
+        weighted_sums_(&source_ == &program_.functions[function_index_]
+                           ? facts.arrays.weighted_sums
+                           : std::span<const WeightedArraySum>(facts.rewritten_weighted_sums)),
+        range_preserving_array_writes_(facts.range_preserving_array_writes),
         frame_storage_plan_(kind == NativeEntryKind::Initial ? facts.frame_storage : std::nullopt),
         global_access_(*facts.global_access),
         roots_(roots),
@@ -430,6 +459,7 @@ class FunctionEmitter final {
   };
   llvm::Value* EmitNonnegativeArraySum(llvm::Value* array, const ArraySumRange& range);
   void EmitIntegerArraySum(const IntegerArraySum& sum, llvm::BasicBlock* header);
+  void EmitWeightedArraySum(const WeightedArraySum& sum, llvm::BasicBlock* header);
   struct ArrayLoopChunk final {
     llvm::Value* first;
     llvm::Value* end;
@@ -524,7 +554,11 @@ class FunctionEmitter final {
   void EmitStringArray(const ir::Instruction& instruction, Builtin builtin);
   void EmitNumericParse(const ir::Instruction& instruction, Builtin builtin);
   void EmitStringBoundary(const ir::Instruction& instruction);
-  void EmitAppendCodePoint(const ir::Instruction& instruction);
+  struct StringAppendPlan final {
+    const std::string* text;
+  };
+  std::optional<StringAppendPlan> PlanStringAppend(const ir::Instruction& instruction) const;
+  void EmitMutableStringAppend(const ir::Instruction& instruction, StringAppendPlan plan);
   void EmitCollectionBuiltin(const ir::Instruction& instruction, Builtin builtin);
   void EmitTypedCollectionBuiltin(const ir::Instruction& instruction,
                                   Builtin builtin,
@@ -697,11 +731,10 @@ class FunctionEmitter final {
   void EmitAsyncInstruction(const ir::Instruction& instruction);
   void EmitTypedCompleter(const ir::Instruction& instruction, AsyncOperation operation);
   void EmitTypedCancellationToken(const ir::Instruction& instruction, AsyncOperation operation);
-  void PlanTimerHandles();
-  void PlanCompleterFutureViews();
-  void PlanDirectSleepAwaits();
+  [[nodiscard]] AsyncAction async_action() const {
+    return async_.actions.empty() ? AsyncAction::Ordinary : async_.actions[instruction_index_];
+  }
   void EmitAwait(const ir::Instruction& instruction);
-  [[nodiscard]] bool CanUseManagedAwait(const ir::Instruction& instruction) const;
   void EmitManagedAwait(const ir::Instruction& instruction, std::size_t saved);
   [[nodiscard]] bool TryEmitSleepIntegerField(llvm::Value* function, llvm::Value* origin);
   void EmitResumeDispatch();
@@ -726,11 +759,6 @@ class FunctionEmitter final {
   bool erased_arguments_ = false;
   std::vector<std::uint8_t> runtime_calls_;
   std::vector<std::uint8_t> callable_receiver_captures_;
-  enum class TimerHandleAction : std::uint8_t { Publish, Discard, PostImmediate, Cancel, Skip };
-  std::vector<TimerHandleAction> timer_handle_actions_;
-  std::vector<std::uint8_t> borrowed_future_views_;
-  enum class SleepAwaitAction : std::uint8_t { Ordinary, Skip, Suspend };
-  std::vector<SleepAwaitAction> direct_sleep_awaits_;
   const std::vector<std::optional<std::uint32_t>>& field_accesses_;
   const std::vector<FieldKindWrite>& field_kind_writes_;
   const std::vector<std::optional<CallableTarget>>& direct_calls_;
@@ -833,7 +861,10 @@ class FunctionEmitter final {
   llvm::StructType* fixed_array_cache_type_ = nullptr;
   std::size_t fixed_array_cache_bytes_ = 0;
   const CollectionStoragePlan& collection_storage_;
+  const AsyncEmissionPlan& async_;
   ArrayEmissionFacts array_access_;
+  std::span<const WeightedArraySum> weighted_sums_;
+  std::span<const std::uint8_t> range_preserving_array_writes_;
   std::optional<FrameLocalStorage> frame_storage_plan_;
   const GlobalAccessFacts& global_access_;
   const NativeRootPlan& roots_;

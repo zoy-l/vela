@@ -1,5 +1,4 @@
 #include "runtime/json/parsed_json.h"
-#include "runtime/heap/host_memory.h"
 
 #include <bit>
 #include <cstddef>
@@ -53,40 +52,23 @@ std::size_t TokenEnd(std::string_view source, std::size_t cursor) {
   return cursor;
 }
 
-JsonRuntimeError WithErrorPath(JsonRuntimeError error, std::string_view source, Heap& heap) {
+void SetErrorPath(JsonRuntimeError& error, std::string_view source, Heap& heap) {
   auto path = JSONPathAtOffset(source, error.offset, heap);
   if (!path) {
     error.status = path.error();
   } else {
     error.path = std::move(*path);
   }
-  return error;
 }
 
 }  // namespace
 
-void JSONWorkspace::StorageDeleter::operator()(std::byte* memory) const noexcept {
-  ::operator delete(memory);
-}
-
-JSONWorkspace::JSONWorkspace(Heap& heap, std::size_t bytes) {
-  if (bytes <= inline_.size()) {
-    bytes_ = std::span(inline_).first(bytes);
-    return;
-  }
-  HostMemory budget(heap, bytes);
-  if (budget.IsReserved()) {
-    external_.reset(static_cast<std::byte*>(::operator new(bytes, std::nothrow)));
-    if (external_ != nullptr) {
-      bytes_ = {external_.get(), bytes};
-      budget_ = std::move(budget);
-    }
-  }
-}
-
 ParsedJSONStorage::ParsedJSONStorage(Heap& heap, std::size_t source_size)
     : heap_(&heap), storage_(heap, ParseStorageBytes(source_size)) {
-  const auto bytes = storage_.bytes();
+  if (!storage_.IsAllocated()) {
+    return;
+  }
+  const auto bytes = storage_.values();
   if (!bytes.empty()) {
     yyjson_alc_pool_init(&allocator_, bytes.data(), bytes.size());
   }
@@ -108,15 +90,17 @@ std::expected<ParsedJSON, JsonRuntimeError> ParsedJSON::Parse(std::string_view s
   }
   auto document = ReadJSONDocument(source, storage.allocator(), YYJSON_READ_BIGNUM_AS_RAW);
   if (!document) {
-    auto error = document.error();
+    auto& error = document.error();
     if (error.status == ExecutionStatus::JsonDecodeError) {
-      error = WithErrorPath(std::move(error), source, heap);
+      SetErrorPath(error, source, heap);
     }
     return std::unexpected(std::move(error));
   }
   ParsedJSON parsed(std::move(*document), source, heap);
   if (auto indexed = parsed.ValidateNumbers(); !indexed) {
-    return std::unexpected(WithErrorPath(std::move(indexed.error()), source, heap));
+    auto& error = indexed.error();
+    SetErrorPath(error, source, heap);
+    return std::unexpected(std::move(error));
   }
   return parsed;
 }

@@ -155,13 +155,29 @@ struct CountedLoop {
   int direction;
 };
 
-std::optional<int> MatchStepDirection(llvm::PHINode& index, llvm::Instruction& increment) {
-  auto* left = increment.getOperand(0);
-  auto* right = increment.getOperand(1);
-  const auto* checked = llvm::dyn_cast<llvm::IntrinsicInst>(&increment);
-  const bool adding = checked != nullptr
-                          ? checked->getIntrinsicID() == llvm::Intrinsic::sadd_with_overflow
-                          : increment.getOpcode() == llvm::Instruction::Add;
+struct IndexStep final {
+  llvm::Instruction* increment;
+  std::optional<CheckedUpdate> checked;
+  int direction;
+};
+
+std::optional<IndexStep> MatchIndexStep(llvm::Loop& loop, llvm::PHINode& index) {
+  auto* incoming = index.getIncomingValueForBlock(loop.getLoopLatch());
+  const auto checked = MatchCheckedUpdate(incoming, loop, kAdditiveUpdates);
+  auto* increment = checked ? static_cast<llvm::Instruction*>(checked->call)
+                            : llvm::dyn_cast<llvm::BinaryOperator>(incoming);
+  if (increment == nullptr || !loop.contains(increment)) {
+    return std::nullopt;
+  }
+  const auto opcode = increment->getOpcode();
+  if (!checked && opcode != llvm::Instruction::Add && opcode != llvm::Instruction::Sub) {
+    return std::nullopt;
+  }
+  auto* left = increment->getOperand(0);
+  auto* right = increment->getOperand(1);
+  const bool adding = checked
+                          ? checked->call->getIntrinsicID() == llvm::Intrinsic::sadd_with_overflow
+                          : opcode == llvm::Instruction::Add;
   if (right == &index && adding) {
     std::swap(left, right);
   }
@@ -169,7 +185,11 @@ std::optional<int> MatchStepDirection(llvm::PHINode& index, llvm::Instruction& i
   if (left != &index || constant == nullptr || (!constant->isOne() && !constant->isMinusOne())) {
     return std::nullopt;
   }
-  return (adding ? 1 : -1) * (constant->isOne() ? 1 : -1);
+  return IndexStep{
+      .increment = increment,
+      .checked = checked,
+      .direction = (adding ? 1 : -1) * (constant->isOne() ? 1 : -1),
+  };
 }
 
 llvm::CmpInst::Predicate EffectivePredicate(const llvm::ICmpInst& comparison) {
@@ -215,29 +235,20 @@ std::optional<CountedLoop> MatchLoopExit(llvm::Loop& loop,
       (!loop.isLoopInvariant(bound) && (stable == nullptr || !stable->contains(bound)))) {
     return std::nullopt;
   }
-  auto* incoming = index->getIncomingValueForBlock(loop.getLoopLatch());
-  const auto step = MatchCheckedUpdate(incoming, loop, kAdditiveUpdates);
-  auto* plain = llvm::dyn_cast<llvm::BinaryOperator>(incoming);
-  // 后续变换可能丢失步进的 NSW 标记。下面同时要求严格 signed 比较、单位方向
-  // 及条件对步进的支配，继续边本身即证明该步进不会越过 int64 边界。
-  if (!step && (plain == nullptr || (plain->getOpcode() != llvm::Instruction::Add &&
-                                     plain->getOpcode() != llvm::Instruction::Sub))) {
+  const auto step = MatchIndexStep(loop, *index);
+  if (!step) {
     return std::nullopt;
   }
-  llvm::Instruction* increment = step ? step->call : static_cast<llvm::Instruction*>(plain);
-  if (!loop.contains(increment) || !dominators.dominates(block, increment->getParent())) {
+  auto* increment = step->increment;
+  auto* update_block = increment->getParent();
+  // 严格有符号比较的继续边支配单位步进时，即使 NSW 丢失也能证明不会溢出。
+  if (!dominators.dominates(block, update_block) ||
+      (!step->checked && !increment->hasNoSignedWrap() &&
+       !dominators.dominates(llvm::BasicBlockEdge(block, branch->getSuccessor(1 - exit_edge)),
+                             update_block))) {
     return std::nullopt;
   }
-  if (!step && !plain->hasNoSignedWrap() &&
-      !dominators.dominates(llvm::BasicBlockEdge(block, branch->getSuccessor(1 - exit_edge)),
-                            plain->getParent())) {
-    return std::nullopt;
-  }
-  const auto direction = MatchStepDirection(*index, *increment);
-  if (!direction) {
-    return std::nullopt;
-  }
-  const auto expected = *direction == 1 ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGT;
+  const auto expected = step->direction == 1 ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGT;
   if (predicate == expected) {
     return CountedLoop{
         .loop = &loop,
@@ -247,8 +258,8 @@ std::optional<CountedLoop> MatchLoopExit(llvm::Loop& loop,
         .condition = branch,
         .exit_edge = exit_edge,
         .increment = increment,
-        .step = step,
-        .direction = *direction,
+        .step = step->checked,
+        .direction = step->direction,
     };
   }
   return std::nullopt;
@@ -502,7 +513,7 @@ bool IsGuardLoadPreserved(const llvm::LoadInst& load,
 
 bool CanCopyGuardLoad(llvm::LoadInst& load,
                       const BoundedRegion& region,
-                      const GuardEqualities& equalities,
+                      llvm::Constant* expected,
                       llvm::AAResults& aliases,
                       GuardLoadMode mode) {
   const auto deferred_request = mode == GuardLoadMode::BoundedPoll && IsDeferredPollLoad(load);
@@ -521,7 +532,6 @@ bool CanCopyGuardLoad(llvm::LoadInst& load,
     return false;
   }
   const auto location = llvm::MemoryLocation::get(&load);
-  auto* expected = equalities.lookup(&load);
   return std::ranges::all_of(region.stores,
                              [&](const auto* store) {
                                return IsGuardLoadPreserved(load, location, *store, expected,
@@ -530,6 +540,12 @@ bool CanCopyGuardLoad(llvm::LoadInst& load,
          std::ranges::none_of(region.writing_calls, [&](const auto* call) {
            return llvm::isModSet(aliases.getModRefInfo(call, location));
          });
+}
+
+bool CanCopyStableGuardLoad(llvm::LoadInst& load,
+                            const BoundedRegion& region,
+                            llvm::AAResults& aliases) {
+  return CanCopyGuardLoad(load, region, nullptr, aliases, GuardLoadMode::Stable);
 }
 
 template <class LoadPredicate>
@@ -590,12 +606,10 @@ bool HasSuccessfulDominance(llvm::BasicBlock* before,
 void ProjectStableHeaderLoads(const llvm::Loop& loop,
                               BoundedRegion& region,
                               llvm::AAResults& aliases) {
-  const GuardEqualities no_equalities;
   llvm::DenseMap<std::pair<llvm::Value*, llvm::Type*>, llvm::LoadInst*> header_loads;
   for (auto& instruction : *loop.getHeader()) {
     auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
-    if (load != nullptr && load->isSimple() &&
-        CanCopyGuardLoad(*load, region, no_equalities, aliases, GuardLoadMode::Stable)) {
+    if (load != nullptr && CanCopyStableGuardLoad(*load, region, aliases)) {
       header_loads.try_emplace({load->getPointerOperand(), load->getType()}, load);
     }
   }
@@ -629,7 +643,6 @@ void CollectHeaderConditionReads(llvm::Loop& loop,
                                  llvm::SmallPtrSetImpl<llvm::Value*>& copied) {
   // 轮询慢路可能改写长度。必须由成功片段的别名证明保护入口重新读取。
   const bool has_guards = !region.guards.empty();
-  const GuardEqualities no_equalities;
   for (auto& instruction : *loop.getHeader()) {
     auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(&instruction);
     if (comparison == nullptr) {
@@ -642,9 +655,8 @@ void CollectHeaderConditionReads(llvm::Loop& loop,
           continue;
         }
       }
-      CanCopyCondition(operand, loop, copied, region.projections, [&](auto& load) {
-        return CanCopyGuardLoad(load, region, no_equalities, aliases, GuardLoadMode::Stable);
-      });
+      CanCopyCondition(operand, loop, copied, region.projections,
+                       [&](auto& load) { return CanCopyStableGuardLoad(load, region, aliases); });
     }
   }
 }
@@ -685,8 +697,9 @@ bool CanMoveGuards(llvm::Loop& loop,
   if (!std::ranges::all_of(guards, [&](const auto& guard) {
         const auto mode = guard.guarded_poll ? GuardLoadMode::BoundedPoll : GuardLoadMode::Stable;
         return CanCopyCondition(
-            guard.branch->getCondition(), loop, copied, region.projections,
-            [&](auto& load) { return CanCopyGuardLoad(load, region, equalities, aliases, mode); });
+            guard.branch->getCondition(), loop, copied, region.projections, [&](auto& load) {
+              return CanCopyGuardLoad(load, region, equalities.lookup(&load), aliases, mode);
+            });
       })) {
     return false;
   }
@@ -875,20 +888,29 @@ using RecheckedBounds = llvm::DenseMap<llvm::CondBrInst*, unsigned>;
 
 using StridedBoundsMap = llvm::DenseMap<llvm::CondBrInst*, StridedBounds>;
 
+enum class ChunkBound : std::uint8_t { Counted, ArrayIndex };
+
 struct StripMinePlan final {
   CountedLoop counted;
   RecheckedBounds rechecked;
   llvm::LoadInst* array_length = nullptr;
   StridedBoundsMap strided_bounds;
+  llvm::LoadInst* leading_array_length = nullptr;
+  llvm::Value* index_addend = nullptr;
+  ChunkBound bound_kind = ChunkBound::Counted;
 };
 
-std::optional<unsigned> CheckedArrayIndexEdge(llvm::CondBrInst& branch,
-                                              const CountedLoop& counted,
-                                              const llvm::Value& owner,
-                                              const BoundedRegion& region,
-                                              llvm::AAResults& aliases) {
+struct ArrayIndexCheck final {
+  llvm::LoadInst* length;
+  const llvm::Value* owner;
+  unsigned ready_edge;
+};
+
+std::optional<ArrayIndexCheck> MatchArrayIndexCheck(llvm::CondBrInst& branch,
+                                                    const llvm::Loop& loop,
+                                                    const llvm::PHINode& index) {
   auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(branch.getCondition());
-  if (comparison == nullptr || comparison->getOperand(0) != counted.index) {
+  if (comparison == nullptr || comparison->getOperand(0) != &index) {
     return std::nullopt;
   }
   const auto predicate = comparison->getPredicate();
@@ -896,15 +918,112 @@ std::optional<unsigned> CheckedArrayIndexEdge(llvm::CondBrInst& branch,
     return std::nullopt;
   }
   auto* length = ArrayLengthLoad(comparison->getOperand(1));
-  if (length == nullptr || !counted.loop->contains(length)) {
+  if (length == nullptr || !loop.contains(length)) {
     return std::nullopt;
   }
-  const GuardEqualities no_equalities;
-  if (ArrayLengthOwner(*length) != &owner ||
-      !CanCopyGuardLoad(*length, region, no_equalities, aliases, GuardLoadMode::Stable)) {
+  const auto* owner = ArrayLengthOwner(*length);
+  if (owner == nullptr) {
     return std::nullopt;
   }
-  return static_cast<unsigned>(predicate == llvm::CmpInst::ICMP_UGE);
+  return ArrayIndexCheck{
+      .length = length,
+      .owner = owner,
+      .ready_edge = static_cast<unsigned>(predicate == llvm::CmpInst::ICMP_UGE),
+  };
+}
+
+void FindLeadingIndexAddition(StripMinePlan& plan,
+                              llvm::CondBrInst& branch,
+                              const BoundedRegion& region,
+                              llvm::AAResults& aliases) {
+  const auto& counted = plan.counted;
+  const auto& loop = *counted.loop;
+  auto* condition = branch.getCondition();
+  llvm::Value* inverted = nullptr;
+  const auto failure_edge = static_cast<unsigned>(llvm::PatternMatch::match(
+      condition, llvm::PatternMatch::m_Not(llvm::PatternMatch::m_Value(inverted))));
+  const auto* flag =
+      llvm::dyn_cast<llvm::ExtractValueInst>(inverted != nullptr ? inverted : condition);
+  if (flag == nullptr || flag->getNumIndices() != 1 || flag->getIndices().front() != 1 ||
+      loop.contains(branch.getSuccessor(failure_edge)) ||
+      !loop.contains(branch.getSuccessor(1 - failure_edge))) {
+    return;
+  }
+  const auto* addition = llvm::dyn_cast<llvm::WithOverflowInst>(flag->getAggregateOperand());
+  if (addition == nullptr || addition->getIntrinsicID() != llvm::Intrinsic::sadd_with_overflow) {
+    return;
+  }
+  auto* left = addition->getArgOperand(0);
+  auto* right = addition->getArgOperand(1);
+  if (right == counted.index) {
+    std::swap(left, right);
+  }
+  if (left != counted.index) {
+    return;
+  }
+  if (!loop.isLoopInvariant(right)) {
+    auto* load = llvm::dyn_cast<llvm::LoadInst>(right);
+    if (load == nullptr || !loop.isLoopInvariant(load->getPointerOperand()) ||
+        !CanCopyStableGuardLoad(*load, region, aliases)) {
+      return;
+    }
+  }
+  plan.index_addend = right;
+  plan.rechecked.try_emplace(&branch, 1 - failure_edge);
+}
+
+void FindLeadingChunkChecks(StripMinePlan& plan,
+                            const BoundedRegion& region,
+                            llvm::AAResults& aliases) {
+  const auto& counted = plan.counted;
+  const auto& loop = *counted.loop;
+  const auto* header = loop.getHeader();
+  auto* block = counted.condition->getSuccessor(1 - counted.exit_edge);
+  llvm::SmallPtrSet<llvm::BasicBlock*, kInlinePollBlocks> visited;
+  while (block != header && loop.contains(block) && visited.insert(block).second) {
+    if (!llvm::isGuaranteedToTransferExecutionToSuccessor(block)) {
+      return;
+    }
+    auto* branch = llvm::dyn_cast<llvm::CondBrInst>(block->getTerminator());
+    if (branch == nullptr) {
+      block = block->getSingleSuccessor();
+      if (block == nullptr) {
+        return;
+      }
+      continue;
+    }
+    if (const auto checked = plan.rechecked.find(branch); checked != plan.rechecked.end()) {
+      block = branch->getSuccessor(checked->second);
+      continue;
+    }
+    if (const auto ready = FindReadyPollEdge(*branch)) {
+      block = branch->getSuccessor(*ready);
+      continue;
+    }
+    const auto access = MatchArrayIndexCheck(*branch, loop, *counted.index);
+    if (!access) {
+      if (region.guards.empty()) {
+        FindLeadingIndexAddition(plan, *branch, region, aliases);
+      }
+      return;
+    }
+    if (plan.leading_array_length != nullptr ||
+        loop.contains(branch->getSuccessor(1 - access->ready_edge))) {
+      return;
+    }
+    // 计数、轮询和前置边界均已通过时，非空片段必定执行这次读取。长度和地址
+    // 的所有读取还需通过别名证明，才能在本片段内共享，即使全局槽后来被重新赋值。
+    llvm::SmallPtrSet<llvm::Value*, kInlineGuardValues> copied;
+    if (CanCopyCondition(access->length, loop, copied, region.projections, [&](auto& load) {
+          return CanCopyStableGuardLoad(load, region, aliases);
+        })) {
+      plan.leading_array_length = access->length;
+      plan.rechecked.try_emplace(branch, access->ready_edge);
+      block = branch->getSuccessor(access->ready_edge);
+      continue;
+    }
+    return;
+  }
 }
 
 void FindRecheckedBounds(StripMinePlan& plan,
@@ -927,8 +1046,10 @@ void FindRecheckedBounds(StripMinePlan& plan,
     }
     auto ready = RecheckedHeaderEdge(*branch, counted, region);
     if (!ready && owner != nullptr) {
-      ready = CheckedArrayIndexEdge(*branch, counted, *owner, region, aliases);
-      if (ready) {
+      const auto access = MatchArrayIndexCheck(*branch, loop, *counted.index);
+      if (access && access->owner == owner &&
+          CanCopyStableGuardLoad(*access->length, region, aliases)) {
+        ready = access->ready_edge;
         plan.array_length = snapshot;
       }
     }
@@ -942,6 +1063,17 @@ void FindRecheckedBounds(StripMinePlan& plan,
       }
     }
   }
+  if (counted.direction == 1) {
+    FindLeadingChunkChecks(plan, region, aliases);
+  }
+}
+
+bool CanRepeatLoopHeader(const llvm::BasicBlock& header) {
+  // 分块边界会重新执行循环条件；条件前不得有可观察的写入或调用。
+  return std::ranges::none_of(header, [](const auto& instruction) {
+    return !instruction.isTerminator() && instruction.mayHaveSideEffects() &&
+           instruction.getMetadata(kNativeRootClearMetadata) == nullptr;
+  });
 }
 
 std::optional<StripMinePlan> PlanStripMining(const CountedLoop& counted,
@@ -951,12 +1083,7 @@ std::optional<StripMinePlan> PlanStripMining(const CountedLoop& counted,
                                              llvm::DominatorTree& dominators) {
   const auto& loop = *counted.loop;
   const auto* header = loop.getHeader();
-  // 分块边界会重新执行循环条件；条件前不得存在可观察的写入或调用。
-  if (counted.condition->getParent() != header ||
-      std::ranges::any_of(*header, [](const auto& instruction) {
-        return !instruction.isTerminator() && instruction.mayHaveSideEffects() &&
-               instruction.getMetadata(kNativeRootClearMetadata) == nullptr;
-      })) {
+  if (counted.condition->getParent() != header || !CanRepeatLoopHeader(*header)) {
     return std::nullopt;
   }
   StripMinePlan plan{
@@ -1007,42 +1134,102 @@ std::optional<StripMinePlan> PlanStripMining(const CountedLoop& counted,
   return plan;
 }
 
+std::optional<StripMinePlan> PlanArrayIndexChunks(
+    llvm::Loop& loop,
+    const llvm::SmallPtrSetImpl<llvm::Value*>& stable) {
+  auto* header = loop.getHeader();
+  auto* branch = llvm::dyn_cast<llvm::CondBrInst>(header->getTerminator());
+  if (branch == nullptr || !loop.isLoopSimplifyForm() || !CanRepeatLoopHeader(*header)) {
+    return std::nullopt;
+  }
+  auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+  auto* index =
+      comparison == nullptr ? nullptr : llvm::dyn_cast<llvm::PHINode>(comparison->getOperand(0));
+  if (index == nullptr || index->getParent() != header ||
+      !index->getType()->isIntegerTy(kIntegerBits)) {
+    return std::nullopt;
+  }
+  auto* length = comparison->getOperand(1);
+  const auto access = MatchArrayIndexCheck(*branch, loop, *index);
+  if (!access || !stable.contains(length) ||
+      !loop.contains(branch->getSuccessor(access->ready_edge)) ||
+      loop.contains(branch->getSuccessor(1 - access->ready_edge))) {
+    return std::nullopt;
+  }
+  // 成功边把索引限制在 uint32 数组范围内，int64 单位步进不会溢出。
+  const auto step = MatchIndexStep(loop, *index);
+  if (!step) {
+    return std::nullopt;
+  }
+  StripMinePlan plan{
+      .counted =
+          {
+              .loop = &loop,
+              .index = index,
+              .bound = length,
+              .comparison = comparison,
+              .condition = branch,
+              .exit_edge = 1 - access->ready_edge,
+              .increment = step->increment,
+              .step = step->checked,
+              .direction = step->direction,
+          },
+      .rechecked = RecheckedBounds{},
+      .strided_bounds = StridedBoundsMap{},
+      .bound_kind = ChunkBound::ArrayIndex,
+  };
+  if (const auto& checked = step->checked) {
+    plan.rechecked.try_emplace(
+        checked->branch, static_cast<unsigned>(checked->branch->getSuccessor(1) == checked->ready));
+  }
+  return plan;
+}
+
 struct BoundedLoopValues final {
   llvm::ValueToValueMapTy instructions;
   llvm::ValueToValueMapTy conditions;
 };
 
-enum class ChunkExit : std::uint8_t { Header, Latch };
+enum class ChunkSchedule : std::uint8_t { Counted, ArrayScan, LatchCounted };
 
 void BindChunkState(llvm::Loop& loop,
                     llvm::BasicBlock& outer,
                     BoundedLoopValues& values,
                     llvm::BasicBlock& exit,
-                    ChunkExit exit_point) {
+                    ChunkSchedule schedule) {
   auto* header = loop.getHeader();
   auto* preheader = loop.getLoopPreheader();
   auto* latch = loop.getLoopLatch();
   auto& mapped = values.instructions;
   auto* fast_latch = llvm::cast<llvm::BasicBlock>(mapped.lookup(latch));
   llvm::IRBuilder<> builder(&outer);
+  // 数据决定终点的扫描先执行原始检查。首项即命中时不需要计算片段边界，
+  // 只有走过第一次回边才开始分块，轮询或失败仍使用原始控制流。
+  const auto first_in_header = schedule == ChunkSchedule::ArrayScan;
   for (auto& phi : header->phis()) {
     auto* state = builder.CreatePHI(phi.getType(), 3, phi.getName() + ".chunk");
-    state->addIncoming(phi.getIncomingValueForBlock(preheader), preheader);
+    if (!first_in_header) {
+      state->addIncoming(phi.getIncomingValueForBlock(preheader), preheader);
+    }
     state->addIncoming(phi.getIncomingValueForBlock(latch), latch);
     auto* cloned = llvm::cast<llvm::PHINode>(mapped.lookup(&phi));
-    auto* fast_value =
-        exit_point == ChunkExit::Header ? cloned : cloned->getIncomingValueForBlock(fast_latch);
+    auto* fast_value = schedule == ChunkSchedule::LatchCounted
+                           ? cloned->getIncomingValueForBlock(fast_latch)
+                           : cloned;
     state->addIncoming(fast_value, &exit);
     values.conditions.insert({&phi, state});
-    const auto initial = static_cast<unsigned>(phi.getBasicBlockIndex(preheader));
-    phi.setIncomingBlock(initial, &outer);
-    phi.setIncomingValue(initial, state);
     phi.removeIncomingValue(latch, false);
+    if (!first_in_header) {
+      phi.removeIncomingValue(preheader, false);
+    }
+    phi.addIncoming(state, &outer);
     const auto cloned_initial = static_cast<unsigned>(cloned->getBasicBlockIndex(preheader));
     cloned->setIncomingBlock(cloned_initial, &outer);
     cloned->setIncomingValue(cloned_initial, state);
   }
-  preheader->getTerminator()->replaceSuccessorWith(header, &outer);
+  if (!first_in_header) {
+    preheader->getTerminator()->replaceSuccessorWith(header, &outer);
+  }
   latch->getTerminator()->replaceSuccessorWith(header, &outer);
 }
 
@@ -1078,48 +1265,62 @@ void ReplaceBoundedGuardInputs(const llvm::Loop& loop,
   }
 }
 
+llvm::CondBrInst* InsertChunkGuard(llvm::CondBrInst& entry, llvm::StringRef name) {
+  auto* fast = entry.getSuccessor(0);
+  auto* generic = entry.getSuccessor(1);
+  auto* check = llvm::BasicBlock::Create(fast->getContext(), name, fast->getParent(), fast);
+  auto* branch = llvm::CondBrInst::Create(entry.getCondition(), fast, generic, check);
+  auto* origin = entry.getParent();
+  for (auto& phi : fast->phis()) {
+    phi.replaceIncomingBlockWith(origin, check);
+  }
+  for (auto& phi : generic->phis()) {
+    phi.addIncoming(phi.getIncomingValueForBlock(origin), check);
+  }
+  entry.setSuccessor(0, check);
+  return branch;
+}
+
 void GuardBoundedLoop(llvm::Loop& loop,
                       const BoundedRegion& region,
                       BoundedLoopValues& values,
                       llvm::CondBrInst& entry) {
-  const auto& guards = region.guards;
-  if (guards.empty()) {
-    return;
-  }
-  auto& mapped = values.instructions;
-  auto& conditions = values.conditions;
-  auto* generic = loop.getHeader();
-  auto* fast = entry.getSuccessor(0);
-  auto* previous = entry.getParent();
-  llvm::BasicBlock* first = nullptr;
-  for (const auto& guard : guards) {
-    auto* block = llvm::BasicBlock::Create(generic->getContext(), "poll.chunk.guard",
-                                           generic->getParent(), fast);
-    if (first == nullptr) {
-      first = block;
-    } else {
-      previous->getTerminator()->setSuccessor(0, block);
-    }
-    auto* branch = llvm::CondBrInst::Create(llvm::ConstantInt::getTrue(generic->getContext()), fast,
-                                            generic, block);
-    auto* condition = CopyPollCondition(guard.branch->getCondition(), loop, branch, conditions,
-                                        region.projections);
+  auto* branch = &entry;
+  for (const auto& guard : region.guards) {
+    branch = InsertChunkGuard(*branch, "poll.chunk.guard");
+    auto* condition = CopyPollCondition(guard.branch->getCondition(), loop, branch,
+                                        values.conditions, region.projections);
     if (guard.ready_edge != 0) {
       condition = llvm::IRBuilder<>(branch).CreateNot(condition);
     }
     branch->setCondition(condition);
-    for (auto& phi : generic->phis()) {
-      phi.addIncoming(phi.getIncomingValueForBlock(entry.getParent()), block);
-    }
-    previous = block;
   }
-  entry.setSuccessor(0, first);
-  for (auto& phi : fast->phis()) {
-    const auto incoming = static_cast<unsigned>(phi.getBasicBlockIndex(entry.getParent()));
-    phi.setIncomingBlock(incoming, previous);
+  RemoveBoundedPolls(region.guards, values.instructions);
+}
+
+llvm::CondBrInst* GuardChunkInputs(const StripMinePlan& plan,
+                                   const BoundedRegion& region,
+                                   BoundedLoopValues& values,
+                                   llvm::Value* bound,
+                                   llvm::CondBrInst& entry) {
+  auto* branch = &entry;
+  const auto& loop = *plan.counted.loop;
+  if (auto* length = plan.leading_array_length) {
+    branch = InsertChunkGuard(*branch, "poll.chunk.array");
+    auto* current = CopyPollCondition(length, loop, branch, values.conditions, region.projections);
+    llvm::IRBuilder<> guard(branch);
+    branch->setCondition(guard.CreateICmpULE(bound, guard.CreateZExt(current, bound->getType())));
   }
-  ReplaceBoundedGuardInputs(loop, region, values);
-  RemoveBoundedPolls(guards, mapped);
+  if (auto* offset = plan.index_addend) {
+    branch = InsertChunkGuard(*branch, "poll.chunk.add");
+    auto* addend = CopyPollCondition(offset, loop, branch, values.conditions, region.projections);
+    llvm::IRBuilder<> guard(branch);
+    // 片段索引非负且递增，最后一项的和不溢出就能证明每一项。
+    auto* room = guard.CreateSub(guard.getInt64(std::numeric_limits<std::int64_t>::max()),
+                                 guard.CreateSub(bound, guard.getInt64(1)));
+    branch->setCondition(guard.CreateICmpSLE(addend, room));
+  }
+  return branch;
 }
 
 void RemoveRecheckedBounds(const RecheckedBounds& checks, const llvm::ValueToValueMapTy& mapped) {
@@ -1130,6 +1331,42 @@ void RemoveRecheckedBounds(const RecheckedBounds& checks, const llvm::ValueToVal
     }
     FoldReadyBranch(*cloned, ready_edge);
   }
+}
+
+llvm::Value* GuardStridedBounds(const StripMinePlan& plan,
+                                const BoundedRegion& region,
+                                llvm::Value* bound,
+                                llvm::UncondBrInst* placeholder,
+                                llvm::Value* more) {
+  const auto& counted = plan.counted;
+  auto& loop = *counted.loop;
+  auto* outer = placeholder->getParent();
+  llvm::IRBuilder<> guard(placeholder);
+  auto* last = guard.CreateSub(bound, guard.getInt64(1));
+  for (const auto& [checked, proof] : plan.strided_bounds) {
+    llvm::ValueToValueMapTy at_last;
+    at_last[counted.index] = last;
+    auto* condition_at_last =
+        CopyPollCondition(checked->getCondition(), loop, placeholder, at_last, region.projections);
+    for (const auto& [original, copied] : at_last) {
+      if (copied != original) {
+        llvm::Value* projected_value = copied;
+        if (auto* projected = llvm::dyn_cast<llvm::Instruction>(projected_value);
+            projected != nullptr && projected->getParent() == outer) {
+          projected->dropPoisonGeneratingFlags();
+        }
+      }
+    }
+    guard.SetInsertPoint(placeholder);
+    if (proof.ready_edge != 0) {
+      condition_at_last = guard.CreateNot(condition_at_last);
+    }
+    // uint32 长度域同时限制乘法的最大索引，不能让地址偏移回绕后误通过上界。
+    auto* no_wrap = guard.CreateICmpULE(
+        last, guard.getInt64(std::numeric_limits<std::uint32_t>::max() / proof.stride));
+    more = guard.CreateAnd(more, guard.CreateAnd(no_wrap, condition_at_last));
+  }
+  return more;
 }
 
 void StripMineBoundedLoop(const StripMinePlan& plan,
@@ -1146,70 +1383,67 @@ void StripMineBoundedLoop(const StripMinePlan& plan,
   auto& mapped = values.instructions;
   auto& conditions = values.conditions;
   CloneLoopBody(loop, mapped, ".bounded");
-  BindChunkState(loop, *outer, values, *exit, ChunkExit::Header);
+  const auto array_index = plan.bound_kind == ChunkBound::ArrayIndex;
+  BindChunkState(loop, *outer, values, *exit,
+                 array_index ? ChunkSchedule::ArrayScan : ChunkSchedule::Counted);
   auto* fast = llvm::cast<llvm::BasicBlock>(mapped.lookup(header));
   llvm::IRBuilder<> guard(outer);
   auto* start = static_cast<llvm::Value*>(conditions.lookup(counted.index));
   auto* placeholder = guard.CreateBr(header);
-  auto* full_bound =
+  auto* source_bound =
       CopyPollCondition(counted.bound, loop, placeholder, conditions, region.projections);
   guard.SetInsertPoint(placeholder);
+  // 数组片段包括边缘元素，下一次越界访问从普通循环进入原有失败出口。
+  auto* full_bound = array_index && counted.direction == -1
+                         ? llvm::ConstantInt::getSigned(guard.getInt64Ty(), -1)
+                         : source_bound;
   auto* clipped = counted.direction == 1 ? guard.CreateAdd(start, guard.getInt64(limit))
                                          : guard.CreateSub(start, guard.getInt64(limit));
-  auto* bound = guard.CreateSelect(BoundedDistance(guard, counted, start, full_bound, limit),
-                                   full_bound, clipped);
+  auto* bound = array_index
+                    ? guard.CreateBinaryIntrinsic(
+                          counted.direction == 1 ? llvm::Intrinsic::umin : llvm::Intrinsic::smax,
+                          full_bound, clipped)
+                    : guard.CreateSelect(BoundedDistance(guard, counted, start, full_bound, limit),
+                                         full_bound, clipped);
   auto* comparison = llvm::cast<llvm::ICmpInst>(mapped.lookup(counted.comparison));
   const auto bound_operand = counted.comparison->getOperand(0) == counted.index ? 1U : 0U;
   comparison->setOperand(bound_operand, bound);
+  if (array_index && counted.direction == -1) {
+    // 末段的排他下界是 -1，不能沿用索引与非负数组长度同号的证明。
+    comparison->setSameSign(false);
+    comparison->setPredicate(counted.exit_edge == 0 ? llvm::CmpInst::ICMP_SLE
+                                                    : llvm::CmpInst::ICMP_SGT);
+  }
   auto* condition = llvm::cast<llvm::CondBrInst>(mapped.lookup(counted.condition));
   auto* normal_exit = condition->getSuccessor(counted.exit_edge);
   normal_exit->removePredecessor(condition->getParent());
   condition->setSuccessor(counted.exit_edge, exit);
   llvm::IRBuilder<>(exit).CreateBr(outer);
-  auto* more = counted.direction == 1 ? guard.CreateICmpSLT(start, full_bound)
-                                      : guard.CreateICmpSGT(start, full_bound);
-  if (!plan.strided_bounds.empty()) {
-    auto* last = guard.CreateSub(bound, guard.getInt64(1));
+  const auto predicate = counted.direction == 1 ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGT;
+  auto* more = array_index ? guard.CreateICmpULT(start, source_bound)
+                           : guard.CreateICmp(predicate, start, full_bound);
+  if (plan.leading_array_length != nullptr || plan.index_addend != nullptr ||
+      !plan.strided_bounds.empty() || plan.array_length != nullptr) {
     more = guard.CreateAnd(more, guard.CreateICmpSGE(start, guard.getInt64(0)));
-    for (const auto& [checked, proof] : plan.strided_bounds) {
-      llvm::ValueToValueMapTy at_last;
-      at_last[counted.index] = last;
-      auto* condition_at_last = CopyPollCondition(checked->getCondition(), loop, placeholder,
-                                                  at_last, region.projections);
-      for (const auto& [original, copied] : at_last) {
-        if (copied != original) {
-          llvm::Value* projected_value = copied;
-          if (auto* projected = llvm::dyn_cast<llvm::Instruction>(projected_value);
-              projected != nullptr && projected->getParent() == outer) {
-            projected->dropPoisonGeneratingFlags();
-          }
-        }
-      }
-      guard.SetInsertPoint(placeholder);
-      if (proof.ready_edge != 0) {
-        condition_at_last = guard.CreateNot(condition_at_last);
-      }
-      // uint32 长度域同时限制乘法的最大索引，不能让地址偏移回绕后误通过上界。
-      auto* no_wrap = guard.CreateICmpULE(
-          last, guard.getInt64(std::numeric_limits<std::uint32_t>::max() / proof.stride));
-      more = guard.CreateAnd(more, guard.CreateAnd(no_wrap, condition_at_last));
-    }
+  }
+  if (!plan.strided_bounds.empty()) {
+    more = GuardStridedBounds(plan, region, bound, placeholder, more);
   }
   if (auto* snapshot = plan.array_length) {
     // 旧长度只用于计数。轮询可能改变数组，必须在每个片段入口重新读取当前长度。
     auto* length = guard.CreateAlignedLoad(snapshot->getType(), snapshot->getPointerOperand(),
                                            snapshot->getAlign());
     length->copyMetadata(*snapshot, {llvm::LLVMContext::MD_tbaa});
-    more = guard.CreateAnd(
-        more,
-        guard.CreateAnd(guard.CreateICmpSGE(start, guard.getInt64(0)),
-                        guard.CreateICmpULE(bound, guard.CreateZExt(length, bound->getType()))));
+    more = guard.CreateAnd(more,
+                           guard.CreateICmpULE(bound, guard.CreateZExt(length, bound->getType())));
   }
   auto* branch = guard.CreateCondBr(more, fast, header);
   placeholder->eraseFromParent();
   branch->setCondition(WithoutPendingPolls(loop, more, region, branch, conditions));
   RemoveBoundedPolls(region.polls, mapped);
-  GuardBoundedLoop(loop, region, values, *branch);
+  auto* inputs_ready = GuardChunkInputs(plan, region, values, bound, *branch);
+  GuardBoundedLoop(loop, region, values, *inputs_ready);
+  ReplaceBoundedGuardInputs(loop, region, values);
   RemoveRecheckedBounds(plan.rechecked, mapped);
 }
 
@@ -1241,7 +1475,7 @@ void StripMineLatchCountedLoop(llvm::Loop& loop,
   BoundedLoopValues values;
   auto& mapped = values.instructions;
   CloneLoopBody(loop, mapped, ".bounded");
-  BindChunkState(loop, *outer, values, *exit, ChunkExit::Latch);
+  BindChunkState(loop, *outer, values, *exit, ChunkSchedule::LatchCounted);
   auto* fast_latch = llvm::cast<llvm::BasicBlock>(mapped.lookup(latch));
   auto* fast = llvm::cast<llvm::BasicBlock>(mapped.lookup(header));
   auto* condition = llvm::cast<llvm::CondBrInst>(fast_latch->getTerminator());
@@ -1326,6 +1560,24 @@ bool HasArrayReductionCandidate(const llvm::Loop& loop, const BoundedRegion& reg
 }
 
 class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
+  struct Plan final {
+    llvm::Loop* loop;
+    llvm::Value* bounded;
+    BoundedRegion region;
+    std::optional<StripMinePlan> strip_mine;
+    unsigned latch_trips;
+    std::uint64_t limit;
+    void Apply() const {
+      if (strip_mine) {
+        StripMineBoundedLoop(*strip_mine, region, limit);
+      } else if (latch_trips != 0) {
+        StripMineLatchCountedLoop(*loop, region, latch_trips, limit);
+      } else {
+        VersionBoundedLoop(*loop, bounded, region);
+      }
+    }
+  };
+
  public:
   static llvm::PreservedAnalyses run(llvm::Function& function,
                                      llvm::FunctionAnalysisManager& analyses) {
@@ -1334,14 +1586,6 @@ class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
     auto& evolution = analyses.getResult<llvm::ScalarEvolutionAnalysis>(function);
     auto& aliases = analyses.getResult<llvm::AAManager>(function);
     auto& assumptions = analyses.getResult<llvm::AssumptionAnalysis>(function);
-    struct Plan final {
-      llvm::Loop* loop;
-      llvm::Value* bounded;
-      BoundedRegion region;
-      std::optional<StripMinePlan> strip_mine;
-      unsigned latch_trips;
-      std::uint64_t limit;
-    };
     std::vector<Plan> plans;
     llvm::SmallPtrSet<const llvm::BasicBlock*, kInlinePollBlocks> failures;
     FindGuardFailureBlocks(function, failures);
@@ -1362,6 +1606,9 @@ class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
       auto strip_mine = counted && limit != 0
                             ? PlanStripMining(*counted, region, aliases, assumptions, dominators)
                             : std::nullopt;
+      if (!strip_mine && limit != 0 && region.guards.empty()) {
+        strip_mine = PlanArrayIndexChunks(*loop, stable);
+      }
       if (strip_mine) {
         plans.push_back({
             .loop = loop,
@@ -1401,13 +1648,7 @@ class BoundedPollPass : public llvm::PassInfoMixin<BoundedPollPass> {
       }
     }
     for (const auto& plan : plans) {
-      if (plan.strip_mine) {
-        StripMineBoundedLoop(*plan.strip_mine, plan.region, plan.limit);
-      } else if (plan.latch_trips != 0) {
-        StripMineLatchCountedLoop(*plan.loop, plan.region, plan.latch_trips, plan.limit);
-      } else {
-        VersionBoundedLoop(*plan.loop, plan.bounded, plan.region);
-      }
+      plan.Apply();
     }
     if (!plans.empty()) {
       llvm::removeUnreachableBlocks(function);

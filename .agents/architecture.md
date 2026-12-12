@@ -351,16 +351,20 @@ requests before executing, including closed AOT callbacks without an internal sa
 Pooled object pages reserve an aligned power-of-two address range and commit writable prefixes as
 slots are initialized. Heap statistics count committed bytes separately from the reserved address
 range. Reusing an empty page discards its obsolete free-slot chain and retains its committed
-capacity; the existing cache budget retires excess whole pages after the working set shrinks.
+capacity. The base sweep budget for empty pages is the larger of the minimum GC threshold and the
+bytes occupied by live pooled slots. A scheduled collection adds up to one empty page's committed
+bytes for each size class that opened a page since the preceding sweep. The total additional budget
+is capped by the configured minimum and the default GC threshold. An explicit full collection uses
+the base budget.
 Live slots never move or lose their backing storage. Page growth reports allocation failure before
 publishing a slot, and incremental collection continues to budget complete page retirement.
 
-Independent Heap blocks above the pooled size range and through the default GC threshold are
-reusable by exact allocation size. Managed objects and external buffers share the same free blocks.
-Those blocks remain committed, while their byte count leaves the live allocation budget when freed.
-Each Heap can retain up to twice the smaller of its minimum and the default GC threshold. A
-collection cycle without an eligible allocation retires the cached blocks incrementally, and Heap
-destruction releases all remaining cached storage.
+Managed objects and external buffers share an exact-size cache for blocks above the pooled size
+range. With a minimum GC threshold of at least 64 KiB, the cache can retain blocks up to 256 KiB
+each and 512 KiB in total. A lower threshold limits each block to 64 KiB and the total to twice the
+configured minimum. Cached blocks remain committed and their requested bytes leave the live
+allocation budget. A collection cycle without an eligible allocation retires cached blocks
+incrementally. Heap destruction releases the remaining storage.
 
 After collection the next allocation threshold is the live size plus the larger of the configured
 minimum threshold and one fifth of the live size, with saturating arithmetic. Explicit low
@@ -969,6 +973,8 @@ Guard loads must remain valid under every successful-path write; repeated writes
 kind tag preserve that fact. Guard checks retain their short-circuit order, and a failed guard enters
 the ordinary current iteration before any chunk effects. Each chunk reloads mutable arguments;
 user calls, allocation and other unproven mutations retain per-iteration observation and validation.
+Monotone array scans include the first or last element in the bounded chunk. If the scan
+continues past the array, the original access reports the out-of-bounds index.
 
 Default type and member lookups reuse a single descriptor-cache slot keyed by operation, name,
 qualifier, result contract, execution program and publication epoch. Only lookups within the same
@@ -1018,6 +1024,9 @@ throughout the loop. The first nonempty append allocates owned storage. Generate
 bytes and lengths in place when that storage has room. Growth retains both operands across GC and
 reports allocation failure at the original append instruction.
 
+Linked code can append a short UTF-8 literal to a mutable string with a fixed-width copy when
+its current buffer has room. The runtime owns growth and allocation failure.
+
 The same AOT frame plan can keep bounded ASCII interpolation bytes private. Producers have a
 proven maximum size and each value dies before its slot can be reused. A supported consumer reads
 the bytes in place for comparison, length, a constant ASCII byte search or a numeric parse. Slicing
@@ -1029,8 +1038,12 @@ diagnostics in frame-owned storage. The generated frame releases that storage on
 Typed JSON parsing handles scalar roots through the shared type check and scalar materializer
 after the parser has validated all numeric tokens. Container roots validate their complete value
 tree before invoking constructors. Their tasks, postorder, values, mapped fields and scalar-array
-bindings share one Heap-accounted aligned workspace. Private result parsing binds validated scalar
-constructors for every reachable class plan, including scalar leaves beneath nested classes.
+bindings share one Heap-accounted aligned workspace. External workspaces borrow their storage
+exclusively and charge the requested bytes during the borrow. At the default GC threshold and
+above, the Heap can retain one workspace above the normal large-block cache limit and up to
+2 MiB. Returned storage stays committed until reuse, replacement, or retirement during an idle
+collection cycle. Nested decodes have independent borrows. Private result parsing binds validated
+scalar constructors for every reachable class plan, including scalar leaves beneath nested classes.
 
 Initialization depth is owned by `NativeControlState`; generated construction boundaries and runtime
 scopes update that same counter, including failure cleanup, so publication cannot expose partial

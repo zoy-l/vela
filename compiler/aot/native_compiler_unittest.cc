@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -21,11 +22,13 @@
 #include <gtest/gtest.h>
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
@@ -41,6 +44,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Support/Alignment.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
@@ -80,19 +84,44 @@ using native::test::WithFunctionLoops;
 
 constexpr unsigned kWideIntegerLanes = 512 / std::numeric_limits<std::uint64_t>::digits;
 
+const llvm::Function* DirectCallee(const llvm::Instruction& instruction) {
+  const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+  return call == nullptr ? nullptr : call->getCalledFunction();
+}
+
+template <std::size_t Count>
+std::array<std::size_t, Count> CountDirectCalls(
+    const llvm::Function& function,
+    const std::array<const llvm::Function*, Count>& targets) {
+  std::array<std::size_t, Count> counts{};
+  for (const auto& instruction : llvm::instructions(function)) {
+    if (const auto* callee = DirectCallee(instruction)) {
+      for (std::size_t index = 0; index < Count; ++index) {
+        counts[index] += static_cast<std::size_t>(callee == targets[index]);
+      }
+    }
+  }
+  return counts;
+}
+
+bool IsVectorIntegerAddition(const llvm::Instruction& instruction,
+                             std::optional<unsigned> lanes = std::nullopt) {
+  const auto* type = instruction.getType();
+  if (instruction.getOpcode() != llvm::Instruction::Add || !type->isVectorTy() ||
+      !type->getScalarType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits)) {
+    return false;
+  }
+  if (!lanes) {
+    return true;
+  }
+  const auto* fixed = llvm::dyn_cast<llvm::FixedVectorType>(type);
+  return fixed != nullptr && fixed->getNumElements() == *lanes;
+}
+
 bool HasVectorIntegerAddition(const llvm::Function& function,
                               std::optional<unsigned> lanes = std::nullopt) {
   return std::ranges::any_of(llvm::instructions(function), [&](const auto& instruction) {
-    const auto* type = instruction.getType();
-    if (instruction.getOpcode() != llvm::Instruction::Add || !type->isVectorTy() ||
-        !type->getScalarType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits)) {
-      return false;
-    }
-    if (!lanes) {
-      return true;
-    }
-    const auto* fixed = llvm::dyn_cast<llvm::FixedVectorType>(type);
-    return fixed != nullptr && fixed->getNumElements() == *lanes;
+    return IsVectorIntegerAddition(instruction, lanes);
   });
 }
 
@@ -449,6 +478,14 @@ export func calculate(initial: int): int {
 
 TEST(NativeCompilerTest, BorrowedCaptureLeavesUseTheWrittenValueTypeAndKeepObservationSeparate) {
   auto prepared = Prepare(R"(
+struct Pair { first: int; second: int; }
+struct Named { first: int; label: string; }
+export func selectPairs(values: Pair[]): int {
+  return values.filter(value => value.first % 2 == 0).length;
+}
+export func selectNamed(values: Named[]): int {
+  return values.filter(value => value.first % 2 == 0).length;
+}
 export func accumulate(values: int[]): int {
   let total = 0;
   values.forEach(value => { total += value; });
@@ -467,8 +504,12 @@ export func replace(values: string[]): string {
   ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
   const auto& module = *generated->module;
   const auto& functions = prepared.program.functions;
-  for (const auto& [name, scalar] :
-       std::array{std::pair{"accumulate", true}, std::pair{"replace", false}}) {
+  for (const auto& [name, scalar] : std::array{
+           std::pair{"accumulate", true},
+           std::pair{"replace", false},
+           std::pair{"selectPairs", true},
+           std::pair{"selectNamed", false},
+       }) {
     SCOPED_TRACE(name);
     const auto source = std::ranges::find(functions, name, &ir::Function::name);
     ASSERT_NE(source, functions.end());
@@ -1630,6 +1671,113 @@ export func run(values: int[]): int {
   EXPECT_GT(bounded_loops, 0U) << result->llvm_ir;
 }
 
+TEST(NativeCompilerTest, ReadsOneAtomicRequestBytePerSafepoint) {
+  const auto prepared = Prepare(R"(
+export func scan(values: int[], stop: int): int {
+  let index = 0;
+  while (values[index] < stop) { index++; }
+  return index;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program,
+              {.optimization = NativeOptimization::None, .exports = {"scan"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto& entry = result->exports.front();
+  const auto* function = module->getFunction("vela_aot_body_" + std::to_string(entry.function));
+  ASSERT_NE(function, nullptr);
+  const auto loads =
+      std::ranges::count_if(llvm::instructions(*function), [](const auto& instruction) {
+        const auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+        return load != nullptr && load->isAtomic() &&
+               load->getMetadata(native::kNativePollRequestMetadata) != nullptr;
+      });
+  const auto polls = std::ranges::count_if(*function, [](const auto& block) {
+    return block.getTerminator()->getMetadata(native::kNativeBoundedPollMetadata) != nullptr;
+  });
+  EXPECT_GT(polls, 0);
+  EXPECT_EQ(loads, polls);
+}
+
+TEST(NativeCompilerTest, ChunksArrayScansInBothDirections) {
+  const auto prepared = Prepare(R"(
+export func left(values: int[], index: int, pivot: int): int {
+  while (values[index] < pivot) { index++; }
+  return index;
+}
+export func right(values: int[], index: int, pivot: int): int {
+  while (values[index] > pivot) { index--; }
+  return index;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program, {.exports = {"left", "right"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  for (const auto& entry : result->exports) {
+    SCOPED_TRACE(entry.name);
+    auto* body = module->getFunction("vela_aot_body_" + std::to_string(entry.function));
+    ASSERT_NE(body, nullptr);
+    WithFunctionLoops(*body, [&](const auto&, const auto& loops) {
+      const auto candidates = loops.getLoopsInPreorder();
+      EXPECT_TRUE(std::ranges::any_of(candidates, [](const auto* loop) {
+        const auto operations = AnalyzeLoopOperations(*loop);
+        return loop->getSubLoops().empty() && operations.has_array_load && !operations.observable;
+      }));
+    });
+  }
+}
+
+TEST(NativeCompilerTest, BoundsIndexAdditionBeforeTheArrayValidationLoop) {
+  const auto prepared = Prepare(R"(
+export class Row { base: int; values: int[]; }
+export func firstMismatch(row: Row): int {
+  const values = row.values;
+  for (let index = 0; index < values.length; index++) {
+    if (values[index] != row.base + index) { return index; }
+  }
+  return -1;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program, {.exports = {"firstMismatch"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto name = "vela_aot_body_" + std::to_string(result->exports.front().function);
+  auto* body = module->getFunction(name);
+  ASSERT_NE(body, nullptr);
+  EXPECT_TRUE(std::ranges::any_of(llvm::instructions(*body), [](const auto& instruction) {
+    const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+    return intrinsic != nullptr &&
+           intrinsic->getIntrinsicID() == llvm::Intrinsic::sadd_with_overflow &&
+           !intrinsic->use_empty();
+  }));
+  WithFunctionLoops(*body, [&](const auto&, const auto& loops) {
+    const auto candidates = loops.getLoopsInPreorder();
+    EXPECT_TRUE(std::ranges::any_of(candidates, [](const auto* loop) {
+      const auto operations = AnalyzeLoopOperations(*loop);
+      const auto reads_element = std::ranges::any_of(loop->blocks(), [](const auto* block) {
+        return std::ranges::any_of(*block, [](const auto& instruction) {
+          return llvm::isa<llvm::LoadInst>(instruction) &&
+                 native::HasStorageTag(instruction, native::MemoryRegion::Elements);
+        });
+      });
+      return loop->getSubLoops().empty() && reads_element && !operations.observable &&
+             !operations.has_overflow_check;
+    }));
+  });
+}
+
 TEST(NativeCompilerTest, UsesWordRotationsForProvenLoopValues) {
   const auto prepared = Prepare(R"(
 func rotate(value: int, bits: int): int {
@@ -1886,6 +2034,62 @@ export func copy(values: string?[], first: int, last: int): string?[] {
   EXPECT_NE(result->llvm_ir.find("noalias"), std::string::npos);
 }
 
+TEST(NativeCompilerTest, IntegerSubtractionSortUsesTypedRangeAndOrderingCalls) {
+  const auto prepared = ir::test::PrepareWithOptions(
+      R"(
+export func order(values: int[]): int[] {
+  return values.sort((left, right) => left - right);
+}
+)",
+      {.array_reductions = ir::ArrayReductionOptimization::Enabled});
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto generated = GenerateForTest(prepared.program, "sort", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto* helper = generated->module->getFunction(runtime::kNativeIntegerArrayOrderSymbol);
+  ASSERT_NE(helper, nullptr);
+  for (const auto operation :
+       {Builtin::ArrayIntegerDifferencesFit, Builtin::ArraySortIntAscending}) {
+    EXPECT_TRUE(std::ranges::any_of(helper->users(), [operation](const auto* user) {
+      const auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+      if (call == nullptr) {
+        return false;
+      }
+      const auto* code = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+      return code != nullptr && code->equalsInt(static_cast<std::uint32_t>(operation));
+    }));
+  }
+}
+
+TEST(NativeCompilerTest, IntegerBatchesUseFrameArgumentsAndKeepNullableArraysTagged) {
+  const auto prepared = Prepare(R"(
+export func batch(values: int[], value: int): int[] {
+  values.push(value, 1);
+  values.unshift(value);
+  return values.splice(0, 1, value, 2, 3);
+}
+export func tagged(values: int?[]): int { return values.push(null, 1); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto generated = GenerateForTest(prepared.program, "batch", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto& module = *generated->module;
+  const auto& functions = prepared.program.functions;
+  const auto* batch = module.getFunction(runtime::kNativeIntegerArrayBatchSymbol);
+  const auto* allocate = module.getFunction(runtime::kNativeNewArraySymbol);
+  ASSERT_NE(batch, nullptr);
+  ASSERT_NE(allocate, nullptr);
+  for (const std::string_view name : {"batch", "tagged"}) {
+    const auto found = std::ranges::find(functions, name, &ir::Function::name);
+    ASSERT_NE(found, functions.end());
+    const auto* body =
+        module.getFunction("batch_body_" + std::to_string(found - functions.begin()));
+    ASSERT_NE(body, nullptr);
+    const auto [batches, allocations] = CountDirectCalls(*body, std::array{batch, allocate});
+    EXPECT_EQ(batches, name == "batch" ? 3U : 0U);
+    EXPECT_EQ(allocations, name == "batch" ? 0U : 1U);
+  }
+}
+
 TEST(NativeCompilerTest, CollectionIdentityUsesPointerComparisonsWithoutRuntimeCalls) {
   const auto prepared = Prepare(R"(
 export func map(left: Map<int, int>, right: Map<int, int>): bool { return left == right; }
@@ -2046,6 +2250,43 @@ export func find(text: string, part: string): int { return text.indexOf(part); }
   EXPECT_NE(result->llvm_ir.find(runtime::kNativeStringSliceSymbol), std::string::npos);
   EXPECT_NE(result->llvm_ir.find(runtime::kNativeStringIndexOfSymbol), std::string::npos);
   EXPECT_EQ(result->llvm_ir.find(runtime::kNativeBuiltinSymbol), std::string::npos);
+}
+
+TEST(NativeCompilerTest, ShortUtf8LiteralAppendsUseAnInPlaceCopyWithGrowthOnDemand) {
+  const auto prepared = Prepare(R"(
+export func appendLiteral(output: String): void { output.append('中\0😀'); }
+export func appendDynamic(output: String, text: string): void { output.append(text); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {
+                                                    .optimization = NativeOptimization::None,
+                                                    .exports = {"appendLiteral", "appendDynamic"},
+                                                    .preserve_ir = true,
+                                                });
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto* builtin = module->getFunction(runtime::kNativeBuiltinSymbol);
+  ASSERT_NE(builtin, nullptr);
+  for (const auto& entry : result->exports) {
+    SCOPED_TRACE(entry.name);
+    const auto* body = module->getFunction("vela_aot_body_" + std::to_string(entry.function));
+    ASSERT_NE(body, nullptr);
+    bool inline_copy = false;
+    bool calls_builtin = false;
+    for (const auto& item : llvm::instructions(body)) {
+      if (const auto* copy = llvm::dyn_cast<llvm::MemCpyInst>(&item)) {
+        const auto* count = llvm::dyn_cast<llvm::ConstantInt>(copy->getLength());
+        inline_copy |= count != nullptr && count->equalsInt(sizeof(u8"中\0😀") - 1) &&
+                       native::HasStorageTag(item, native::MemoryRegion::Elements);
+      } else {
+        calls_builtin |= DirectCallee(item) == builtin;
+      }
+    }
+    EXPECT_EQ(inline_copy, entry.name == "appendLiteral");
+    EXPECT_TRUE(calls_builtin);
+  }
 }
 
 TEST(NativeCompilerTest, LiteralAsciiCodePointsCarryTheirRangeAndKeepUnicodeDispatch) {
@@ -2257,6 +2498,59 @@ export func sum(values: int[]): int {
   EXPECT_TRUE(HasVectorIntegerAddition(*function)) << result->llvm_ir;
 }
 
+TEST(NativeCompilerTest, NullaryIntegerReductionsInlineTheirVectorLoop) {
+  const auto prepared = ir::test::PrepareWithOptions(
+      R"(
+let values: int[] = [];
+export func reset(count: int): void {
+  values = [];
+  for (let index = 0; index < count; index++) { values.push(index); }
+}
+export func reduce(): int { return values.reduce((sum, value) => sum + value, 0); }
+export func forEach(): int {
+  let total = 0;
+  values.forEach(value => { total += value; });
+  return total;
+}
+)",
+      {.array_reductions = ir::ArrayReductionOptimization::Enabled});
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact =
+      Compile(prepared.program, {.exports = {"reset", "reduce", "forEach"}, .preserve_ir = true});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(artifact->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto wide = module->getTargetTriple().getArch() == llvm::Triple::x86_64;
+  for (const auto& exported : artifact->exports) {
+    if (exported.name == "reset") {
+      continue;
+    }
+    SCOPED_TRACE(exported.name);
+    const auto index = std::to_string(exported.function);
+    const auto entry_name = "vela_aot_nullary_" + index;
+    const auto body_name = "vela_aot_body_" + index;
+    const auto check = [&](const std::string& entry, const std::string& body) {
+      const auto* function = module->getFunction(entry);
+      ASSERT_NE(function, nullptr) << entry;
+      bool vector_add = false;
+      bool calls_body = false;
+      for (const auto& operation : llvm::instructions(*function)) {
+        vector_add |= IsVectorIntegerAddition(operation);
+        if (const auto* callee = DirectCallee(operation)) {
+          calls_body |= callee->getName() == body;
+        }
+      }
+      EXPECT_TRUE(vector_add) << entry;
+      EXPECT_FALSE(calls_body) << entry;
+    };
+    check(wide ? entry_name + "_generic" : entry_name, body_name);
+    if (wide) {
+      check(entry_name + "_v4", body_name + "_v4");
+    }
+  }
+}
+
 TEST(NativeCompilerTest, VectorizesBoundedStridedByteReductions) {
   for (const auto* order : {"little", "big"}) {
     SCOPED_TRACE(order);
@@ -2288,6 +2582,68 @@ export func sum(values: int[]): int {
     ASSERT_NE(function, nullptr);
     EXPECT_TRUE(HasVectorIntegerAddition(*function)) << result->llvm_ir;
   }
+}
+
+TEST(NativeCompilerTest, VectorizesArrayCopyIntoUnalignedByteData) {
+  const std::array sources{
+      frontend::SourceInput{
+          .path = "input.vela",
+          .text = R"(
+export let values: int[] = [];
+export func prepare(input: int[]): void { values = input; }
+)",
+      },
+      frontend::SourceInput{
+          .path = "main.vela",
+          .text = R"(
+import 'input' as data;
+export func prepare(input: int[]): void { data.prepare(input); }
+export func copy(): int {
+  const count = data.values.length;
+  const bytes = ByteArray(count * 8 + 1);
+  const view = ByteData.view(bytes, offset: 1);
+  for (let index = 0; index < count; index++) {
+    view.setInt64(index * 8, data.values[index], endian: Endian.host);
+  }
+  let total = 0;
+  for (let index = 0; index < count; index++) {
+    total += view.getInt64(index * 8, endian: Endian.host);
+  }
+  return total + bytes[1 + (count - 1) * 8];
+}
+)",
+      },
+  };
+  const auto prepared = ir::PrepareParsed(frontend::LoadSources(sources, "main.vela"), {});
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result =
+      Compile(prepared.program, {.exports = {"prepare", "copy"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto entry = std::ranges::find(result->exports, "copy", &NativeExport::name);
+  ASSERT_NE(entry, result->exports.end());
+  const auto* function = module->getFunction("vela_aot_body_" + std::to_string(entry->function));
+  ASSERT_NE(function, nullptr);
+  const auto view =
+      std::ranges::find(result->program.functions, "ByteData.view", &ir::Function::name);
+  ASSERT_NE(view, result->program.functions.end());
+  const auto view_index = std::distance(result->program.functions.begin(), view);
+  const auto view_body = "vela_aot_body_" + std::to_string(view_index);
+  bool vector_store = false;
+  bool calls_view = false;
+  for (const auto& instruction : llvm::instructions(*function)) {
+    if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+      vector_store |= store->getValueOperand()->getType()->isVectorTy() &&
+                      store->getAlign() == llvm::Align(1) &&
+                      native::HasStorageTag(*store, native::MemoryRegion::Elements);
+    } else if (const auto* callee = DirectCallee(instruction)) {
+      calls_view |= callee->getName() == view_body;
+    }
+  }
+  EXPECT_TRUE(vector_store) << result->llvm_ir;
+  EXPECT_FALSE(calls_view) << result->llvm_ir;
 }
 
 TEST(NativeCompilerTest, UsesReadonlyTypedQueriesForMapsAndSets) {
@@ -2472,6 +2828,208 @@ export func erased(values: dynamic[], key: dynamic): bool { return values.includ
                                   }),
               std::string_view(name) == "doubles" || std::string_view(name) == "pairs")
         << name;
+  }
+}
+
+TEST(NativeCompilerTest, IntegerArraySearchFindsTheFirstSetBitInTheComparisonMask) {
+  const auto prepared = ir::test::PrepareWithOptions(
+      R"(
+export func find(values: int[], input: int): int {
+  const key = input;
+  return values.findIndex(value => value == key);
+}
+)",
+      {.array_reductions = ir::ArrayReductionOptimization::Enabled});
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {.exports = {"find"}, .preserve_ir = true});
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(artifact->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto count =
+      module->getDataLayout().isLittleEndian() ? llvm::Intrinsic::cttz : llvm::Intrinsic::ctlz;
+  EXPECT_TRUE(std::ranges::any_of(*module, [count](const llvm::Function& function) {
+    return function.getIntrinsicID() == count && !function.use_empty() &&
+           function.getReturnType()->isIntegerTy(kWideIntegerLanes);
+  }));
+}
+
+TEST(NativeCompilerTest, IntegerFilterCallsTheTypedRangeOperation) {
+  const auto prepared = ir::test::PrepareWithOptions(
+      R"(
+export func filter(values: int[], input: int): int[] {
+  const limit = input;
+  return values.filter(value => value < limit);
+}
+)",
+      {.array_reductions = ir::ArrayReductionOptimization::Enabled});
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact = Compile(prepared.program, {
+                                                      .optimization = NativeOptimization::None,
+                                                      .exports = {"filter"},
+                                                      .preserve_ir = true,
+                                                  });
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(artifact->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto* typed = module->getFunction(runtime::kNativeFilterIntegerRangeSymbol);
+  ASSERT_NE(typed, nullptr);
+  EXPECT_FALSE(typed->use_empty());
+  EXPECT_TRUE(typed->getArg(2)->getType()->isIntegerTy(std::numeric_limits<std::uint64_t>::digits));
+}
+
+TEST(NativeCompilerTest, ArrayAppendElidesGrowthOnlyWhileReservedOutputIsPrivate) {
+  const auto prepared = Prepare(R"(
+external func select(value: double): bool;
+external func publish(values: double[]): void;
+export func filter(values: double[]): double[] {
+  return values.filter(value => select(value));
+}
+export func append(bound: int): int {
+  const output: double[] = [];
+  output.reserve(bound);
+  for (let index = 0; index < bound; index++) {
+    publish(output);
+    output.push(5.0);
+  }
+  return output.length;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto generated =
+      GenerateForTest(prepared.program, "array_append", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto& functions = prepared.program.functions;
+  for (const std::string_view name : {"filter", "append"}) {
+    const auto source = std::ranges::find(functions, name, &ir::Function::name);
+    ASSERT_NE(source, functions.end());
+    const auto ordinal = std::to_string(source - functions.begin());
+    const auto* body = generated->module->getFunction("array_append_body_" + ordinal);
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(std::ranges::any_of(*body,
+                                  [](const llvm::BasicBlock& block) {
+                                    return block.getName().starts_with("array.grow");
+                                  }),
+              name == "append")
+        << name;
+  }
+}
+
+TEST(NativeCompilerTest, ShortScalarEntryCanInlineItsTypedBodyWithoutTheSharedAdapter) {
+  const auto prepared = Prepare("export func step(value: int): int { return value + 1; }");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto generated =
+      GenerateForTest(prepared.program, "scalar_entry", NativeCodePlacement::Linked);
+  ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+  const auto& functions = prepared.program.functions;
+  const auto scalar = std::ranges::find(functions, "step", &ir::Function::name);
+  ASSERT_NE(scalar, functions.end());
+  const auto ordinal = std::to_string(scalar - functions.begin());
+  const auto* entry = generated->module->getFunction("scalar_entry_entry_" + ordinal);
+  ASSERT_NE(entry, nullptr);
+  const auto* body = generated->module->getFunction("scalar_entry_body_" + ordinal);
+  ASSERT_NE(body, nullptr);
+  EXPECT_TRUE(std::ranges::any_of(llvm::instructions(entry), [body](const auto& instruction) {
+    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    return call != nullptr && call->getCalledFunction() == body &&
+           call->hasFnAttr(llvm::Attribute::AlwaysInline);
+  }));
+}
+
+TEST(NativeCompilerTest, TypedThenBindsTheResultInsideItsNativeEntry) {
+  const auto prepared = Prepare(R"(
+export func compose(input: Future<int>): Future<int> {
+  return input.then(value => value + 1);
+}
+export func captured(input: Future<int>, delta: int): Future<int> {
+  return input.then(value => value + delta);
+}
+export func expose(): (int) => int { return value => value + 1; }
+export func wrap(value: int): Future<int> { return Future.value(value); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto artifact =
+      Compile(prepared.program, {
+                                    .optimization = NativeOptimization::None,
+                                    .exports = {"compose", "captured", "expose", "wrap"},
+                                    .preserve_ir = true,
+                                });
+  ASSERT_TRUE(artifact) << frontend::DiagnosticsText(artifact.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(artifact->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto* binding = module->getFunction(runtime::kNativeBindFutureTypeSymbol);
+  ASSERT_NE(binding, nullptr);
+  const auto* then = module->getFunction(runtime::kNativeFutureThenSymbol);
+  ASSERT_NE(then, nullptr);
+  const auto* allocate = module->getFunction(runtime::kNativeNewCallableSymbol);
+  ASSERT_NE(allocate, nullptr);
+  constexpr unsigned kBindingArity = 3;
+  EXPECT_EQ(binding->arg_size(), kBindingArity);
+  constexpr unsigned kThenArity = 7;
+  EXPECT_EQ(then->arg_size(), kThenArity);
+  for (const auto& entry : artifact->exports) {
+    SCOPED_TRACE(entry.name);
+    const auto* body = module->getFunction("vela_aot_body_" + std::to_string(entry.function));
+    ASSERT_NE(body, nullptr);
+    const auto [compositions, allocations, bindings] =
+        CountDirectCalls(*body, std::array{then, allocate, binding});
+    EXPECT_EQ(compositions, entry.name == "compose" || entry.name == "captured" ? 1U : 0U);
+    EXPECT_EQ(allocations, entry.name == "captured" || entry.name == "expose" ? 1U : 0U);
+    EXPECT_EQ(bindings, entry.name == "wrap" ? 1U : 0U);
+  }
+}
+
+TEST(NativeCompilerTest, OnlyPrivateRepeatedThenResultsCanShareAnActivation) {
+  const auto prepared = Prepare(R"(
+let values: int[] = [];
+let saved: Future<int>[] = [];
+export async func chain(count: int): Future<int> {
+  let task = Future.value(0);
+  for (let i = 0; i < count; i++) {
+    task = task.then(x => { values.push(x); return x + 1; });
+  }
+  return await task;
+}
+export async func escaped(count: int): Future<int> {
+  let task = Future.value(0);
+  for (let i = 0; i < count; i++) {
+    task = task.then(x => x + 1);
+    saved.push(task);
+  }
+  return await task;
+}
+export async func captured(count: int): Future<int> {
+  let task = Future.value(0);
+  for (let i = 0; i < count; i++) { task = task.then(x => x + count); }
+  return await task;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto& program = prepared.program;
+  for (const auto placement : {NativeCodePlacement::Linked, NativeCodePlacement::Dynamic}) {
+    const auto generated =
+        GenerateForTest(program, "then_loop", placement, NativeCodeTier::Optimized,
+                        native::NativeDebugging::Safepoints);
+    ASSERT_TRUE(generated) << frontend::DiagnosticsText(generated.error());
+    const auto& module = *generated->module;
+    for (const std::string_view name : {"chain", "escaped", "captured"}) {
+      SCOPED_TRACE(name);
+      const auto found = std::ranges::find(program.functions, name, &ir::Function::name);
+      ASSERT_NE(found, program.functions.end());
+      const auto* body =
+          module.getFunction("then_loop_body_" + std::to_string(found - program.functions.begin()));
+      ASSERT_NE(body, nullptr);
+      const auto shared = name == "chain" && placement == NativeCodePlacement::Linked;
+      const auto symbol =
+          shared ? runtime::kNativeChainThenSymbol : runtime::kNativeFutureThenSymbol;
+      EXPECT_TRUE(std::ranges::any_of(llvm::instructions(body), [&](const auto& instruction) {
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        return call != nullptr && call->getCalledFunction() != nullptr &&
+               call->getCalledFunction()->getName() == llvm::StringRef(symbol);
+      }));
+    }
   }
 }
 
@@ -2683,6 +3241,39 @@ export func decorate(value: int): string { return '前${value}后'; }
   }
 }
 
+TEST(NativeCompilerTest, InlinesPooledStorageAndKeepsLargeAllocationOutOfLine) {
+  const auto prepared = Prepare(R"(
+export func clone(values: int[], last: int): int[] { return values.slice(0, last); }
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {.exports = {"clone"}, .preserve_ir = true});
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  const auto* body =
+      module->getFunction("vela_aot_body_" + std::to_string(result->exports.front().function));
+  ASSERT_NE(body, nullptr);
+
+  bool opens_pool_page = false;
+  bool calls_large_allocator = false;
+  for (const auto& instruction : llvm::instructions(*body)) {
+    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+    const auto* callee = call == nullptr ? nullptr : call->getCalledFunction();
+    if (callee == nullptr) {
+      continue;
+    }
+    const auto name = callee->getName();
+    opens_pool_page |= name.contains("OpenBlockPage");
+    calls_large_allocator |= name.contains("AllocateLargeBlock");
+    EXPECT_FALSE(name.contains("AcquireBlockStorage") || name.contains("AllocatePooledBlock") ||
+                 name.contains("AllocateHeapLargeBlock"))
+        << name.str();
+  }
+  EXPECT_TRUE(opens_pool_page);
+  EXPECT_TRUE(calls_large_allocator);
+}
+
 TEST(NativeCompilerTest, RejectsIncompatibleRuntimeQuerySignatures) {
   const auto layout = native::TargetDataLayout();
   ASSERT_TRUE(layout) << layout.error();
@@ -2886,6 +3477,55 @@ export func sum(values: int[]): int {
   }
 }
 
+TEST(NativeCompilerTest, VectorizesOnlyCheckedReadOnlyWeightedArrayProjections) {
+  const auto prepared = Prepare(R"(
+export struct Pair { x: int; y: int; }
+export func pairs(values: Pair[]): int {
+  let total = values.length;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    total += (i + 1) * (value.x + value.y);
+  }
+  return total;
+}
+export func scaled(values: double[]): int {
+  let total = values.length;
+  for (let i = 0; i < values.length; i++) { total += (i + 1) * (values[i] * 1.25).toInt(); }
+  return total;
+}
+export func observed(values: double[], seed: int): int {
+  let total = values.length;
+  for (let i = 0; i < values.length; i++) {
+    const checked = seed + i;
+    total += (i + 1) * (values[i] * 1.25).toInt();
+  }
+  return total;
+}
+)");
+  ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
+  const auto result = Compile(prepared.program, {
+                                                    .exports = {"pairs", "scaled", "observed"},
+                                                    .preserve_ir = true,
+                                                });
+  ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
+  llvm::LLVMContext context;
+  const auto module = ParseModule(result->llvm_ir, context);
+  ASSERT_NE(module, nullptr);
+  for (const auto& entry : result->exports) {
+    SCOPED_TRACE(entry.name);
+    const auto* function = module->getFunction("vela_aot_body_" + std::to_string(entry.function));
+    ASSERT_NE(function, nullptr);
+    const auto weighted =
+        std::ranges::any_of(llvm::instructions(*function), [](const auto& instruction) {
+          return instruction.getOpcode() == llvm::Instruction::Mul &&
+                 instruction.getType()->isVectorTy();
+        });
+    EXPECT_EQ(weighted, entry.name != "observed");
+  }
+  EXPECT_GT(native::test::CountLoopsCalling(*module, runtime::kNativeSafepointSymbol), 0U);
+  EXPECT_NE(result->llvm_ir.find("@llvm.smul.with.overflow"), std::string::npos);
+}
+
 TEST(NativeCompilerTest, KeepsCheckedParameterArraySumsInterruptible) {
   for (const auto* const expression : {
            "counter.value = values[index]; total += counter.value;",
@@ -2961,14 +3601,32 @@ export func sum(values: int[]): int {
   EXPECT_FALSE(HasVectorIntegerAddition(*generic, kWideIntegerLanes)) << result->llvm_ir;
 }
 
-TEST(NativeCompilerTest, InvalidatesIntegerArrayRangesAtDirectWritesAndInlinePushes) {
+TEST(NativeCompilerTest, UpdatesIntegerArrayRangesOnlyWhenWritesCanWidenThem) {
   const auto prepared = Prepare(R"(
 export func write(values: int[], value: int): void { values[0] = value; }
 export func append(values: int[], value: int): void { values.push(value); }
+export func swap(values: int[], left: int, right: int): void {
+  const alias = values;
+  const first = alias[left];
+  alias[left] = values[right];
+  values[right] = first;
+}
+export func appendExisting(values: int[]): void { values.push(values[0]); }
+export func copy(source: int[], target: int[]): void { target[0] = source[0]; }
+export func rebind(source: int[], target: int[]): void {
+  let alias = source;
+  const first = alias[0];
+  alias = target;
+  alias[0] = first;
+}
 )");
   ASSERT_TRUE(prepared.Succeeded()) << frontend::DiagnosticsText(prepared.diagnostics);
   const auto result =
-      Compile(prepared.program, {.exports = {"write", "append"}, .preserve_ir = true});
+      Compile(prepared.program,
+              {
+                  .exports = {"write", "append", "swap", "appendExisting", "copy", "rebind"},
+                  .preserve_ir = true,
+              });
   ASSERT_TRUE(result) << frontend::DiagnosticsText(result.error());
   llvm::LLVMContext context;
   const auto module = ParseModule(result->llvm_ir, context);
@@ -2997,7 +3655,8 @@ export func append(values: int[], value: int): void { values.push(value); }
                                                  module->getDataLayout());
           return std::cmp_equal(offset, runtime::NativeMemoryLayout::kArrayIntegerRange);
         });
-    EXPECT_TRUE(invalidates) << result->llvm_ir;
+    EXPECT_EQ(invalidates, entry.name != "swap" && entry.name != "appendExisting")
+        << result->llvm_ir;
   }
 }
 

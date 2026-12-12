@@ -108,22 +108,15 @@ llvm::Value* NativeRequestAddress(Builder& builder, llvm::Value* control) {
 llvm::Value* LoadNativeRequestBits(Builder& builder, llvm::Value* requests_address) {
   auto& context = builder.getContext();
   auto* byte = builder.getInt8Ty();
-  auto* external = builder.CreateConstGEP1_64(byte, requests_address,
-                                              offsetof(runtime::NativeSafepointRequests, external));
-  auto* requests = builder.CreateLoad(byte, external);
-  auto* request_tag = llvm::MDNode::get(context, {});
+  auto* address = builder.CreateConstGEP1_64(byte, requests_address,
+                                             offsetof(runtime::NativeSafepointRequests, bits));
+  auto* requests = builder.CreateLoad(byte, address);
   auto* ready_tag = llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(builder.getInt8(0)));
-  requests->setMetadata(kNativePollRequestMetadata, request_tag);
+  requests->setMetadata(kNativePollRequestMetadata, llvm::MDNode::get(context, {}));
   requests->setMetadata(kNativePollReadyStateMetadata, ready_tag);
   // 慢路径用 acquire 消费请求；零值探测不读取跨线程发布的数据。
   requests->setAtomic(llvm::AtomicOrdering::Monotonic);
-  auto* local_address = builder.CreateConstGEP1_64(
-      byte, requests_address, offsetof(runtime::NativeSafepointRequests, owner));
-  auto* local = builder.CreateLoad(byte, local_address);
-  local->setAtomic(llvm::AtomicOrdering::Monotonic);
-  local->setMetadata(kNativePollRequestMetadata, request_tag);
-  local->setMetadata(kNativePollReadyStateMetadata, ready_tag);
-  return builder.CreateOr(requests, local);
+  return requests;
 }
 
 llvm::Value* LoadNativeRequests(Builder& builder, llvm::Value* control) {
@@ -1115,11 +1108,12 @@ bool IsSmallJSONInitializer(const ir::Function& source,
          });
 }
 
-bool IsShortArraySearch(const ir::Function& source) {
+bool IsShortArrayRead(const ir::Function& source) {
   return source.instructions.size() <= kMaximumInlineInstructions &&
          std::ranges::any_of(source.instructions, [](const ir::Instruction& operation) {
            return ir::IsBuiltinCall(operation, Builtin::ArrayFindInt) ||
-                  ir::IsBuiltinCall(operation, Builtin::ArrayIncludes);
+                  ir::IsBuiltinCall(operation, Builtin::ArrayIncludes) ||
+                  ir::IsBuiltinCall(operation, Builtin::ArrayTrySumInt);
          });
 }
 
@@ -1194,8 +1188,11 @@ void EmitWrapper(llvm::Module& module,
     function.body->removeFnAttr(llvm::Attribute::NoInline);
     function.body->addFnAttr(llvm::Attribute::AlwaysInline);
   }
-  if (contract == NativeEntryContract::External && linked && source.native_symbol.empty() &&
-      !json_constructor) {
+  // 已证明的单参数标量体足够小，可以与实参检查及结果编码一起发射。
+  const auto linked_external = contract == NativeEntryContract::External && linked;
+  const auto inline_scalar =
+      linked_external && function.inline_scalar && source.parameter_count == 1;
+  if (linked_external && source.native_symbol.empty() && !json_constructor && !inline_scalar) {
     EmitExternalAdapterCall(module, program, source, function);
     return;
   }
@@ -1265,7 +1262,7 @@ void EmitWrapper(llvm::Module& module,
   } else {
     auto* call = builder.CreateCall(body, arguments);
     // 零参短数组读取的循环本身很小。把包装的结果槽与函数体合并，冷异常路径仍可调用运行时。
-    if (nullary && linked && IsShortArraySearch(source)) {
+    if (inline_scalar || (nullary && linked && IsShortArrayRead(source))) {
       call->addFnAttr(llvm::Attribute::AlwaysInline);
     }
     status = call;

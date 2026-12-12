@@ -4,12 +4,16 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constant.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/Alignment.h>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "base/builtin.h"
 #include "base/execution_limits.h"
@@ -131,6 +135,106 @@ void FunctionEmitter::EmitIntegerArraySum(const IntegerArraySum& sum, llvm::Basi
   CommitArrayLoopChunk(sum.counter, end, sum.backedge);
 }
 
+void FunctionEmitter::EmitWeightedArraySum(const WeightedArraySum& sum, llvm::BasicBlock* header) {
+  constexpr unsigned kLanes = 8;
+  constexpr auto kMaximumItems = kNativeMaximumUnpolledIterations / 2;
+  constexpr unsigned kFieldBits = std::numeric_limits<std::uint32_t>::digits;
+  constexpr auto kSignBit = std::numeric_limits<std::int64_t>::digits;
+  auto& context = module_.getContext();
+  auto* word = builder_.getInt64Ty();
+  auto* words = llvm::FixedVectorType::get(word, kLanes);
+  auto* array = Reference(sum.array);
+  auto* length = builder_.CreateZExt(LoadArrayStorageField(array, ArrayStorageField::Length), word);
+  auto* first = Payload(sum.counter);
+  auto* initial = Payload(sum.accumulator);
+  auto* remaining = builder_.CreateSub(length, first);
+  llvm::Value* count = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, remaining,
+                                                      builder_.getInt64(kMaximumItems));
+  count = builder_.CreateAnd(count, builder_.getInt64(~std::uint64_t{kLanes - 1}));
+  auto* end = builder_.CreateAdd(first, count);
+  // 每个字段先证明在 int32 域内，两字段之和的绝对值至多 2^32。总权重上界
+  // 乘以该幅值必须落在初值到较近端点的距离内；这也覆盖先溢出再抵消的前缀。
+  auto* magnitude = builder_.CreateXor(initial, builder_.CreateAShr(initial, kSignBit));
+  auto* room =
+      builder_.CreateSub(builder_.getInt64(std::numeric_limits<std::int64_t>::max()), magnitude);
+  auto* fits =
+      builder_.CreateICmpULE(builder_.CreateMul(end, count), builder_.CreateLShr(room, kFieldBits));
+  auto* ready = builder_.CreateAnd(builder_.CreateICmpULT(first, length),
+                                   builder_.CreateICmpNE(count, builder_.getInt64(0)));
+  ready = builder_.CreateAnd(ready,
+                             builder_.CreateICmpEQ(LoadSafepointRequests(), builder_.getInt8(0)));
+  auto* start = llvm::BasicBlock::Create(context, "array.weighted.start", body_);
+  auto* loop = llvm::BasicBlock::Create(context, "array.weighted.values", body_);
+  auto* done = llvm::BasicBlock::Create(context, "array.weighted.done", body_);
+  builder_.CreateCondBr(builder_.CreateAnd(ready, fits), start, header);
+
+  builder_.SetInsertPoint(start);
+  auto* data = LoadArrayStorageField(array, ArrayStorageField::Data);
+  auto* offsets = builder_.CreateStepVector(words);
+  auto* base = builder_.CreateVectorSplat(kLanes, builder_.CreateAdd(first, builder_.getInt64(1)));
+  auto* weights = builder_.CreateAdd(base, offsets);
+  builder_.CreateBr(loop);
+  builder_.SetInsertPoint(loop);
+  auto* index = builder_.CreatePHI(word, 2);
+  auto* weight = builder_.CreatePHI(words, 2);
+  auto* total = builder_.CreatePHI(words, 2);
+  index->addIncoming(first, start);
+  weight->addIncoming(weights, start);
+  total->addIncoming(llvm::Constant::getNullValue(words), start);
+  const auto load = [&](llvm::Type* storage, llvm::Type* elements) {
+    auto* address = builder_.CreateInBoundsGEP(storage, data, index);
+    auto* values = LoadMemory(elements, address, MemoryRegion::Elements);
+    values->setAlignment(llvm::Align(alignof(std::int64_t)));
+    return values;
+  };
+  llvm::Value* valid = nullptr;
+  llvm::Value* values = nullptr;
+  if (sum.scale) {
+    auto* scalar = builder_.getDoubleTy();
+    auto* doubles = llvm::FixedVectorType::get(scalar, kLanes);
+    auto* scale = llvm::ConstantFP::get(doubles, *sum.scale);
+    auto* scaled = builder_.CreateFMul(load(scalar, doubles), scale);
+    constexpr double kLimit = std::uint64_t{1} << (kFieldBits - 1U);
+    auto* inside =
+        builder_.CreateAnd(builder_.CreateFCmpOGE(scaled, llvm::ConstantFP::get(doubles, -kLimit)),
+                           builder_.CreateFCmpOLT(scaled, llvm::ConstantFP::get(doubles, kLimit)));
+    valid = builder_.CreateAndReduce(inside);
+    // 先屏蔽 NaN 和越界 lane；不能让 fptosi 的 poison 参与归约。
+    auto* safe = builder_.CreateSelect(inside, scaled, llvm::Constant::getNullValue(doubles));
+    auto* narrow =
+        builder_.CreateFPToSI(safe, llvm::FixedVectorType::get(builder_.getInt32Ty(), kLanes));
+    values = builder_.CreateSExt(narrow, words);
+  } else {
+    auto* pairs = load(llvm::ArrayType::get(word, 2), llvm::FixedVectorType::get(word, 2 * kLanes));
+    std::array<int, kLanes> even{};
+    std::array<int, kLanes> odd{};
+    for (unsigned lane = 0; lane < kLanes; ++lane) {
+      even[lane] = static_cast<int>(2 * lane);
+      odd[lane] = even[lane] + 1;
+    }
+    auto* left = builder_.CreateShuffleVector(pairs, even);
+    auto* right = builder_.CreateShuffleVector(pairs, odd);
+    auto* bias = llvm::ConstantInt::get(words, std::uint64_t{1} << (kFieldBits - 1U));
+    auto* bits = builder_.CreateOr(builder_.CreateAdd(left, bias), builder_.CreateAdd(right, bias));
+    auto* limit = llvm::ConstantInt::get(words, std::uint64_t{1} << kFieldBits);
+    valid = builder_.CreateAndReduce(builder_.CreateICmpULT(bits, limit));
+    values = builder_.CreateAdd(left, right);
+  }
+  auto* updated = builder_.CreateAdd(total, builder_.CreateMul(weight, values));
+  auto* next = builder_.CreateAdd(index, builder_.getInt64(kLanes));
+  index->addIncoming(next, loop);
+  weight->addIncoming(builder_.CreateAdd(weight, llvm::ConstantInt::get(words, kLanes)), loop);
+  total->addIncoming(updated, loop);
+  builder_.CreateCondBr(builder_.CreateAnd(valid, builder_.CreateICmpNE(next, end)), loop, done);
+  builder_.SetInsertPoint(done);
+  // 只提交连续成功块。第一个未证明的块从首项开始执行原受查循环，保留错误顺序。
+  auto* accepted = builder_.CreateSelect(valid, updated, total);
+  auto* result = builder_.CreateAdd(initial, builder_.CreateAddReduce(accepted));
+  Store(sum.accumulator, result, source_.value_types[sum.accumulator]);
+  Store(sum.counter, builder_.CreateSelect(valid, next, index), source_.value_types[sum.counter]);
+  builder_.CreateCondBr(valid, blocks_.at(sum.backedge), header);
+}
+
 void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction, Builtin builtin) {
   using runtime::NativeMemoryLayout;
   auto* array = CheckedReference(instruction.lhs);
@@ -204,8 +308,12 @@ void FunctionEmitter::EmitIntegerArraySearch(const ir::Instruction& instruction,
   builder_.SetInsertPoint(block_hit);
   llvm::Value* hit = index;
   if (!includes) {
-    auto* first = builder_.CreateCountTrailingZeroElems(word, matches);
-    hit = builder_.CreateNUWAdd(index, first);
+    // 比较结果每个元素占一位；在非零掩码上定位首个命中，避免向量最小值归约。
+    auto* mask = builder_.CreateBitCast(matches, builder_.getIntNTy(kLanes));
+    const auto count =
+        module_.getDataLayout().isLittleEndian() ? llvm::Intrinsic::cttz : llvm::Intrinsic::ctlz;
+    auto* first = builder_.CreateBinaryIntrinsic(count, mask, builder_.getTrue());
+    hit = builder_.CreateNUWAdd(index, builder_.CreateZExt(first, word));
   }
   builder_.CreateBr(done);
   builder_.SetInsertPoint(tail);

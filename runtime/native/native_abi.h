@@ -33,6 +33,8 @@ struct NativeControlState;
 struct CodeIdentity;
 struct NativeProgramState;
 
+enum class NativeFutureTypeIndex : std::uint32_t {};
+
 template <class T>
 struct NativeTable final {
   const T* data = nullptr;

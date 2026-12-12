@@ -990,7 +990,7 @@ runtime::NativeClassDescription NativeImageBuilder::Class(std::size_t index) {
       .constructor = source.constructor,
       .enum_members = Texts(source.enum_members),
       .value_slots = Copy(type.value_slots),
-      .shared_reader_slot = type.shared_reader_slot.value_or(runtime::kNoNativeIndex),
+      .shared_callable_slot = type.shared_callable_slot.value_or(runtime::kNoNativeIndex),
   };
 }
 

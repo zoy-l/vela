@@ -1,17 +1,14 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <expected>
 #include <memory>
-#include <span>
 #include <string_view>
 
 #include <yyjson.h>
 
 #include "base/json.h"
 #include "runtime/heap/heap.h"
-#include "runtime/heap/host_memory.h"
 #include "runtime/heap/native_buffer.h"
 #include "runtime/json/json.h"
 #include "runtime/value/value.h"
@@ -25,27 +22,9 @@ namespace vela::runtime {
 [[nodiscard]] std::expected<JsonDocument, JsonRuntimeError>
 ReadJSONDocument(std::string_view source, const yyjson_alc& allocator, yyjson_read_flag flags);
 
-// 解析和解码的临时空间随同步调用释放，大块由原生分配器复用；Heap 核算整个借用期。
-class JSONWorkspace final {
- public:
-  JSONWorkspace(Heap& heap, std::size_t bytes);
-  ~JSONWorkspace() = default;
-  JSONWorkspace(const JSONWorkspace&) = delete;
-  JSONWorkspace& operator=(const JSONWorkspace&) = delete;
-  JSONWorkspace(JSONWorkspace&&) = delete;
-  JSONWorkspace& operator=(JSONWorkspace&&) = delete;
-  [[nodiscard]] std::span<std::byte> bytes() const noexcept { return bytes_; }
-
- private:
-  struct StorageDeleter final {
-    void operator()(std::byte* memory) const noexcept;
-  };
-  static constexpr std::size_t kInlineBytes = 1024;
-  alignas(std::max_align_t) std::array<std::byte, kInlineBytes> inline_{};
-  HostMemory budget_;
-  std::unique_ptr<std::byte, StorageDeleter> external_;
-  std::span<std::byte> bytes_;
-};
+// 解析和解码独占对齐的临时空间，所用区间先写后读；外部块归还后可复用。
+inline constexpr std::size_t kInlineJSONBytes = 1024;
+using JSONWorkspace = NativeBuffer<std::byte, kInlineJSONBytes, NativeBufferStorage::Workspace>;
 
 // 输入副本与 DOM 共用一次会话 arena。
 // 不可移动：yyjson allocator 的上下文和节点均借用 storage，必须先销毁解析文档。

@@ -257,12 +257,12 @@ std::expected<JsonDocument, JsonRuntimeError> ReadJSONDocument(std::string_view 
                                                                yyjson_read_flag flags) {
   auto document = JsonDocument::Parse(source, flags, &allocator);
   if (!document) {
-    const auto& error = document.error();
+    auto& error = document.error();
     return std::unexpected(JsonRuntimeError{
         .status =
             error.out_of_memory ? ExecutionStatus::OutOfMemory : ExecutionStatus::JsonDecodeError,
         .offset = error.offset,
-        .message = error.message,
+        .message = std::move(error.message),
         .expected = {},
         .actual = {},
     });
@@ -273,7 +273,7 @@ std::expected<JsonDocument, JsonRuntimeError> ReadJSONDocument(std::string_view 
 std::expected<Value, JsonRuntimeError> ParseJson(std::string_view source, Isolate& isolate) {
   auto document = ReadJSONDocument(source, isolate.heap());
   if (!document) {
-    return std::unexpected(document.error());
+    return std::unexpected(std::move(document.error()));
   }
   return Decoder(isolate, *document).Decode(document->root());
 }

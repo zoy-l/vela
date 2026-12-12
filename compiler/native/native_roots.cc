@@ -106,7 +106,7 @@ std::vector<std::uint8_t> FindInstanceRootedValues(const ir::Function& function,
     switch (instruction.opcode) {
       case Opcode::LoadNull:
       case Opcode::LoadString:
-      case Opcode::LoadConstantReader:
+      case Opcode::LoadConstantCallable:
         rooted[reg] = 1;
         break;
       case Opcode::GetGlobal:

@@ -128,7 +128,7 @@ struct Class final {
   DeclarationId base_class;
   std::uint32_t constructor = kInvalidFunctionTarget;
   std::vector<std::string> enum_members;
-  bool shared_reader = false;
+  bool shared_callable = false;
 };
 
 struct Function final {

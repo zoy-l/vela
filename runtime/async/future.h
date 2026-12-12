@@ -44,8 +44,10 @@ class FutureObservation;
 struct FutureTaskRun;
 class FutureRunScope;
 class ReactiveContext;
+class NativeExecution;
 struct NativeManagedAwaitPlan;
 struct NativeFoldedAsyncPlan;
+struct NativeFunctionDescription;
 
 enum class FutureState : std::uint8_t { Pending, Succeeded, Failed };
 enum class FutureCompletionError : std::uint8_t {
@@ -112,17 +114,26 @@ struct ManagedFutureAwait final {
     HeapObject* source;
     Future* input;
     const NativeManagedAwaitPlan* plan;
+    std::span<Value> saved;
   };
   struct FoldedContinuation final {
     const NativeFoldedAsyncPlan* plan;
     std::size_t next_step = 0;
   };
-  using ManagedContinuation = std::variant<ManagedAwaitSource, FoldedContinuation>;
+  struct IntegerThenCall final {
+    enum class Phase : std::uint8_t { Input, Invoke, Forward, Propagate };
+    HeapObject* source;
+    HeapObject* callback;
+    const NativeFunctionDescription* target;
+    std::int64_t value = 0;
+    std::uint32_t remaining = 1;
+    Phase phase = Phase::Input;
+  };
+  using ManagedContinuation = std::variant<ManagedAwaitSource, FoldedContinuation, IntegerThenCall>;
 
   HeapObject* output = nullptr;
   HeapObject* program = nullptr;
   ManagedContinuation continuation;
-  std::span<Value> saved;
 
   [[nodiscard]] const ManagedAwaitSource* awaited_source() const noexcept {
     return std::get_if<ManagedAwaitSource>(&continuation);
@@ -134,6 +145,8 @@ struct ManagedFutureAwait final {
   [[nodiscard]] Completion Resume();
 
  private:
+  Completion RunIntegerThen(NativeExecution& execution, Future& future, IntegerThenCall& call);
+  Completion ForwardIntegerThen(Future& future, FutureScheduler& scheduler, IntegerThenCall& call);
   Completion CommitFoldedStep(Future& future,
                               FutureScheduler& scheduler,
                               std::uint32_t checkpoints);
@@ -223,6 +236,8 @@ class Future final {
     }
     ObserveAdditionalManagedAwait(await);
   }
+  // 编译器已证明当前迭代独占接收者。只有尚未开始执行的同一回调才能追加。
+  [[nodiscard]] bool TryAppendPrivateThen(HeapObject& callback) noexcept;
   // 可取消的宿主观察。其根由返回能力持有，Future 对象图只借用观察者控制状态。
   [[nodiscard]] std::expected<FutureObservation, ExecutionStatus> SubscribeResult(
       absl::AnyInvocable<void(const FutureResult&)> callback) const;
@@ -407,13 +422,24 @@ class FutureCompletionEndpoint final {
 class CancellationToken final {
  public:
   CancellationToken();
+  CancellationToken(const CancellationToken& source) noexcept;
+  CancellationToken& operator=(const CancellationToken& source) noexcept;
+  CancellationToken(CancellationToken&&) noexcept = default;
+  CancellationToken& operator=(CancellationToken&&) noexcept = default;
+  ~CancellationToken() = default;
   void Cancel() noexcept;
   [[nodiscard]] bool IsCancelled() const noexcept;
   void Observe(std::function<void()> callback);
 
  private:
+  friend class Heap;
+  enum class Storage : std::uint8_t { Managed };
+  explicit CancellationToken(Storage /*storage*/) noexcept {}
   struct State;
-  std::shared_ptr<State> state_;
+  [[nodiscard]] const std::shared_ptr<State>& ShareState() const noexcept;
+  // 尚未共享的堆令牌只由 Isolate 所属线程访问；发布后所有副本访问同一原子状态。
+  mutable std::shared_ptr<State> state_;
+  bool local_cancelled_ = false;
 };
 
 class Timer final {

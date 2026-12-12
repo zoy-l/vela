@@ -105,8 +105,7 @@ std::optional<IntegerSortOrder> FindIntegerSortOrder(
     const frontend::Expression& expression,
     const frontend::FunctionDescriptor& signature) {
   using Kind = frontend::TypeDescriptor::Kind;
-  if (expression.kind != frontend::Expression::Kind::Lambda || signature.parameters.size() != 2 ||
-      signature.return_type.kind != Kind::Int ||
+  if (signature.parameters.size() != 2 || signature.return_type.kind != Kind::Int ||
       std::ranges::any_of(signature.parameters, [](const auto& parameter) {
         return parameter.type.kind != Kind::Int || parameter.type.nullable;
       })) {
@@ -163,8 +162,7 @@ std::optional<RegisterId> Lowerer::LowerIntegerSearchNeedle(
   using frontend::Expression;
   using frontend::TokenKind;
   using Kind = frontend::TypeDescriptor::Kind;
-  if (expression.kind != Expression::Kind::Lambda || signature.parameters.size() != 1 ||
-      signature.parameters.front().type.kind != Kind::Int ||
+  if (signature.parameters.size() != 1 || signature.parameters.front().type.kind != Kind::Int ||
       signature.parameters.front().type.nullable) {
     return std::nullopt;
   }
@@ -339,6 +337,10 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerClosedIntegerTraversal(
     const frontend::TypeDescriptor& receiver,
     const frontend::TypeDescriptor& result_type,
     frontend::SourceLocation location) {
+  // 省略参数的块闭包只有上下文签名，没有可供匹配源码操作数的参数绑定。
+  if (callback.kind != frontend::Expression::Kind::Lambda || callback.IsOmittedParameterLambda()) {
+    return std::nullopt;
+  }
   if (algorithm == ArrayAlgorithm::Sort) {
     if (const auto sort_order = FindIntegerSortOrder(callback, *inputs.signature)) {
       if (!sort_order->requires_range_check) {
@@ -358,6 +360,9 @@ std::optional<Lowerer::LoweredValue> Lowerer::LowerClosedIntegerTraversal(
   }
   if (algorithm == ArrayAlgorithm::ForEach) {
     return LowerCapturedIntegerSum(inputs, callback, receiver, result_type, location);
+  }
+  if (algorithm == ArrayAlgorithm::Reduce) {
+    return LowerIntegerReduce(inputs, callback, receiver, result_type, location);
   }
   const auto search = algorithm == ArrayAlgorithm::Find || algorithm == ArrayAlgorithm::FindIndex ||
                       algorithm == ArrayAlgorithm::Some || algorithm == ArrayAlgorithm::Every;
@@ -380,13 +385,34 @@ std::size_t Lowerer::BeginArrayPredicate(const ArrayAlgorithmRegisters& inputs,
   return observe;
 }
 
-RegisterId Lowerer::EmitObservedArrayPredicate(const ArrayAlgorithmRegisters& inputs,
-                                               RegisterId element,
-                                               frontend::SourceLocation location) {
+void Lowerer::EmitObservedArrayPredicate(const ArrayAlgorithmRegisters& inputs,
+                                         ArrayAlgorithm algorithm,
+                                         const LoweredValue& result,
+                                         ArrayPredicateLoop loop,
+                                         frontend::SourceLocation location) {
+  // 批量路径不读取单个元素；观察路径仍在真实回调前读取并保留当前值。
+  const auto index = loop.index;
+  const auto element = EmitTemporary(
+      {.opcode = Opcode::GetIndex, .lhs = inputs.array, .rhs = index, .location = location});
+  RecordValueType(element, inputs.element_type);
   const std::array values{element};
   const std::array types{inputs.element_type};
-  return EmitArrayCallback(inputs.callback, values, *inputs.signature, types, inputs.guard,
-                           location);
+  const auto matched =
+      EmitArrayCallback(inputs.callback, values, *inputs.signature, types, inputs.guard, location);
+  const auto exit =
+      LowerArrayPredicateResult(inputs, algorithm, result,
+                                {.element = element, .index = index, .matched = matched}, location);
+  Emit({
+      .opcode = Opcode::AddInt,
+      .dst = index,
+      .lhs = index,
+      .rhs = loop.one,
+      .location = location,
+  });
+  Emit({.opcode = Opcode::Jump, .index = loop.header, .location = location});
+  if (exit) {
+    BindJump(*exit);
+  }
 }
 
 Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters& inputs,
@@ -409,27 +435,7 @@ Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters
       {.opcode = Opcode::LessInt, .lhs = begin, .rhs = inputs.length, .location = location});
   const auto done = current_function_->instructions.size();
   Emit({.opcode = Opcode::JumpIfFalse, .lhs = nonempty, .location = location});
-  const auto element = EmitTemporary(
-      {.opcode = Opcode::GetIndex, .lhs = inputs.array, .rhs = begin, .location = location});
-  RecordValueType(element, inputs.element_type);
   const auto observe = BeginArrayPredicate(inputs, location);
-  const auto matched = EmitTemporary({
-      .opcode = algorithm == ArrayAlgorithm::Every ? Opcode::NotEqualInt : Opcode::EqualInt,
-      .lhs = element,
-      .rhs = key,
-      .location = location,
-  });
-  const auto inline_done = current_function_->instructions.size();
-  Emit({.opcode = Opcode::Jump, .location = location});
-  BindJump(observe);
-  const auto observed = EmitObservedArrayPredicate(inputs, element, location);
-  Emit({.opcode = Opcode::Move, .dst = matched, .lhs = observed, .location = location});
-  BindJump(inline_done);
-  const auto first =
-      LowerArrayPredicateResult(inputs, algorithm, {.reg = result, .type = result_type},
-                                {.element = element, .index = begin, .matched = matched}, location);
-  const auto start =
-      EmitTemporary({.opcode = Opcode::AddInt, .lhs = begin, .rhs = one, .location = location});
   const auto count_limit =
       EmitTemporary({.opcode = Opcode::AddInt, .lhs = begin, .rhs = limit, .location = location});
   const auto end =
@@ -440,7 +446,7 @@ Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters
   Emit({.opcode = Opcode::JumpIfFalse, .lhs = limited, .location = location});
   Emit({.opcode = Opcode::Move, .dst = end, .lhs = count_limit, .location = location});
   BindJump(use_length);
-  const std::array search{inputs.array, key, start, end};
+  const std::array search{inputs.array, key, begin, end};
   const auto index = AllocateRegister(location);
   EmitBuiltinCall(Builtin::ArrayFindInt, index, search, location);
   const auto present = EmitTemporary(
@@ -457,10 +463,10 @@ Lowerer::LoweredValue Lowerer::LowerIntArraySearch(const ArrayAlgorithmRegisters
   BindJump(missing);
   Emit({.opcode = Opcode::Move, .dst = begin, .lhs = end, .location = location});
   Emit({.opcode = Opcode::Jump, .index = loop, .location = location});
+  BindJump(observe);
+  EmitObservedArrayPredicate(inputs, algorithm, {.reg = result, .type = result_type},
+                             {.index = begin, .one = one, .header = loop}, location);
   BindJump(found);
-  if (first) {
-    BindJump(*first);
-  }
   BindJump(done);
   return {.reg = result, .type = result_type};
 }
@@ -486,15 +492,8 @@ Lowerer::LoweredValue Lowerer::LowerIntegerFilter(const ArrayAlgorithmRegisters&
   Emit({.opcode = Opcode::Move, .dst = index, .lhs = next, .location = location});
   Emit({.opcode = Opcode::Jump, .index = loop, .location = location});
   BindJump(observe);
-  // 批量路径不读取单个元素；观察路径仍在真实回调前读取并保留当前值。
-  const auto element = EmitTemporary(
-      {.opcode = Opcode::GetIndex, .lhs = inputs.array, .rhs = index, .location = location});
-  RecordValueType(element, inputs.element_type);
-  const auto matched = EmitObservedArrayPredicate(inputs, element, location);
-  LowerArrayPredicateResult(inputs, ArrayAlgorithm::Filter, {.reg = result, .type = result_type},
-                            {.element = element, .index = index, .matched = matched}, location);
-  Emit({.opcode = Opcode::AddInt, .dst = index, .lhs = index, .rhs = one, .location = location});
-  Emit({.opcode = Opcode::Jump, .index = loop, .location = location});
+  EmitObservedArrayPredicate(inputs, ArrayAlgorithm::Filter, {.reg = result, .type = result_type},
+                             {.index = index, .one = one, .header = loop}, location);
   BindJump(done);
   return {.reg = result, .type = result_type};
 }
@@ -650,7 +649,7 @@ RegisterId Lowerer::InitializeArrayAlgorithmResult(const ArrayAlgorithmRegisters
   Instruction initial{.opcode = Opcode::LoadNull, .location = location};
   if (algorithm == Algorithm::Reduce) {
     initial.opcode = Opcode::Move;
-    initial.lhs = base + 2;
+    initial.lhs = output.value_or(base + 2);
   } else if (algorithm == Algorithm::Map || algorithm == Algorithm::Filter) {
     if (output) {
       initial.opcode = Opcode::Move;

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -9,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "benchmarks/production/allocation.h"
@@ -86,36 +86,66 @@ static Task<Counted> FinalizeFailure(Scheduler<Counted>* scheduler) {
   const auto result = co_await FinalizeError(scheduler, &ready, &finalized);
   co_return finalized&& IsExpectedFailure(result) ? kSuccess : 0;
 }
+
 template <bool Counted>
-static FailureTask<Counted> LateCleanup([[maybe_unused]] Scheduler<Counted>* scheduler,
-                                        Event<Counted>* event,
-                                        std::int64_t* sum) {
-  co_await *event;
-  constexpr std::int64_t kLate = 22;
-  *sum += kLate;
-  co_return kLate;
+struct WaitCleanupState final {
+  // 两个就绪输入按 FIFO 到达，失败后才完成第三个输入。
+  void Receive(Scheduler<Counted>* scheduler, FailureResult<Counted> input) {
+    if (!input) {
+      sum += *result;
+      result = std::move(input);
+      settled.Signal(scheduler);
+    } else if (result) {
+      result = std::move(input);
+    } else {
+      sum += *input;
+    }
+  }
+
+  FailureResult<Counted> result;
+  Event<Counted> settled;
+  std::int64_t sum = 0;
+};
+
+template <bool Counted>
+static Task<Counted> ObserveReadyInput(Scheduler<Counted>* scheduler,
+                                       WaitCleanupState<Counted>* state,
+                                       FailureResult<Counted> input) {
+  co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
+  state->Receive(scheduler, std::move(input));
+  co_return 0;
 }
+
+template <bool Counted>
+static Task<Counted> ObserveLateInput(Scheduler<Counted>* scheduler,
+                                      WaitCleanupState<Counted>* state,
+                                      Event<Counted>* completed,
+                                      const std::int64_t* value) {
+  co_await *completed;
+  state->Receive(scheduler, *value);
+  co_return 0;
+}
+
 template <bool Counted>
 static Task<Counted> WaitFailureCleanup(Scheduler<Counted>* scheduler) {
-  Event<Counted> event;
-  std::int64_t sum = 0;
   constexpr std::int64_t kEarly = 20;
-  std::array tasks{
-      Ready(scheduler, FailureResult<Counted>(kEarly)),
-      Ready(scheduler, MakeFailure<Counted>()),
-      LateCleanup(scheduler, &event, &sum),
-  };
-  const auto first = co_await tasks[0];
-  const auto error = co_await tasks[1];
-  co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
-  if (!first || !IsExpectedFailure(error)) {
+  constexpr std::int64_t kLate = 22;
+  WaitCleanupState<Counted> state;
+  Event<Counted> completed;
+  std::int64_t later = 0;
+  const auto early = ObserveReadyInput(scheduler, &state, FailureResult<Counted>(kEarly));
+  const auto failure = ObserveReadyInput(scheduler, &state, MakeFailure<Counted>());
+  const auto late = ObserveLateInput(scheduler, &state, &completed, &later);
+  co_await state.settled;
+  if (!IsExpectedFailure(state.result)) {
     co_return 0;
   }
-  sum += *first;
-  event.Signal(scheduler);
-  const auto last = co_await tasks[2];
-  co_return last ? sum : 0;
+  later = kLate;
+  completed.Signal(scheduler);
+  co_await typename Scheduler<Counted>::Yield{.scheduler = scheduler};
+  co_return state.sum;
 }
+
 template <bool Counted>
 static Task<Counted> CancelToken([[maybe_unused]] Scheduler<Counted>* scheduler) {
   const auto cancelled =

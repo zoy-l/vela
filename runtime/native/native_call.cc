@@ -551,9 +551,7 @@ ExecutionStatus HandleSafepointResult(NativeExecution& execution, ExecutionStatu
 }
 
 void ReportFailedTimer(NativeExecution& execution, ExecutionStatus status) {
-  const auto failure = execution.HandleFailure(status);
-  static_cast<void>(FailedCallback(execution.isolate(), failure, execution.ExceptionPayload(),
-                                   execution.FailureDiagnostic(failure)));
+  static_cast<void>(CaptureNativeFutureCallbackFailure(execution, status));
 }
 
 [[clang::noinline]] void InvokeRootedTimer(const NativeResolvedCallable& callback,
@@ -591,9 +589,7 @@ Future InvokeFutureCallback(Isolate& isolate,
   if (invoked) {
     return RootFutureValue(isolate, *invoked);
   }
-  const auto status = execution.HandleFailure(invoked.error());
-  return FailedCallback(isolate, status, execution.ExceptionPayload(),
-                        execution.FailureDiagnostic(status));
+  return CaptureNativeFutureCallbackFailure(execution, invoked.error());
 }
 
 class NativeTimerCallback final {
@@ -1013,6 +1009,12 @@ FutureCallbacks NativeFutureCallbacks(const NativeInstance& instance) {
         };
       },
   };
+}
+
+Future CaptureNativeFutureCallbackFailure(NativeExecution& execution, ExecutionStatus status) {
+  const auto failure = execution.HandleFailure(status);
+  return FailedCallback(execution.isolate(), failure, execution.ExceptionPayload(),
+                        execution.FailureDiagnostic(failure));
 }
 
 std::expected<Value, ExecutionStatus> ScheduleNativeTimer(const NativeInstance& instance,

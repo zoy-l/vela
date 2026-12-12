@@ -82,7 +82,7 @@ enum class Opcode : std::uint8_t {
   GetRecordField,
   SetRecordField,
   PushRecord,
-  LoadConstantReader,
+  LoadConstantCallable,
   Return,
   AppendPrivateString,
   FormatPrivateAscii,

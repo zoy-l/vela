@@ -23,6 +23,7 @@
 #include "base/opcode.h"
 #include "compiler/ir/analysis.h"
 #include "compiler/ir/ir.h"
+#include "compiler/native/array_analysis.h"
 #include "compiler/native/call_targets.h"
 #include "compiler/native/function_declarations.h"
 #include "compiler/native/function_emitter.h"
@@ -36,7 +37,7 @@ namespace {
 constexpr unsigned kInlineTargetFunctions = 32;
 constexpr unsigned kInlineTargetReturns = 8;
 
-bool CanSeedWideVersion(const ir::Function& function) {
+bool CanSeedWideVersion(const ir::Function& function, const ArrayAccessFacts& arrays) {
   const auto& result = function.return_type;
   if (!ir::CanAnalyzeSynchronousFunction(function) || result.kind != Kind::Int || result.nullable) {
     return false;
@@ -51,8 +52,7 @@ bool CanSeedWideVersion(const ir::Function& function) {
     if (instruction.opcode == Opcode::GetIndex &&
         function.value_types[instruction.lhs].kind == Kind::Array) {
       const auto& type = function.value_types[instruction.dst];
-      // Wide loop versions suit contiguous numeric elements. Struct arrays interleave fields;
-      // cloning them to x86-64-v4 turns ordinary field updates into gather/scatter sequences.
+      // 结构体字段交错布局，普通字段更新不适合生成宽向量 gather/scatter。
       if (!type.nullable && (type.kind == Kind::Int || type.kind == Kind::Double)) {
         last_array_read = index + 1;
       }
@@ -61,7 +61,8 @@ bool CanSeedWideVersion(const ir::Function& function) {
       return true;
     }
   }
-  return false;
+  // 已证明的只读双整数字段归约按连续成对载荷发射，不生成 gather/scatter。
+  return !arrays.weighted_sums.empty();
 }
 
 void AddFunctions(NativeTargetGroup& group, const GeneratedFunction& function) {
@@ -132,7 +133,8 @@ llvm::Value* WideTargetCondition(Builder& builder, llvm::Value* target) {
 
 std::vector<NativeTargetGroup> PlanTargetVersions(const ir::Program& program,
                                                   const NativeCallPlan& calls,
-                                                  const FunctionDeclarations& declarations) {
+                                                  const FunctionDeclarations& declarations,
+                                                  std::span<const ArrayAccessFacts> arrays) {
   const auto count = program.functions.size();
   std::vector<std::vector<std::size_t>> callers(count);
   std::vector<std::uint8_t> needed(count);
@@ -142,7 +144,7 @@ std::vector<NativeTargetGroup> PlanTargetVersions(const ir::Program& program,
     ForEachDirectCallee(function, calls.direct_calls[index],
                         [&](std::size_t callee) { callers[callee].push_back(index); });
     // 数组扫描和数值元素循环可用宽向量，保留完整调用的整数结果契约。
-    if (CanSeedWideVersion(function)) {
+    if (CanSeedWideVersion(function, arrays[index])) {
       needed[index] = 1;
       pending.push_back(index);
     }

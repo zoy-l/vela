@@ -18,8 +18,8 @@
 
 #include <absl/container/flat_hash_map.h>
 
-#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -480,12 +480,13 @@ bool IsCaptureCell(const SourceType& type) {
   return type.kind == Kind::Class && type.name == ir::kCaptureCellName && !type.nullable;
 }
 
-bool HasScalarClosureBoundary(const ir::Function& function) {
+template <class ParameterPredicate>
+bool HasScalarClosureBoundary(const ir::Function& function, ParameterPredicate accepts) {
   const auto& signature = function.signature;
   return signature && signature->hidden_parameters == 1 && !signature->receiver &&
          UsesCallableLayout(function.value_types.front().kind) && IsScalar(function.return_type) &&
          std::ranges::all_of(
-             std::span(function.value_types).first(function.parameter_count).subspan(1), IsScalar);
+             std::span(function.value_types).first(function.parameter_count).subspan(1), accepts);
 }
 
 bool HasLeafEffects(const ir::Function& function, const ir::Instruction& instruction) {
@@ -495,7 +496,7 @@ bool HasLeafEffects(const ir::Function& function, const ir::Instruction& instruc
 }
 
 bool CanUseScalarCaptureLeaf(const ir::Function& function, NativeDebugging debugging) {
-  if (debugging != NativeDebugging::Safepoints || !HasScalarClosureBoundary(function) ||
+  if (debugging != NativeDebugging::Safepoints || !HasScalarClosureBoundary(function, IsScalar) ||
       !CanInlineSmallFunction(function)) {
     return false;
   }
@@ -535,10 +536,12 @@ bool CanUseBorrowedLeaf(const EscapePlan& plan, NativeDebugging debugging) {
   if (PlanNonrecursiveLeaf(function, debugging) == LeafKind::Bounded) {
     return true;
   }
-  const auto scalar_capture = HasScalarClosureBoundary(function);
   const auto& result = function.return_type;
   const auto value_result = result.value_layout != nullptr && ManagedSlotCount(result) == 0;
-  if ((!scalar_capture && !value_result) || !CanInlineSmallFunction(function)) {
+  // 借用入口通过隐藏参数取得捕获位置。其余参数中无托管槽的内联值可直接按值传递。
+  const auto scalar_result = HasScalarClosureBoundary(
+      function, [](const auto& type) { return ManagedSlotCount(type) == 0; });
+  if ((!scalar_result && !value_result) || !CanInlineSmallFunction(function)) {
     return false;
   }
   return std::ranges::all_of(function.instructions, [&](const auto& instruction) {
@@ -563,7 +566,8 @@ std::optional<std::uint32_t> FindForwardingClosureCall(const ir::Function& funct
                                                        std::span<const ir::Function> functions,
                                                        NativeDebugging debugging) {
   if (debugging != NativeDebugging::Safepoints || !ir::CanAnalyzeSynchronousFunction(function) ||
-      !HasScalarClosureBoundary(function) || function.register_count > kMaximumInlineInstructions ||
+      !HasScalarClosureBoundary(function, IsScalar) ||
+      function.register_count > kMaximumInlineInstructions ||
       function.instructions.size() > kMaximumInlineInstructions) {
     return std::nullopt;
   }
@@ -1214,6 +1218,7 @@ std::expected<NativeFunctionMetrics, std::string> EmitDeclaredFunction(
   range_access.reserved_pushes = generic_access.reserved_pushes;
   range_access.reserved_copies = generic_access.reserved_copies;
   range_access.integer_sums = generic_access.integer_sums;
+  range_access.weighted_sums = generic_access.weighted_sums;
   const auto root_access = range_root ? range_access : generic_access;
   if (range_root) {
     emission_entries = declarations.specialized;
@@ -1933,7 +1938,8 @@ std::expected<NativeModule, frontend::Diagnostics> Generate(const ir::Program& p
       IsClosedLinkedProgram(program.native_mode, placement) &&
       module.getTargetTriple().getArch() == llvm::Triple::x86_64 &&
       debugging == NativeDebugging::Safepoints) {
-    output.target_functions = PlanTargetVersions(program, calls, *declarations);
+    output.target_functions =
+        PlanTargetVersions(program, calls, *declarations, array_access.generic);
   }
   if (optimization == NativeOptimization::Release &&
       IsClosedLinkedProgram(program.native_mode, placement)) {

@@ -59,10 +59,10 @@ void AssumeInlineObjectStorage(Builder& builder, llvm::Value* object) {
 }  // namespace
 
 std::size_t FunctionEmitter::ConstantSlot(const ir::Instruction& instruction) const {
-  if (instruction.opcode == Opcode::LoadConstantReader) {
-    const auto slot = program_.layouts.classes.at(instruction.index).shared_reader_slot;
+  if (instruction.opcode == Opcode::LoadConstantCallable) {
+    const auto slot = program_.layouts.classes.at(instruction.index).shared_callable_slot;
     if (!slot) {
-      llvm_unreachable("LoadConstantReader requires a shared reader slot");
+      llvm_unreachable("LoadConstantCallable requires a shared callable slot");
     }
     return program_.strings.size() + *slot;
   }
@@ -73,7 +73,7 @@ void FunctionEmitter::CacheConstants() {
   llvm::Value* storage = nullptr;
   for (const auto& instruction : source_.instructions) {
     if (instruction.opcode != Opcode::LoadString &&
-        instruction.opcode != Opcode::LoadConstantReader) {
+        instruction.opcode != Opcode::LoadConstantCallable) {
       continue;
     }
     const auto slot = ConstantSlot(instruction);
@@ -333,33 +333,64 @@ void FunctionEmitter::EmitStringCodePointAt(const ir::Instruction& instruction) 
   builder_.SetInsertPoint(done);
 }
 
-void FunctionEmitter::EmitAppendCodePoint(const ir::Instruction& instruction) {
+std::optional<FunctionEmitter::StringAppendPlan> FunctionEmitter::PlanStringAppend(
+    const ir::Instruction& instruction) const {
+  if (placement_ != NativeCodePlacement::Linked) {
+    return std::nullopt;
+  }
+  if (ir::IsBuiltinCall(instruction, Builtin::MutableStringAppendCodePoint)) {
+    return StringAppendPlan{.text = nullptr};
+  }
+  if (!ir::IsBuiltinCall(instruction, Builtin::MutableStringAppend)) {
+    return std::nullopt;
+  }
+  // 短字面量可用立即数或少量固定宽度存储写入，不为长串复制嵌入另一份数据。
+  constexpr std::size_t kMaximumInlineBytes = 16;
+  const auto* text = StringConstant(instruction.lhs + 1);
+  if (text == nullptr || text->empty() || text->size() > kMaximumInlineBytes) {
+    return std::nullopt;
+  }
+  return StringAppendPlan{.text = text};
+}
+
+void FunctionEmitter::EmitMutableStringAppend(const ir::Instruction& instruction,
+                                              StringAppendPlan plan) {
   using runtime::NativeMemoryLayout;
   constexpr std::uint64_t kAsciiLimit = 0x80;
-  auto* output = Reference(instruction.lhs);
-  auto* point = Payload(instruction.lhs + 1);
-  CheckReference(output, instruction.lhs);
+  auto* output = CheckedReference(instruction.lhs);
+  const auto* text = plan.text;
+  auto* point = text == nullptr ? Payload(instruction.lhs + 1) : nullptr;
   auto* length_address = ByteAddress(output, NativeMemoryLayout::kObjectLength);
   auto* length = LoadMemory(builder_.getInt32Ty(), length_address, MemoryRegion::HeapHeader);
   auto* capacity = LoadMemory(builder_.getInt64Ty(),
                               ByteAddress(output, NativeMemoryLayout::kMutableStringCapacity),
                               MemoryRegion::HeapHeader);
   auto* wide_length = builder_.CreateZExt(length, builder_.getInt64Ty());
-  auto* available =
-      builder_.CreateAnd(builder_.CreateICmpULT(point, builder_.getInt64(kAsciiLimit)),
-                         builder_.CreateICmpULT(wide_length, capacity));
-  auto* append = llvm::BasicBlock::Create(module_.getContext(), "string.append.ascii", body_);
+  const auto bytes = text == nullptr ? 1U : text->size();
+  auto* total = builder_.CreateNUWAdd(wide_length, builder_.getInt64(bytes));
+  auto* available = builder_.CreateICmpULE(total, capacity);
+  if (point != nullptr) {
+    available = builder_.CreateAnd(available,
+                                   builder_.CreateICmpULT(point, builder_.getInt64(kAsciiLimit)));
+  }
+  auto* append = llvm::BasicBlock::Create(module_.getContext(), "string.append.inline", body_);
   auto* runtime = llvm::BasicBlock::Create(module_.getContext(), "string.append.runtime", body_);
   auto* done = llvm::BasicBlock::Create(module_.getContext(), "string.append.done", body_);
   builder_.CreateCondBr(available, append, runtime);
   builder_.SetInsertPoint(append);
-  // 容量充足的 ASCII 写入不会分配；UTF-8 编码、扩容和失败仍由原运行时操作负责。
   auto* data =
       LoadMemory(builder_.getPtrTy(), ByteAddress(output, NativeMemoryLayout::kMutableStringData),
                  MemoryRegion::HeapHeader);
-  StoreMemory(builder_.CreateTrunc(point, builder_.getInt8Ty()),
-              builder_.CreateGEP(builder_.getInt8Ty(), data, wide_length), MemoryRegion::Elements);
-  StoreMemory(builder_.CreateNUWAdd(length, builder_.getInt32(1)), length_address,
+  auto* destination = builder_.CreateGEP(builder_.getInt8Ty(), data, wide_length);
+  if (text != nullptr) {
+    auto* copied = builder_.CreateMemCpy(destination, llvm::Align(1),
+                                         builder_.CreateGlobalString(*text), llvm::Align(1), bytes);
+    copied->setMetadata(llvm::LLVMContext::MD_tbaa, MemoryTag(MemoryRegion::Elements));
+  } else {
+    StoreMemory(builder_.CreateTrunc(point, builder_.getInt8Ty()), destination,
+                MemoryRegion::Elements);
+  }
+  StoreMemory(builder_.CreateTrunc(total, builder_.getInt32Ty()), length_address,
               MemoryRegion::HeapHeader);
   builder_.CreateBr(done);
   builder_.SetInsertPoint(runtime);
@@ -752,6 +783,21 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     return {};
   }
   switch (builtin) {
+    case Builtin::BindRuntimeType: {
+      const auto first = instruction.lhs;
+      const auto& type = source_.value_types[first];
+      if (type.kind != Kind::Future && type.kind != Kind::Completer) {
+        return std::unexpected("native future binding requires a typed Future or Completer");
+      }
+      auto* pointer = builder_.getPtrTy();
+      auto bind =
+          module_.getOrInsertFunction(runtime::kNativeBindFutureTypeSymbol, builder_.getInt8Ty(),
+                                      pointer, pointer, builder_.getInt64Ty());
+      auto* object = Load(first);
+      CheckStatus(builder_.CreateCall(bind, {body_->getArg(0), object, Payload(first + 1)}));
+      Store(instruction.dst, object, type);
+      return {};
+    }
     case Builtin::NewByteArray:
     case Builtin::ByteDataView:
       EmitByteAllocation(instruction, builtin);
@@ -772,9 +818,10 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::ReflectionInvoke:
       EmitReflection(instruction);
       return {};
+    case Builtin::MutableStringAppend:
     case Builtin::MutableStringAppendCodePoint:
-      if (placement_ == NativeCodePlacement::Linked) {
-        EmitAppendCodePoint(instruction);
+      if (const auto plan = PlanStringAppend(instruction)) {
+        EmitMutableStringAppend(instruction, *plan);
         return {};
       }
       break;
@@ -933,6 +980,21 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::ArrayFindInt:
       EmitIntegerArraySearch(instruction, builtin);
       return {};
+    case Builtin::ArrayFilterIntLess: {
+      auto* pointer = builder_.getPtrTy();
+      auto* word = builder_.getInt64Ty();
+      auto filter =
+          module_.getOrInsertFunction(runtime::kNativeFilterIntegerRangeSymbol,
+                                      builder_.getInt8Ty(), pointer, pointer, word, word, pointer);
+      const auto first = instruction.lhs;
+      auto* source = CheckedReference(first);
+      auto* output = CheckedReference(first + 1);
+      CheckStatus(builder_.CreateCall(
+          filter, {source, output, Payload(first + 2), Payload(first + 3), result_}));
+      auto* next = builder_.CreateLoad(builder_.getInt32Ty(), result_);
+      Store(instruction.dst, builder_.CreateZExt(next, word), source_.value_types[instruction.dst]);
+      return {};
+    }
     case Builtin::ArrayPop:
       if (CanInlineArrayPop(instruction)) {
         EmitArrayBuiltin(instruction, builtin);
@@ -942,6 +1004,19 @@ std::expected<void, std::string> FunctionEmitter::EmitBuiltin(const ir::Instruct
     case Builtin::ArraySlice:
       EmitArraySlice(instruction);
       return {};
+    case Builtin::ArraySortIntAscending:
+    case Builtin::ArraySortIntDescending:
+    case Builtin::ArrayIntegerDifferencesFit: {
+      auto* pointer = builder_.getPtrTy();
+      const auto order =
+          module_.getOrInsertFunction(runtime::kNativeIntegerArrayOrderSymbol, builder_.getInt8Ty(),
+                                      pointer, builder_.getInt32Ty(), pointer);
+      auto* array = CheckedReference(instruction.lhs);
+      CompleteCall(
+          builder_.CreateCall(order, {array, builder_.getInt32(instruction.index), result_}),
+          instruction.dst);
+      return {};
+    }
     case Builtin::StringLength:
     case Builtin::StringByteLength:
       EmitStringLength(instruction, builtin);
@@ -984,6 +1059,28 @@ void FunctionEmitter::EmitRuntimeBuiltin(const ir::Instruction& instruction) {
 
 llvm::Value* FunctionEmitter::CallRuntimeBuiltin(const ir::Instruction& instruction) {
   const auto count = ir::CallArgumentCount(instruction);
+  if (ir::IsIntegerArrayBatch(instruction)) {
+    auto* array = CheckedReference(instruction.lhs);
+    auto* integer = builder_.getInt64Ty();
+    auto* items = ByteAddress(result_, sizeof(runtime::NativeValue));
+    for (std::uint32_t index = 1; index < count; ++index) {
+      auto* slot = builder_.CreateConstGEP1_64(integer, items, index - 1);
+      builder_.CreateStore(Payload(instruction.lhs + index), slot);
+    }
+    auto* pointer = builder_.getPtrTy();
+    auto* word = builder_.getInt32Ty();
+    const auto batch =
+        module_.getOrInsertFunction(runtime::kNativeIntegerArrayBatchSymbol, builder_.getInt8Ty(),
+                                    pointer, pointer, word, pointer, word, pointer);
+    return builder_.CreateCall(batch, {
+                                          body_->getArg(0),
+                                          array,
+                                          builder_.getInt32(instruction.index),
+                                          items,
+                                          builder_.getInt32(count - 1),
+                                          result_,
+                                      });
+  }
   PackArguments(instruction.lhs, count);
   if (instruction.index == static_cast<std::uint32_t>(Builtin::ReflectionInvoke)) {
     auto invoke = module_.getOrInsertFunction(
@@ -1136,7 +1233,7 @@ std::expected<void, std::string> FunctionEmitter::EmitReference(
       Store(instruction.dst, constants_.at(ConstantSlot(instruction)),
             {.kind = Kind::String, .name = {}});
       return {};
-    case Opcode::LoadConstantReader: {
+    case Opcode::LoadConstantCallable: {
       const auto& type = source_.value_types.at(instruction.dst);
       Store(instruction.dst, constants_.at(ConstantSlot(instruction)), type);
       return {};

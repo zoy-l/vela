@@ -27,26 +27,18 @@ enum class NativeSafepointError : std::uint8_t { AlreadyPending, Stopped };
 
 inline constexpr std::uint8_t kNativeStopRequested = 1U << 0U;
 
-// 外部线程只发布 external；本地发布与调试器标志由 Isolate 线程独占。
-// Load 也只在所属线程调用，跨线程动作仍通过原子字和队列锁同步。
+// 请求源各占一位。发布和清理使用原子读改写，保留其他线程的请求。
 struct NativeSafepointRequests final {
-  std::atomic<std::uint8_t> external{0};
-  // 独立原子读取防止跨轮合并丢失轮询事实；单线程写入只需 load/store，不需要 RMW。
-  std::atomic<std::uint8_t> owner{0};
+  std::atomic<std::uint8_t> bits{0};
 
-  void SetOwnerBits(std::uint8_t bits) noexcept {
-    owner.store(static_cast<std::uint8_t>(owner.load(std::memory_order_relaxed) | bits),
-                std::memory_order_relaxed);
-  }
-  void ClearOwnerBits(std::uint8_t bits) noexcept {
-    const auto mask = ~static_cast<std::uint32_t>(bits);
-    owner.store(static_cast<std::uint8_t>(owner.load(std::memory_order_relaxed) & mask),
-                std::memory_order_relaxed);
+  void Set(std::uint8_t mask, std::memory_order order) noexcept { bits.fetch_or(mask, order); }
+  void Clear(std::uint8_t mask, std::memory_order order) noexcept {
+    bits.fetch_and(static_cast<std::uint8_t>(~mask), order);
   }
 
   [[nodiscard]] std::uint8_t Load(
       std::memory_order order = std::memory_order_seq_cst) const noexcept {
-    return static_cast<std::uint8_t>(external.load(order) | owner.load(std::memory_order_relaxed));
+    return bits.load(order);
   }
 };
 
@@ -134,7 +126,7 @@ class NativeControl final {
   }
   [[nodiscard]] bool HasHostBorrow() const noexcept { return queue_->control.host_borrows != 0; }
   [[nodiscard]] bool IsStopRequested() const noexcept {
-    return (queue_->requests.external.load(std::memory_order_acquire) & kNativeStopRequested) != 0;
+    return (queue_->requests.Load(std::memory_order_acquire) & kNativeStopRequested) != 0;
   }
   [[nodiscard]] bool HasReadySafepoint() const noexcept;
   [[nodiscard]] bool CanPublish() const noexcept;
@@ -151,7 +143,7 @@ class NativeControl final {
       return std::unexpected(NativeSafepointError::AlreadyPending);
     }
     pending = std::move(action);
-    queue_->requests.SetOwnerBits(kPendingPublication);
+    queue_->requests.Set(kPendingPublication, std::memory_order_relaxed);
     return {};
   }
   void CancelSafepoint() noexcept;

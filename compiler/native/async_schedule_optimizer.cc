@@ -501,6 +501,7 @@ class AsyncEvaluator final {
       case Opcode::Move:
       case Opcode::ExceptionValue:
         return values[instruction.lhs];
+      case Opcode::LoadConstantCallable:
       case Opcode::NewInstance:
         return AllocateObject(instruction.index);
       case Opcode::NewArray: {
@@ -883,7 +884,11 @@ class AsyncEvaluator final {
     switch (operation) {
       case AsyncOperation::Microtask:
         return Microtask(arguments.front());
-      case AsyncOperation::Then:
+      case AsyncOperation::Then: {
+        const auto output = Compose(operation, arguments);
+        const auto& type = program_->layouts.types[static_cast<std::size_t>(instruction.immediate)];
+        return output ? BindFuture(*output, type) : std::nullopt;
+      }
       case AsyncOperation::CatchError:
       case AsyncOperation::WhenComplete:
         return Compose(operation, arguments);

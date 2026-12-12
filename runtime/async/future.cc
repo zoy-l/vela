@@ -16,11 +16,13 @@
 #include <cstdint>
 #include <expected>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "runtime/heap/host_memory.h"
@@ -700,6 +702,20 @@ void Future::MarkObserved() const noexcept {
   } else if (state_ != nullptr) {
     state_->error_observation = SharedState::ErrorObservation::Observed;
   }
+}
+
+bool Future::TryAppendPrivateThen(HeapObject& callback) noexcept {
+  if (!has_frame_ || rooting_ != Rooting::LocalPending) {
+    return false;
+  }
+  using Call = ManagedFutureAwait::IntegerThenCall;
+  auto* call = std::get_if<Call>(&StorageAfter<ManagedFutureAwait>(*this)->continuation);
+  if (call == nullptr || call->phase != Call::Phase::Input || call->callback != &callback ||
+      call->remaining == std::numeric_limits<std::uint32_t>::max()) {
+    return false;
+  }
+  ++call->remaining;
+  return true;
 }
 
 bool Future::CanObserveSharedAwait(const FutureScheduler& scheduler) const noexcept {

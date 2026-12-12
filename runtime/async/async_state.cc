@@ -54,7 +54,7 @@ std::expected<Value, ExecutionStatus> ExecuteAsyncState(AsyncOperation operation
                                                         const FutureDiagnostic& error) {
   auto& heap = isolate.heap();
   if (operation == AsyncOperation::NewCancellationToken) {
-    return AllocatedValue(heap.AllocateCancellationToken(CancellationToken()));
+    return AllocatedValue(heap.AllocateCancellationToken());
   }
   const auto first = arguments.front();
   if (operation == AsyncOperation::CancellationCancel ||

@@ -88,6 +88,18 @@ void Lowerer::LowerAsyncArguments(const frontend::Expression& expression,
   for (std::size_t index = 0; index < expression.arguments.size(); ++index) {
     const auto& argument = expression.arguments.at(index);
     auto value = LowerExpression(*argument.value);
+    if (operation == AsyncOperation::Then &&
+        argument.value->kind == frontend::Expression::Kind::Lambda) {
+      // then 只调用直接传入的 lambda。无捕获且没有转换时，外部无法观察回调身份。
+      auto& creation = current_function_->instructions.back();
+      if (creation.opcode == Opcode::NewInstance) {
+        auto& layout = program_.classes.at(creation.index);
+        if (layout.field_types.empty()) {
+          layout.shared_callable = true;
+          creation.opcode = Opcode::LoadConstantCallable;
+        }
+      }
+    }
     if (operation == AsyncOperation::CompleterComplete) {
       value.reg = LowerFuturePayload(value, *payload, argument.location);
     }
@@ -155,7 +167,9 @@ Lowerer::LoweredValue Lowerer::LowerAsyncCall(const frontend::Expression& expres
       .opcode = Opcode::AsyncCall,
       .dst = result,
       .lhs = base,
-      .immediate = operation == AsyncOperation::NewCompleter ? RegisterRuntimeType(type) : 0,
+      .immediate = operation == AsyncOperation::NewCompleter || operation == AsyncOperation::Then
+                       ? RegisterRuntimeType(type)
+                       : 0,
       .index = static_cast<std::uint32_t>(operation),
       .location = expression.location,
   });

@@ -659,6 +659,20 @@ TEST(CollectionTest, SmallIntegerStructMembershipUsesTheBoxedKeyContract) {
     roots[1] = Value::Object(heap.AllocateInstance(*type));
     auto& set = *roots[0].AsObject();
     auto& key = *roots[1].AsObject();
+    // 先覆盖首字段直接索引，再用极小值触发散列索引。两个路径都必须比较实际标签。
+    ASSERT_TRUE(heap.SetField(key, 0, Value::Integer(1)));
+    if (count == 2) {
+      ASSERT_TRUE(heap.SetField(key, 1, Value::Integer(maximum)));
+    }
+    ASSERT_EQ(heap.InsertCollection(set, roots[1]), Insertion::Inserted);
+    EXPECT_TRUE(Heap::HasIntegerStructKey(set, 1, maximum, count));
+    EXPECT_EQ(Heap::HasIntegerStructKey(set, 1, minimum, count), count == 1);
+    const auto field_index = count - 1;
+    const auto payload = count == 1 ? std::int64_t{1} : maximum;
+    ASSERT_TRUE(heap.SetField(key, field_index, Value::Double(std::bit_cast<double>(payload))));
+    EXPECT_FALSE(Heap::HasIntegerStructKey(set, 1, maximum, count));
+    ASSERT_TRUE(heap.SetField(key, field_index, Value::Integer(payload)));
+    ASSERT_EQ(Heap::RemoveCollection(set, roots[1]), Removal::Removed);
     const std::array fields{Value::Integer(minimum), Value::Integer(maximum)};
     for (std::uint32_t field = 0; field < count; ++field) {
       ASSERT_TRUE(heap.SetField(key, field, fields[field]));
@@ -750,7 +764,14 @@ TEST(CollectionTest, TypedDoubleMapKeysPreserveNaNZeroAndNumericTagsAcrossGrowth
       ASSERT_EQ(heap.InsertCollection(map, Value::Integer(1), Value::Integer(999)),
                 Insertion::Inserted);
       EXPECT_EQ(Heap::LoadMapValue(map, Value::Integer(1)).AsInteger(), 999);
+      ASSERT_TRUE(heap.StoreMapValue(map, 1.0, Value::Integer(55)));
+      EXPECT_EQ(Heap::LoadMapValue(map, 1.0).AsInteger(), 55);
+      ASSERT_TRUE(heap.StoreMapValue(map, Value::Integer(1), Value::Integer(22)));
+      EXPECT_EQ(Heap::LoadMapValue(map, std::int64_t{1}).AsInteger(), 22);
+      ASSERT_TRUE(heap.StoreMapValue(map, 1.0, Value::Integer(1)));
       EXPECT_EQ(Heap::LoadMapValue(map, 1.0).AsInteger(), 1);
+      EXPECT_EQ(Heap::LoadMapValue(map, Value::Integer(1)).AsInteger(), 22);
+      EXPECT_EQ(Heap::CollectionLength(map), kIntegerKeys + 2);
     }
     heap.Collect();
     EXPECT_EQ(Heap::LoadMapValue(map, -nan).AsInteger(), 4);

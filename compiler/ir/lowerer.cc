@@ -912,7 +912,8 @@ Lowerer::LoweredValue Lowerer::LowerCheckedExpression(const frontend::Expression
     const auto async = model_.async_calls.find(&expression);
     if (async == model_.async_calls.end() ||
         (async->second.operation != AsyncOperation::NewCompleter &&
-         async->second.operation != AsyncOperation::CompleterFuture)) {
+         async->second.operation != AsyncOperation::CompleterFuture &&
+         async->second.operation != AsyncOperation::Then)) {
       const auto type = RegisterRuntimeType(value.type);
       const auto identity = EmitTemporary(
           {.opcode = Opcode::LoadInt, .immediate = type, .location = expression.location});

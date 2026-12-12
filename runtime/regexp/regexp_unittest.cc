@@ -11,6 +11,7 @@
 
 #include "base/builtin.h"
 #include "base/execution_status.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/regexp/regexp.h"
 #include "runtime/strings/string.h"
@@ -100,6 +101,25 @@ TEST_F(RegExpTest, MatchAloneKeepsInputPatternAndCapturesAlive) {
   EXPECT_EQ(heap().object_count(), 0);
 }
 
+TEST_F(RegExpTest, ReadingGroupsPreservesTheCaptureIndexRange) {
+  const ArrayLayout integers{.element = {.kind = ValueKind::Integer}};
+  const ArrayLayout strings{.element = {.kind = ValueKind::String, .nullable = true}};
+  Compile("(x)");
+  Input("x");
+  const auto matched = Call(Builtin::RegExpFirstMatch, {roots()[0], roots()[1]});
+  ASSERT_TRUE(matched);
+  roots()[2] = *matched;
+  auto* indices = heap().AllocateArray(integers, 1);
+  ASSERT_NE(indices, nullptr);
+  roots()[1] = Value::Object(indices);
+  ASSERT_TRUE(heap().SetElement(*indices, 0, Value::Integer(1)));
+  const auto groups = Call(Builtin::RegExpMatchGroups, {roots()[2], roots()[1]}, &strings);
+  ASSERT_TRUE(groups);
+  EXPECT_EQ(heap().GetElement(*groups->AsObject(), 0)->AsString()->value(), "x");
+  EXPECT_EQ(internal::ArrayBuffer(*indices).integer_range,
+            internal::IntegerArrayRange::Nonnegative31);
+}
+
 TEST_F(RegExpTest, EmptyMatchesAdvanceOneUnicodeScalarAndIncludeTheEndBoundary) {
   Compile("(?=.)|$");
   Input("😀中");
@@ -170,20 +190,22 @@ TEST_F(RegExpTest, CapturesPreserveUnicodeAbsentAndEmptyValuesAcrossCacheReplace
     const RootRange name_root(heap(), &name, 1);
     const auto named = ReadRegExpNamedGroup(heap(), *found->AsObject(), *name.AsString());
     ASSERT_TRUE(named);
-    EXPECT_EQ(named->AsString()->value(), "中");
+    ASSERT_NE(*named, nullptr);
+    EXPECT_EQ((*named)->value(), "中");
     for (const auto index : {1, 5, 1, 3, 2}) {
       heap().Collect();
       const auto group = ReadRegExpGroup(heap(), *found->AsObject(), index);
       ASSERT_TRUE(group);
       if (index == 2 && input == "😀中ab") {
-        EXPECT_TRUE(group->IsNull());
+        EXPECT_EQ(*group, nullptr);
       } else {
-        EXPECT_EQ(group->AsString()->value(), kCaptures.at(static_cast<std::size_t>(index - 1)));
+        ASSERT_NE(*group, nullptr);
+        EXPECT_EQ((*group)->value(), kCaptures.at(static_cast<std::size_t>(index - 1)));
       }
     }
-    EXPECT_EQ(ReadRegExpGroup(heap(), *found->AsObject(), -1).error().status,
+    EXPECT_EQ(ReadRegExpGroup(heap(), *found->AsObject(), -1).error(),
               ExecutionStatus::IndexOutOfBounds);
-    EXPECT_EQ(ReadRegExpGroup(heap(), *found->AsObject(), 6).error().status,
+    EXPECT_EQ(ReadRegExpGroup(heap(), *found->AsObject(), 6).error(),
               ExecutionStatus::IndexOutOfBounds);
   }
 }

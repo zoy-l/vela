@@ -237,7 +237,7 @@ ImageEmitter::ImageEmitter(llvm::Module& module)
           offsetof(NativeClassDescription, constructor),
           offsetof(NativeClassDescription, enum_members),
           offsetof(NativeClassDescription, value_slots),
-          offsetof(NativeClassDescription, shared_reader_slot),
+          offsetof(NativeClassDescription, shared_callable_slot),
       });
   array_ = RecordType<NativeArrayDescription>("vela.array",
                                               std::to_array<llvm::Type*>({text_, type_, word_}),
@@ -672,7 +672,7 @@ llvm::Constant* ImageEmitter::Classes(std::span<const NativeClassDescription> cl
                                            Word(type.constructor),
                                            Texts(type.enum_members.values()),
                                            Table(slot_type, slots),
-                                           Word(type.shared_reader_slot),
+                                           Word(type.shared_callable_slot),
                                        }));
   }
   return Table(class_, constants);

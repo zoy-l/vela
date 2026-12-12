@@ -1095,6 +1095,124 @@ export func calculate(): int {
 }
 """)
 
+    def test_nested_json_arrays_keep_distinct_bindings_and_order(self) -> None:
+        self.check_collected_calculation("nested_json_arrays", r"""
+external func collect(): void;
+let order = 0;
+class Row {
+  id: int; text: string? = 'default';
+  constructor { order = order * 10 + this.id; collect(); }
+}
+class Batch {
+  rows: Row?[][]; last: Row; more: Row[];
+  constructor { order = order * 10 + 5; collect(); }
+}
+export func calculate(): int {
+  const invalid = JSON.safeParse<Batch>(
+      '{"rows":[[{"id":1}],[],[null,{"id":2}]],"last":{"id":3},"more":[{"id":false}]}');
+  if (invalid.success || order != 0 || invalid.error.path != '$.more[0].id') { return 0; }
+  const result = JSON.safeParse<Batch>(
+      '{"rows":[[{"id":1}],[],[null,{"text":"two","id":2}]],"last":{"id":3},"more":[{"id":false,"id":4}]}');
+  if (!result.success || order != 12345) { return 0; }
+  collect();
+  const batch = result.value;
+  const first = batch.rows[0][0];
+  const second = batch.rows[2][1];
+  return first != null && first.text == 'default' && batch.rows[1].length == 0 &&
+      batch.rows[2][0] == null && second != null && second.text == 'two' &&
+      batch.last.id == 3 && batch.more[0].id == 4 ? 42 : 0;
+}
+""")
+
+    def test_scalar_json_array_binds_ordered_and_reordered_fields_before_construction(self) -> None:
+        self.check_collected_calculation("json_scalar_array_fields", r"""
+external func collect(): void;
+let order = 0;
+class Row {
+  value: int;
+  text: string? = 'default';
+  constructor { order = order * 10 + this.value; collect(); }
+}
+func errorAt(source: string, code: string, path: string, offset: int?): bool {
+  const result = JSON.safeParse<Row?[]>(source);
+  return !result.success && order == 0 && result.error.code == code &&
+      result.error.path == path && result.error.offset == offset;
+}
+export func calculate(): int {
+  if (!errorAt('[{"value":1,"text":"a"},{"text":true,"value":false}]',
+               'type_mismatch', '$[1].value', 45)) { return 0; }
+  if (!errorAt('[{"extra":true,"text":false}]', 'missing_field', '$[0].value', null)) {
+    return 0;
+  }
+  if (!errorAt('[{"value":false,"extra":true,"text":null}]',
+               'unknown_field', '$[0].extra', 16)) { return 0; }
+  const empty = JSON.safeParse<Row?[]>('[]');
+  const nulls = JSON.safeParse<Row?[]>('[null,null]');
+  if (!empty.success || empty.value.length != 0 || !nulls.success ||
+      nulls.value.length != 2 || nulls.value[0] != null || nulls.value[1] != null ||
+      order != 0) { return 0; }
+  const result = JSON.safeParse<Row?[]>(
+      '[{"value":1,"text":"a"},null,{"text":null,"value":2},{"value":false,"value":3}]');
+  if (!result.success || order != 123) { return 0; }
+  collect();
+  const rows = result.value;
+  const first = rows[0];
+  const second = rows[2];
+  const third = rows[3];
+  return rows.length == 4 && rows[1] == null && first != null && first.text == 'a' &&
+      second != null && second.text == null && third != null && third.text == 'default' ? 42 : 0;
+}
+""")
+
+    def test_weighted_projections_preserve_ordered_failures_and_tail(self) -> None:
+        self.check_collected_calculation("weighted_projections", """
+struct Pair { x: int; y: int; }
+func pairs(values: Pair[], initial: int): int {
+  let total = initial;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    total += (i + 1) * (value.x + value.y);
+  }
+  return total;
+}
+func scaled(values: double[], initial: int): int {
+  let total = initial;
+  for (let i = 0; i < values.length; i++) { total += (i + 1) * (values[i] * 1.5).toInt(); }
+  return total;
+}
+export func calculate(): int {
+  const values: Pair[] = [];
+  const numbers: double[] = [];
+  if (pairs(values, -7) != -7 || scaled(numbers, -7) != -7) { return 0; }
+  for (let i = 0; i < 1031; i++) {
+    values.push(Pair(x: i, y: 3 - i));
+    numbers.push(-2.5);
+  }
+  const expected = 3 * 1031 * 1032 / 2;
+  if (pairs(values, 7) != expected + 7 || scaled(numbers, -7) != -expected - 7) { return 0; }
+  values[523] = Pair(x: 2147483648, y: -2147483645);
+  numbers[523] = 2147483648.0;
+  if (pairs(values, 7) != expected + 7 ||
+      scaled(numbers, 0) != -expected + 524 * 3221225475) { return 0; }
+  values[523] = Pair(x: 9223372036854775807, y: 1);
+  try { pairs(values, 0); return 0; }
+  catch (error: Error) { if (error.code != 'IntegerOverflow') { return 0; } }
+  numbers[524] = Math.pow(-1.0, 0.5);
+  try { scaled(numbers, 0); return 0; }
+  catch (error: Error) { if (error.code != 'InvalidNumericConversion') { return 0; } }
+  numbers[523] = 1000000000000000000.0;
+  try { scaled(numbers, 0); return 0; }
+  catch (error: Error) { if (error.code != 'IntegerOverflow') { return 0; } }
+  const cancel: Pair[] = [];
+  for (let i = 0; i < 512; i++) { cancel.push(Pair(x: 0, y: 0)); }
+  cancel[0] = Pair(x: 3, y: 0);
+  cancel[1] = Pair(x: 3, y: 0);
+  cancel[2] = Pair(x: -3, y: 0);
+  try { pairs(cancel, 9223372036854775800); return 0; }
+  catch (error: Error) { return error.code == 'IntegerOverflow' ? 42 : 0; }
+}
+""")
+
     def test_bounded_foreach_sum_preserves_chunk_limits_and_overflow_prefix(self) -> None:
         self.check_collected_calculation("bounded_foreach_sum", """
 func sum(values: int[], initial: int): int {
@@ -1117,6 +1235,27 @@ export func calculate(): int {
   if (sum(wide, 0) != 2147483647 * 2051) { return 0; }
   if (sum([1, 2, -2], 9223372036854775805) != 9223372036854775806) { return 0; }
   if (sum([-1, 2], -3) != -2) { return 0; }
+  return 42;
+}
+""")
+
+    def test_bounded_reduce_resumes_with_the_completed_sum(self) -> None:
+        self.check_collected_calculation("bounded_reduce_sum", """
+func sum(values: int[], initial: int): int {
+  return values.reduce((total, value) => total + value, initial);
+}
+export func calculate(): int {
+  if (sum([], -3) != -3 || sum([-1, 2], -3) != -2) { return 0; }
+  const values: int[] = [];
+  const wide: int[] = [];
+  for (let i = 0; i < 2051; i++) {
+    values.push(1);
+    wide.push(2147483647);
+    if ((i == 63 || i == 1023 || i == 1024) && sum(values, 7) != i + 8) { return 0; }
+  }
+  if (sum(values, 9) != 2060 || sum(wide, 9) != 2147483647 * 2051 + 9) { return 0; }
+  try { sum([9223372036854775807, 1, -1], 0); return 0; }
+  catch (error: Error) { if (error.code != 'IntegerOverflow') { return 0; } }
   return 42;
 }
 """)
@@ -1147,6 +1286,35 @@ export func calculate(): int {
   try { wide.sort((a, b) => b - a); return 0; }
   catch (error: Error) { if (error.code != 'IntegerOverflow') { return 0; } }
   return wide[0] == 0 && wide[1] == 9223372036854775807 && wide[2] == -9223372036854775808 ? 42 : 0;
+}
+""")
+
+    def test_element_rewrites_keep_array_ranges_and_bounds(self) -> None:
+        self.check_collected_calculation("element_rewrites", """
+func move(values: int[], from: int, to: int): void {
+  const alias = values;
+  const element = values[from];
+  alias[to] = element;
+}
+func copy(source: int[], target: int[]): void { target[0] = source[0]; }
+func sum(values: int[]): int {
+  let total = 0;
+  for (const element in values) { total = total + element; }
+  return total;
+}
+export func calculate(): int {
+  const wide = [-4294967296, 4294967296];
+  move(wide, 0, 1);
+  if (wide[1] != -4294967296) { return 0; }
+  const narrow: int[] = [];
+  for (let index = 0; index < 2051; index++) { narrow.push(1); }
+  move(narrow, 0, 2050);
+  if (sum(narrow) != 2051) { return 0; }
+  copy(wide, narrow);
+  if (sum(narrow) != -4294967296 + 2050) { return 0; }
+  try { move(narrow, 0, 2051); return 0; }
+  catch (error: Error) { if (error.code != 'IndexOutOfBounds') { return 0; } }
+  return narrow[2050] == 1 ? 42 : 0;
 }
 """)
 
@@ -1247,6 +1415,119 @@ export func calculate(): int {
 }
 """)
 
+    def test_filter_keeps_private_reference_output_alive_during_callback_collection(self) -> None:
+        self.check_collected_calculation("filter_reference_output", """
+external func collect(): void;
+class Row { value: int; }
+func filter(values: Row[]): Row[] {
+  return values.filter(row => { collect(); return row.value % 2 != 0; });
+}
+func mutate(values: Row[]): Row[] {
+  return values.filter(row => { values.push(row); return true; });
+}
+export func calculate(): int {
+  const values = [Row(value: 1), Row(value: 2), Row(value: 41)];
+  const selected = filter(values);
+  if (selected.length != 2 || selected.capacity < values.length || filter([]).length != 0) {
+    return 0;
+  }
+  try { mutate(values); return 0; }
+  catch (error: Error) { if (error.code != 'ConcurrentModification') { return 0; } }
+  values.clear(); collect();
+  return selected[0].value + selected[1].value;
+}
+""")
+
+    def test_bounded_array_scans_preserve_hits_and_bounds_failures(self) -> None:
+        self.check_collected_calculation("array_scan_boundaries", """
+external func collect(): void;
+func left(values: int[], index: int, pivot: int): int {
+  while (values[index] < pivot) { index++; }
+  return index;
+}
+func right(values: int[], index: int, pivot: int): int {
+  while (values[index] > pivot) { index--; }
+  return index;
+}
+export func calculate(): int {
+  const values: int[] = [];
+  for (let index = 0; index < 2051; index++) { values.push(0); }
+  values[0] = -1; values[2050] = 1;
+  collect();
+  if (left(values, 0, 1) != 2050 || right(values, 2050, -1) != 0) { return 0; }
+  if (left(values, 2050, 1) != 2050 || right(values, 0, -1) != 0) { return 0; }
+  if (left(values, 2049, 1) != 2050 || right(values, 1, -1) != 0) { return 0; }
+  let errors = 0;
+  try { left([], 0, 1); } catch (error: Error) {
+    if (error.code == 'IndexOutOfBounds') { errors++; }
+  }
+  try { left(values, 0, 2); } catch (error: Error) {
+    if (error.code == 'IndexOutOfBounds') { errors++; }
+  }
+  try { right(values, 2050, -2); } catch (error: Error) {
+    if (error.code == 'IndexOutOfBounds') { errors++; }
+  }
+  try { right(values, -1, -1); } catch (error: Error) {
+    if (error.code == 'IndexOutOfBounds') { errors++; }
+  }
+  return errors == 4 ? 42 : 0;
+}
+""")
+
+    def test_bounded_array_validation_preserves_mismatch_and_overflow_order(self) -> None:
+        self.check_collected_calculation("bounded_array_validation", """
+external func collect(): void;
+class Row { base: int; values: int[]; }
+func firstMismatch(row: Row, count: int): int {
+  const values = row.values;
+  for (let index = 0; index < count; index++) {
+    if (values[index] != row.base + index) { return index; }
+  }
+  return -1;
+}
+export func calculate(): int {
+  const values: int[] = [];
+  for (let index = 0; index < 2051; index++) { values.push(-20 + index); }
+  const row = Row(base: -20, values: values);
+  collect();
+  if (firstMismatch(row, 0) != -1 || firstMismatch(row, values.length) != -1) { return 0; }
+  values[1024] = 1; values[1025] = 2;
+  if (firstMismatch(row, values.length) != 1024) { return 0; }
+  const high = Row(base: 9223372036854775807, values: [1, 2, 3]);
+  if (firstMismatch(high, 3) != 0) { return 0; }
+  high.values[0] = high.base;
+  try { firstMismatch(high, 3); return 0; }
+  catch (error: Error) { if (error.code != 'IntegerOverflow') { return 0; } }
+  high.values.pop(); high.values.pop();
+  try { firstMismatch(high, 3); return 0; }
+  catch (error: Error) { if (error.code != 'IndexOutOfBounds') { return 0; } }
+  return 42;
+}
+""")
+
+    def test_array_to_byte_data_copy_preserves_the_completed_prefix(self) -> None:
+        self.check_collected_calculation("byte_copy_prefix", """
+external func collect(): void;
+func copy(source: int[], view: ByteData, count: int): void {
+  for (let index = 0; index < count; index++) {
+    view.setInt64(index * 8, source[index], endian: Endian.host);
+  }
+}
+export func calculate(): int {
+  const source: int[] = [];
+  for (let index = 0; index < 1025; index++) { source.push(index + 1); }
+  const view = ByteData.view(ByteArray(1026 * 8 + 1), offset: 1);
+  copy([], view, 0);
+  try { copy(source, view, 1026); return 0; }
+  catch (error: Error) { if (error.code != 'IndexOutOfBounds') { return 0; } }
+  collect();
+  for (let index = 0; index < 1025; index++) {
+    if (view.getInt64(index * 8, endian: Endian.host) != index + 1) { return 0; }
+  }
+  return view.getInt64(1025 * 8, endian: Endian.host) == 0 ? 42 : 0;
+}
+""")
+
     def test_map_initialization_preserves_values_and_failure_publication(self) -> None:
         self.check_collected_calculation("private_map_result", """
 external func collect(): void;
@@ -1292,6 +1573,26 @@ func callbacks(initial: int): (() => int)[] {
 export func calculate(): int {
   const result = callbacks(39);
   return result[0]() == 40 ? result[1]() : 0;
+}
+""")
+
+    def test_mutable_string_literal_append_preserves_utf8_across_growth(self) -> None:
+        self.check_collected_calculation("literal_append", r"""
+external func collect(): void;
+export func calculate(): int {
+  const output = String();
+  const block = '中\0😀';
+  let expected = '';
+  for (let index = 0; index < 257; index++) {
+    output.append(block);
+    expected += block;
+  }
+  const first = output.toString();
+  collect();
+  output.append('界');
+  if (first != expected || first.byteLength != 2056 || first.length != 771 ||
+      output.toString() != expected + '界') { return 0; }
+  return 42;
 }
 """)
 
@@ -1506,6 +1807,29 @@ export func calculate(): int {
         object_file, manifest = self.emit("reactivity", REACTIVITY_SOURCE)
         host = REACTIVITY_TESTS.replace("REACTIVITY_IMAGE", manifest["image"])
         self.check_object_host(object_file, host, "[  PASSED  ] 20 tests.")
+
+    def test_integer_batch_arguments_preserve_ranges_and_owned_removals(self) -> None:
+        self.check_collected_calculation("integer_batch", r"""
+external func collect(): void;
+struct BoxedItem { value: int; }
+func same(a: dynamic, b: dynamic): bool { return a == b; }
+export func calculate(): int {
+  if (!same(BoxedItem(value: 42), BoxedItem(value: 42))) { return 0; }
+  const values = [1, 2, 3, 4];
+  const maximum = 9223372036854775807;
+  if (values.push(5, maximum) != 6 || values.unshift(-2, -1) != 8) { return 0; }
+  const removed = values.splice(-3, 2, values[1], values[0], 42);
+  collect();
+  if (removed.length != 2 || removed[0] != 4 || removed[1] != 5 ||
+      values.length != 9 || values[5] != -1 || values[6] != -2 || values[8] != maximum) { return 0; }
+  const copy = values.splice(7);
+  values.clear();
+  if (values.push(5, 4, 7, 4) != 4 || values.splice(deleteCount: 2)[1] != 4) { return 0; }
+  collect();
+  try { copy.push(1, 2); return copy[1] + copy[2]; }
+  catch (error: Error) { return error.code == 'IntegerOverflow' ? copy[0] : 0; }
+}
+""")
 
     def test_array_predicates_preserve_refined_layouts_without_compiler_state(self) -> None:
         object_file, manifest = self.emit("array_search", """
@@ -2083,7 +2407,7 @@ export async func calculate(): Future<int> {
         compile_native_host(self, [], c_executable, [c_object, *objects, runtime], [],
                             cwd=self.directory)
         executed = self.command([executable])
-        self.assertIn("[  PASSED  ] 105 tests.", executed.stdout)
+        self.assertIn("[  PASSED  ] 109 tests.", executed.stdout)
         self.assertEqual(self.command([c_executable]).stdout, "C host passed\n")
         symbols = self.command([self.nm, "--defined-only", "--demangle", runtime]).stdout
         self.assertNotIn("vela::vm::", symbols)

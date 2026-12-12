@@ -16,6 +16,11 @@ enum class ArrayAccessError : std::uint8_t;
 
 namespace internal {
 
+[[nodiscard]] inline bool HasPlainIntegerStorage(const ArrayLayout& layout) noexcept {
+  return layout.element.kind == ValueKind::Integer && !layout.HasTaggedElements() &&
+         layout.record_fields == 0 && layout.value_layout == nullptr;
+}
+
 // 仅供内部重排现有元素；不得写入新值或让借用逸出，否则必须使用 Heap::IntegerElements。
 std::expected<std::span<std::int64_t>, ArrayAccessError> BorrowIntegerElements(
     HeapObject& array) noexcept;
@@ -50,7 +55,8 @@ inline auto& ArrayBuffer(Array& array) noexcept {
   return *StorageAfter<ArrayStorage>(array);
 }
 
-inline std::byte* InlineArrayData(ArrayStorage& buffer) noexcept {
+template <class Storage>
+inline auto* InlineArrayData(Storage& buffer) noexcept {
   return StorageAfter<std::byte>(buffer);
 }
 

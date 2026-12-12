@@ -100,6 +100,9 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewFutureSymbol, &runtime::vela_native_v1_new_future);
   bind(runtime::kNativeSleepSymbol, &runtime::vela_native_v1_sleep);
   bind(runtime::kNativeAsyncCallSymbol, &runtime::vela_native_v1_async_call);
+  bind(runtime::kNativeFutureThenSymbol, &runtime::vela_native_v1_future_then);
+  bind(runtime::kNativeChainThenSymbol, &runtime::vela_native_v1_chain_then);
+  bind(runtime::kNativeBindFutureTypeSymbol, &runtime::vela_native_v1_bind_future_type);
   bind(runtime::kNativeNewCompleterSymbol, &runtime::vela_native_v1_new_completer);
   bind(runtime::kNativeNewCancellationTokenSymbol, &runtime::vela_native_v1_new_cancellation_token);
   bind(runtime::kNativeCancelTokenSymbol, &runtime::vela_native_v1_cancel_token);
@@ -169,6 +172,9 @@ llvm::Error DefineRuntimeSymbols(CodeLinker& jit) {
   bind(runtime::kNativeNewReservedArraySymbol, &runtime::vela_native_v1_new_reserved_array);
   bind(runtime::kNativeNewMapResultArraySymbol, &runtime::vela_native_v1_new_map_result_array);
   bind(runtime::kNativeSliceArraySymbol, &runtime::vela_native_v1_slice_array);
+  bind(runtime::kNativeIntegerArrayOrderSymbol, &runtime::vela_native_v1_integer_array_order);
+  bind(runtime::kNativeIntegerArrayBatchSymbol, &runtime::vela_native_v1_integer_array_batch);
+  bind(runtime::kNativeFilterIntegerRangeSymbol, &runtime::vela_native_v1_filter_integer_range);
   bind(runtime::kNativeReleaseFrameArraySymbol, &runtime::vela_native_v1_release_frame_array);
   bind(runtime::kNativeReleaseArrayResultSymbol, &runtime::vela_native_v1_release_array_result);
   bind(runtime::kNativeReleaseFrameBytesSymbol, &runtime::vela_native_v1_release_frame_bytes);

@@ -71,7 +71,9 @@ class CollectionReference final {
       for (std::size_t index = 0; index < keys; ++index) {
         strings_.push_back("key" + std::to_string(index));
       }
-    } else if constexpr (std::is_same_v<Key, const CollectionPair*>) {
+    } else if constexpr (std::is_same_v<Key, const CollectionPair*> ||
+                         std::is_same_v<Key, CollectionPair>) {
+      // 两种键都在计时前准备。结构体按值读取，对象按身份读取。
       objects_.reserve(keys);
       for (std::size_t index = 0; index < keys; ++index) {
         objects_.push_back({.id = static_cast<std::int64_t>(index)});
@@ -141,7 +143,7 @@ class CollectionReference final {
     } else if constexpr (std::is_same_v<Key, const CollectionPair*>) {
       return &objects_[index];
     } else if constexpr (std::is_same_v<Key, CollectionPair>) {
-      return {.id = static_cast<std::int64_t>(index)};
+      return objects_[index];
     } else if constexpr (std::is_same_v<Key, std::variant<std::int64_t, double>>) {
       return index % 2 == 0 ? Key{static_cast<std::int64_t>(index)}
                             : Key{static_cast<double>(index)};

@@ -178,6 +178,12 @@ bool IsNullaryDoubleParameterForwarder(const Function& function) {
   return argument == 1 && returned == call->dst;
 }
 
+bool IsIntegerArrayBatch(const Instruction& instruction) {
+  return instruction.immediate > 0 && (IsBuiltinCall(instruction, Builtin::ArrayPushMany) ||
+                                       IsBuiltinCall(instruction, Builtin::ArrayUnshift) ||
+                                       IsBuiltinCall(instruction, Builtin::ArraySplice));
+}
+
 std::uint32_t CallArgumentCount(const Instruction& instruction) {
   switch (instruction.opcode) {
     case Opcode::CallIndirect:
@@ -186,7 +192,8 @@ std::uint32_t CallArgumentCount(const Instruction& instruction) {
     case Opcode::CallTransientComputed:
       return static_cast<std::uint32_t>(instruction.immediate);
     case Opcode::BuiltinCall:
-      return instruction.index == static_cast<std::uint32_t>(Builtin::ReflectionInvoke)
+      return instruction.index == static_cast<std::uint32_t>(Builtin::ReflectionInvoke) ||
+                     IsIntegerArrayBatch(instruction)
                  ? static_cast<std::uint32_t>(instruction.immediate)
                  : static_cast<std::uint32_t>(
                        BuiltinArity(static_cast<Builtin>(instruction.index)));
@@ -210,7 +217,7 @@ RegisterAccess AnalyzeRegisters(const Instruction& instruction,
     case Opcode::LoadInt:
     case Opcode::LoadDouble:
     case Opcode::LoadString:
-    case Opcode::LoadConstantReader:
+    case Opcode::LoadConstantCallable:
     case Opcode::CheckTransientComputed:
     case Opcode::NewArray:
     case Opcode::NewCollection:
@@ -501,6 +508,24 @@ std::optional<std::size_t> FindSingleEntryLoopPreheader(const FlowGraph& graph,
     }
   }
   return preheader;
+}
+
+std::optional<std::size_t> FindTwoBlockLoopPreheader(std::span<const Instruction> code,
+                                                     const FlowGraph& graph,
+                                                     std::size_t latch) {
+  const auto& jump = code[latch];
+  const auto& blocks = graph.instruction_blocks;
+  const auto& body = graph.blocks[blocks[latch]];
+  const auto header = jump.index;
+  if (jump.opcode != Opcode::Jump || header >= body.begin ||
+      graph.blocks[blocks[header]].end != body.begin) {
+    return std::nullopt;
+  }
+  const auto& branch = code[body.begin - 1];
+  if (branch.opcode != Opcode::JumpIfFalse || branch.index != latch + 1) {
+    return std::nullopt;
+  }
+  return FindSingleEntryLoopPreheader(graph, header, latch);
 }
 
 std::vector<std::uint8_t> FindReachableBlocks(const FlowGraph& graph) {
@@ -833,7 +858,7 @@ InstructionEffects OpcodeEffects(const Instruction& instruction) {
     case Opcode::LoadInt:
     case Opcode::LoadDouble:
     case Opcode::LoadString:
-    case Opcode::LoadConstantReader:
+    case Opcode::LoadConstantCallable:
     case Opcode::Move:
     case Opcode::NotBool:
     case Opcode::NegDouble:

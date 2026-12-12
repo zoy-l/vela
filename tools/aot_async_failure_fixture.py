@@ -15,14 +15,68 @@ EXPORTS = {
     'async/failure/recover': 'recover',
     'async/failure/finally': 'finalize',
     'async/failure/wait_cleanup': 'waitCleanup',
+    'async/then_managed': 'managedThen',
+    'async/then_managed_failure': 'managedThenFailure',
+    'async/then_effects': 'effectfulChain',
+    'async/then_interleaved': 'interleavedChain',
+    'async/then_aborted': 'abortedChain',
 }
 
 def fixture_source() -> str:
     bodies = {case['name']: case['body'] for case in async_cases() if 'body' in case}
+    bodies['async/then_effects'] = bodies['async/then_chain/64']
+    bodies['async/then_interleaved'] = '''
+        productionThenValues.clear();
+        let task = Future.value(0);
+        for (let i = 0; i < 3; i++) {
+          task = task.then(value => {
+            productionThenValues.push(value);
+            Future.microtask(() => { productionThenValues.push(9); return 0; });
+            return value + 1;
+          });
+        }
+        const result = await task;
+        return result == 3 && productionThenValues.length == 6 &&
+            productionThenValues[0] == 0 && productionThenValues[1] == 9 &&
+            productionThenValues[2] == 1 && productionThenValues[3] == 9 &&
+            productionThenValues[4] == 2 && productionThenValues[5] == 9 ? 42 : 0;
+    '''
+    bodies['async/then_aborted'] = '''
+        let task = Future.value(0);
+        for (let i = 0; i < 4; i++) {
+          task = task.then(value => {
+            if (value == 1) { throw AsyncFailure(code: 42, message: 'chain stopped'); }
+            productionThenValues.push(value);
+            return value + 1;
+          });
+        }
+        return await task;
+    '''
     # This fixture isolates scheduler transitions; the production benchmark records every callback input.
     bodies['async/then_chain/64'] = (
         'let task = Future.value(0); for (let i = 0; i < 64; i++) { '
         'task = task.then(value => value + 1); } return await task;')
+    bodies['async/then_managed'] = '''
+        productionThenValues.clear();
+        const producer = Completer<int>();
+        const first = producer.future.then(value => { productionThenValues.push(value); return value + 1; });
+        const second = first.then(value => { productionThenValues.push(value); return value + 1; });
+        producer.complete(20);
+        const result = await second;
+        return result == 22 && productionThenValues.length == 2 &&
+            productionThenValues[0] == 20 && productionThenValues[1] == 21 ? 42 : 0;
+    '''
+    bodies['async/then_managed_failure'] = '''
+        productionThenValues.clear();
+        const failed = Future.value(42).then((value): int => {
+          productionThenValues.push(value);
+          throw AsyncFailure(code: value, message: 'managed then');
+        });
+        try { return await failed; } catch (error: AsyncFailure) {
+          return error.code == 42 && error.message == 'managed then' &&
+              productionThenValues.length == 1 && productionThenValues[0] == 42 ? 42 : 0;
+        }
+    '''
     return DECLARATIONS + '\n'.join(
         f'export async func {export}(): Future<int> {{ {bodies[name]} }}'
         for name, export in EXPORTS.items()
@@ -36,6 +90,133 @@ HOST_TESTS = r'''
 #include "runtime/native/native_execution.h"
 
 extern "C" const NativeImage* ASYNC_FAILURE_IMAGE() noexcept;
+
+void ExpectQueueSteps(Isolate& isolate, const Future& future, int steps, FuturePumpMode mode) {
+  auto& scheduler = isolate.scheduler();
+  auto& heap = isolate.heap();
+  for (int step = 0; step < steps; ++step) {
+    SCOPED_TRACE(step);
+    int checks = 0;
+    ASSERT_EQ(scheduler.PumpOne(mode, [&] { return ++checks <= 2; }),
+              FuturePumpStep::Executed);
+    heap.Collect();
+    ASSERT_EQ(future.is_pending(), step + 1 != steps);
+  }
+}
+
+TEST(NativeHostTest, PrivateThenChainKeepsEachCallbackAndForwardingPosition) {
+  const auto& image = *ASYNC_FAILURE_IMAGE();
+  for (const auto strategy : {GcStrategy::kIncremental, GcStrategy::kGenerational}) {
+    Isolate isolate(1, GcScheduling::kAutomatic, strategy);
+    auto& heap = isolate.heap();
+    auto& scheduler = isolate.scheduler();
+    const auto baseline = heap.object_count();
+    Value value;
+    const RootRange root(heap, &value, 1, std::nullopt);
+    const auto entry = ImageEntry(image, "effectfulChain");
+    ASSERT_NE(entry, nullptr);
+    ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+    auto* future = Heap::GetFuture(*value.AsObject());
+    ASSERT_NE(future, nullptr);
+    EXPECT_EQ(scheduler.suspended_frame_count(), 2U);
+    constexpr int kSteps = 2 * 64 + 1;
+    ASSERT_NO_FATAL_FAILURE(ExpectQueueSteps(isolate, *future, kSteps, FuturePumpMode::ReadyWork));
+    const auto result = future->succeeded_value();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->AsInteger(), 64);
+    value = Value::Null();
+    ExpectAsyncCleanup(isolate, baseline);
+  }
+}
+
+TEST(NativeHostTest, PrivateThenChainRespectsNestedWorkAndForwardsFailures) {
+  const auto& image = *ASYNC_FAILURE_IMAGE();
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  auto& scheduler = isolate.scheduler();
+  const auto baseline = heap.object_count();
+  int unhandled = 0;
+  std::ignore = scheduler.SetUnhandledErrorHandler([&](const Future&, Value) { ++unhandled; });
+  Value value;
+  const RootRange root(heap, &value, 1, std::nullopt);
+  const auto interleaved = ImageEntry(image, "interleavedChain");
+  ASSERT_NE(interleaved, nullptr);
+  ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, interleaved, {}, value));
+  auto* future = Heap::GetFuture(*value.AsObject());
+  ASSERT_NE(future, nullptr);
+  ASSERT_EQ(scheduler.PumpUntil(*future), FuturePumpResult::Completed);
+  ExpectFutureAnswer(isolate, *future);
+  const auto aborted = ImageEntry(image, "abortedChain");
+  ASSERT_NE(aborted, nullptr);
+  ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, aborted, {}, value));
+  future = Heap::GetFuture(*value.AsObject());
+  ASSERT_NE(future, nullptr);
+  future->MarkObserved();
+  // 两次回调和转发、两次跳过回调的错误传播、一次 await。
+  constexpr int kSteps = 7;
+  ASSERT_NO_FATAL_FAILURE(ExpectQueueSteps(isolate, *future, kSteps, FuturePumpMode::ReadyWork));
+  ASSERT_EQ(future->state(), FutureState::Failed);
+  const auto& failure = future->result();
+  ASSERT_TRUE(failure.value.IsObject());
+  const auto& payload = *failure.value.AsObject();
+  const auto code = Heap::GetField(payload, 0);
+  const auto message = Heap::GetField(payload, 1);
+  ASSERT_TRUE(code && code->IsInteger());
+  ASSERT_TRUE(message && message->IsString());
+  EXPECT_EQ(code->AsInteger(), 42);
+  EXPECT_EQ(message->AsString()->value(), "chain stopped");
+  (void)scheduler.PumpOne(FuturePumpMode::ReadyWork);
+  EXPECT_EQ(unhandled, 0);
+  value = Value::Null();
+  ExpectAsyncCleanup(isolate, baseline);
+}
+
+TEST(NativeHostTest, ManagedIntegerThenKeepsItsCallbacksAndForwardingFifoUnderGc) {
+  const auto& image = *ASYNC_FAILURE_IMAGE();
+  const auto entry = ImageEntry(image, "managedThen");
+  ASSERT_NE(entry, nullptr);
+  for (const auto strategy : {GcStrategy::kIncremental, GcStrategy::kGenerational}) {
+    SCOPED_TRACE(static_cast<int>(strategy));
+    Isolate isolate(1, GcScheduling::kAutomatic, strategy);
+    auto& heap = isolate.heap();
+    auto& scheduler = isolate.scheduler();
+    const auto baseline = heap.object_count();
+    Value value;
+    const RootRange root(heap, &value, 1, std::nullopt);
+    ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+    auto* future = Heap::GetFuture(*value.AsObject());
+    ASSERT_NE(future, nullptr);
+    EXPECT_EQ(scheduler.suspended_frame_count(), 3U);
+    constexpr int kQueueSteps = 5;
+    ASSERT_NO_FATAL_FAILURE(ExpectQueueSteps(isolate, *future, kQueueSteps, FuturePumpMode::ReadyWork));
+    ExpectFutureAnswer(isolate, *future);
+    value = Value::Null();
+    ExpectAsyncCleanup(isolate, baseline);
+  }
+}
+
+TEST(NativeHostTest, ManagedIntegerThenForwardsTheOriginalCallbackErrorOnce) {
+  const auto& image = *ASYNC_FAILURE_IMAGE();
+  const auto entry = ImageEntry(image, "managedThenFailure");
+  ASSERT_NE(entry, nullptr);
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  auto& scheduler = isolate.scheduler();
+  int unhandled = 0;
+  std::ignore = scheduler.SetUnhandledErrorHandler(
+      [&unhandled](const Future&, Value) { ++unhandled; });
+  Value value;
+  const RootRange root(heap, &value, 1, std::nullopt);
+  ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, image, entry, {}, value));
+  auto* future = Heap::GetFuture(*value.AsObject());
+  ASSERT_NE(future, nullptr);
+  constexpr int kQueueSteps = 3;
+  ASSERT_NO_FATAL_FAILURE(ExpectQueueSteps(isolate, *future, kQueueSteps, FuturePumpMode::ReadyWork));
+  ExpectFutureAnswer(isolate, *future);
+  (void)scheduler.PumpOne(FuturePumpMode::ReadyWork);
+  EXPECT_EQ(unhandled, 0);
+  EXPECT_EQ(scheduler.suspended_frame_count(), 0U);
+}
 
 TEST(NativeHostTest, TypedCancellationKeepsTokenStateAcrossIndependentInvocations) {
   Isolate isolate(1);
@@ -56,7 +237,6 @@ TEST(NativeHostTest, TypedCancellationKeepsTokenStateAcrossIndependentInvocation
 TEST(NativeHostTest, FoldedAsyncFailurePreservesEveryQueueBoundaryUnderGc) {
   Isolate isolate(1);
   auto& heap = isolate.heap();
-  auto& scheduler = isolate.scheduler();
   Value value;
   RootRange root(heap, &value, 1);
   ASSERT_NO_FATAL_FAILURE(StartReleasedTask(isolate, *ASYNC_FAILURE_IMAGE(),
@@ -65,15 +245,8 @@ TEST(NativeHostTest, FoldedAsyncFailurePreservesEveryQueueBoundaryUnderGc) {
   ASSERT_NE(future, nullptr);
   EXPECT_TRUE(future->is_pending());
   constexpr int kQueueSteps = 5;
-  for (int step = 0; step < kQueueSteps; ++step) {
-    SCOPED_TRACE(step);
-    int checks = 0;
-    ASSERT_EQ(scheduler.PumpOne(FuturePumpMode::AvailableWork,
-                               [&checks] { return ++checks <= 2; }),
-              FuturePumpStep::Executed);
-    heap.Collect();
-    EXPECT_EQ(future->is_pending(), step + 1 != kQueueSteps);
-  }
+  ASSERT_NO_FATAL_FAILURE(ExpectQueueSteps(isolate, *future, kQueueSteps,
+                                           FuturePumpMode::AvailableWork));
   ExpectFutureAnswer(isolate, *future);
 }
 

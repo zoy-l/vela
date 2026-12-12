@@ -286,6 +286,72 @@ TEST(HeapAllocationTest, ReclaimsEmptyPagesIncrementallyAfterWorkingSetShrinks) 
   EXPECT_EQ(heap.object_count(), 1U);
 }
 
+TEST(HeapAllocationTest, LivePageSlackDoesNotConsumeTheEmptyPageBudget) {
+  constexpr auto kPageBytes = internal::kHeapBlockPageBytes;
+  constexpr auto kCacheBytes = internal::kHeapBlockCommitGranularity;
+  constexpr std::size_t kSlotBytes = 4096;
+  constexpr auto kPayloadBytes = kSlotBytes - sizeof(HeapObject);
+  constexpr auto kSlotsInPage = (kPageBytes / kSlotBytes) - 1;
+  Heap heap(kCacheBytes, GcScheduling::kHostDriven);
+  auto* survivor = heap.AllocateByteArray(kPayloadBytes);
+  ASSERT_NE(survivor, nullptr);
+  const auto live = Value::Object(survivor);
+  const RootRange root(heap, &live, 1);
+  Heap::ByteArrayBytes(*survivor).front() = test::kFirstSentinelValue;
+  for (std::size_t slot = 1; slot < kSlotsInPage; ++slot) {
+    ASSERT_NE(heap.AllocateByteArray(kPayloadBytes), nullptr);
+  }
+  auto* temporary = heap.AllocateByteArray(1);
+  ASSERT_NE(temporary, nullptr);
+  const auto address = std::bit_cast<std::uintptr_t>(temporary);
+  ASSERT_EQ(heap.committed_bytes(), kPageBytes + kCacheBytes);
+
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 1U);
+  EXPECT_EQ(heap.allocated_bytes(), kSlotBytes);
+  EXPECT_EQ(heap.committed_bytes(), kPageBytes + kCacheBytes);
+  EXPECT_EQ(Heap::ByteArrayBytes(*survivor).front(), test::kFirstSentinelValue);
+  auto* reused = heap.AllocateByteArray(1);
+  ASSERT_NE(reused, nullptr);
+  EXPECT_EQ(std::bit_cast<std::uintptr_t>(reused), address);
+  EXPECT_EQ(Heap::ByteArrayBytes(*reused).front(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), kPageBytes + kCacheBytes);
+}
+
+TEST(HeapAllocationTest, ScheduledCollectionRetainsRecentlyOpenedPageClassesWithinBudget) {
+  constexpr auto kBudget = internal::kHeapBlockCommitGranularity;
+  constexpr std::size_t kMediumPayload = 128;
+  constexpr std::size_t kLargerPayload = 256;
+  Heap heap(kBudget, GcScheduling::kHostDriven);
+
+  for (std::size_t cycle = 0; cycle < 2; ++cycle) {
+    ASSERT_NE(heap.AllocateByteArray(1), nullptr);
+    ASSERT_NE(heap.AllocateByteArray(kMediumPayload), nullptr);
+    heap.StartCollection(GcCollection::kScheduled);
+    heap.FinishCollection();
+    EXPECT_EQ(heap.object_count(), 0U);
+    EXPECT_EQ(heap.committed_bytes(), 2U * kBudget);
+  }
+
+  ASSERT_NE(heap.AllocateByteArray(1), nullptr);
+  ASSERT_NE(heap.AllocateByteArray(kMediumPayload), nullptr);
+  ASSERT_NE(heap.AllocateByteArray(kLargerPayload), nullptr);
+  heap.StartCollection(GcCollection::kScheduled);
+  heap.FinishCollection();
+  EXPECT_EQ(heap.object_count(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), 2U * kBudget);
+
+  heap.StartCollection(GcCollection::kScheduled);
+  heap.FinishCollection();
+  EXPECT_EQ(heap.committed_bytes(), kBudget);
+
+  ASSERT_NE(heap.AllocateByteArray(1), nullptr);
+  ASSERT_NE(heap.AllocateByteArray(kMediumPayload), nullptr);
+  heap.Collect();
+  EXPECT_EQ(heap.object_count(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), kBudget);
+}
+
 TEST(HeapAllocationTest, ExternalResourcePressureDoesNotRetainUnusedObjectPages) {
   constexpr std::size_t kMinimumCache = 1024U;
   constexpr std::size_t kExternalBytes = std::size_t{4} * 1024U * 1024U;
@@ -367,6 +433,50 @@ TEST(HeapAllocationTest, LargeBlockCacheIsBoundedAndRetiresThroughIncrementalSwe
   EXPECT_EQ(heap.committed_bytes(), committed);
   EXPECT_TRUE(heap.IsCollecting());
   heap.FinishCollection();
+  EXPECT_EQ(heap.committed_bytes(), 0U);
+}
+
+TEST(HeapAllocationTest, ReusesMediumBlocksWithinTheDefaultBudget) {
+  constexpr std::size_t kPayloadBytes = std::size_t{160} * 1024U;
+  constexpr std::size_t kCachedBlocks = 3;
+  Heap heap(kDefaultGcThreshold, GcScheduling::kHostDriven);
+  std::array<void*, kCachedBlocks + 1> blocks{};
+  for (auto& block : blocks) {
+    block = heap.AllocateNative(kPayloadBytes);
+    ASSERT_NE(block, nullptr);
+  }
+  const auto requested = heap.allocated_bytes() / blocks.size();
+  const auto committed = internal::HeapLargeBlockCommittedBytes(requested);
+  const auto cached_address = std::bit_cast<std::uintptr_t>(blocks[kCachedBlocks - 1]);
+  heap.FinishCollection();
+  for (auto* block : blocks) {
+    heap.FreeNative(block);
+  }
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), kCachedBlocks * committed);
+
+  heap.SetAllocationLimit(requested - 1U);
+  EXPECT_EQ(heap.AllocateNative(kPayloadBytes), nullptr);
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), kCachedBlocks * committed);
+
+  heap.SetAllocationLimit(requested);
+  auto* reused = heap.AllocateNative(kPayloadBytes);
+  ASSERT_NE(reused, nullptr);
+  EXPECT_EQ(std::bit_cast<std::uintptr_t>(reused), cached_address);
+  EXPECT_EQ(heap.allocated_bytes(), requested);
+  EXPECT_EQ(heap.committed_bytes(), kCachedBlocks * committed);
+  heap.FreeNative(reused);
+  heap.Collect();
+  EXPECT_EQ(heap.committed_bytes(), kCachedBlocks * committed);
+
+  heap.StartCollection();
+  test::FinishMarking(heap);
+  heap.Step(1U);
+  EXPECT_EQ(heap.committed_bytes(), (kCachedBlocks - 1) * committed);
+  EXPECT_TRUE(heap.IsCollecting());
+  heap.FinishCollection();
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
   EXPECT_EQ(heap.committed_bytes(), 0U);
 }
 

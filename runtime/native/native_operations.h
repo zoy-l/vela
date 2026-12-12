@@ -34,7 +34,6 @@ extern "C" HeapObject* vela_native_v1_new_byte_view(NativeExecution* execution,
                                                     HeapObject* bytes,
                                                     std::uint32_t offset,
                                                     std::uint32_t length) noexcept;
-enum class NativeFutureTypeIndex : std::uint32_t {};
 
 // Ready 槽由生成代码读取；叶函数调用者需要在初始化期间临时登记逻辑帧。
 extern "C" std::uint8_t vela_native_v2_initialize_global(NativeExecution* execution,
@@ -56,10 +55,24 @@ extern "C" HeapObject* vela_native_v1_new_reserved_array(NativeExecution* execut
 extern "C" HeapObject* vela_native_v1_new_map_result_array(NativeExecution* execution,
                                                            NativeArrayLayoutIndex index,
                                                            std::uint64_t length) noexcept;
+extern "C" std::uint8_t vela_native_v1_filter_integer_range(const HeapObject* source,
+                                                            HeapObject* output,
+                                                            std::int64_t limit,
+                                                            std::uint64_t start,
+                                                            std::uint32_t* next) noexcept;
 extern "C" HeapObject* vela_native_v1_slice_array(NativeExecution* execution,
                                                   HeapObject* array,
                                                   std::int64_t first,
                                                   std::int64_t last) noexcept;
+extern "C" std::uint8_t vela_native_v1_integer_array_order(HeapObject* array,
+                                                           std::uint32_t operation,
+                                                           NativeValue* result) noexcept;
+extern "C" std::uint8_t vela_native_v1_integer_array_batch(NativeExecution* execution,
+                                                           HeapObject* array,
+                                                           std::uint32_t operation,
+                                                           const std::int64_t* arguments,
+                                                           std::uint32_t count,
+                                                           NativeValue* result) noexcept;
 extern "C" void vela_native_v1_release_frame_array(NativeExecution* execution,
                                                    HeapObject* array,
                                                    std::uint64_t observation_epoch) noexcept;

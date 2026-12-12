@@ -189,64 +189,118 @@ std::optional<std::size_t> FindPrivatelyCancelledTimer(std::span<const ir::Instr
   return only_private_copies ? start : std::nullopt;
 }
 
-}  // namespace
+bool IsTimerFactory(const ir::Instruction& instruction) {
+  return IsAsyncOperation(instruction, AsyncOperation::TimerAfter) ||
+         IsAsyncOperation(instruction, AsyncOperation::TimerPeriodic);
+}
 
-void FunctionEmitter::PlanTimerHandles() {
-  if (!roots_.bounded_polls || !IsClosedLinkedProgram(program_.native_mode, placement_)) {
-    return;
-  }
-  const auto is_timer_factory = [](const ir::Instruction& instruction) {
-    return IsAsyncOperation(instruction, AsyncOperation::TimerAfter) ||
-           IsAsyncOperation(instruction, AsyncOperation::TimerPeriodic);
-  };
-  const auto& code = source_.instructions;
-  if (std::ranges::none_of(code, is_timer_factory)) {
-    return;
-  }
-  const auto flow = ir::AnalyzeFunctionFlow(source_, program_.functions);
-  const auto uses = ir::FindRegisterUses(source_, flow.accesses);
-  timer_handle_actions_.resize(code.size(), TimerHandleAction::Publish);
+void PlanTimerHandles(const ir::Function& function,
+                      const ir::FunctionFlow& flow,
+                      std::span<const ir::RegisterUse> uses,
+                      std::span<const std::uint8_t> safepoints,
+                      std::span<AsyncAction> actions) {
+  const auto& code = function.instructions;
   for (std::size_t index = 0; index < code.size(); ++index) {
     const auto& instruction = code[index];
-    if (is_timer_factory(instruction) && uses[instruction.dst].count == 0) {
+    if (IsTimerFactory(instruction) && uses[instruction.dst].count == 0) {
       const auto delay = flow.values.OriginDefinition(instruction.lhs);
-      const auto& callback = source_.value_types[instruction.lhs + 1];
+      const auto& callback = function.value_types[instruction.lhs + 1];
       const auto immediate = IsAsyncOperation(instruction, AsyncOperation::TimerAfter) && delay &&
                              code[*delay].opcode == Opcode::LoadInt &&
                              code[*delay].immediate == 0 && callback.kind == Kind::Function;
-      timer_handle_actions_[index] =
-          immediate ? TimerHandleAction::PostImmediate : TimerHandleAction::Discard;
+      actions[index] = immediate ? AsyncAction::PostImmediateTimer : AsyncAction::DiscardTimer;
     }
-    if (const auto factory =
-            FindPrivatelyCancelledTimer(code, flow, uses, roots_.safepoints, index)) {
+    if (const auto factory = FindPrivatelyCancelledTimer(code, flow, uses, safepoints, index)) {
       // 注册和取消之间只有私有句柄复制；仍在注册位置执行这两个调度操作。
-      auto actions = std::span(timer_handle_actions_).subspan(*factory + 1, index - *factory);
-      std::ranges::fill(actions, TimerHandleAction::Skip);
-      timer_handle_actions_[*factory] = TimerHandleAction::Cancel;
+      std::ranges::fill(actions.subspan(*factory + 1, index - *factory), AsyncAction::SkipTimer);
+      actions[*factory] = AsyncAction::CancelTimer;
     }
   }
 }
 
-void FunctionEmitter::PlanDirectSleepAwaits() {
-  if (kind_ != NativeEntryKind::Initial || !source_.is_async || !roots_.bounded_polls ||
-      !IsClosedLinkedProgram(program_.native_mode, placement_) || !source_.handlers.empty()) {
-    return;
+bool IsPrivateThenChain(const ir::Function& function,
+                        const ir::FunctionFlow& flow,
+                        std::span<const ir::RegisterUse> uses,
+                        std::size_t index) {
+  const auto& code = function.instructions;
+  const auto& then = code[index];
+  const auto& values = flow.values;
+  const auto callback = values.OriginDefinition(then.lhs + 1);
+  const auto error = values.OriginDefinition(then.lhs + 2);
+  if (!callback || code[*callback].opcode != Opcode::LoadConstantCallable || !error ||
+      code[*error].opcode != Opcode::LoadNull || uses[then.dst].count != 1 ||
+      uses[then.lhs].count != 1 || values.definitions[then.lhs].count != 1) {
+    return false;
   }
-  const auto& code = source_.instructions;
-  if (std::ranges::none_of(code, [](const auto& instruction) {
-        return instruction.opcode == Opcode::SleepFuture;
-      })) {
-    return;
+  const auto& graph = flow.graph;
+  const auto& blocks = graph.instruction_blocks;
+  const auto& body = graph.blocks[blocks[index]];
+  const auto latch = body.end - 1;
+  const auto preheader = ir::FindTwoBlockLoopPreheader(code, graph, latch);
+  if (!preheader || body.end == code.size() || code[body.end].opcode != Opcode::Await) {
+    return false;
   }
-  const auto flow = ir::AnalyzeFunctionFlow(source_, program_.functions);
-  const auto uses = ir::FindRegisterUses(source_, flow.accesses);
+  // 循环携带的局部值只能传给本次 then，退出后由紧邻的 await 消费。
+  const auto task = code[body.end].lhs;
+  const auto& writes = values.definitions[task];
+  if (writes.count != 2 || !writes.first || blocks[*writes.first] != *preheader ||
+      writes.last != index + 1 || uses[task].count != 2 || code[index + 1].opcode != Opcode::Move ||
+      code[index + 1].lhs != then.dst) {
+    return false;
+  }
+  const auto receiver = values.definitions[then.lhs].first;
+  if (!receiver || *receiver < body.begin || *receiver >= index ||
+      code[*receiver].opcode != Opcode::Move || code[*receiver].lhs != task) {
+    return false;
+  }
+  const auto& initial = code[*writes.first];
+  if (initial.opcode != Opcode::Move) {
+    return false;
+  }
+  const auto binding = values.OriginDefinition(initial.lhs);
+  if (!binding || !ir::IsBuiltinCall(code[*binding], Builtin::BindRuntimeType)) {
+    return false;
+  }
+  const auto source = values.OriginDefinition(code[*binding].lhs);
+  if (!source || code[*source].opcode != Opcode::NewFuture || code[*source].rhs != 0) {
+    return false;
+  }
+  const auto& payload = function.value_types[code[*source].lhs];
+  if (payload.kind != frontend::TypeDescriptor::Kind::Int || payload.nullable) {
+    return false;
+  }
+  // 只接受无其他用户调用、异步操作和额外控制流的单一回边。
+  for (auto position = code[latch].index; position < latch; ++position) {
+    if (position == index || position == body.begin - 1) {
+      continue;
+    }
+    switch (code[position].opcode) {
+      case Opcode::LoadInt:
+      case Opcode::LoadNull:
+      case Opcode::LoadConstantCallable:
+      case Opcode::Move:
+      case Opcode::LessInt:
+      case Opcode::AddInt:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+void PlanDirectSleepAwaits(const layout::Program& layouts,
+                           std::span<const ir::Instruction> code,
+                           const ir::FunctionFlow& flow,
+                           std::span<const ir::RegisterUse> uses,
+                           std::span<const std::uint8_t> safepoints,
+                           std::span<AsyncAction> actions) {
   const auto& blocks = flow.graph.instruction_blocks;
-  direct_sleep_awaits_.resize(code.size(), SleepAwaitAction::Ordinary);
   for (std::size_t index = 1; index < code.size(); ++index) {
     const auto& await = code[index];
     const auto& binding = code[index - 1];
     if (await.opcode != Opcode::Await || !ir::IsBuiltinCall(binding, Builtin::BindRuntimeType) ||
-        binding.dst != await.lhs || roots_.safepoints[index] != 0) {
+        binding.dst != await.lhs || safepoints[index] != 0) {
       continue;
     }
     const auto sleep_index = flow.values.OriginDefinition(binding.lhs);
@@ -257,7 +311,7 @@ void FunctionEmitter::PlanDirectSleepAwaits() {
     const auto delay = flow.values.OriginDefinition(code[*sleep_index].lhs);
     const auto type = flow.values.OriginDefinition(binding.lhs + 1);
     if (!delay || code[*delay].opcode != Opcode::LoadInt || code[*delay].immediate != 0 || !type ||
-        !IsPrivateSleepBinding(program_.layouts, code[*type])) {
+        !IsPrivateSleepBinding(layouts, code[*type])) {
       continue;
     }
     // sleep 的 Future<void> 仅经编译器生成的类型绑定进入同一块中的 await。
@@ -265,7 +319,7 @@ void FunctionEmitter::PlanDirectSleepAwaits() {
       const auto& instruction = code[position];
       const auto reg = instruction.dst;
       const auto& use = uses[reg];
-      return CanCombineTimerInstruction(instruction, roots_.safepoints[position]) &&
+      return CanCombineTimerInstruction(instruction, safepoints[position]) &&
              flow.values.definitions[reg].count == 1 &&
              (use.count == 0 ||
               (use.count == 1 && use.last_instruction > position && use.last_instruction <= index));
@@ -278,11 +332,12 @@ void FunctionEmitter::PlanDirectSleepAwaits() {
         })) {
       continue;
     }
-    auto actions = std::span(direct_sleep_awaits_).subspan(*sleep_index, index - *sleep_index);
-    std::ranges::fill(actions, SleepAwaitAction::Skip);
-    direct_sleep_awaits_[index] = SleepAwaitAction::Suspend;
+    std::ranges::fill(actions.subspan(*sleep_index, index - *sleep_index), AsyncAction::SkipSleep);
+    actions[index] = AsyncAction::SuspendSleep;
   }
 }
+
+}  // namespace
 
 bool FunctionEmitter::TryEmitSleepIntegerField(llvm::Value* function, llvm::Value* origin) {
   const auto& signature = source_.signature;
@@ -450,28 +505,16 @@ std::optional<std::int64_t> FindConstantResume(const ir::Function& function,
   return values[tail.back().dst];
 }
 
-}  // namespace
-
-bool FunctionEmitter::CanUseManagedAwait(const ir::Instruction& instruction) const {
-  return IsClosedLinkedProgram(program_.native_mode, placement_) && roots_.bounded_polls &&
-         instruction.opcode == Opcode::Await &&
-         FindSingleManagedAwait(program_, source_) == instruction_index_;
-}
-
-void FunctionEmitter::PlanCompleterFutureViews() {
-  const auto is_view = [](const ir::Instruction& instruction) {
-    return IsAsyncOperation(instruction, AsyncOperation::CompleterFuture);
-  };
-  const auto& code = source_.instructions;
-  if (!IsClosedLinkedProgram(program_.native_mode, placement_) || !roots_.bounded_polls ||
-      std::ranges::none_of(code, is_view)) {
-    return;
-  }
-  const auto flow = ir::AnalyzeFunctionFlow(source_, program_.functions);
-  const auto all_uses = ir::FindOriginUses(source_, flow);
-  borrowed_future_views_.resize(code.size());
+void PlanCompleterFutureViews(const ir::Program& program,
+                              const ir::Function& function,
+                              const ir::FunctionFlow& flow,
+                              std::span<AsyncAction> actions) {
+  const auto& code = function.instructions;
+  const auto all_uses = ir::FindOriginUses(function, flow);
   for (std::size_t index = 0; index < code.size(); ++index) {
-    if (!is_view(code[index]) || flow.values.OriginDefinition(code[index].dst) != index) {
+    const auto& instruction = code[index];
+    if (!IsAsyncOperation(instruction, AsyncOperation::CompleterFuture) ||
+        flow.values.OriginDefinition(instruction.dst) != index) {
       continue;
     }
     const auto& uses = all_uses[index];
@@ -486,13 +529,64 @@ void FunctionEmitter::PlanCompleterFutureViews() {
     if (call.opcode != Opcode::Call || consumer->reg < call.lhs) {
       continue;
     }
-    const auto& callee = program_.functions[call.index];
+    const auto& callee = program.functions[call.index];
     const auto parameter = consumer->reg - call.lhs;
-    if (parameter < callee.parameter_count &&
-        CanBorrowAwaitParameter(program_, callee, parameter)) {
-      borrowed_future_views_[index] = 1;
+    if (parameter < callee.parameter_count && CanBorrowAwaitParameter(program, callee, parameter)) {
+      actions[index] = AsyncAction::BorrowFuture;
     }
   }
+}
+
+}  // namespace
+
+AsyncEmissionPlan PlanAsyncOperations(const ir::Program& program,
+                                      const ir::Function& function,
+                                      std::span<const std::uint8_t> safepoints) {
+  AsyncEmissionPlan plan;
+  plan.managed_await = FindSingleManagedAwait(program, function);
+  const auto& code = function.instructions;
+  const auto can_suspend = function.is_async && function.handlers.empty();
+  bool timers = false;
+  bool views = false;
+  bool then = false;
+  bool sleep = false;
+  for (const auto& instruction : code) {
+    timers |= IsTimerFactory(instruction);
+    views |= IsAsyncOperation(instruction, AsyncOperation::CompleterFuture);
+    if (can_suspend) {
+      then |= IsAsyncOperation(instruction, AsyncOperation::Then);
+      sleep |= instruction.opcode == Opcode::SleepFuture;
+    }
+  }
+  if (!timers && !views && !then && !sleep) {
+    return plan;
+  }
+  // 同一条指令至多参与一种改写。各入口共享分析，仅初始入口消费 then 链和直接挂起。
+  auto& actions = plan.actions;
+  actions.resize(code.size(), AsyncAction::Ordinary);
+  const auto flow = ir::AnalyzeFunctionFlow(function, program.functions);
+  if (views) {
+    PlanCompleterFutureViews(program, function, flow, actions);
+  }
+  if (!timers && !then && !sleep) {
+    return plan;
+  }
+  const auto uses = ir::FindRegisterUses(function, flow.accesses);
+  if (timers) {
+    PlanTimerHandles(function, flow, uses, safepoints, actions);
+  }
+  if (sleep) {
+    PlanDirectSleepAwaits(program.layouts, code, flow, uses, safepoints, actions);
+  }
+  if (then) {
+    for (std::size_t index = 0; index < code.size(); ++index) {
+      if (IsAsyncOperation(code[index], AsyncOperation::Then) &&
+          IsPrivateThenChain(function, flow, uses, index)) {
+        actions[index] = AsyncAction::ChainThen;
+      }
+    }
+  }
+  return plan;
 }
 
 void FunctionEmitter::EmitManagedAwait(const ir::Instruction& instruction, std::size_t saved) {
@@ -529,8 +623,8 @@ void FunctionEmitter::EmitManagedAwait(const ir::Instruction& instruction, std::
 void FunctionEmitter::EmitAwait(const ir::Instruction& instruction) {
   auto* function = builder_.getInt32(static_cast<std::uint32_t>(function_index_));
   auto* origin = builder_.getInt32(static_cast<std::uint32_t>(origins_[instruction_index_]));
-  const auto direct_sleep = !direct_sleep_awaits_.empty() &&
-                            direct_sleep_awaits_[instruction_index_] == SleepAwaitAction::Suspend;
+  const auto direct_sleep =
+      kind_ == NativeEntryKind::Initial && async_action() == AsyncAction::SuspendSleep;
   if (direct_sleep && TryEmitSleepIntegerField(function, origin)) {
     return;
   }
@@ -557,7 +651,7 @@ void FunctionEmitter::EmitAwait(const ir::Instruction& instruction) {
     StoreAsyncResult();
     return;
   }
-  if (!IsResuming() && CanUseManagedAwait(instruction)) {
+  if (!IsResuming() && async_.managed_await == instruction_index_) {
     EmitManagedAwait(instruction, saved.size());
     return;
   }
@@ -623,7 +717,7 @@ void FunctionEmitter::EmitResumeValue(const ir::Instruction& instruction, llvm::
     CheckStatus(builder_.CreateCall(outcome, {body_->getArg(0), state, result_}));
     Unpack(instruction.dst);
   };
-  if (!CanUseManagedAwait(instruction)) {
+  if (async_.managed_await != instruction_index_) {
     emit_outcome();
     return;
   }
@@ -737,7 +831,7 @@ void FunctionEmitter::EmitTypedCompleter(const ir::Instruction& instruction,
   } else {
     auto* producer = Reference(instruction.lhs);
     CheckReference(producer);
-    if (!borrowed_future_views_.empty() && borrowed_future_views_[instruction_index_] != 0) {
+    if (async_action() == AsyncAction::BorrowFuture) {
       // 唯一的观察是已知函数内的 await，直接传递 producer 的托管引用。
       Store(instruction.dst, producer, source_.value_types[instruction.dst]);
       return;
@@ -772,6 +866,30 @@ void FunctionEmitter::EmitAsyncInstruction(const ir::Instruction& instruction) {
     }
     case Opcode::AsyncCall: {
       const auto operation = static_cast<AsyncOperation>(instruction.index);
+      const auto action = async_action();
+      if (operation == AsyncOperation::Then) {
+        const auto first = instruction.lhs;
+        auto* type = builder_.getInt32(static_cast<std::uint32_t>(instruction.immediate));
+        auto* error = builder_.CreateTrunc(Payload(first + 3), word);
+        auto* receiver = Reference(first);
+        auto* callback = Reference(first + 1);
+        if (kind_ == NativeEntryKind::Initial && action == AsyncAction::ChainThen) {
+          const auto chain =
+              module_.getOrInsertFunction(runtime::kNativeChainThenSymbol, status_type, pointer,
+                                          pointer, pointer, word, word, pointer);
+          CheckStatus(
+              builder_.CreateCall(chain, {context, receiver, callback, error, type, result_}));
+        } else {
+          const auto then =
+              module_.getOrInsertFunction(runtime::kNativeFutureThenSymbol, status_type, pointer,
+                                          pointer, pointer, pointer, word, word, pointer);
+          CheckStatus(builder_.CreateCall(
+              then, {context, receiver, callback, Reference(first + 2), error, type, result_}));
+        }
+        Store(instruction.dst, builder_.CreateLoad(pointer, result_),
+              source_.value_types[instruction.dst]);
+        return;
+      }
       if (operation == AsyncOperation::NewCancellationToken ||
           ((operation == AsyncOperation::CancellationCancel ||
             operation == AsyncOperation::CancellationIsCancelled) &&
@@ -787,16 +905,14 @@ void FunctionEmitter::EmitAsyncInstruction(const ir::Instruction& instruction) {
         EmitTypedCompleter(instruction, operation);
         return;
       }
-      const auto action = timer_handle_actions_.empty() ? TimerHandleAction::Publish
-                                                        : timer_handle_actions_[instruction_index_];
-      if (action == TimerHandleAction::PostImmediate) {
+      if (action == AsyncAction::PostImmediateTimer) {
         auto helper = module_.getOrInsertFunction(runtime::kNativePostImmediateTimerSymbol,
                                                   status_type, pointer, pointer);
         CheckStatus(builder_.CreateCall(helper, {context, Reference(instruction.lhs + 1)}));
         return;
       }
       PackArguments(instruction.lhs, AsyncArity(operation));
-      if (action == TimerHandleAction::Cancel) {
+      if (action == AsyncAction::CancelTimer) {
         auto helper = module_.getOrInsertFunction(runtime::kNativeScheduleCancelledTimerSymbol,
                                                   status_type, pointer, pointer);
         CheckStatus(builder_.CreateCall(helper, {context, arguments_}));
@@ -804,7 +920,7 @@ void FunctionEmitter::EmitAsyncInstruction(const ir::Instruction& instruction) {
       }
       auto helper = module_.getOrInsertFunction(runtime::kNativeAsyncCallSymbol, status_type,
                                                 pointer, word, pointer, pointer);
-      if (action == TimerHandleAction::Discard) {
+      if (action == AsyncAction::DiscardTimer) {
         // 定时器仍进入真实事件队列；只有无人读取的托管句柄无需发布。
         CheckStatus(builder_.CreateCall(
             helper, {context, index, arguments_, llvm::ConstantPointerNull::get(pointer)}));

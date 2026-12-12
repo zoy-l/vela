@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bitset>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <absl/functional/function_ref.h>
@@ -36,6 +38,7 @@
 namespace vela::runtime {
 
 class Heap;
+enum class NativeBufferStorage : std::uint8_t { Native, Workspace };
 class RootBuffer;
 class Isolate;
 class NativeMetadataTracer;
@@ -305,6 +308,7 @@ class Heap final {
   }
   [[nodiscard]] HeapObject* AllocateTimer(Timer timer) noexcept;
   [[nodiscard]] static Timer* GetTimer(HeapObject& object) noexcept;
+  [[nodiscard]] HeapObject* AllocateCancellationToken() noexcept;
   [[nodiscard]] HeapObject* AllocateCancellationToken(CancellationToken token) noexcept;
   [[nodiscard]] static CancellationToken* GetCancellationToken(HeapObject& object) noexcept;
   // 异构全局槽属于 GC 对象，不作为脚本数组或 dynamic 类型暴露。
@@ -531,6 +535,12 @@ class Heap final {
                                                                         std::uint32_t start,
                                                                         std::uint32_t count,
                                                                         HeapObject& items) noexcept;
+  // 已夹取边界的 int[]，插入值由原生调用帧独立持有。
+  [[nodiscard]] std::expected<void, ArrayAccessError> ReplaceIntegerRange(
+      HeapObject& array,
+      std::uint32_t start,
+      std::uint32_t count,
+      std::span<const std::int64_t> items) noexcept;
   [[nodiscard]] std::expected<Value, ArrayAccessError> ShiftArray(HeapObject& array) noexcept;
   [[nodiscard]] static std::expected<void, ArrayAccessError> ClearArray(HeapObject& array) noexcept;
   // 原生帧已撤销所有根；array 不逃逸，且发布后没有成功分配、引用写入或宿主观察。
@@ -677,8 +687,12 @@ class Heap final {
   friend class HostIndex;
   friend class HostMemory;
   friend class HostConstruction;
+  template <class T, std::size_t InlineCapacity, NativeBufferStorage Storage>
+  friend class NativeBuffer;
   [[nodiscard]] std::expected<void, ExecutionStatus> ReserveHostMemory(std::size_t bytes) noexcept;
   void ReleaseHostMemory(std::size_t bytes) noexcept;
+  [[nodiscard]] std::byte* AllocateWorkspace(std::size_t bytes) noexcept;
+  void ReleaseWorkspace(std::span<std::byte> storage) noexcept;
   void RecordExternalAllocation(std::size_t bytes) noexcept;
   void ReleaseHostObject(HeapObject& object) noexcept;
   void BeginNativeMetadataScan(NativeMetadataTracer& tracer) noexcept;
@@ -813,6 +827,7 @@ class Heap final {
   void PromoteObject(HeapObject& object) noexcept;
   [[nodiscard]] static bool NeedsMinorRescan(const HeapObject& object) noexcept;
   void TraceMarkedObject(HeapObject& object) noexcept;
+  void TraceFutureFrame(const ManagedFutureAwait& frame) noexcept;
   void ProcessGrayObject(HeapObject& object) noexcept;
   void TraceGrayStep() noexcept;
   std::size_t TraceGrayInstances() noexcept;
@@ -894,7 +909,16 @@ class Heap final {
   void ReleaseFieldCaches(std::vector<std::span<NativeFieldCache>>& caches,
                           std::size_t count) noexcept;
   void ReleaseLargeBlock(void* memory, std::size_t bytes) noexcept;
-  void ReleaseSpareArrayBuffer() noexcept;
+  struct SpareBlock final {
+    // 分配前的 GC 可能结束清扫，先标记即将复用的块。
+    void Protect(std::size_t bytes) noexcept { used |= storage.size() == bytes; }
+    [[nodiscard]] std::byte* Take() noexcept { return std::exchange(storage, {}).data(); }
+
+    std::span<std::byte> storage;
+    bool used = false;
+  };
+  void CacheSpareBlock(SpareBlock& spare, std::span<std::byte> storage) noexcept;
+  void ReleaseSpareBlock(SpareBlock& spare) noexcept;
   void Publish(HeapObject& object, const Allocation& allocation) noexcept;
   void ReleaseRaw(HeapObject& object) noexcept;
   [[nodiscard]] static bool IsTrivialPooledObject(const HeapObject& object) noexcept;
@@ -958,6 +982,13 @@ class Heap final {
   [[nodiscard]] std::expected<Value, ArrayAccessError> RemoveArrayStorage(
       HeapObject& array,
       std::uint32_t index) noexcept;
+  struct ArrayReplacement final {
+    std::uint32_t removed;
+    std::size_t inserted;
+  };
+  [[nodiscard]] std::expected<void, ArrayAccessError> EnsureReplacementCapacity(
+      HeapObject& array,
+      ArrayReplacement replacement) noexcept;
   void SpliceArrayStorage(HeapObject& array,
                           std::uint32_t start,
                           std::uint32_t removed,
@@ -1045,10 +1076,13 @@ class Heap final {
   // 满页不在分配链中；最后一个对象归还后从可用链移至空页链，增量释放无需扫描活页。
   std::array<BlockPage*, kSizeClasses.size()> available_pages_{};
   std::array<BlockPage*, kSizeClasses.size()> empty_pages_{};
+  std::bitset<kSizeClasses.size()> opened_page_classes_;
+  std::size_t empty_page_bytes_ = 0;
   std::size_t pooled_live_bytes_ = 0;
+  GcCollection collection_ = GcCollection::kFull;
 
   // 独立分配的中型块按原请求大小复用，避免改变活跃字节及分配限额的口径。
-  static constexpr auto kLargestCachedBlock = kDefaultGcThreshold;
+  static constexpr auto kLargestCachedBlock = 4U * kDefaultGcThreshold;
   static constexpr auto kLargeBlockBinBytes = kSizeClasses.back();
   static constexpr std::size_t LargeBlockBin(std::size_t bytes) noexcept {
     return ((bytes - 1U) / kLargeBlockBinBytes) - 1U;
@@ -1062,8 +1096,10 @@ class Heap final {
   std::size_t cached_large_bytes_ = 0;
   bool allocated_cacheable_block_ = false;
   // 急切归还的帧数组可立即复用同尺寸存储。只留一块，并在整轮空闲后退休。
-  std::span<std::byte> spare_array_buffer_;
-  bool used_spare_array_buffer_ = false;
+  SpareBlock spare_array_buffer_;
+  // 同步解析和解码可复用一块超出常规缓存上限的临时存储。
+  static constexpr auto kLargestCachedWorkspace = std::size_t{2} * 1024U * 1024U;
+  SpareBlock spare_workspace_;
   struct RetiredBlock final {
     RetiredBlock* next;
     std::size_t committed_bytes;
@@ -1079,6 +1115,7 @@ class Heap final {
   std::uint64_t allocation_count_limit_ = std::numeric_limits<std::uint64_t>::max();
   std::size_t gc_threshold_ = 0;
   const std::size_t minimum_gc_threshold_;
+  const std::size_t largest_cached_block_;
   const std::size_t large_block_cache_budget_;
   const GcScheduling gc_scheduling_;
   GcBarrierState barrier_state_;

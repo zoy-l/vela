@@ -1,9 +1,11 @@
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <string>
 
 #include "gtest/gtest.h"
 
@@ -446,7 +448,9 @@ TEST(ArrayAccessTest, PreservesReceiverIndexAndValueErrorPrecedence) {
 }
 
 TEST_F(ArraySortTest, AllocationFailurePreservesInputAndPermutationCyclesWriteEveryValue) {
-  Value value = Value::Object(heap.AllocateArray(*layout, 3));
+  const auto* tagged =
+      isolate.CreateArrayLayout({.element = {.kind = ValueKind::Integer, .nullable = true}});
+  Value value = Value::Object(heap.AllocateArray(*tagged, 3));
   const RootRange root(heap, &value, 1);
   auto& array = *value.AsObject();
   const std::array<std::int64_t, 3> original{3, 1, 2};
@@ -468,6 +472,102 @@ TEST_F(ArraySortTest, AllocationFailurePreservesInputAndPermutationCyclesWriteEv
   for (std::uint32_t index = 0; index < original.size(); ++index) {
     EXPECT_EQ(heap.GetElement(array, index)->AsInteger(), index + 1);
   }
+}
+
+TEST_F(ArraySortTest, DefaultIntegerOrderMatchesDecimalTextAcrossPrefixesAndSignedExtremes) {
+  constexpr auto kMaximum = std::numeric_limits<std::int64_t>::max();
+  constexpr auto kMinimum = std::numeric_limits<std::int64_t>::min();
+  constexpr auto kValues = std::to_array<std::int64_t>({
+      kMaximum,
+      kMinimum,
+      -1,
+      0,
+      11,
+      -11,
+      1,
+      100,
+      10,
+      -100,
+      -10,
+      1,
+      kMaximum / 10,
+      kMaximum - 1,
+      kMinimum + 1,
+      kMinimum / 10,
+      1000000000000000001,
+      1000000000000000000,
+  });
+  std::array<std::string, kValues.size()> expected;
+  std::ranges::transform(kValues, expected.begin(),
+                         [](auto value) { return std::to_string(value); });
+  std::ranges::sort(expected);
+  const auto input = Value::Object(heap.AllocateArray(*layout, kValues.size()));
+  const RootRange root(heap, &input, 1);
+  auto& array = *input.AsObject();
+  for (std::uint32_t index = 0; index < kValues.size(); ++index) {
+    ASSERT_TRUE(heap.SetElement(array, index, Value::Integer(kValues[index])));
+  }
+  heap.SetAllocationCountLimit(0);
+  const auto failed = ExecuteArrayBuiltin(Builtin::ArraySortDefault, std::span(&input, 1), heap);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error(), ExecutionStatus::OutOfMemory);
+  for (std::uint32_t index = 0; index < kValues.size(); ++index) {
+    EXPECT_EQ(heap.GetElement(array, index)->AsInteger(), kValues[index]);
+  }
+  heap.SetAllocationCountLimit(std::numeric_limits<std::uint64_t>::max());
+  const auto sorted = ExecuteArrayBuiltin(Builtin::ArraySortDefault, std::span(&input, 1), heap);
+  ASSERT_TRUE(sorted);
+  EXPECT_EQ(sorted->AsObject(), &array);
+  for (std::uint32_t index = 0; index < expected.size(); ++index) {
+    EXPECT_EQ(std::to_string(heap.GetElement(array, index)->AsInteger()), expected[index]);
+  }
+}
+
+TEST_F(IntegerArrayRangeTest, IntegerFilterPreservesOrderAcrossFullBlocksAndTheTail) {
+  constexpr auto kMinimum = std::numeric_limits<std::int64_t>::min();
+  constexpr auto kMaximum = std::numeric_limits<std::int64_t>::max();
+  constexpr auto kValues = std::to_array<std::int64_t>({
+      kMinimum,
+      9,
+      -7,
+      0,
+      4,
+      5,
+      -3,
+      6,
+      kMaximum,
+      7,
+      1,
+      -8,
+  });
+  constexpr auto kExpected = std::to_array<std::int64_t>({42, -7, 0, -3, 1, -8});
+  auto* input = heap.AllocateArray(*layout, kValues.size());
+  ASSERT_NE(input, nullptr);
+  std::array roots{Value::Object(input), Value::Null()};
+  const RootRange rooted(heap, roots.data(), roots.size());
+  auto* result = heap.AllocateReservedArray(*layout, kValues.size());
+  ASSERT_NE(result, nullptr);
+  roots.back() = Value::Object(result);
+  auto& source = *input;
+  auto& output = *result;
+  for (std::uint32_t index = 0; index < kValues.size(); ++index) {
+    ASSERT_TRUE(heap.SetElement(source, index, Value::Integer(kValues[index])));
+  }
+  ASSERT_TRUE(heap.PushArray(output, Value::Integer(kExpected.front())));
+  const auto next = Heap::FilterIntegerRange(source, 1, output, 4);
+  ASSERT_TRUE(next);
+  EXPECT_EQ(*next, kValues.size());
+  ASSERT_EQ(Heap::ArrayLength(output), kExpected.size());
+  for (std::uint32_t index = 0; index < kExpected.size(); ++index) {
+    EXPECT_EQ(heap.GetElement(output, index)->AsInteger(), kExpected[index]);
+  }
+  const auto mutation = Heap::ArrayMutation(output);
+  ASSERT_TRUE(mutation);
+  EXPECT_EQ(*mutation, kExpected.size());
+  const auto failed = Heap::FilterIntegerRange(source, 0, output, kMinimum);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error(), ArrayAccessError::OutOfBounds);
+  EXPECT_EQ(Heap::ArrayMutation(output), mutation);
 }
 
 TEST_F(ArraySortTest, IntegerOrdersPreserveFullDomainDuplicatesAndReceiverIdentity) {
@@ -492,8 +592,11 @@ TEST_F(ArraySortTest, IntegerOrdersPreserveFullDomainDuplicatesAndReceiverIdenti
   for (std::uint32_t index = 0; index < kValues.size(); ++index) {
     ASSERT_TRUE(heap.SetElement(array, index, Value::Integer(kValues[index])));
   }
+  const auto fits = ExecuteIntegerArrayOrder(Builtin::ArrayIntegerDifferencesFit, array);
+  ASSERT_TRUE(fits);
+  EXPECT_FALSE(fits->AsBoolean());
   for (const auto builtin : {Builtin::ArraySortIntAscending, Builtin::ArraySortIntDescending}) {
-    const auto sorted = ExecuteArrayBuiltin(builtin, std::span(&value, 1), heap);
+    const auto sorted = ExecuteIntegerArrayOrder(builtin, array);
     ASSERT_TRUE(sorted);
     EXPECT_EQ(sorted->AsObject(), &array);
     for (std::uint32_t index = 0; index < kSorted.size(); ++index) {
@@ -514,15 +617,15 @@ TEST_F(ArraySortTest, PreservesCertifiedRangesWithoutRecertifyingEscapedViews) {
   ASSERT_TRUE(heap.SetElement(array, 0, Value::Integer(42)));
   ASSERT_TRUE(heap.SetElement(array, 1, Value::Integer(1)));
   for (const auto builtin : {Builtin::ArraySortIntAscending, Builtin::ArraySortIntDescending}) {
-    ASSERT_TRUE(ExecuteArrayBuiltin(builtin, std::span(&value, 1), heap));
+    ASSERT_TRUE(ExecuteIntegerArrayOrder(builtin, array));
     EXPECT_EQ(range, internal::IntegerArrayRange::Nonnegative31);
   }
   const auto exposed = Heap::IntegerElements(array);
   ASSERT_TRUE(exposed);
-  ASSERT_TRUE(ExecuteArrayBuiltin(Builtin::ArraySortIntAscending, std::span(&value, 1), heap));
+  ASSERT_TRUE(ExecuteIntegerArrayOrder(Builtin::ArraySortIntAscending, array));
   EXPECT_EQ(range, internal::IntegerArrayRange::Unknown);
   exposed->front() = -1;
-  ASSERT_TRUE(ExecuteArrayBuiltin(Builtin::ArraySortIntDescending, std::span(&value, 1), heap));
+  ASSERT_TRUE(ExecuteIntegerArrayOrder(Builtin::ArraySortIntDescending, array));
   EXPECT_EQ(range, internal::IntegerArrayRange::Unknown);
   EXPECT_EQ(heap.GetElement(array, 2)->AsInteger(), -1);
 }
@@ -534,14 +637,23 @@ TEST_F(ArraySortTest, IntegerOrdersAcceptEmptyArraysAndRejectTaggedStorage) {
     Value value = Value::Object(heap.AllocateArray(*selected_layout, 0));
     ASSERT_FALSE(value.IsNull());
     const RootRange root(heap, &value, 1);
-    for (const auto builtin : {Builtin::ArraySortIntAscending, Builtin::ArraySortIntDescending}) {
-      const auto sorted = ExecuteArrayBuiltin(builtin, std::span(&value, 1), heap);
+    auto& array = *value.AsObject();
+    for (const auto builtin : {
+             Builtin::ArraySortIntAscending,
+             Builtin::ArraySortIntDescending,
+             Builtin::ArrayIntegerDifferencesFit,
+         }) {
+      const auto result = ExecuteIntegerArrayOrder(builtin, array);
       if (nullable) {
-        ASSERT_FALSE(sorted);
-        EXPECT_EQ(sorted.error(), ExecutionStatus::TypeError);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ExecutionStatus::TypeError);
       } else {
-        ASSERT_TRUE(sorted);
-        EXPECT_EQ(sorted->AsObject(), value.AsObject());
+        ASSERT_TRUE(result);
+        if (builtin == Builtin::ArrayIntegerDifferencesFit) {
+          EXPECT_TRUE(result->AsBoolean());
+        } else {
+          EXPECT_EQ(result->AsObject(), &array);
+        }
       }
     }
   }

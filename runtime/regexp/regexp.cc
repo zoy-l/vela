@@ -21,6 +21,7 @@
 #include "base/regexp.h"
 #include "base/regexp_diagnostic.h"
 #include "base/utf8.h"
+#include "runtime/heap/array_storage.h"
 #include "runtime/heap/heap.h"
 #include "runtime/heap/native_buffer.h"
 #include "runtime/regexp/match_storage.h"
@@ -391,37 +392,46 @@ Result Search(Builtin builtin,
                    *start, layout);
 }
 
-Result Group(RegExpMatchStorage& match, std::int64_t index, Heap& heap) {
+Result CaptureValue(RegExpCaptureResult capture) {
+  if (!capture) {
+    return Failure(capture.error());
+  }
+  return RegExpCaptureValue(*capture);
+}
+
+RegExpCaptureResult Group(RegExpMatchStorage& match, std::int64_t index, Heap& heap) {
   if (index < 0 || std::cmp_greater_equal(index, match.capture_count)) {
-    return Failure(ExecutionStatus::IndexOutOfBounds);
+    return std::unexpected(ExecutionStatus::IndexOutOfBounds);
   }
   const auto& capture = match.captures().subspan(static_cast<std::size_t>(index)).front();
   if (capture.byte_start == RegExpCapture::kAbsent) {
-    return Value::Null();
+    return nullptr;
   }
   const auto input = match.input->value();
   if (capture.byte_start == 0 && capture.byte_end == input.size()) {
-    return Value::String(match.input);
+    return match.input;
   }
   const auto bytes = input.substr(capture.byte_start, capture.byte_end - capture.byte_start);
-  if (bytes.size() > RegExpStorage::kCachedCaptureBytes) {
-    return Text(heap, bytes);
-  }
   auto& pattern = *match.pattern;
-  auto& cached =
-      Heap::RegExpOf(pattern)
-          .recent_captures[static_cast<std::size_t>(index) % RegExpStorage::kCaptureSlots];
-  if (cached != nullptr && cached->value() == bytes) {
-    return Value::String(cached);
+  StringObject** cache = nullptr;
+  if (bytes.size() <= RegExpStorage::kCachedCaptureBytes) {
+    auto& cached =
+        Heap::RegExpOf(pattern)
+            .recent_captures[static_cast<std::size_t>(index) % RegExpStorage::kCaptureSlots];
+    if (cached != nullptr && cached->value() == bytes) {
+      return cached;
+    }
+    cache = &cached;
   }
   auto* string = heap.AllocateString(bytes);
   if (string == nullptr) {
-    return Failure(ExecutionStatus::OutOfMemory);
+    return std::unexpected(ExecutionStatus::OutOfMemory);
   }
-  cached = string;
-  const auto value = Value::String(string);
-  heap.WriteBarrier(pattern, value);
-  return value;
+  if (cache != nullptr) {
+    *cache = string;
+    heap.WriteBarrier(pattern, Value::String(string));
+  }
+  return string;
 }
 
 struct Names final {
@@ -448,15 +458,17 @@ Names NameTable(RegExpMatchStorage& match) {
   return {.table = pattern.names, .width = pattern.name_width};
 }
 
-Result NamedGroup(RegExpMatchStorage& match, std::string_view name, Heap& heap) {
+RegExpCaptureResult NamedGroup(RegExpMatchStorage& match, std::string_view name, Heap& heap) {
   const auto names = NameTable(match);
   // 单项名字表的固定宽度就是组号、名字及终止字节的总长度。
   if (names.width != 0 && names.width == names.table.size()) {
     const auto bytes = names.table.subspan(2);
     const void* data = bytes.data();
     const std::string_view only_name(static_cast<const char*>(data), bytes.size() - 1);
-    return only_name == name ? Group(match, names.group(0), heap)
-                             : Failure(ExecutionStatus::RegExpGroupError);
+    if (only_name != name) {
+      return std::unexpected(ExecutionStatus::RegExpGroupError);
+    }
+    return Group(match, names.group(0), heap);
   }
   std::size_t low = 0;
   auto high = names.count();
@@ -469,7 +481,7 @@ Result NamedGroup(RegExpMatchStorage& match, std::string_view name, Heap& heap) 
     }
   }
   if (low == names.count() || names.name(low) != name) {
-    return Failure(ExecutionStatus::RegExpGroupError);
+    return std::unexpected(ExecutionStatus::RegExpGroupError);
   }
   for (auto entry = low; entry < names.count() && names.name(entry) == name; ++entry) {
     const auto group = names.group(entry);
@@ -477,15 +489,17 @@ Result NamedGroup(RegExpMatchStorage& match, std::string_view name, Heap& heap) 
       return Group(match, group, heap);
     }
   }
-  return Value::Null();
+  return nullptr;
 }
 
-std::expected<std::span<std::int64_t>, RegExpFailure> ReadCaptureIndices(Value input,
-                                                                         std::uint32_t count) {
-  if (!input.IsObject()) {
+std::expected<std::span<const std::int64_t>, RegExpFailure> ReadCaptureIndices(
+    Value input,
+    std::uint32_t count) {
+  const auto* array = input.AsObjectOrNull();
+  if (array == nullptr) {
     return Failure(ExecutionStatus::TypeError);
   }
-  const auto values = Heap::IntegerElements(*input.AsObject());
+  const auto values = internal::BorrowIntegerElements(*array);
   if (!values) {
     return Failure(ExecutionStatus::TypeError);
   }
@@ -502,7 +516,7 @@ Result Snapshot(Builtin builtin,
                 std::span<const Value> arguments,
                 Heap& heap,
                 const ArrayLayout& layout) {
-  std::span<std::int64_t> indices;
+  std::span<const std::int64_t> indices;
   if (builtin == Builtin::RegExpMatchGroups) {
     const auto values = ReadCaptureIndices(arguments[1], match.capture_count);
     if (!values) {
@@ -524,7 +538,7 @@ Result Snapshot(Builtin builtin,
   for (std::size_t index = 0; index < count; ++index) {
     Result value = Value::Null();
     if (builtin == Builtin::RegExpMatchGroups) {
-      value = Group(match, indices.subspan(index).front(), heap);
+      value = CaptureValue(Group(match, indices[index], heap));
     } else {
       const auto name = names.name(index);
       if (index != 0 && previous == name) {
@@ -583,12 +597,12 @@ Result MatchOperation(Builtin builtin,
       return Snapshot(builtin, match, arguments, heap, *layout);
     case Builtin::RegExpMatchNamedGroup: {
       const auto name = arguments[1];
-      return name.IsString() ? NamedGroup(match, name.AsString()->value(), heap)
+      return name.IsString() ? CaptureValue(NamedGroup(match, name.AsString()->value(), heap))
                              : Failure(ExecutionStatus::TypeError);
     }
     case Builtin::RegExpMatchGroup: {
       const auto index = arguments.subspan(1).front();
-      return index.IsInteger() ? Group(match, index.AsInteger(), heap)
+      return index.IsInteger() ? CaptureValue(Group(match, index.AsInteger(), heap))
                                : Failure(ExecutionStatus::TypeError);
     }
     default:
@@ -598,13 +612,13 @@ Result MatchOperation(Builtin builtin,
 
 }  // namespace
 
-Result ReadRegExpGroup(Heap& heap, HeapObject& match, std::int64_t index) {
+RegExpCaptureResult ReadRegExpGroup(Heap& heap, HeapObject& match, std::int64_t index) {
   const auto receiver = Value::Object(&match);
   const RootRange root(heap, &receiver, 1, std::nullopt);
   return Group(Heap::RegExpMatchOf(match), index, heap);
 }
 
-Result ReadRegExpNamedGroup(Heap& heap, HeapObject& match, const StringObject& name) {
+RegExpCaptureResult ReadRegExpNamedGroup(Heap& heap, HeapObject& match, const StringObject& name) {
   const auto receiver = Value::Object(&match);
   const RootRange root(heap, &receiver, 1, std::nullopt);
   return NamedGroup(Heap::RegExpMatchOf(match), name.value(), heap);

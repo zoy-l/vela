@@ -330,6 +330,21 @@ std::size_t StoredKeyHash(const Table& table, std::uint32_t entry, Value key) no
 
 template <class Fields>
 bool IsSameStructFields(const HeapObject& stored, BorrowedStructKey<Fields> searched) noexcept {
+  if constexpr (std::is_same_v<typename Fields::value_type, std::int64_t>) {
+    // 只有名义类型和展开槽均已匹配的整数查询使用此表示。struct 共用固定内联布局，
+    // 仍须核对当前标签，避免宿主写入的同位模式 double 被当成整数。
+    if (Heap::ClassOf(stored) != searched.nominal->fixed_layout()) {
+      return false;
+    }
+    constexpr auto kCount = Fields::extent;
+    const auto storage = InlineObjectFieldStorage(stored);
+    const auto kinds = storage.subspan(FieldStorage::KindOffset(kCount, 0), kCount);
+    const auto bytes = std::as_bytes(searched.fields);
+    return std::ranges::all_of(
+               kinds,
+               [](std::byte kind) { return kind == static_cast<std::byte>(ValueKind::Integer); }) &&
+           std::memcmp(storage.data(), bytes.data(), bytes.size()) == 0;
+  }
   const auto* layout = Heap::ClassOf(stored);
   if (layout == nullptr || &layout->nominal_type() != searched.nominal ||
       layout->field_count() != searched.fields.size()) {
@@ -337,17 +352,6 @@ bool IsSameStructFields(const HeapObject& stored, BorrowedStructKey<Fields> sear
   }
   const auto count = static_cast<std::uint32_t>(searched.fields.size());
   const auto storage = ObjectFieldStorage(stored);
-  if constexpr (std::is_same_v<typename Fields::value_type, std::int64_t>) {
-    if (layout->storage() == ClassStorage::Inline) {
-      const auto searched_bytes = std::as_bytes(searched.fields);
-      const auto kinds = storage.subspan(FieldStorage::KindOffset(count, 0), count);
-      if (std::ranges::all_of(kinds, [](std::byte kind) {
-            return kind == static_cast<std::byte>(ValueKind::Integer);
-          })) {
-        return std::memcmp(storage.data(), searched_bytes.data(), searched_bytes.size()) == 0;
-      }
-    }
-  }
   for (std::uint32_t field = 0; field < count; ++field) {
     if (!IsSameValueZero(searched.FieldValue(field), FieldStorage::Load(storage, count, field))) {
       return false;
@@ -522,7 +526,7 @@ Slot FindSlot(const Table& table,
     }
   }
   const std::span<const std::byte> key_bytes = table.keys;
-  // Typed IR 的非空整数/字符串键只可能进入对应的标量表示或 tagged 表示。
+  // Typed IR 的非空数值和字符串键只可能进入对应的标量表示或 tagged 表示。
   // 保留查询类型直到探测阶段；可空和 dynamic 集合仍检查实际存储标签。
   if (layout.keys.HasTaggedElements()) {
     const auto keys = ElementSlots<Value>(key_bytes);
@@ -820,12 +824,14 @@ std::expected<Insertion, ExecutionStatus> Heap::InsertTypedSetKey(HeapObject& ob
 std::expected<void, ExecutionStatus> Heap::StoreMapValue(HeapObject& object,
                                                          Value key,
                                                          Value value) noexcept {
-  auto& storage = *StorageAfter<CollectionStorage>(object);
-  const auto& layout = *object.collection_layout();
-  const auto& values = layout.values;
-  if (key.IsInteger() && value.IsInteger() && values && !values->HasTaggedElements() &&
-      WriteIndexedInteger(storage, key.AsInteger(), value.AsInteger())) {
-    return {};
+  if (key.IsInteger()) {
+    const auto integer = key.AsInteger();
+    const auto& values = object.collection_layout()->values;
+    if (value.IsInteger() && values && !values->HasTaggedElements() &&
+        WriteIndexedInteger(*StorageAfter<CollectionStorage>(object), integer, value.AsInteger())) {
+      return {};
+    }
+    return StoreTypedMapValue(object, integer, value);
   }
   return StoreTypedMapValue(object, key, value);
 }
@@ -833,10 +839,6 @@ std::expected<void, ExecutionStatus> Heap::StoreMapValue(HeapObject& object,
 std::expected<void, ExecutionStatus> Heap::StoreMapValue(HeapObject& object,
                                                          double key,
                                                          Value value) noexcept {
-  const auto& layout = *object.collection_layout();
-  if (layout.keys.element.kind != ValueKind::Double || layout.keys.HasTaggedElements()) {
-    return StoreMapValue(object, Value::Double(key), value);
-  }
   return StoreTypedMapValue(object, key, value);
 }
 
@@ -850,14 +852,8 @@ std::expected<void, ExecutionStatus> Heap::StoreTypedMapValue(HeapObject& object
   const auto& table = storage.table;
   if (bucket != kEmpty) {
     const auto entry = table.buckets[bucket];
-    const auto same_key = [&] {
-      if constexpr (std::is_same_v<Key, double>) {
-        return IsSameCollectionKey(ElementSlots<double>(table.keys)[entry], key);
-      } else {
-        return IsSameCollectionKey(LoadElementStorage(layout.keys, table.keys, entry), key);
-      }
-    };
-    if (entry < storage.used && same_key()) {
+    if (entry < storage.used &&
+        IsSameCollectionKey(LoadElementStorage(layout.keys, table.keys, entry), key)) {
       StoreCollectionEntry(object, entry, value);
       return {};
     }
@@ -865,7 +861,9 @@ std::expected<void, ExecutionStatus> Heap::StoreTypedMapValue(HeapObject& object
   const auto hash = IndexHash(object, key);
   const auto lookup = ProbeInsertion(object, layout, key, hash);
   const auto stored = [&] {
-    if constexpr (std::is_same_v<Key, double>) {
+    if constexpr (std::is_same_v<Key, std::int64_t>) {
+      return Value::Integer(key);
+    } else if constexpr (std::is_same_v<Key, double>) {
       return Value::Double(key);
     } else {
       return key;

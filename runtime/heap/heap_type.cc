@@ -254,7 +254,10 @@ std::expected<void, ExecutionStatus> Heap::BindRuntimeType(HeapObject& object,
       object.kind != type.object_kind || type.signature == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  if (object.future_signature() != nullptr) {
+  if (const auto* current = object.future_signature(); current != nullptr) {
+    if (object.kind == ObjectKind::Future && current == type.signature && !type.IsNever()) {
+      return {};
+    }
     return TypeOf(Value::Object(&object)).IsSubtypeOf(type)
                ? std::expected<void, ExecutionStatus>{}
                : std::unexpected(ExecutionStatus::InvalidCast);

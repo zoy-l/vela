@@ -197,9 +197,9 @@ std::span<const std::uint64_t> IntegerBits(const ir::Function& function,
   return bits;
 }
 
-bool IsIntegerArray(const ir::Instruction& instruction, const ir::Program& program) {
-  const auto& arrays = program.layouts.arrays;
-  const auto& element = arrays.at(program.layouts.array_types.at(instruction.index)).element;
+bool IsIntegerArray(std::uint32_t type, const ir::Program& program) {
+  const auto& layouts = program.layouts;
+  const auto& element = layouts.arrays[layouts.array_types[type]].element;
   return element.kind == layout::Type::Kind::Int && !element.nullable;
 }
 
@@ -213,7 +213,7 @@ bool IsArrayAllocationOpcode(Opcode opcode) {
 }
 
 bool HasLocalArrayDefinition(const ir::Instruction& instruction, const ir::Program& program) {
-  return IsArrayAllocationOpcode(instruction.opcode) && IsIntegerArray(instruction, program);
+  return IsArrayAllocationOpcode(instruction.opcode) && IsIntegerArray(instruction.index, program);
 }
 
 struct ArrayAccess final {
@@ -322,6 +322,48 @@ void ArrayRegisterBits(const ir::Function& function,
 bool IsArrayWrite(const ir::Instruction& instruction) {
   return instruction.opcode == Opcode::SetIndex ||
          ir::IsBuiltinCall(instruction, Builtin::ArrayPush);
+}
+
+std::pair<ir::RegisterId, ir::RegisterId> ArrayWriteOperands(const ir::Instruction& instruction) {
+  if (instruction.opcode == Opcode::SetIndex) {
+    return {instruction.dst, instruction.rhs};
+  }
+  return {instruction.lhs, instruction.lhs + 1};
+}
+
+struct LocalArrayValue final {
+  std::size_t definition = 0;
+  std::size_t identity = 0;
+  std::optional<std::size_t> integer_array;
+};
+
+bool IsPlainInt(const frontend::TypeDescriptor& type) {
+  return type.kind == frontend::TypeDescriptor::Kind::Int && !type.nullable;
+}
+
+bool IsIntegerArrayRead(const ir::Instruction& instruction, const ir::Program& program) {
+  return instruction.opcode == Opcode::GetIndex &&
+         instruction.array_type != ir::kInvalidArrayType &&
+         IsIntegerArray(instruction.array_type, program);
+}
+
+template <class Lookup>
+LocalArrayValue ArrayDefinition(const ir::Instruction& instruction,
+                                const ir::Function& function,
+                                const ir::Program& program,
+                                std::size_t identity,
+                                const Lookup& local) {
+  const auto& types = function.value_types;
+  // Move 保留值身份。其他定义建立新身份，旧元素不能替换到重新绑定的数组中。
+  if (instruction.opcode == Opcode::Move &&
+      types[instruction.lhs].kind == types[instruction.dst].kind) {
+    return local(instruction.lhs);
+  }
+  LocalArrayValue result{.identity = identity, .integer_array = std::nullopt};
+  if (IsIntegerArrayRead(instruction, program) && IsPlainInt(types[instruction.dst])) {
+    result.integer_array = local(instruction.lhs).identity;
+  }
+  return result;
 }
 
 class ArrayDomainAnalysis final {
@@ -483,12 +525,10 @@ class ArrayDomainAnalysis final {
     const auto values = IntegerBits(function, flow, flow.array_bits);
     for (const auto position : flow.writes) {
       const auto& instruction = function.instructions[position];
-      const auto indexed = instruction.opcode == Opcode::SetIndex;
-      const auto array = indexed ? instruction.dst : instruction.lhs;
-      const auto value = indexed ? instruction.rhs : instruction.lhs + 1;
+      const auto [array, value] = ArrayWriteOperands(instruction);
       const auto group = Group(index, array);
       auto bits = values[value];
-      if (!ranges_.empty() && indexed) {
+      if (!ranges_.empty() && instruction.opcode == Opcode::SetIndex) {
         const auto& range = ranges_[index].writes[position];
         if (!range.isEmptySet() && range.getSignedMin().isNonNegative()) {
           const auto maximum = range.getUnsignedMax().getZExtValue();
@@ -587,6 +627,7 @@ std::vector<ArrayAccessFacts> PackArrayAccessFacts(ArrayDomainFacts domain) {
         .reserved_pushes = {},
         .reserved_copies = {},
         .integer_sums = {},
+        .weighted_sums = {},
     });
   }
   return facts;
@@ -671,9 +712,12 @@ ProgramArrayAccessFacts AnalyzeArrayAccess(
                                                       ? std::span<const std::uint8_t>{}
                                                       : initialized_globals[index];
       auto& facts = result.generic[index];
-      facts.reserved_pushes =
-          FindReservedArrayPushes(program.functions[index], accesses[index], ready,
-                                  &facts.reserved_copies, &facts.integer_sums);
+      const auto& function = program.functions[index];
+      facts.reserved_pushes = FindReservedArrayPushes(function, accesses[index], ready,
+                                                      &facts.reserved_copies, &facts.integer_sums);
+      if (mode == ArrayAnalysisMode::Ranges) {
+        facts.weighted_sums = FindWeightedArraySums(function, program);
+      }
       const auto has_non_integer_storage = [&](const auto& loop) {
         const auto& layouts = program.layouts;
         const auto& array = layouts.arrays[layouts.array_types[loop.array_type]];
@@ -713,6 +757,49 @@ ProgramArrayAccessFacts AnalyzeArrayAccess(
     }
   }
   return result;
+}
+
+std::vector<std::uint8_t> FindRangePreservingArrayWrites(const ir::Function& function,
+                                                         const ir::Program& program) {
+  const auto& code = function.instructions;
+  // 同一基本块中必须先有整数读取再有写入，纯构造函数无需建立控制流图。
+  const auto first_read = std::ranges::find_if(
+      code, [&](const auto& instruction) { return IsIntegerArrayRead(instruction, program); });
+  if (std::ranges::none_of(first_read, code.end(), IsArrayWrite)) {
+    return {};
+  }
+  const auto graph = ir::BuildFlowGraph(function);
+  const auto accesses = ir::AnalyzeRegisterAccesses(function, program.functions);
+  std::vector<LocalArrayValue> values(function.register_count);
+  std::vector<std::uint8_t> preserves(code.size());
+  std::size_t next_identity = function.register_count;
+  for (const auto& block : graph.blocks) {
+    const auto local = [&](ir::RegisterId reg) {
+      const auto& value = values[reg];
+      return value.definition > block.begin
+                 ? value
+                 : LocalArrayValue{.identity = reg, .integer_array = std::nullopt};
+    };
+    for (auto index = block.begin; index < block.end; ++index) {
+      const auto& instruction = code[index];
+      if (IsArrayWrite(instruction)) {
+        const auto [array, input] = ArrayWriteOperands(instruction);
+        preserves[index] =
+            static_cast<std::uint8_t>(IsPlainInt(function.value_types[input]) &&
+                                      local(input).integer_array == local(array).identity);
+      }
+      const auto& access = accesses[index];
+      ir::ForEachDefinition(instruction, access, [&](ir::RegisterId reg) {
+        auto& value = values[reg];
+        value = reg == instruction.dst && access.defines_value
+                    ? ArrayDefinition(instruction, function, program, next_identity, local)
+                    : LocalArrayValue{.identity = next_identity, .integer_array = std::nullopt};
+        value.definition = index + 1;
+        ++next_identity;
+      });
+    }
+  }
+  return preserves;
 }
 
 namespace {

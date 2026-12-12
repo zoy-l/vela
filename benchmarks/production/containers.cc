@@ -79,7 +79,14 @@ class OrderedMap final {
     const auto found = positions_.find(key);
     return found == positions_.end() ? nullptr : &entries_[found->second].second;
   }
-  [[nodiscard]] const auto& entries() const noexcept { return entries_; }
+  [[nodiscard]] auto Values() const {
+    std::vector<Value, Allocator<Value, Counted>> values;
+    values.reserve(entries_.size());
+    for (const auto& entry : entries_) {
+      values.push_back(entry.second);
+    }
+    return values;
+  }
 
  private:
   std::vector<std::pair<Key, Value>, Allocator<std::pair<Key, Value>, Counted>> entries_;
@@ -93,9 +100,8 @@ class OrderedMap final {
 
 template <class Map, class Project>
 static std::int64_t MapChecksum(const Map& map, Project project) {
-  const auto& entries = map.entries();
-  return RankedChecksum(entries, static_cast<std::int64_t>(entries.size()),
-                        [&](const auto& entry) { return project(entry.second); });
+  const auto values = map.Values();
+  return RankedChecksum(values, static_cast<std::int64_t>(values.size()), project);
 }
 
 template <Kind Kernel, bool Counted>
@@ -210,10 +216,7 @@ class ContainerReference final {
           return number != nullptr && SameDouble{}(*number, needle);
         });
       };
-      return includes(nan) && includes(0.0) &&
-                     !includes(static_cast<double>(kSeed))
-                 ? kSeed
-                 : 0;
+      return includes(nan) && includes(0.0) && !includes(static_cast<double>(kSeed)) ? kSeed : 0;
     }
   }
 
@@ -233,11 +236,14 @@ class ContainerReference final {
       }
       return MapChecksum(map, [](std::int64_t value) { return value; });
     } else if constexpr (Kernel == Kind::MapNested) {
-      OrderedMap<std::string_view, Integers, Counted> map(count_);
+      std::vector<Integers, Allocator<Integers, Counted>> arrays;
+      arrays.reserve(count_);
+      OrderedMap<std::string_view, const Integers*, Counted> map(count_);
       for (std::size_t index = 0; index < count_; ++index) {
-        map.Set(keys_[index], Integers{static_cast<std::int64_t>(index) + 1});
+        arrays.emplace_back(1, static_cast<std::int64_t>(index) + 1);
+        map.Set(keys_[index], &arrays.back());
       }
-      return MapChecksum(map, [](const Integers& value) { return value[0]; });
+      return MapChecksum(map, [](const Integers* value) { return value->front(); });
     } else if constexpr (Kernel == Kind::MapDynamic) {
       OrderedMap<Tagged, Tagged, Counted> map(count_);
       for (std::size_t index = 0; index < count_; ++index) {

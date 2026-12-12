@@ -414,11 +414,11 @@ layout::Program LayoutDescription::Build() {
   for (std::size_t index = 0; index < program.classes.size(); ++index) {
     classes_.emplace(program.classes.at(index).name, static_cast<std::uint32_t>(index));
   }
-  std::uint32_t shared_reader_slots = 0;
+  std::uint32_t shared_callable_slots = 0;
   for (const auto& type : program.classes) {
     auto descriptor = DescribeClass(type);
-    if (type.shared_reader) {
-      descriptor.shared_reader_slot = shared_reader_slots++;
+    if (type.shared_callable) {
+      descriptor.shared_callable_slot = shared_callable_slots++;
     }
     result_.classes.push_back(std::move(descriptor));
   }

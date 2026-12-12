@@ -30,6 +30,18 @@ struct IntegerArraySum final {
   std::uint32_t array_type;
 };
 
+// 索引权重为 i + 1。项来自两个整数内联字段之和或缩放后的 double 截断值。
+struct WeightedArraySum final {
+  std::size_t backedge = 0;
+  ir::RegisterId array = 0;
+  ir::RegisterId counter = 0;
+  ir::RegisterId accumulator = 0;
+  std::optional<double> scale;
+};
+
+[[nodiscard]] std::vector<WeightedArraySum> FindWeightedArraySums(const ir::Function& function,
+                                                                  const ir::Program& program);
+
 // 空局部数组的 reserve 支配计数循环，且每轮至多一次 push、没有别名逃逸。
 [[nodiscard]] std::vector<std::uint8_t> FindReservedArrayPushes(
     const ir::Function& function,

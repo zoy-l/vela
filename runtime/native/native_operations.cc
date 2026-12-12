@@ -15,6 +15,7 @@
 #include "base/byte_access.h"
 #include "base/execution_status.h"
 #include "base/regexp.h"
+#include "runtime/collections/array_operations.h"
 #include "runtime/collections/byte_operations.h"
 #include "runtime/collections/index_range.h"
 #include "runtime/dynamic/dynamic_value.h"
@@ -268,6 +269,19 @@ extern "C" HeapObject* vela_native_v1_new_map_result_array(NativeExecution* exec
                                                             static_cast<std::size_t>(length));
 }
 
+extern "C" std::uint8_t vela_native_v1_filter_integer_range(const HeapObject* source,
+                                                            HeapObject* output,
+                                                            std::int64_t limit,
+                                                            std::uint64_t start,
+                                                            std::uint32_t* next) noexcept {
+  const auto filtered = Heap::FilterIntegerRange(*source, start, *output, limit);
+  if (!filtered) {
+    return ToNativeStatus(ArrayExecutionStatus(filtered.error()));
+  }
+  *next = *filtered;
+  return ToNativeStatus(ExecutionStatus::Returned);
+}
+
 extern "C" HeapObject* vela_native_v1_slice_array(NativeExecution* execution,
                                                   HeapObject* array,
                                                   std::int64_t first,
@@ -275,6 +289,24 @@ extern "C" HeapObject* vela_native_v1_slice_array(NativeExecution* execution,
   // 生成代码已验证非空数组类型；夹取后的范围有效，唯一剩余失败是分配失败。
   const auto [start, end] = ClampIndexRange(first, last, *Heap::ArrayLength(*array));
   return execution->isolate().heap().SliceArray(*array, start, end).value_or(nullptr);
+}
+
+extern "C" std::uint8_t vela_native_v1_integer_array_order(HeapObject* array,
+                                                           std::uint32_t operation,
+                                                           NativeValue* result) noexcept {
+  return StoreNativeResult(result,
+                           ExecuteIntegerArrayOrder(static_cast<Builtin>(operation), *array));
+}
+
+extern "C" std::uint8_t vela_native_v1_integer_array_batch(NativeExecution* execution,
+                                                           HeapObject* array,
+                                                           std::uint32_t operation,
+                                                           const std::int64_t* arguments,
+                                                           std::uint32_t count,
+                                                           NativeValue* result) noexcept {
+  return StoreNativeResult(
+      result, ExecuteIntegerArrayBatch(static_cast<Builtin>(operation), *array, {arguments, count},
+                                       execution->isolate().heap()));
 }
 
 extern "C" HeapObject* vela_native_v1_new_reactive_list(NativeExecution* execution,
@@ -543,13 +575,22 @@ extern "C" HeapObject* vela_native_v1_string_graphemes(NativeExecution* executio
   return execution->isolate().heap().AllocateGraphemes(*layout, *string);
 }
 
+static std::uint8_t StoreRegExpCapture(NativeExecution& execution,
+                                       NativeValue* result,
+                                       RegExpCaptureResult capture) {
+  if (!capture) [[unlikely]] {
+    return ToNativeStatus(execution.HandleFailure(capture.error()));
+  }
+  *result = EncodeNativeValue(RegExpCaptureValue(*capture));
+  return ToNativeStatus(ExecutionStatus::Returned);
+}
+
 extern "C" std::uint8_t vela_native_v1_regexp_group(NativeExecution* execution,
                                                     HeapObject* match,
                                                     std::int64_t index,
                                                     NativeValue* result) {
   auto& heap = execution->isolate().heap();
-  return StoreNativeResult(result,
-                           NativeLibraryResult(*execution, ReadRegExpGroup(heap, *match, index)));
+  return StoreRegExpCapture(*execution, result, ReadRegExpGroup(heap, *match, index));
 }
 
 extern "C" std::uint8_t vela_native_v1_regexp_named_group(NativeExecution* execution,
@@ -557,8 +598,7 @@ extern "C" std::uint8_t vela_native_v1_regexp_named_group(NativeExecution* execu
                                                           const StringObject* name,
                                                           NativeValue* result) {
   auto& heap = execution->isolate().heap();
-  return StoreNativeResult(
-      result, NativeLibraryResult(*execution, ReadRegExpNamedGroup(heap, *match, *name)));
+  return StoreRegExpCapture(*execution, result, ReadRegExpNamedGroup(heap, *match, *name));
 }
 
 extern "C" std::uint8_t vela_native_v1_string_slice_bytes(NativeExecution* execution,
@@ -699,13 +739,11 @@ extern "C" std::uint8_t vela_native_v1_builtin(NativeExecution* execution,
   if (IsRegExpBuiltin(builtin)) {
     return StoreNativeResult(result, ExecuteNativeRegExp(*execution, builtin, decoded));
   }
-  if (builtin == Builtin::BindRuntimeType || builtin == Builtin::CheckFuturePayload) {
+  if (builtin == Builtin::CheckFuturePayload) {
     const auto value = decoded.front();
     const auto type_index = static_cast<std::size_t>(decoded.subspan(1).front().AsInteger());
     const auto& type = execution->instance().layouts().types.at(type_index);
-    return StoreNativeResult(result, builtin == Builtin::BindRuntimeType
-                                         ? BindValueType(value, type)
-                                         : CheckFuturePayload(value, type));
+    return StoreNativeResult(result, CheckFuturePayload(value, type));
   }
   return StoreNativeResult(result, IsByteBuiltin(builtin)
                                        ? ExecuteByteBuiltin(builtin, decoded, heap)

@@ -137,9 +137,8 @@ bool FunctionEmitter::HasInlineRuntimePath(std::size_t index) const {
          instruction.opcode == Opcode::ParsePrivateAscii ||
          ir::IsBuiltinCall(instruction, Builtin::ArrayPush) ||
          (ir::IsBuiltinCall(instruction, Builtin::ArrayPop) && CanInlineArrayPop(instruction)) ||
-         (placement_ == NativeCodePlacement::Linked &&
-          ir::IsBuiltinCall(instruction, Builtin::MutableStringAppendCodePoint)) ||
-         instruction.opcode == Opcode::GetGlobal || IsLeafCall(target, index) ||
+         PlanStringAppend(instruction).has_value() || instruction.opcode == Opcode::GetGlobal ||
+         IsLeafCall(target, index) ||
          (target &&
           generated_[target->function].math_intrinsic != runtime::NativeFunction::Intrinsic::None);
 }
@@ -739,6 +738,13 @@ const NativeFrameLayout& FunctionEmitter::PlanFrame() {
         std::max(requirements.result_bytes, static_cast<std::size_t>(bytes));
   };
   for (std::size_t index = 0; index < source_.instructions.size(); ++index) {
+    const auto& instruction = source_.instructions[index];
+    if (ir::IsIntegerArrayBatch(instruction)) {
+      // 参数区可能作为带标签的装箱根被扫描。连续整数借用返回槽之后的无根空间。
+      const auto bytes = (ir::CallArgumentCount(instruction) - 1) * sizeof(std::int64_t);
+      requirements.result_bytes =
+          std::max(requirements.result_bytes, sizeof(runtime::NativeValue) + bytes);
+    }
     const auto* member = reflection_members_.empty() ? nullptr : reflection_members_[index];
     const auto target = CallTarget(index);
     if (target) {
@@ -879,6 +885,14 @@ void FunctionEmitter::EmitJump(const ir::Instruction& instruction) {
     return;
   }
   auto* header = blocks_.at(instruction.index);
+  if (kind_ == NativeEntryKind::Initial) {
+    const auto sum =
+        std::ranges::find(weighted_sums_, instruction_index_, &WeightedArraySum::backedge);
+    if (sum != weighted_sums_.end()) {
+      EmitWeightedArraySum(*sum, header);
+      return;
+    }
+  }
   if (IsClosedLinkedProgram(program_.native_mode, placement_) && roots_.bounded_polls &&
       &source_ == &program_.functions[function_index_]) {
     const auto copies = array_access_.reserved_copies;
@@ -912,11 +926,9 @@ std::expected<void, std::string> FunctionEmitter::EmitInstructionBlock(std::size
   const auto& instruction = source_.instructions.at(index);
   instruction_index_ = index;
   builder_.SetInsertPoint(blocks_.at(index));
-  const auto skip_timer =
-      !timer_handle_actions_.empty() && timer_handle_actions_[index] == TimerHandleAction::Skip;
-  const auto skip_sleep =
-      !direct_sleep_awaits_.empty() && direct_sleep_awaits_[index] == SleepAwaitAction::Skip;
-  if (skip_timer || skip_sleep) {
+  const auto action = async_action();
+  if (action == AsyncAction::SkipTimer ||
+      (kind_ == NativeEntryKind::Initial && action == AsyncAction::SkipSleep)) {
     ClearRoots(index);
     builder_.CreateBr(blocks_.at(index + 1));
     return {};
@@ -931,7 +943,7 @@ std::expected<void, std::string> FunctionEmitter::EmitInstructionBlock(std::size
     boundary_ready_ = Poll();
   }
   if (runtime_calls_[index] != 0) {
-    if (kind_ == NativeEntryKind::Initial && CanUseManagedAwait(instruction)) {
+    if (kind_ == NativeEntryKind::Initial && async_.managed_await == index) {
       // 挂起只构造并登记续延，不同步调用用户代码。错误分支负责登记原生追踪位置。
       StoreRoots(index);
     } else {
@@ -1100,9 +1112,6 @@ std::expected<void, std::string> FunctionEmitter::Emit() {
   CacheNativeStringViews();
   CacheCollectionStorage();
   CacheRuntimeCalls();
-  PlanTimerHandles();
-  PlanCompleterFutureViews();
-  PlanDirectSleepAwaits();
   CacheFixedArrayStorage();
   CacheGlobals();
   CacheFields();
@@ -1306,23 +1315,35 @@ FunctionEmissionFacts PlanEmissionFacts(const ir::Program& program,
       .string_constants = {},
       .reflection_operations = {},
       .collections = {},
+      .async = {},
       .arrays = {},
+      .rewritten_weighted_sums = {},
+      .range_preserving_array_writes = {},
       .frame_storage = frame_storage,
       .global_access = &global_access,
   };
+  const auto& canonical = program.functions.at(function_index);
   PlanConstantOperands(function, program.functions, facts);
   if (roots.bounded_polls && IsClosedLinkedProgram(program.native_mode, placement)) {
     facts.closed_nullary_targets = FindClosedNullaryTargets(function, calls, generated);
     facts.collections = PlanCollectionStorage(function, program.functions);
+    facts.async = PlanAsyncOperations(program, function, roots.safepoints);
+    if (&function != &canonical) {
+      facts.rewritten_weighted_sums = FindWeightedArraySums(function, program);
+    }
   }
   for (const auto& suspended : roots.suspended) {
     facts.suspension_capacity = std::max(facts.suspension_capacity, suspended.size());
   }
-  const auto& canonical = program.functions.at(function_index);
   if (roots.bounded_polls) {
     if (program.native_mode == NativeProgramMode::Closed && !canonical.is_async) {
       // 同步帧内的存储描述随引用一起传播；挂起帧仍只保存语言层寄存器。
       facts.arrays = array_access;
+      // 借用闭包调用可能绕过指令定义改写投影到当前帧的捕获槽。
+      if (std::ranges::none_of(escape.borrowed_calls,
+                               [](const auto& call) { return call.has_value(); })) {
+        facts.range_preserving_array_writes = FindRangePreservingArrayWrites(function, program);
+      }
     } else {
       facts.arrays.element_bits = array_access.element_bits;
     }

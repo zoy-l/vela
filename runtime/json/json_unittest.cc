@@ -1,10 +1,12 @@
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "gtest/gtest.h"
 
@@ -15,6 +17,7 @@
 #include "runtime/json/json.h"
 #include "runtime/json/parsed_json.h"
 #include "runtime/strings/string.h"
+#include "runtime/testing/gc_test_support.h"
 #include "runtime/value/object.h"
 #include "runtime/value/value.h"
 
@@ -288,25 +291,96 @@ TEST(ParsedJSONTest, ChecksOverwrittenNumericTokensBeforeDiscardingDuplicateValu
   EXPECT_EQ(isolate.heap().allocated_bytes(), 0U);
 }
 
-TEST(ParsedJSONTest, TemporaryWorkspaceChargesAndReleasesItsExactSizeAcrossNestedCalls) {
-  constexpr std::size_t kBytes = std::size_t{96} * 1024U;
+TEST(ParsedJSONTest, ExternalWorkspacesReuseStorageAndChargeEachBorrow) {
+  constexpr std::size_t kBytes = std::size_t{1536} * 1024U;
   constexpr auto kSentinel = std::byte{42};
-  Heap heap;
-  heap.SetAllocationLimit(kBytes);
+  constexpr auto kNestedSentinel = std::byte{17};
+  Heap heap(kDefaultGcThreshold, GcScheduling::kHostDriven);
+  std::byte* returned = nullptr;
   {
     JSONWorkspace first(heap, kBytes);
-    ASSERT_EQ(first.bytes().size(), kBytes);
-    first.bytes().back() = kSentinel;
-    JSONWorkspace nested(heap, kBytes);
-    EXPECT_TRUE(nested.bytes().empty());
-    EXPECT_EQ(first.bytes().back(), kSentinel);
+    ASSERT_TRUE(first.IsAllocated());
+    const auto bytes = first.values();
+    ASSERT_EQ(bytes.size(), kBytes);
+    bytes.back() = kSentinel;
+    returned = bytes.data();
+    {
+      JSONWorkspace nested(heap, kBytes);
+      ASSERT_TRUE(nested.IsAllocated());
+      const auto nested_bytes = nested.values();
+      ASSERT_EQ(nested_bytes.size(), kBytes);
+      EXPECT_NE(nested_bytes.data(), returned);
+      nested_bytes.back() = kNestedSentinel;
+      EXPECT_EQ(heap.allocated_bytes(), 2 * kBytes);
+    }
+    EXPECT_EQ(bytes.back(), kSentinel);
     EXPECT_EQ(heap.allocated_bytes(), kBytes);
-    EXPECT_EQ(heap.committed_bytes(), kBytes);
   }
+  heap.FinishCollection();
   EXPECT_EQ(heap.allocated_bytes(), 0U);
+  EXPECT_EQ(heap.committed_bytes(), kBytes);
+
+  heap.SetAllocationLimit(kBytes - 1U);
+  JSONWorkspace rejected(heap, kBytes);
+  EXPECT_FALSE(rejected.IsAllocated());
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+  heap.SetAllocationLimit(kBytes);
+  {
+    JSONWorkspace reused(heap, kBytes);
+    ASSERT_TRUE(reused.IsAllocated());
+    const auto bytes = reused.values();
+    ASSERT_EQ(bytes.size(), kBytes);
+    EXPECT_EQ(bytes.data(), returned);
+    EXPECT_EQ(heap.allocated_bytes(), kBytes);
+    heap.SetAllocationCountLimit(heap.allocation_statistics().count);
+    heap.SetAllocationLimit(2 * kBytes);
+  }
+  JSONWorkspace count_rejected(heap, kBytes);
+  EXPECT_FALSE(count_rejected.IsAllocated());
+  EXPECT_EQ(heap.allocated_bytes(), 0U);
+
+  heap.FinishCollection();
+  heap.Collect();
   EXPECT_EQ(heap.committed_bytes(), 0U);
-  JSONWorkspace next(heap, kBytes);
-  EXPECT_EQ(next.bytes().size(), kBytes);
+}
+
+TEST(ParsedJSONTest, ReusesMatchingWorkspaceWhenAllocationAdvancesSweep) {
+  constexpr std::size_t kBytes = std::size_t{1536} * 1024U;
+  Heap heap;
+  std::uintptr_t address = 0;
+  {
+    JSONWorkspace first(heap, kBytes);
+    ASSERT_TRUE(first.IsAllocated());
+    const auto bytes = first.values();
+    ASSERT_EQ(bytes.size(), kBytes);
+    address = std::bit_cast<std::uintptr_t>(bytes.data());
+    heap.FinishCollection();
+  }
+  heap.Collect();
+  ASSERT_EQ(heap.committed_bytes(), kBytes);
+  heap.StartCollection();
+  test::FinishMarking(heap);
+  JSONWorkspace reused(heap, kBytes);
+  ASSERT_TRUE(reused.IsAllocated());
+  EXPECT_EQ(std::bit_cast<std::uintptr_t>(reused.values().data()), address);
+  EXPECT_EQ(heap.allocated_bytes(), kBytes);
+  EXPECT_EQ(heap.committed_bytes(), kBytes);
+}
+
+TEST(ParsedJSONTest, KeepsTheRootSyntaxMessageAfterReleasingParseStorage) {
+  Isolate isolate;
+  JsonRuntimeError error;
+  {
+    constexpr std::string_view kSource = "?";
+    ParsedJSONStorage storage(isolate.heap(), kSource.size());
+    auto parsed = ParsedJSON::Parse(kSource, storage);
+    ASSERT_FALSE(parsed);
+    error = std::move(parsed.error());
+  }
+  EXPECT_EQ(error.kind, JsonRuntimeError::Kind::Syntax);
+  EXPECT_EQ(error.offset, 0U);
+  EXPECT_EQ(error.path, "$");
+  EXPECT_FALSE(error.message.empty());
 }
 
 TEST(ParsedJSONTest, LocatesSyntaxErrorsInTheKnownStructuralPrefix) {

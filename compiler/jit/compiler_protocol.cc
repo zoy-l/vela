@@ -160,7 +160,7 @@ template <class Record>
 auto Fields(Record& value) {
   return std::tie(value.name, value.native_key, value.native_contract, value.kind,
                   value.field_count, value.reference_fields, value.callable, value.interfaces,
-                  value.callable_type, value.value_slots, value.shared_reader_slot);
+                  value.callable_type, value.value_slots, value.shared_callable_slot);
 }
 
 template <class Record>
@@ -213,7 +213,7 @@ auto Fields(Record& value) {
   return std::tie(value.name, value.field_types, value.callable, value.interfaces,
                   value.dispatch_targets, value.kind, value.native_key, value.native_contract,
                   value.callable_type, value.declaration, value.fields, value.base_class,
-                  value.constructor, value.enum_members, value.value_layout, value.shared_reader);
+                  value.constructor, value.enum_members, value.value_layout, value.shared_callable);
 }
 
 template <class Record>

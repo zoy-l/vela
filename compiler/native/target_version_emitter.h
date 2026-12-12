@@ -16,6 +16,7 @@ class Module;
 
 namespace vela::compiler::native {
 
+struct ArrayAccessFacts;
 struct NativeCallPlan;
 struct FunctionDeclarations;
 
@@ -32,7 +33,8 @@ llvm::Value* WideTargetCondition(llvm::IRBuilder<>& builder, llvm::Value* target
 
 std::vector<NativeTargetGroup> PlanTargetVersions(const ir::Program& program,
                                                   const NativeCallPlan& calls,
-                                                  const FunctionDeclarations& declarations);
+                                                  const FunctionDeclarations& declarations,
+                                                  std::span<const ArrayAccessFacts> arrays);
 
 void EmitTargetVersions(llvm::Module& module,
                         std::span<const NativeTargetGroup> groups,

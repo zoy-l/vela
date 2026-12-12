@@ -123,6 +123,8 @@ void RewriteInstructions(Function& function, const Rewrite& rewrite) {
 
 [[nodiscard]] RegisterAccess AnalyzeRegisters(const Instruction& instruction,
                                               std::span<const Function> functions);
+// 非零 immediate 是展开后的整数批次窗口宽度，含接收者和 splice 边界。
+[[nodiscard]] bool IsIntegerArrayBatch(const Instruction& instruction);
 // 直接 Call 的实参数量属于目标函数；这里只读取指令中编码的调用窗口。
 [[nodiscard]] std::uint32_t CallArgumentCount(const Instruction& instruction);
 [[nodiscard]] std::vector<RegisterAccess> AnalyzeRegisterAccesses(
@@ -238,6 +240,11 @@ struct BlockLiveness final {
 [[nodiscard]] std::optional<std::size_t> FindSingleEntryLoopPreheader(const FlowGraph& graph,
                                                                       std::size_t header,
                                                                       std::size_t backedge);
+// 条件块紧邻唯一的循环体块，JumpIfFalse 正好跳过回边。
+[[nodiscard]] std::optional<std::size_t> FindTwoBlockLoopPreheader(
+    std::span<const Instruction> code,
+    const FlowGraph& graph,
+    std::size_t latch);
 [[nodiscard]] std::vector<std::uint8_t> FindReachableBlocks(const FlowGraph& graph);
 [[nodiscard]] std::vector<BlockLiveness> AnalyzeLiveness(
     const Function& function,

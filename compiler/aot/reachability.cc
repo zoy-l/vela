@@ -221,7 +221,7 @@ void Reachability::VisitFunction(const ir::Function& function, TypeExposure expo
         Mark(NodeKind::Selector, instruction.index);
         break;
       case Opcode::NewInstance:
-      case Opcode::LoadConstantReader:
+      case Opcode::LoadConstantCallable:
         Mark(NodeKind::Class, instruction.index);
         break;
       case Opcode::IsType:
@@ -667,7 +667,7 @@ void RemapInstructions(ir::Program& program, const InstructionMappings& mappings
       } else if (instruction.opcode == Opcode::CallVirtual && !mappings.selectors.empty()) {
         instruction.index = mappings.selectors[instruction.index];
       } else if ((instruction.opcode == Opcode::NewInstance ||
-                  instruction.opcode == Opcode::LoadConstantReader) &&
+                  instruction.opcode == Opcode::LoadConstantCallable) &&
                  !mappings.classes.empty()) {
         instruction.index = mappings.classes[instruction.index];
       }

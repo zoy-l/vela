@@ -25,6 +25,7 @@
 #include "runtime/heap/heap.h"
 #include "runtime/heap/native_buffer.h"
 #include "runtime/strings/string.h"
+#include "runtime/value/object.h"
 #include "runtime/value/value.h"
 #include "runtime/value/value_io.h"
 #include "runtime/value/value_operations.h"
@@ -165,6 +166,33 @@ std::expected<Value, ExecutionStatus> CopyArray(HeapObject& array,
       .transform_error(ArrayExecutionStatus);
 }
 
+template <class Replace>
+std::expected<Value, ExecutionStatus> ApplyArrayBatch(Builtin builtin,
+                                                      HeapObject& array,
+                                                      std::uint32_t length,
+                                                      SpliceRange range,
+                                                      Heap& heap,
+                                                      Replace replace) {
+  const bool splice = builtin == Builtin::ArraySplice;
+  if (builtin == Builtin::ArrayPushMany) {
+    range.start = length;
+  }
+  Value removed;
+  RootRange root(std::nullopt);
+  if (splice) {
+    const auto copy = heap.SliceArray(array, range.start, range.start + range.count);
+    if (!copy) {
+      return std::unexpected(ArrayExecutionStatus(copy.error()));
+    }
+    removed = Value::Object(*copy);
+    root.Attach(heap, &removed, 1);
+  }
+  if (const auto changed = replace(range.start, range.count); !changed) {
+    return std::unexpected(ArrayExecutionStatus(changed.error()));
+  }
+  return splice ? removed : Value::Integer(*Heap::ArrayLength(array));
+}
+
 std::expected<Value, ExecutionStatus> ReplaceRange(Builtin builtin,
                                                    HeapObject& array,
                                                    std::span<const Value> arguments,
@@ -179,23 +207,18 @@ std::expected<Value, ExecutionStatus> ReplaceRange(Builtin builtin,
   if (items == nullptr) {
     return std::unexpected(ExecutionStatus::TypeError);
   }
-  std::uint32_t start = builtin == Builtin::ArrayPushMany ? *length : 0;
-  std::uint32_t count = 0;
+  SpliceRange range{};
   if (splice) {
     const auto position = arguments[1];
     const auto deleted = arguments[2];
     if (!position.IsInteger() || !deleted.IsInteger()) {
       return std::unexpected(ExecutionStatus::TypeError);
     }
-    start = RelativeIndex(position.AsInteger(), *length);
-    count = static_cast<std::uint32_t>(
-        std::clamp<std::int64_t>(deleted.AsInteger(), 0, *length - start));
+    range = ClampSpliceRange({.position = position.AsInteger(), .deleted = deleted.AsInteger()},
+                             *length);
   }
-  auto roots = std::to_array({Value::Null(), Value::Null()});
-  RootRange root_range(std::nullopt);
-  if (splice || items == &array) {
-    root_range.Attach(heap, roots.data(), roots.size());
-  }
+  Value snapshot;
+  RootRange root(std::nullopt);
   // 输入可能复用 receiver；先快照，避免后缀移动覆盖待插入值。
   if (items == &array) {
     const auto copy = heap.SliceArray(array, 0, *length);
@@ -203,20 +226,12 @@ std::expected<Value, ExecutionStatus> ReplaceRange(Builtin builtin,
       return std::unexpected(ArrayExecutionStatus(copy.error()));
     }
     items = *copy;
-    roots.front() = Value::Object(items);
+    snapshot = Value::Object(items);
+    root.Attach(heap, &snapshot, 1);
   }
-  if (splice) {
-    const auto removed = heap.SliceArray(array, start, start + count);
-    if (!removed) {
-      return std::unexpected(ArrayExecutionStatus(removed.error()));
-    }
-    roots.back() = Value::Object(*removed);
-  }
-  const auto changed = heap.ReplaceArrayRange(array, start, count, *items);
-  if (!changed) {
-    return std::unexpected(ArrayExecutionStatus(changed.error()));
-  }
-  return splice ? roots.back() : Value::Integer(*Heap::ArrayLength(array));
+  return ApplyArrayBatch(builtin, array, *length, range, heap, [&](auto start, auto count) {
+    return heap.ReplaceArrayRange(array, start, count, *items);
+  });
 }
 
 int CompareText(std::string_view first, std::string_view second) {
@@ -237,36 +252,29 @@ int CompareText(std::string_view first, std::string_view second) {
   return reversed ? -order : order;
 }
 
-std::expected<Value, ExecutionStatus> SortIntegers(Builtin builtin, HeapObject& array) {
-  const auto borrowed = internal::BorrowIntegerElements(array);
-  if (!borrowed) {
-    return std::unexpected(ExecutionStatus::TypeError);
+std::expected<void, ExecutionStatus> SortIntegerText(std::span<std::int64_t> values, Heap& heap) {
+  struct Entry final {
+    std::uint64_t prefix;
+    std::int64_t value;
+  };
+  NativeBuffer<Entry> storage(heap, values.size());
+  if (!storage.IsAllocated()) {
+    return std::unexpected(ExecutionStatus::OutOfMemory);
   }
-  // 内部借用不逸出，排序只置换已有值；保留窄域事实，也不能重建已被宿主视图撤销的事实。
-  const auto values = *borrowed;
-  // 此入口只接收已证明无副作用、无失败的整数全序比较器。相等的 int 没有独立身份，
-  // 原地重排与稳定排序等价，也无需比较器快照或临时托管数组。
-  if (builtin == Builtin::ArraySortIntAscending) {
-    std::ranges::sort(values);
-  } else {
-    std::ranges::sort(values, std::greater<>());
+  const auto entries = storage.values();
+  for (std::size_t index = 0; index < values.size(); ++index) {
+    const auto value = values[index];
+    std::construct_at(&entries[index], Entry{.prefix = IntegerTextPrefix(value), .value = value});
   }
-  return Value::Object(&array);
-}
-
-std::expected<Value, ExecutionStatus> IntegerDifferencesFit(HeapObject& array) {
-  const auto borrowed = internal::BorrowIntegerElements(array);
-  if (!borrowed) {
-    return std::unexpected(ExecutionStatus::TypeError);
-  }
-  if (borrowed->empty() ||
-      internal::ArrayBuffer(array).integer_range != internal::IntegerArrayRange::Unknown) {
-    return Value::Boolean(true);
-  }
-  // 快照上任意两项的有符号减法都必须可表示；无符号差可以精确表示整个 int64 跨度。
-  const auto [minimum, maximum] = std::ranges::minmax(*borrowed);
-  const auto span = static_cast<std::uint64_t>(maximum) - static_cast<std::uint64_t>(minimum);
-  return Value::Boolean(span <= std::numeric_limits<std::int64_t>::max());
+  std::ranges::sort(entries, [](const Entry& left, const Entry& right) {
+    if (left.prefix != right.prefix) {
+      return left.prefix < right.prefix;
+    }
+    // 同号且前缀相等：短文本在先；若都是 19 位，则比较最后一位。
+    return left.value < 0 ? left.value > right.value : left.value < right.value;
+  });
+  std::ranges::transform(entries, values.begin(), &Entry::value);
+  return {};
 }
 
 std::expected<Value, ExecutionStatus> SortByDefault(HeapObject& array, Heap& heap) {
@@ -281,6 +289,10 @@ std::expected<Value, ExecutionStatus> SortByDefault(HeapObject& array, Heap& hea
   const auto count = static_cast<std::size_t>(*Heap::ArrayLength(array));
   if (count == 0) {
     return Value::Object(&array);
+  }
+  if (internal::HasPlainIntegerStorage(*layout)) {
+    const auto values = ElementSlots<std::int64_t>(internal::ElementBytes(array, *layout, count));
+    return SortIntegerText(values, heap).transform([&array] { return Value::Object(&array); });
   }
   struct Entry final {
     const char* data = nullptr;
@@ -349,6 +361,48 @@ std::expected<Value, ExecutionStatus> SortByDefault(HeapObject& array, Heap& hea
 
 }  // namespace
 
+std::expected<Value, ExecutionStatus> ExecuteIntegerArrayBatch(
+    Builtin builtin,
+    HeapObject& array,
+    std::span<const std::int64_t> arguments,
+    Heap& heap) {
+  const auto length = *Heap::ArrayLength(array);
+  SpliceRange range{};
+  if (builtin == Builtin::ArraySplice) {
+    range = ClampSpliceRange({.position = arguments[0], .deleted = arguments[1]}, length);
+    arguments = arguments.subspan(2);
+  }
+  return ApplyArrayBatch(builtin, array, length, range, heap, [&](auto start, auto count) {
+    return heap.ReplaceIntegerRange(array, start, count, arguments);
+  });
+}
+
+std::expected<Value, ExecutionStatus> ExecuteIntegerArrayOrder(Builtin builtin, HeapObject& array) {
+  const auto borrowed = internal::BorrowIntegerElements(array);
+  if (!borrowed) {
+    return std::unexpected(ExecutionStatus::TypeError);
+  }
+  // 内部借用不逸出，排序只置换已有值，不能重建已被宿主视图撤销的窄域事实。
+  const auto values = *borrowed;
+  if (builtin == Builtin::ArrayIntegerDifferencesFit) {
+    if (values.empty() ||
+        internal::ArrayBuffer(array).integer_range != internal::IntegerArrayRange::Unknown) {
+      return Value::Boolean(true);
+    }
+    // 无符号差可以精确表示整个 int64 跨度，只有所有减法均可表示才使用整数全序。
+    const auto [minimum, maximum] = std::ranges::minmax(values);
+    const auto span = static_cast<std::uint64_t>(maximum) - static_cast<std::uint64_t>(minimum);
+    return Value::Boolean(span <= std::numeric_limits<std::int64_t>::max());
+  }
+  // 已证明比较器无副作用且无失败。相等的 int 没有独立身份，原地重排与稳定排序等价。
+  if (builtin == Builtin::ArraySortIntAscending) {
+    std::ranges::sort(values);
+  } else {
+    std::ranges::sort(values, std::greater<>());
+  }
+  return Value::Object(&array);
+}
+
 std::expected<Value, ExecutionStatus> ExecuteArrayBuiltin(Builtin builtin,
                                                           std::span<const Value> arguments,
                                                           Heap& heap) {
@@ -366,21 +420,6 @@ std::expected<Value, ExecutionStatus> ExecuteArrayBuiltin(Builtin builtin,
       return ArrayIncludes(array, arguments);
     case Builtin::ArraySortDefault:
       return SortByDefault(array, heap);
-    case Builtin::ArraySortIntAscending:
-    case Builtin::ArraySortIntDescending:
-      return SortIntegers(builtin, array);
-    case Builtin::ArrayIntegerDifferencesFit:
-      return IntegerDifferencesFit(array);
-    case Builtin::ArrayFilterIntLess: {
-      auto* output = arguments[1].AsObjectOrNull();
-      if (output == nullptr || !arguments[2].IsInteger() || !arguments[3].IsInteger()) {
-        return std::unexpected(ExecutionStatus::TypeError);
-      }
-      return Heap::FilterIntegerRange(array, static_cast<std::size_t>(arguments[3].AsInteger()),
-                                      *output, arguments[2].AsInteger())
-          .transform(integer)
-          .transform_error(ArrayExecutionStatus);
-    }
     case Builtin::ArrayLength:
       return Heap::ArrayLength(array).transform(integer).transform_error(ArrayExecutionStatus);
     case Builtin::ArraySlice:

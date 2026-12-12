@@ -11,6 +11,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <benchmark/benchmark.h>
@@ -43,14 +44,21 @@ class JsonReference final {
         problem_.kind == Kind::JsonNumberError ? YYJSON_READ_NUMBER_AS_RAW : YYJSON_READ_NOFLAG;
     auto document = JsonDocument::Parse(problem_.json.input, flags, Counted ? &allocator : nullptr);
     if (!document) {
-      return problem_.kind == Kind::JsonSyntax &&
-                     std::cmp_equal(document.error().offset, problem_.json.offset)
-                 ? kSuccess
-                 : 0;
+      const auto& error = document.error();
+      if (problem_.kind == Kind::JsonSyntax && !error.out_of_memory &&
+          IsExpectedError(Error{"syntax_error", String("$"), {}, {}},
+                          static_cast<std::int64_t>(error.offset))) {
+        return kSuccess;
+      }
+      return 0;
     }
     auto* root = document->root();
     if (problem_.kind == Kind::JsonNumberError) {
-      return IsNumberRangeFailure(root) ? kSuccess : 0;
+      return IsNumberRangeFailure(root) &&
+                     IsExpectedError(Error{"number_out_of_range", String("$"), {}, {}},
+                                     static_cast<std::int64_t>(document->RawOffset(*root)))
+                 ? kSuccess
+                 : 0;
     }
     if (problem_.kind == Kind::JsonIntBoundary) {
       return yyjson_is_int(root) && yyjson_get_sint(root) == problem_.argument ? kSuccess : 0;
@@ -87,12 +95,46 @@ class JsonReference final {
     if (!problem_.json.code.empty()) {
       return 0;
     }
-    return Materialize(root);
+    const auto items = Materialize(root);
+    if (problem_.kind == Kind::JsonNested) {
+      return NestedChecksum(items);
+    }
+    return Checksum(items);
   }
 
-  std::int64_t Materialize(yyjson_val* root) const {
+  using String = std::basic_string<char, std::char_traits<char>, Allocator<char, Counted>>;
+  struct Item final {
+    std::int64_t value;
+    String text;
+  };
+  using Items = std::vector<Item, Allocator<Item, Counted>>;
+  struct Box final {
+    std::variant<const Box*, const Items*> value;
+  };
+
+  [[nodiscard]] std::int64_t Depth() const {
+    return problem_.argument == 0 ? 2 : problem_.argument;
+  }
+
+  [[nodiscard]] std::int64_t NestedChecksum(const Items& items) const {
+    const auto depth = static_cast<std::size_t>(Depth());
+    std::vector<Box, Allocator<Box, Counted>> boxes;
+    boxes.reserve(depth);
+    boxes.push_back({.value = &items});
+    for (std::size_t index = 1; index < depth; ++index) {
+      const auto* child = &boxes.back();
+      boxes.push_back({.value = child});
+    }
+    const auto* box = &boxes.back();
+    while (const auto* child = std::get_if<const Box*>(&box->value)) {
+      box = *child;
+    }
+    return Checksum(*std::get<const Items*>(box->value));
+  }
+
+  Items Materialize(yyjson_val* root) const {
     const bool object = problem_.kind == Kind::JsonObject;
-    std::vector<Item, Allocator<Item, Counted>> items;
+    Items items;
     items.reserve(object ? 1 : yyjson_arr_size(root));
     std::int64_t calls = 0;
     const auto materialize = [&](yyjson_val* item) {
@@ -113,8 +155,11 @@ class JsonReference final {
       }
     }
     if (problem_.kind == Kind::JsonConstruct && calls != problem_.size) {
-      return 0;
+      items.clear();
     }
+    return items;
+  }
+  [[nodiscard]] std::int64_t Checksum(const Items& items) const {
     std::int64_t total = 0;
     std::int64_t rank = 0;
     for (const auto& item : items) {
@@ -126,11 +171,6 @@ class JsonReference final {
     return total;
   }
 
-  using String = std::basic_string<char, std::char_traits<char>, Allocator<char, Counted>>;
-  struct Item final {
-    std::int64_t value;
-    String text;
-  };
   struct Error final {
     std::string_view code;
     String path;
@@ -139,7 +179,7 @@ class JsonReference final {
     const yyjson_val* node{};
   };
   yyjson_val* GetMutableRoot(yyjson_val* root, String& path) const {
-    const auto count = problem_.argument == 0 ? 2 : problem_.argument;
+    const auto count = Depth();
     for (std::int64_t depth = 0; depth < count; ++depth) {
       if (!yyjson_is_obj(root) || yyjson_obj_size(root) != 1) {
         return nullptr;
@@ -230,11 +270,14 @@ class JsonReference final {
   }
 
   bool IsExpectedError(const Error& error, JsonDocument& document) const {
-    const auto& contract = problem_.json;
     const auto offset =
         error.node == nullptr
             ? -1
-            : static_cast<std::int64_t>(Offset(contract.input, document, error.node));
+            : static_cast<std::int64_t>(Offset(problem_.json.input, document, error.node));
+    return IsExpectedError(error, offset);
+  }
+  [[nodiscard]] bool IsExpectedError(const Error& error, std::int64_t offset) const {
+    const auto& contract = problem_.json;
     return error.code == contract.code && error.path == contract.path &&
            error.expected == contract.expected && error.actual == contract.actual &&
            offset == contract.offset;

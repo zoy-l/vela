@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <span>
@@ -30,6 +31,21 @@ constexpr auto kDecimalPowers = [] {
   }
   return powers;
 }();
+
+std::uint64_t IntegerMagnitude(std::int64_t value) {
+  const auto bits = static_cast<std::uint64_t>(value);
+  return value < 0 ? std::uint64_t{0} - bits : bits;
+}
+
+std::size_t DecimalDigits(std::uint64_t magnitude) {
+  // bit_width * log10(2) 给出相邻的两个候选位数，再用十进制边界决定精确长度。
+  constexpr std::uint64_t kLog10TwoNumerator = 1233;
+  constexpr std::uint64_t kLog10TwoDenominator = 4096;
+  const auto bits = static_cast<std::uint64_t>(std::bit_width(magnitude));
+  const auto estimate = bits * kLog10TwoNumerator / kLog10TwoDenominator;
+  return estimate +
+         static_cast<std::size_t>(magnitude >= kDecimalPowers[estimate] || magnitude == 0);
+}
 
 template <class T>
 std::string_view FormatNumber(T value, std::span<char, kScalarTextCapacity> buffer) {
@@ -152,19 +168,18 @@ std::string_view FormatScalar(Value value, std::span<char, kScalarTextCapacity> 
 }
 
 std::size_t ScalarTextLength(std::int64_t value) {
-  const auto negative = value < 0;
-  const auto bits = static_cast<std::uint64_t>(value);
-  const auto magnitude = negative ? std::uint64_t{0} - bits : bits;
-  if (magnitude == 0) {
-    return 1;
-  }
-  // bit_width * log10(2) 给出相邻的两个候选位数，再用十进制边界决定精确长度。
-  constexpr std::uint64_t kLog10TwoNumerator = 1233;
-  constexpr std::uint64_t kLog10TwoDenominator = 4096;
-  const auto bits_used = static_cast<std::uint64_t>(std::bit_width(magnitude));
-  const auto digits = bits_used * kLog10TwoNumerator / kLog10TwoDenominator;
-  return digits + static_cast<std::size_t>(magnitude >= kDecimalPowers[digits]) +
-         static_cast<std::size_t>(negative);
+  return DecimalDigits(IntegerMagnitude(value)) + static_cast<std::size_t>(value < 0);
+}
+
+std::uint64_t IntegerTextPrefix(std::int64_t value) {
+  constexpr auto kPrefixDigits = std::numeric_limits<std::int64_t>::digits10;
+  constexpr unsigned kSignBit = std::numeric_limits<std::int64_t>::digits;
+  constexpr auto kNonnegative = std::uint64_t{1} << kSignBit;
+  const auto magnitude = IntegerMagnitude(value);
+  const auto digits = DecimalDigits(magnitude);
+  const auto prefix = digits > kPrefixDigits ? magnitude / kDecimalPowers[1]
+                                             : magnitude * kDecimalPowers[kPrefixDigits - digits];
+  return (value < 0 ? 0 : kNonnegative) | prefix;
 }
 
 std::size_t ScalarTextLength(double value) {

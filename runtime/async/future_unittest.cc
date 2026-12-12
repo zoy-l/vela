@@ -513,6 +513,33 @@ TEST(FutureTest, ConcurrentCancellationObserversRunExactlyOnce) {
   EXPECT_EQ(called.load(), kThreadCount * kMessagesPerThread);
 }
 
+TEST(FutureTest, ManagedCancellationSharesStateWhenPublishedBeforeOrAfterCancellation) {
+  Isolate isolate(1);
+  auto& heap = isolate.heap();
+  for (const bool cancelled_before_publication : {false, true}) {
+    SCOPED_TRACE(cancelled_before_publication);
+    auto* object = heap.AllocateCancellationToken();
+    ASSERT_NE(object, nullptr);
+    const auto owner = Value::Object(object);
+    const RootRange root(heap, &owner, 1);
+    auto& token = *Heap::GetCancellationToken(*object);
+    EXPECT_FALSE(token.IsCancelled());
+    if (cancelled_before_publication) {
+      token.Cancel();
+    }
+    auto shared = token;
+    EXPECT_EQ(shared.IsCancelled(), cancelled_before_publication);
+    std::atomic_int callbacks{0};
+    shared.Observe([&] { ++callbacks; });
+    std::thread worker{[shared] mutable { shared.Cancel(); }};
+    worker.join();
+    token.Cancel();
+    EXPECT_TRUE(token.IsCancelled());
+    EXPECT_TRUE(shared.IsCancelled());
+    EXPECT_EQ(callbacks.load(), 1);
+  }
+}
+
 TEST(FutureTest, HandlerAttachedDuringCheckpointSuppressesUnhandledReport) {
   FutureScheduler scheduler;
   int unhandled = 0;
