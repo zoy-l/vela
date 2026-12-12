@@ -9,9 +9,8 @@ Paths below are relative to the repository root.
 
 ## Start here
 
-- [Vela language, testing, and mocking reference](llms-full.txt): Canonical references
+- [Vela language, testing, and mocking reference](llms-full.txt): English documentation and SDK sources
   assembled with `python -m tools.llms`. The tooling tests verify synchronization.
-- [Documentation index](docs/README.md): English and Simplified Chinese topic references.
 - [Runnable examples](examples/README.md): Existing programs and their expected results.
 - [Language roadmap](docs/en/roadmap.md): Implemented features and remaining acceptance work.
 
@@ -25,7 +24,7 @@ Paths below are relative to the repository root.
 - [Modules](docs/en/modules.md): Exports, relative imports, aliases, and SDK imports.
 - [Exceptions](docs/en/exceptions.md): Typed catch, throwable objects, and finally.
 - [Async and Future](docs/en/async_tasks.md): Async functions, composition, and scheduling.
-- [Program lifecycle](docs/zh-CN/program_lifecycle.md): Main, root Futures, and task shutdown.
+- [Program lifecycle](docs/en/program_lifecycle.md): Main, root Futures, and task shutdown.
 
 ## Standard APIs
 
@@ -40,13 +39,13 @@ Paths below are relative to the repository root.
 - [JSON and dynamic](docs/en/json.md): Checked dynamic operations and JSON value shapes.
 - [Typed JSON](docs/en/typed_json.md): Explicit target types and constructor-based decoding.
 - [Byte storage](docs/en/byte_data.md): ByteArray, ByteData views, and endianness.
-- [Reflection](docs/zh-CN/reflection.md): Registration, descriptors, and checked invocation.
+- [Reflection](docs/en/reflection.md): Registration, descriptors, and checked invocation.
 
 ## Tests and mocks
 
-- [Testing framework](docs/zh-CN/testing.md): `sdk:test`, `vela.json`, discovery,
+- [Testing framework](docs/en/testing.md): `sdk:test`, `vela.json`, discovery,
   lifecycle hooks, matchers, async expectations, timeouts, and reporters.
-- [Mock framework](docs/zh-CN/testing.md#12-mock-扩展): `sdk:mock`, interface generation,
+- [Mock framework](docs/en/testing.md#12-mocks): `sdk:mock`, interface generation,
   stubbing, argument matching, capture, verification, and async call observation.
 - [Test SDK declarations](compiler/sdk/test.vela): Exact exported test and matcher APIs.
 - [Mock SDK declarations](compiler/sdk/mock.vela): Exact exported mocking APIs.
@@ -54,9 +53,10 @@ Paths below are relative to the repository root.
 ## Tools and host integration
 
 - [Source tools](docs/en/source_tooling.md): `vela check`, formatter, documentation, and LSP.
-- [Project and test commands](docs/zh-CN/testing.md): Test configuration and CLI options.
+- [Project and test commands](docs/en/testing.md#3-discovery-and-commands): Test configuration and CLI options.
 - [Native embedding](docs/en/native_embedding.md): C++ application integration and handles.
-- [C++ class bindings](docs/zh-CN/native_class_bindings.md): Typed host classes and generation.
+- [C++ class bindings](docs/en/native_class_bindings.md): Typed host classes and generation.
+- [Native execution](docs/en/native_execution.md): JIT, Hot Reload, class allocation, and execution limits.
 - [Native AOT](docs/en/aot.md): Executable, object, and static-library output contracts.
 
 ## Optional

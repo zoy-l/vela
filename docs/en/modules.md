@@ -53,8 +53,13 @@ scope and cannot capture the local variables of a caller or another initializer'
 lambda. Inference follows global dependencies; cyclic inference requires explicit
 types, and a cycle during actual lazy initialization reports `CyclicInitialization`.
 
-Module-level `signal` and `computed` sharing, initialization and update rules are described in
-[Reactive state](../zh-CN/reactivity.md).
+All importers share the same exported `signal` or `computed` binding. A module
+signal initializes on first access. Later writes require a synchronous
+`Reactive.update` scope. Writes take effect immediately and the outermost
+update closes the batch, including when it throws. A computed binding is
+read-only. It caches its result and tracks the sources read during evaluation.
+Watchers establish their baseline synchronously and deliver changes at a
+scheduler checkpoint. See the [reactive examples](../../examples/README.md#other-examples).
 
 `CompileModules` and `CheckModules` accept named `SourceInput` entries and an
 entry path. Imports resolve only among the supplied inputs. `CheckFile` accepts
@@ -92,5 +97,5 @@ the distribution. SDK modules follow ordinary export, privacy and prefix rules.
 File and memory compilation, native object caches and language services share the
 `sdk:test` identity; memory inputs cannot override it. Unknown `sdk:` modules
 are errors and are never resolved as files. `builtin:` remains an internal
-standard-environment identity. See the [testing contract](../zh-CN/testing.md).
+standard-environment identity. See the [testing contract](testing.md).
 

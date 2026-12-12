@@ -1,5 +1,7 @@
 # 运行时反射设计
 
+[English](../en/reflection.md) | [**简体中文**](reflection.md)
+
 > 状态：已实现 `Reflect` 静态入口、`[Name]` / `[Name(...)]` 源码特性与按特性发现方法。
 > 平台与验证范围见第 12 节。
 

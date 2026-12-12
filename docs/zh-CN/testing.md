@@ -1,5 +1,7 @@
 # 项目配置与测试框架设计
 
+[English](../en/testing.md) | [**简体中文**](testing.md)
+
 > 状态：T0–T5 已实现。本文定义通用项目配置 `vela.json`、面向 Vela 源码的测试库，以及 `vela test` 运行器。测试 API 和执行语义以 Dart `package:test` 为依据；配置复用已有 JSON 基础设施，测试路径必须显式提供。Debug/Release 回归、真实进程、静态检查与 Release 测量已在 Windows x64 完成；性能与资源证据见[滚动摘要](../../benchmarks/results/rolling_summary.json)。
 
 > Mock 扩展状态：M0–M5 已实现。第 12 节定义 `sdk:mock`、`vela mock` 接口生成、配置、匹配、验证和异步等待契约，采用 Dart Mockito／Mocktail 的模型。Debug/Release、真实 CLI／LSP、静态检查和 Release 性能与资源验证已完成；测量边界见第 12.12 节及[滚动摘要](../../benchmarks/results/rolling_summary.json)。

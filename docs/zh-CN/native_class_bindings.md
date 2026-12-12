@@ -1,5 +1,7 @@
 # C++ 类绑定与头文件生成设计
 
+[English](../en/native_class_bindings.md) | [**简体中文**](native_class_bindings.md)
+
 > 状态：标记、双端生成、`external class`、宿主对象运行时、JIT/AOT 和开发工具已实现。
 > 验收范围、性能证据要求及平台状态见第 13 节。
 

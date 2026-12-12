@@ -98,7 +98,7 @@ To reuse the saved method descriptor across Hot Reload:
 Enter `.call next` to get `43`. Replace `this.value += amount;` with
 `this.value += amount * 10;` and save. After `accepted`, `.call next` returns
 `53`: the existing descriptor calls the current method and preserves the counter.
-See the [reflection contract](../docs/zh-CN/reflection.md) for the full API.
+See the [reflection contract](../docs/en/reflection.md) for the full API.
 
 ### Stateful Hot Reload
 

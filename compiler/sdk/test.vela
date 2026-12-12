@@ -366,14 +366,14 @@ func wrapMatcher(value: dynamic): Matcher {
 func valueLength(value: dynamic): int {
   if (value is string) { return value.length; }
   const kind = kindOfValue(value);
-  // 任意元素类型的容器只在此动态边界检查长度返回值。
+  // Check the length result here for containers of any element type.
   if (kind == 1) { return value.length as int; }
   if (kind == 2 || kind == 3) { return value.size as int; }
   return -1;
 }
 
 func containsKey(value: dynamic, key: dynamic): bool {
-  // 调用方已确认 Map 种类，键和值的泛型参数仍由动态调用检查。
+  // The caller identified a Map. Dynamic dispatch still checks the key and value types.
   return value.has(key) as bool;
 }
 

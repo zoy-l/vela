@@ -189,7 +189,7 @@ The image is independent of the AST and compiler lifetime. Its shared owner reta
 linked code and metadata; native instances and retained native program state keep
 that owner alive. Separate instances have independent globals. Use
 `DevelopmentSession` and `DevelopmentRepl` for state-preserving updates, rather
-than replacing a closed instance's code. See [hot reload](../zh-CN/hot_reload.md).
+than replacing a closed instance's code. See [Hot Reload](native_execution.md#load-hot-reload-and-reload).
 
 ## Collection scheduling
 
@@ -290,7 +290,7 @@ it and close that run's background tasks. A pending root waits until completion
 or explicit stop, even without a producer. Ordinary embedded calls return typed
 results without printing, exiting the host or clearing other tasks. An embedded
 host controls its own event loop and chooses whether to wait for returned Futures.
-See [program entry and lifetime](../zh-CN/program_lifecycle.md).
+See [program entry and lifetime](program_lifecycle.md).
 
 Public `Local<Future<T>>` values provide `Read(scope)` and
 `Wait(scope, WaitMode::WaitForHost)`. `CreateCompletion<T>(scope)` returns a Future
@@ -336,8 +336,9 @@ Generate script public types and member wrappers with
 module initializers. `Type<T>` containing nominal types binds an instance or
 development session explicitly; builtin types may bind an Isolate. Generated AOT
 headers use the same logical types and destination scopes. C local references and
-persistent handles have separate ownership types. See the
-[C++ interop contract](../zh-CN/cpp_interop.md) for the full mapping and lifetime rules.
+persistent handles have separate ownership types. For C++ classes exposed
+to script, see [type mapping](native_class_bindings.md#5-type-mapping) and
+[wrapper ownership](native_class_bindings.md#7-identity-ownership-and-gc).
 
 ## Diagnostics
 

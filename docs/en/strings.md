@@ -10,7 +10,7 @@ output use UTF-8. Embedded NUL bytes are allowed and do not terminate a string.
 `length`, indexing, `slice` boundaries, and search results count Unicode scalar
 values (code points), not bytes or grapheme clusters. There is no `char` type.
 
-For `"A中😀e\u0301"`, `length` is 5 and `byteLength` is 11. The final `e` and
+For `"A\u4E2D😀e\u0301"`, `length` is 5 and `byteLength` is 11. The final `e` and
 combining accent count separately. Vela does not normalize Unicode; equality
 compares the exact encoded content. `length` is cached and takes O(1).
 ASCII indexing takes O(1). For other strings, a cached code point position
@@ -128,10 +128,10 @@ These are instance methods of the built-in `string` type. Existing indexing,
 `slice`, and search positions continue to count code points.
 
 ```vela
-const value: string = 'A中😀';
+const value: string = 'A\u4E2D😀';
 const offset: int? = value.byteOffsetAt(2); // 4
-const part: string = value.sliceBytes(1, 8); // 中😀
-const changed: string = value.replaceBytes(1, 4, '好'); // A好😀
+const part: string = value.sliceBytes(1, 8); // '\u4E2D😀'
+const changed: string = value.replaceBytes(1, 4, '\u597D'); // 'A\u597D😀'
 ```
 
 | Method | Result | Contract |

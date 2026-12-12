@@ -96,7 +96,7 @@ order. `OutOfMemory` applies to actual storage requests; each source constructor
 need not allocate, and allocation failure need not occur at the same source point
 across native optimization modes. Heap limits account for actual requests. Allocation
 and collection counts are implementation observations. See the
-[escape and materialization contract](../zh-CN/escape_analysis.md#13-分配失败与资源观测).
+[escape and materialization contract](native_execution.md#class-allocation-and-escape-analysis).
 
 - **Reference Stores**: Storing a heap reference into an object field, array
   element, or closure capture triggers the GC write barrier. The barrier shades

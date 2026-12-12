@@ -65,7 +65,7 @@ A rejected reset reports those resources and preserves the current session.
 A successful reset closes old completion endpoints, retires old script state and
 starts a new Isolate with the binding snapshot. Hosts must release their own
 borrows before destroying a session. Pending work, retained callbacks and old
-native code follow the [hot reload lifetime contract](../zh-CN/hot_reload.md).
+native code follow the [hot reload lifetime contract](native_execution.md#load-hot-reload-and-reload).
 
 Tests cover persistent globals and mutable captures, generic methods and
 interfaces, import snapshots, errors, reset blockers, GC and code retirement.

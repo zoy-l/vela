@@ -260,7 +260,7 @@ Successful execution returns process status 0. Unhandled execution errors and
 output failures return 1. Returned integers never select a process status.
 Completion stops the program's remaining background tasks; a pending root Future
 keeps waiting even when no producer is registered. See the
-[program lifecycle contract](../zh-CN/program_lifecycle.md).
+[program lifecycle contract](program_lifecycle.md).
 
 Tool commands retain their error categories: usage errors return 64, source and
 entry errors return 65, I/O errors return 74, and internal tool runtime errors

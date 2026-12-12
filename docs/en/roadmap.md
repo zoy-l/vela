@@ -132,15 +132,13 @@ Async APIs and scheduling use the [shared runtime contract](async_tasks.md).
 - [x] Native AOT synchronous, async, and dynamic execution, with `exe`, `obj`, and
   `staticlib` build interfaces ([contracts and distribution status](aot.md)).
 - [x] Development JIT, Load, stateful Hot Reload, Reload through a new script
-  Isolate, and optimized-frame recovery ([contract, Chinese](../zh-CN/hot_reload.md)).
+  Isolate, and optimized-frame recovery ([session lifetime](native_execution.md#load-hot-reload-and-reload)).
 - [x] Native class allocation elimination, path materialization, reloadable
   optimized-frame recovery, and private closed-AOT stack records
-  ([contract, Chinese](../zh-CN/escape_analysis.md)).
+  ([escape analysis](native_execution.md#class-allocation-and-escape-analysis)).
 - [x] Project configuration, source test runner, async assertions, mock generation,
-  and interaction verification ([contract, Chinese](../zh-CN/testing.md)).
-
-- [x] Map literals: completed M0–M5 in the
-  [Map literal design (Chinese)](../zh-CN/destructuring_spread.md#9-实施阶段与验收).
+  and interaction verification ([testing and mocks](testing.md)).
+- [x] Completed M0–M5 for [Map literals](core_language.md#map-literals).
   Destructuring and collection spread are deferred.
 
 ## Remaining implementation and acceptance
@@ -148,11 +146,11 @@ Async APIs and scheduling use the [shared runtime contract](async_tasks.md).
 - [ ] Linux x64 and macOS arm64 AOT target support packages and clean-host release
   acceptance. A4/A5 remain incomplete; see [AOT completion criteria](aot.md#implementation-stages-and-completion-criteria).
 - [ ] Linux x64 and macOS arm64 execution validation for JIT/hot reload and class
-  escape optimization; see [hot reload validation (Chinese)](../zh-CN/hot_reload.md#13-验证与性能标准)
-  and [escape analysis validation (Chinese)](../zh-CN/escape_analysis.md#9-验证与性能证据).
+  escape optimization. Verify identity and recovery across publication,
+  suspension, GC and materialization under each target's native stack limits.
 - [ ] JIT performance approaching closed AOT; current measurements do not meet
-  that goal. See [performance evidence (Chinese)](../zh-CN/hot_reload.md#13-验证与性能标准).
+  that goal. See the [JIT comparison protocol](../../benchmarks/README.md#offline-aot-and-reloadable-jit).
 - [ ] Dedicated VS Code test-panel UI integration; see
-  [testing tool contracts (Chinese)](../zh-CN/testing.md#9-报告与工具链).
+  [reporting and tools](testing.md#9-reporting-and-tools).
 
 Console input is outside the current standard API; see [standard library scope](standard_library.md).

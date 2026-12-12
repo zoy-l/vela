@@ -213,6 +213,18 @@ editor highlighting, and persistent REPL use the same syntax and type contracts.
 Incomplete trailing input does not discard facts from retained complete declarations.
 
 See [type inference](type_inference.md), [core language](core_language.md),
-[modules](modules.md), and [source tools](source_tooling.md). The
-[Chinese specification](../zh-CN/generics.md#8-诊断与验证矩阵) also records the compiler
-validation matrix and implementation acceptance boundaries.
+[modules](modules.md), and [source tools](source_tooling.md).
+
+## Diagnostics and validation
+
+Diagnostics identify the parameter, bound or application at its source range
+and show the actual type, required bound and failing projection. Definition
+errors retain their location even for unused declarations. Checking a definition
+never executes an initializer or user function.
+
+Validation covers recursive and alias-hidden cycles, invariant and nullable
+arguments, bound-member access, explicit versus inferred applications,
+ambiguous inference and override constraints across modules. Concrete types
+must survive closure capture, suspension, GC, optimized-frame recovery,
+cache reuse and source-free AOT. Changes to semantic bounds require Reload
+even when an existing specialization still satisfies the new constraint.

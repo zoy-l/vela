@@ -617,7 +617,7 @@ export class MockMethod {
 
   commit(response: Response, identity: int): void {
     this.#owner.session.check();
-    // 同一不可变模式的新响应完全遮蔽旧响应，移除后也不会重复求值 matcher。
+    // A new response shadows the same immutable pattern. Removing the old one avoids repeat matcher calls.
     for (let index = this.#responses.length - 1; index >= 0; index--) {
       if (this.#responses[index].call == response.call) { this.#responses.splice(index, 1); }
     }
@@ -688,7 +688,7 @@ export class MockMethod {
 
 
   invoke<R>(arguments: dynamic[]): R {
-    // 响应注册已按真实签名验证；此处是擦除载荷恢复名义返回类型的唯一边界。
+    // Registration checked the signature. Restore the erased payload's nominal return type here.
     return this.#resolveResponse(arguments) as R;
   }
 

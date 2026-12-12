@@ -6,8 +6,8 @@
 Vela is a statically typed scripting language for native applications. Its
 native AOT and JIT share Typed IR and native code generation. Development
 mode supports runtime script loading, stateful Hot Reload, and Reload through a
-new script Isolate. See the [JIT and hot reload contract (Chinese)](../zh-CN/hot_reload.md)
-for feature, performance, and platform acceptance scope. The shared runtime owns
+new script Isolate. See [development sessions](native_execution.md#load-hot-reload-and-reload)
+and the [roadmap](roadmap.md) for platform acceptance. The shared runtime owns
 values, GC, async operations, and host integration.
 
 ## Source model
@@ -104,7 +104,7 @@ Typed IR retains source locations, resolved calls, field identities, exception
 edges and runtime type descriptions. Shared optimization performs basic-block
 copy and constant propagation, jump threading, and dead-value/unreachable-block
 elimination. Observable failures and side effects remain when removal cannot be
-proven valid. LLVM optimization and [escape analysis](../zh-CN/escape_analysis.md)
+proven valid. LLVM optimization and [escape analysis](native_execution.md#class-allocation-and-escape-analysis)
 operate after this semantic boundary.
 
 ## Native execution
@@ -113,7 +113,7 @@ operate after this semantic boundary.
 `dev` and the REPL use reloadable native sessions. AOT emits objects, static
 libraries or executables through the same native generator.
 See [execution contracts](native_execution.md), [AOT](aot.md) and
-[hot reload](../zh-CN/hot_reload.md) for their boundaries.
+[hot reload](native_execution.md#load-hot-reload-and-reload) for their boundaries.
 
 Baseline and optimized JIT preserve the same language behavior. The optimized
 reloadable tier retains recovery information and baseline entries for active

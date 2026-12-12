@@ -1,5 +1,7 @@
 # 程序入口、结果与生命周期设计
 
+[English](../en/program_lifecycle.md) | [**简体中文**](program_lifecycle.md)
+
 本文定义 CLI、独立 AOT 程序与嵌入调用之间的入口、结果和任务生命周期契约。
 
 Vela 自动执行入口模块的 `main()`，以这次入口调用的完成状态决定主程序何时结束。

@@ -787,8 +787,15 @@ Map expression statements and arrow lambda expression bodies use brackets direct
 without extra parentheses. `() => [:]` returns an empty Map with a Map result
 context. Bare `{ ... }` denotes a closure. Old brace Map literals, leading literal
 type arguments, field shorthand, Set literals, destructuring and
-collection spread are unsupported. See the [Map literal design (Chinese)](../zh-CN/destructuring_spread.md)
-for execution and tooling contracts.
+collection spread are unsupported.
+
+Keys and values may suspend with `await`. The partially built Map and evaluated
+keys remain rooted across suspension, allocation and calls. Resumption and
+deoptimization preserve completed entries without repeating expressions.
+Errors stop construction without publishing a partial result. Existing global
+initializers follow [module lifetime rules](modules.md). Editor tools resolve
+symbols inside each expression and treat string keys as data. Formatting
+preserves the distinction between Maps, arrays and closures.
 
 ## Unicode code points and graphemes
 

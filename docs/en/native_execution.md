@@ -38,6 +38,49 @@ completion counts. `run`, `debug` and `dev` print these events to stderr by defa
 Compilation failures remain explicit failures of that request. Shared runtime
 objects do not provide an alternative execution backend.
 
+## Load, Hot Reload and Reload
+
+Load adds modules to the development session without running user functions.
+Globals initialize on demand. Hot Reload updates the current program while
+preserving live objects, initialized values, closures and asynchronous work.
+Reload starts a new script Isolate with the same host bindings and runs the
+entry again. For example, changing the initializer of a global from 10 to 100
+after its value reached 42 leaves it at 42 after Hot Reload. Reload starts
+with 100.
+
+Hot Reload checks a complete candidate and publishes code, metadata and
+state changes together at a safepoint. Failed preparation leaves the current
+program running. A rejected change never triggers an automatic Reload. Active
+frames, captured functions and suspended continuations keep their code.
+Subsequent ordinary calls resolve current declarations. Calling a deleted
+target through an old declaration reports `TargetDeleted`.
+
+Field reordering preserves values by declaration identity. Added fields on
+live instances initialize on demand from their defaults. Adding a required
+field needs Reload when a live instance or retained constructor call cannot
+supply it. Removal requires that retained code no longer depend on the slot.
+Renaming removes one declaration and adds another. Changes to existing slot
+types, call signatures, generic bounds, class ancestry or enum layout require
+Reload. Rebuild the host and start a new session to change native bindings.
+See [host lifetime](native_embedding.md#values-futures-and-shutdown) and
+[reflection handles](reflection.md#9-publication-ownership-and-hot-reload).
+
+## Class allocation and escape analysis
+
+The native optimizer analyzes each allocation independently. It can replace
+an unobservable local instance with its field values and keep managed fields
+rooted individually. Closed AOT may use bounded frame storage for private,
+non-escaping calls. Baseline reloadable JIT uses ordinary heap instances.
+General runtime and host calls require real heap identities.
+
+When a path requires a heap object, materialization uses the field values at
+that point and preserves aliases and cycles. Construction, default evaluation,
+exceptions and other observable effects occur once. Recovery in optimized JIT
+frames preserves those effects and identities through publication. No frame
+address escapes into a suspended continuation. Storage limits apply to actual
+requests, so `OutOfMemory` can occur at materialization and allocation counts
+can differ across tiers. See [GC](garbage_collection.md#write-barriers-and-field-stores).
+
 ## Instances and calls
 
 `jit::CompileSource/Modules/File` returns a compiled image without creating an
